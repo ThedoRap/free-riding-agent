@@ -55,3 +55,12 @@ protocol/kimi-desktop/REVERSE.md
 protocol/kimi-desktop/proto-descriptors.txt
 protocol/kimi-desktop/accountv2-transport.excerpt.txt
 templates/qoder-baseprompt.json
+
+# ── 逆向分析产物（保留在本地，不进仓库）──────────────────
+# protocol/ 下只有 anthropic.js 是源码，其余是逆向笔记与抓包
+protocol/*/
+protocol/baidu-passport/
+protocol/dumate-desktop/
+protocol/kimi-coding/
+protocol/kimi-desktop/
+protocol/xiaohuanxiong-desktop/

@@ -398,15 +398,50 @@ export async function getTaskSchedule() {
   const configuredTimes = config.autoTaskTimes || {};
   const defaults = defaultTaskTimes();
   // hidden 任务（渠道未充分测试）不展示；已存配置仍会被调度器正常执行
-  return TASK_DEFINITIONS.filter((task) => !task.hidden).map((task) => ({
-    key: task.key,
-    label: task.label,
-    providers: task.providers,
-    enabled: auto[task.key] === true,
-    time: task.arrivalDriven ? null : resolveTaskTime(task.key, configuredTimes[task.key], defaults),
-    ...(task.arrivalDriven ? { arrivalDriven: true } : {}),
-    lastRun: state.runs[task.key] || null,
-  }));
+  //
+  // ── 排序：按渠道家族分组，组内按执行时间 ────────────────────────
+  // 用户反复要求「同一个渠道的排一起」，此前一直没做对：
+  //   · 直接返回 TASK_DEFINITIONS 原序 —— 顺序取决于数组怎么写，
+  //     task-definitions.js 里 CodeBuddy 的 7 个任务被拆在首尾
+  //     （签到/补偿/活跃在开头，成长任务/猫猫旅行/Buddy 开盒在末尾），
+  //     页面上就分成两段，中间夹着别的渠道。
+  //   · 只按 label 排 —— 任务名的中文排序会打乱分组，
+  //     「CodeBuddy CN 每日签到」和「CodeBuddy CN 成长任务」之间仍会插进别家。
+  //
+  // 现在用后端本来就下发的 family 字段分组（task-definitions.js 每条都带），
+  // 组内按时间升序；arrivalDriven 的任务没有固定时间，排到组末。
+  return TASK_DEFINITIONS.filter((task) => !task.hidden)
+    .map((task) => ({
+      key: task.key,
+      label: task.label,
+      providers: task.providers,
+      // family 供前端分组展示与排序；缺失时回落首个 provider
+      family: task.family || task.providers?.[0] || "",
+      familyLabel: task.familyLabel || "",
+      enabled: auto[task.key] === true,
+      time: task.arrivalDriven ? null : resolveTaskTime(task.key, configuredTimes[task.key], defaults),
+      ...(task.arrivalDriven ? { arrivalDriven: true } : {}),
+      lastRun: state.runs[task.key] || null,
+    }))
+    .sort(compareScheduledTasks);
+}
+
+/**
+ * 任务计划排序：渠道家族 → 执行时间 → 名称。
+ *
+ * 三级比较保证结果稳定：同 family 的任务必然连续，不会因为排序不稳定而跳动。
+ * arrivalDriven 的任务没有固定执行时间（等上游返回），排到所属渠道的最后。
+ */
+function compareScheduledTasks(a, b) {
+  const fa = String(a.family || "");
+  const fb = String(b.family || "");
+  if (fa !== fb) return fa.localeCompare(fb);
+
+  const ta = a.arrivalDriven ? "99:99" : String(a.time || "99:99");
+  const tb = b.arrivalDriven ? "99:99" : String(b.time || "99:99");
+  if (ta !== tb) return ta.localeCompare(tb);
+
+  return String(a.label || a.key).localeCompare(String(b.label || b.key), "zh-Hans-CN");
 }
 
 /**
