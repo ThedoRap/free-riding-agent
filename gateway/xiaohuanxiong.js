@@ -1,0 +1,631 @@
+import { createServer } from "node:http";
+import { randomBytes, createHash } from "node:crypto";
+import { directFetch } from "../net/direct-fetch.js";
+import { extractTaskPoints } from "../util/reward.js";
+
+/**
+ * 商汤小浣熊（xiaohuanxiong.com）上游。
+ * - 聊天：OpenAI 兼容端点，上游支持流式；统一强制 stream=true，非流式由网关聚合。
+ * - token：access/refresh JWT；refresh 走 /api/web/auth/v1/refresh。
+ * - 签到：GET /api/web/office/v3/setting_info 触发每日积分发放。
+ * - 余额：GET /api/web/points/v1/balance。
+ */
+
+const ORIGIN = "https://xiaohuanxiong.com";
+const CHAT_URL = `${ORIGIN}/api/web/llm/v2/chat/completions`;
+const REFRESH_URL = `${ORIGIN}/api/web/auth/v1/refresh`;
+const SETTING_URL = `${ORIGIN}/api/web/office/v3/setting_info`;
+const BALANCE_URL = `${ORIGIN}/api/web/points/v1/balance`;
+const BILLS_URL = `${ORIGIN}/api/web/points/v1/bills`;
+const BILLS_V2_URL = `${ORIGIN}/api/web/points/v2/bills`;
+
+/**
+ * 桌面端身份头 + UA。
+ *
+ * ── 为什么 UA 才是关键（2026-11 逆向 D:\@raccoonoffice-desktop）──────
+ * 客户端 (`out/_next/.../35005-*.js` 里的 `runtimeAdapter`) 这样取客户端信息：
+ *
+ *     platform = UA.match(/Raccoon-Platform=([^?]+)/)
+ *     version  = UA.match(/Raccoon-Version=([^?]+)/)
+ *     deviceId = UA.match(/Raccoon-Device-ID=([^?\s]+)/)
+ *
+ * 然后 `createHeaders()` 把它们发成 `X-Client-Platform` / `X-Client-Version` /
+ * `X-Client-Device-ID`。**但服务端下发「桌面端登录奖励」看的是 UA 本身**
+ * （`point_grant_popups` 由 `GET setting_info` 按 UA 判定后带回），
+ * 只发自定义头、UA 还是普通 fetch 的，服务端就当网页端 —— 所以以前
+ * 怎么核验都领不到。
+ *
+ * 这里两者都给：UA 内嵌参数（服务端判定用）+ 自定义头（接口兼容用）。
+ */
+const DESKTOP_UA_BASE =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) " +
+  "raccoon-work/1.1.5 Chrome/128.0.0.0 Electron/32.0.0 Safari/537.36";
+
+/** 稳定的设备指纹：同一账号每次都发同一个，避免被当成「新设备」。 */
+function desktopDeviceId(token) {
+  return createHash("sha256").update(`raccoon-desktop:${String(token || "")}`).digest("hex").slice(0, 32);
+}
+
+function desktopUserAgent(token) {
+  const deviceId = desktopDeviceId(token);
+  return `${DESKTOP_UA_BASE} Raccoon-Platform=desktop-windows Raccoon-Version=1.1.5 Raccoon-Device-ID=${deviceId}`;
+}
+
+function desktopHeaders(token) {
+  return {
+    Authorization: `Bearer ${token}`,
+    Accept: "application/json",
+    // 服务端判定「桌面端」看的是 UA 内嵌参数（见上）
+    "User-Agent": desktopUserAgent(token),
+    // 官方 1.1.5 桌面端 package.clientName + requestHeaders.js。
+    "X-Client-Name": "raccoon-work",
+    "X-Client-Platform": "desktop-windows",
+    "X-Client-Version": "1.1.5",
+    "X-Client-Page": "background",
+    "X-Client-Device-ID": desktopDeviceId(token),
+    "X-Raccoon-Language": "zh",
+  };
+}
+
+async function requestJson(url, init) {
+  const res = await directFetch(url, init);
+  const text = await res.text();
+  let body = null;
+  try {
+    body = text ? JSON.parse(text) : null;
+  } catch {
+    body = null;
+  }
+  return { res, body, text };
+}
+
+/** 聊天：原样转发 OpenAI 请求，强制流式。 */
+export async function callXiaohuanxiongChat({ token, bodyBuffer, modelId }) {
+  let body;
+  try {
+    body = JSON.parse(bodyBuffer.toString("utf8"));
+  } catch {
+    throw new Error("请求体不是合法 JSON");
+  }
+  body.model = modelId;
+  body.stream = true;
+  return directFetch(CHAT_URL, {
+    method: "POST",
+    headers: {
+      ...desktopHeaders(token),
+      "Content-Type": "application/json",
+      Accept: "text/event-stream",
+    },
+    body: JSON.stringify(body),
+  });
+}
+
+export async function refreshXiaohuanxiong(refreshTokenValue) {
+  if (!refreshTokenValue) return null;
+  try {
+    const { res, body } = await requestJson(REFRESH_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({ refresh_token: refreshTokenValue }),
+    });
+    const data = body?.data || {};
+    if (!res.ok || !data.access_token) return null;
+    return {
+      accessToken: data.access_token,
+      refreshToken: data.refresh_token || refreshTokenValue,
+      expiresIn: Number(data.expires_in) > 0 ? Number(data.expires_in) : 3600,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function todayString() {
+  return new Date().toISOString().slice(0, 10);
+}
+
+async function hasTodayPositiveBill(token) {
+  try {
+    const { res, body } = await requestJson(`${BILLS_URL}?paging.limit=20&paging.offset=0`, {
+      headers: desktopHeaders(token),
+    });
+    if (!res.ok) return false;
+    const items = body?.data?.items || [];
+    return items.some((item) => {
+      const day = String(item?.created_at || "").slice(0, 10);
+      return day === todayString() && Number(item?.points) > 0;
+    });
+  } catch {
+    return false;
+  }
+}
+
+/** 每日签到：setting_info 触发发放；可选以当日账单入账为成功判据。 */
+export async function xiaohuanxiongCheckin(token, { verifyBills = true } = {}) {
+  try {
+    const { res, body, text } = await requestJson(SETTING_URL, {
+      headers: desktopHeaders(token),
+    });
+    if (!res.ok) {
+      return { status: "failed", message: body?.message || `HTTP ${res.status}` };
+    }
+    if (body?.code != null && Number(body.code) !== 0) {
+      return { status: "failed", message: body?.message || `code=${body.code}` };
+    }
+    const data = body?.data || {};
+    const popups = Array.isArray(data.point_grant_popups) ? data.point_grant_popups : [];
+    const toast = data.point_grant_toast;
+    const granted = popups.length > 0 || (toast != null && toast !== "");
+    if (verifyBills && !granted) {
+      const credited = await hasTodayPositiveBill(token);
+      if (!credited) {
+        return { status: "already", message: "今日未检测到新积分入账（可能已领取）" };
+      }
+    }
+    const points = granted ? extractTaskPoints(data) : null;
+    return {
+      status: granted ? "checked-in" : "already",
+      message: granted
+        ? points != null ? `签到成功 +${points} 积分` : "签到成功"
+        : "今日已签到",
+      ...(points != null ? { points } : {}),
+      detail: granted ? { popups: popups.length, toast } : undefined,
+      raw: granted ? undefined : text.slice(0, 200),
+    };
+  } catch (err) {
+    return { status: "failed", message: err.message || "签到请求失败" };
+  }
+}
+
+function desktopRewardTotal(grants) {
+  return (Array.isArray(grants) ? grants : [])
+    .filter((grant) => /桌面端登录/.test(String(grant.eventName || "")))
+    .reduce((sum, grant) => sum + (Number(grant.points) || 0), 0);
+}
+
+/**
+ * 桌面端登录奖励：主动触发领取。
+ *
+ * ── 领取机制（逆向结论）─────────────────────────────────────
+ * 客户端**没有"领取"动作**。`getUserSettingInfo()` 只是一个 GET：
+ *
+ *     GET /api/web/office/v3/setting_info
+ *     → data.point_grant_popups = [{ source: "desktopLogin", points, ... }]
+ *
+ * 发不发奖励由**服务端**决定：它看请求的 UA 是不是桌面端，是且当天/首次
+ * 未发过，就把 `desktopLogin` 塞进 popups 一并返回 —— 换句话说，
+ * 「打开桌面端并请求 setting_info」就是领取本身。
+ *
+ * 所以这里不再"先查账单判断有没有"（那样第一次永远是 already），
+ * 而是**每次都带桌面 UA 请求 setting_info**，让服务端去判定并发奖，
+ * 再用积分明细确认到账。
+ */
+export async function xiaohuanxiongDesktopReward(token) {
+  try {
+    const before = await fetchPointGrants(token).catch(() => ({ grants: [] }));
+    const previous = desktopRewardTotal(before.grants);
+
+    // 这一步就是「打开桌面端」：桌面 UA + 桌面头请求 setting_info
+    const { res, body, text } = await requestJson(SETTING_URL, { headers: desktopHeaders(token) });
+    if (!res.ok) {
+      return { status: "failed", message: body?.message || `桌面端登录奖励读取失败（HTTP ${res.status}）` };
+    }
+    if (body?.code != null && Number(body.code) !== 0) {
+      return { status: "failed", message: body?.message || `桌面端登录奖励读取失败（code=${body.code}）` };
+    }
+
+    // 服务端当次就把奖励塞进来了：直接读 popups
+    const popups = Array.isArray(body?.data?.point_grant_popups) ? body.data.point_grant_popups : [];
+    const desktopPopups = popups.filter((p) => /desktopLogin|桌面端登录/i.test(String(p?.source || p?.event_name || "")));
+    const popupPoints = desktopPopups.reduce((sum, p) => sum + (Number(p?.points) || 0), 0);
+
+    // 再对一次账：popups 有值但明细还没刷出来时也能确认
+    const after = await fetchPointGrants(token).catch(() => ({ grants: [] }));
+    const total = desktopRewardTotal(after.grants);
+    // ── 只能报**本次新到账**的量 ──────────────────────────────
+    // 旧实现写成 `Math.max(total - previous, popupPoints)`：
+    //   total 是**历史累计**的桌面端奖励（永久保留、不会减少），
+    //   所以 total - previous 恒为 0，而 popupPoints 只要 popups 里有
+    //   desktopLogin 就是 3000 → 每次运行都报「+3000 永久积分」。
+    //   用户反馈「任务日志里每次执行都显示 3000」正是这个。
+    //
+    // 正确口径：本次真正新增 = after.total - before.total。
+    // 这个奖励**只有一次**（服务端只在该账号首次桌面端登录时发），
+    // 之后再跑必然是 0，应如实报「已领取」。
+    const gained = Math.max(0, total - previous);
+
+    if (gained > 0) {
+      return {
+        status: "checked-in",
+        message: `桌面端登录奖励到账 +${gained} 永久积分（该奖励每个账号仅一次）`,
+        points: gained,
+        detail: { popups: desktopPopups.length, total },
+      };
+    }
+    // 已经领过（历史上有过 desktopLogin 入账）—— 这是常态，不是失败
+    if (previous > 0) {
+      return {
+        status: "already",
+        message: `桌面端登录奖励已领取过（累计 ${previous} 积分，该奖励每个账号仅一次）`,
+        points: 0,
+      };
+    }
+    return {
+      status: "already",
+      message: "本次未触发新奖励（该账号可能已领取，或需要先在桌面端完成一次登录）",
+      points: 0,
+      raw: text.slice(0, 200),
+    };
+  } catch (err) {
+    return { status: "failed", message: err.message || "桌面端登录奖励领取失败" };
+  }
+}
+
+async function fetchPointGrants(token, { pageLimit = 100, maxPages = 20 } = {}) {
+  const grants = [];
+  let cursor = "";
+  let truncated = false;
+  for (let page = 0; page < maxPages; page += 1) {
+    const params = new URLSearchParams({ "paging.limit": String(pageLimit), type: "income" });
+    if (cursor) params.set("cursor", cursor);
+    const { res, body } = await requestJson(`${BILLS_V2_URL}?${params}`, { headers: desktopHeaders(token) });
+    if (!res.ok) throw new Error(body?.message || `积分明细 HTTP ${res.status}`);
+    if (body?.code != null && Number(body.code) !== 0) throw new Error(body?.message || `积分明细 code=${body.code}`);
+    const data = body?.data || {};
+    for (const item of Array.isArray(data.items) ? data.items : []) {
+      grants.push({
+        points: Number(item?.points) || 0,
+        grantAt: item?.grant_at || item?.created_at || null,
+        expireAt: item?.expire_at || null,
+        bizType: String(item?.biz_type || ""),
+        eventName: String(item?.event_name || ""),
+      });
+    }
+    cursor = String(data?.next_cursor || data?.cursor || data?.paging?.next_cursor || data?.paging?.cursor || "");
+    const hasMore = data?.has_more ?? data?.paging?.has_more ?? Boolean(cursor);
+    if (!hasMore || !cursor) return { grants, truncated: false };
+  }
+  truncated = true;
+  return { grants, truncated };
+}
+
+/** 积分余额与收入明细（官方 v2 账单含每笔 grant_at/expire_at）。 */
+export async function xiaohuanxiongBalance(token) {
+  try {
+    const { res, body } = await requestJson(BALANCE_URL, { headers: desktopHeaders(token) });
+    if (!res.ok) throw new Error(body?.message || `HTTP ${res.status}`);
+    if (body?.code != null && Number(body.code) !== 0) throw new Error(body?.message || `code=${body.code}`);
+    const data = body?.data || {};
+    const { grants, truncated } = await fetchPointGrants(token);
+    const num = (v) => (v == null || v === "" ? null : Number(v));
+    return {
+      available: num(data.available_points),
+      daily: num(data.daily_points),
+      monthly: num(data.monthly_points),
+      reward: num(data.reward_points),
+      topup: num(data.topup_points),
+      grants,
+      grantsTruncated: truncated,
+    };
+  } catch (err) {
+    return { error: err.message || "余额查询失败" };
+  }
+}
+
+const XHX_LOGIN_URL = `${ORIGIN}/code/authorize`;
+const XHX_EXCHANGE_URL = `${ORIGIN}/api/web/auth/v1/login_with_authorization_code`;
+/**
+ * 新版换码端点（2026-10-27 实测新增）：`POST /api/web/auth/v1/authorization_code`。
+ *
+ * 与旧端点的区别：
+ *   · 授权码放在 `Authorization: Bearer <code>` 头里，不是 JSON body；
+ *   · 需要先过图形验证码（body `{captcha_param}`），服务端校验 `captcha_result === true`；
+ *   · 它其实是「已登录会话 → 换一个 authorization_code」的服务端内部接口，
+ *     不是给第三方应用用的。
+ *
+ * 因此**不作为主路径**：我们的场景是「用户在自己浏览器授权 → 把 code 粘回来」，
+ * 旧端点仍在线（实测无效 code 返回 200035 authorization_code_not_found_error，
+ * 是业务错误而非 404），继续用它。这里保留常量与探测结果，便于上游彻底切换时排查。
+ */
+const XHX_EXCHANGE_URL_V2 = `${ORIGIN}/api/web/auth/v1/authorization_code`;
+
+/**
+ * desktop 模式固定回调：授权页把 code 拼在这个 scheme 上，用户复制整条链接粘回。
+ *
+ * 2026-10-27 复核：授权页前端 bundle 里这段逻辑仍在
+ *   `new URL(desktop && !desktopCallback ? "office-raccoon://auth/callback" : redirect)`
+ * 但**只有当 `desktop_callback` 参数缺省时**才走 scheme；且新校验 `k(redirect, state)`
+ * 要求 redirect 精确匹配 `http://127.0.0.1:<1024-65535>/auth/callback`
+ * 且 state 必须是 **64 位十六进制**。命令行拿 32 位 hex 会被静默判非法。
+ */
+const XHX_DESKTOP_CALLBACK = "office-raccoon://auth/callback";
+
+/**
+ * 授权页接受的 state 长度：64 位十六进制。
+ *
+ * 旧实现用 `randomBytes(16).toString("hex")`（32 位），新前端校验
+ * `/^[a-f0-9]{64}$/` 不通过 → state 被丢弃 → 用户登录后回到授权页时
+ * 上下文丢失，表现为「授权完回来还是让重新授权」。
+ */
+function newXhxState() {
+  return randomBytes(32).toString("hex");
+}
+
+/**
+ * 两种登录模式，取决于网关能不能收到浏览器的回调：
+ *
+ * - `idea`（自动回调）：授权页用 fetch 把 code 送到 `redirect` 指定的本机地址。
+ *   仅当浏览器与网关**同机**时可用——因为授权页硬校验 `redirect` 必须是
+ *   loopback（见下），服务器部署时浏览器的 127.0.0.1 指向用户自己的电脑，
+ *   回调永远到不了网关。
+ * - `desktop`（手动粘贴）：不传 redirect，授权页把 code 拼到
+ *   `office-raccoon://auth/callback` 上；用户复制地址栏整条链接粘回管理台。
+ *   与浏览器/网关是否同机无关，服务器部署只能走这条。
+ *
+ * 授权页对 redirect 的校验（前端 bundle 里的 k 函数）只放行 loopback：
+ *   仅 http + hostname ∈ {127.0.0.1, localhost, [::1]} 且带端口才算合法，
+ *   公网 IP 与域名一律被静默丢弃（实测 SSR 里 redirect 直接变空）。
+ * 因此「把回调指向服务器公网地址」这条路在小浣熊侧不成立。
+ *
+ * 参考实现 xiaohuanxiong2api 同样只走 desktop + 手动粘贴（internal/server/login.go）。
+ */
+const pendingXhx = new Map();
+let callbackServer = null;
+let callbackPort = 0;
+let callbackStarting = null;
+
+const ALLOWED_CALLBACK_ORIGINS = new Set([
+  "https://xiaohuanxiong.com",
+  "https://www.xiaohuanxiong.com",
+]);
+
+function handleCallback(req, res) {
+  const origin = String(req.headers.origin || "");
+  if (ALLOWED_CALLBACK_ORIGINS.has(origin)) {
+    res.setHeader("Access-Control-Allow-Origin", origin);
+    res.setHeader("Vary", "Origin");
+  }
+  res.setHeader("Access-Control-Allow-Methods", "GET, OPTIONS");
+  if (req.method === "OPTIONS") {
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+  let url;
+  try {
+    url = new URL(req.url, `http://127.0.0.1:${callbackPort}`);
+  } catch {
+    res.writeHead(400);
+    res.end("bad request");
+    return;
+  }
+  // 授权页白名单要求路径逐字是 /auth/callback（旧实现用 /xhx/callback，
+  // 会被 k() 判非法并静默清空 redirect）。两个路径都接受，兼容旧链接与既有测试。
+  if (url.pathname !== "/auth/callback" && url.pathname !== "/xhx/callback") {
+    res.writeHead(404);
+    res.end("not found");
+    return;
+  }
+  const state = url.searchParams.get("state") || "";
+  const code = url.searchParams.get("authorization_code") || url.searchParams.get("code") || "";
+  const entry = pendingXhx.get(state);
+  if (!entry) {
+    res.writeHead(400);
+    res.end("unknown state");
+    return;
+  }
+  if (code) entry.code = code;
+  res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
+  res.end("authorization received");
+}
+
+async function ensureCallbackServer() {
+  if (callbackPort) return callbackPort;
+  if (callbackStarting) return callbackStarting;
+  callbackStarting = new Promise((resolve, reject) => {
+    const server = createServer(handleCallback);
+    server.on("error", (err) => {
+      callbackStarting = null;
+      reject(err);
+    });
+    server.listen(0, "127.0.0.1", () => {
+      callbackServer = server;
+      callbackPort = server.address().port;
+      // 回调口只服务于登录期间的一次性回调，不该把进程钉住：
+      // 主 HTTP 服务才是本进程的存活依据，测试进程也要能正常退出。
+      server.unref?.();
+      resolve(callbackPort);
+    });
+  });
+  return callbackStarting;
+}
+
+/**
+ * 发起登录。
+ * @param {object} [opts]
+ * @param {boolean} [opts.manual] true = desktop 手动粘贴模式（服务器部署）；
+ *   false/省略 = idea 自动回调模式（须浏览器与网关同机）。
+ *   调用方无法判断时的兜底：本机回环请求按自动回调，其余按手动粘贴。
+ * @returns {Promise<{flowId, authUrl, mode, autoCallback, redirect?}>}
+ */
+export async function startXiaohuanxiongLogin() {
+  const state = newXhxState();
+  const now = Date.now();
+  for (const [key, value] of pendingXhx) {
+    if (now - value.createdAt > 10 * 60_000) pendingXhx.delete(key);
+  }
+  pendingXhx.set(state, { state, code: null, createdAt: now });
+
+  const port = await ensureCallbackServer();
+  const redirect = `http://127.0.0.1:${port}/auth/callback`;
+  // ── 官方桌面首登渠道（1.1.5 desktopLogin/webLogin 逐字）─────────────
+  // login_source=desktop 让授权码按桌面登录归账（3000 永久奖励）；
+  // desktop_callback=loopback 让授权页仍跳 HTTP loopback，而不是
+  // office-raccoon://（Chrome 会静默丢弃自定义 scheme，用户拿不到链接）。
+  // 服务器跨机时 127.0.0.1 打不开是正常的，地址栏完整链接可粘回。
+  const q = new URLSearchParams({
+    login_source: "desktop",
+    desktop_callback: "loopback",
+    appname: "办公小浣熊客户端",
+    state,
+    redirect,
+  });
+  return {
+    flowId: state,
+    authUrl: `${XHX_LOGIN_URL}?${q.toString()}`,
+    mode: "loopback",
+    // 同机部署时本机回调口真的会收到 code；跨机时靠用户粘贴
+    autoCallback: true,
+    redirect,
+    hint: "登录并确认授权后浏览器会跳到 127.0.0.1（打不开是正常的），把地址栏整条链接复制粘回来",
+  };
+}
+
+/**
+ * 从回调链接里取出授权码与 state。
+ * 认这些形态：
+ *   http://127.0.0.1:PORT/auth/callback?authorization_code=…&state=…  （现行）
+ *   http://127.0.0.1:PORT/xhx/callback?authorization_code=…&state=…   （历史链接）
+ *   office-raccoon://auth/callback?code=…&state=…                     （旧桌面客户端）
+ * 也接受用户只粘贴裸 code（授权码本身）的情形。
+ * @returns {{code: string, state: string}}
+ */
+export function parseXiaohuanxiongCallback(callbackUrlOrCode) {
+  const raw = String(callbackUrlOrCode || "").trim();
+  if (!raw) throw new Error("缺少回调链接或授权码");
+  // 裸 code：不是 URL 形态，也无 scheme
+  if (!raw.includes("://") && !raw.includes("?")) return { code: raw, state: "" };
+  let url;
+  try {
+    url = new URL(raw);
+  } catch {
+    // 既非合法 URL 又不像带 query 的链接，按裸 code 处理
+    return { code: raw, state: "" };
+  }
+  const code =
+    url.searchParams.get("authorization_code") ||
+    url.searchParams.get("code") ||
+    "";
+  const state = url.searchParams.get("state") || "";
+  if (!code) {
+    // 最常见的粘贴错误：复制的还是 /authorize 或 /login 页地址（没走完授权）。
+    const path = url.pathname;
+    if (/\/login/.test(path)) {
+      throw new Error(
+        "这条是登录页链接，不是授权结果。请先在授权页完成登录，再点「确认授权」，浏览器会跳到 http://127.0.0.1:…（打不开是正常的）——把那时地址栏里的整条链接复制过来"
+      );
+    }
+    if (/\/authorize/.test(path)) {
+      throw new Error(
+        "这条是授权页链接，还没走完授权。请在页面上点「登录并继续」→ 确认授权，浏览器跳走后（127.0.0.1 打不开是正常的）再复制地址栏链接"
+      );
+    }
+    // 自定义 scheme 被浏览器拦截时会停在授权页，地址栏仍是 /authorize，
+    // 这条提示兜住「已经点过授权但没拿到链接」的情况。
+    throw new Error(
+      "回调链接里没有授权码（authorization_code / code）。请确认页面上点了「确认授权」，并且复制的是跳转后地址栏里的那条（形如 http://127.0.0.1:数字/auth/callback?authorization_code=…）"
+    );
+  }
+  return { code, state };
+}
+
+/** 校验并一次性消费 state；链接里没带 state 时放行（裸 code 粘贴场景）。 */
+export function consumeXiaohuanxiongState(state) {
+  const key = String(state || "");
+  if (!key) return true;
+  const entry = pendingXhx.get(key);
+  if (!entry) throw new Error("state 不匹配或已过期，请重新发起登录");
+  if (Date.now() - entry.createdAt > 10 * 60_000) {
+    pendingXhx.delete(key);
+    throw new Error("登录窗口已过期，请重新发起");
+  }
+  pendingXhx.delete(key);
+  return true;
+}
+
+/** 手动粘贴模式：解析链接 → 校验 state → 换凭证。 */
+export async function completeXiaohuanxiongLogin(callbackUrlOrCode) {
+  const { code, state } = parseXiaohuanxiongCallback(callbackUrlOrCode);
+  consumeXiaohuanxiongState(state);
+  const result = await exchangeXiaohuanxiongCode(code);
+  const desktopReward = await xiaohuanxiongDesktopReward(result.accessToken);
+  return {
+    provider: "xiaohuanxiong",
+    accessToken: result.accessToken,
+    refreshToken: result.refreshToken,
+    expiresIn: result.expiresIn,
+    meta: { userId: result.userId, loginVia: "desktop" },
+    desktopReward,
+  };
+}
+
+/** 等待本机回调收到 code 后换凭证。 */
+export async function pollXiaohuanxiongLogin(flowId) {
+  const entry = pendingXhx.get(flowId);
+  if (!entry) throw new Error("登录会话不存在或已过期");
+  if (Date.now() - entry.createdAt > 10 * 60_000) {
+    pendingXhx.delete(flowId);
+    throw new Error("登录窗口已过期，请重新发起");
+  }
+  if (!entry.code) return { status: "pending", message: "等待浏览器完成授权…" };
+  const code = entry.code;
+  pendingXhx.delete(flowId);
+  const result = await exchangeXiaohuanxiongCode(code);
+  const desktopReward = await xiaohuanxiongDesktopReward(result.accessToken);
+  return {
+    status: "ready",
+    desktopReward,
+    account: {
+      provider: "xiaohuanxiong",
+      accessToken: result.accessToken,
+      refreshToken: result.refreshToken,
+      expiresIn: result.expiresIn,
+      meta: { userId: result.userId, loginVia: "desktop" },
+    },
+  };
+}
+
+/**
+ * 用授权码换 token。
+ *
+ * 上游 2026-10-27 的错误码（实拉确认）：
+ *   200035 authorization_code_not_found_error → 码无效/过期/已被使用
+ *   200001 authorization_empty_error          → 没带码
+ * 旧实现只把 `body.message` 抛出去，用户看到的是一句英文码，
+ * 不知道该重试还是重登。这里按 code 给出可操作的中文说明。
+ */
+export async function exchangeXiaohuanxiongCode(code) {
+  const trimmed = String(code || "").trim();
+  if (!trimmed) throw new Error("授权码为空：请重新复制浏览器地址栏里的完整链接");
+  const { res, body } = await requestJson(XHX_EXCHANGE_URL, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify({ authorization_code: trimmed }),
+  });
+  const data = body?.data || body || {};
+  const clean = (value) => String(value || "").trim().replace(/^Bearer\s+/i, "");
+  const accessToken = clean(data.access_token || data.accessToken);
+  const refreshToken = clean(data.refresh_token || data.refreshToken);
+  if (!res.ok || !accessToken || !refreshToken) {
+    const code = String(body?.code || "");
+    const message = String(body?.message || body?.msg || "");
+    if (code === "200035" || /authorization_code_not_found/i.test(message)) {
+      throw new Error(
+        "授权码无效或已过期（同一枚授权码只能换一次）。请在授权页重新点「登录并继续」→ 确认授权，然后用新链接重试"
+      );
+    }
+    if (code === "200001" || /authorization_empty/i.test(message)) {
+      throw new Error("授权码为空：粘回来的链接里没有 code 参数，请复制浏览器跳转后的完整地址");
+    }
+    if (code === "200003" || /authorization_verify/i.test(message)) {
+      throw new Error("授权校验失败：请确认授权页上登录的是你自己的账号，并重新发起一次授权");
+    }
+    throw new Error(body?.message || body?.msg || `HTTP ${res.status}`);
+  }
+  return {
+    accessToken,
+    refreshToken,
+    expiresIn: Number(data.expires_in) > 0 ? Number(data.expires_in) : 3600,
+    userId: data.user_id != null ? String(data.user_id) : null,
+  };
+}

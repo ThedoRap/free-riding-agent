@@ -1,0 +1,163 @@
+import { $ } from "./dom.js";
+import { render as renderOverview, destroy as destroyOverview } from "./pages/overview.js";
+import { render as renderAccounts, destroy as destroyAccounts } from "./pages/accounts.js";
+import { render as renderRelays, destroy as destroyRelays } from "./pages/relays.js";
+import { render as renderModels, destroy as destroyModels } from "./pages/models.js";
+import { render as renderGroups, destroy as destroyGroups } from "./pages/groups.js";
+import { render as renderLogs, destroy as destroyLogs } from "./pages/logs.js";
+import { createConsolePage } from "./pages/console-pages.js";
+import { render as renderApiKeys, destroy as destroyApiKeys } from "./pages/apikeys.js";
+import { render as renderQuotas, destroy as destroyQuotas } from "./pages/quotas.js";
+import { render as renderSettings, destroy as destroySettings } from "./pages/settings.js";
+import { render as renderLab, destroy as destroyLab } from "./pages/lab.js";
+
+/**
+ * hash 路由：页面静态注册；切页先 destroy 再挂载。
+ * 控制台三页共用同一个数据引擎实例组（2026-10-27 从单一控制台页拆出）。
+ */
+
+const consoleSchedule = createConsolePage("schedule");
+const consoleLogs = createConsolePage("logs");
+const consoleSystem = createConsolePage("system");
+
+const ROUTES = {
+  overview: {
+    render: renderOverview,
+    destroy: destroyOverview,
+    title: "总览",
+    subtitle: "网关运行状态与快捷入口",
+    eyebrow: "WORKSPACE",
+  },
+  accounts: {
+    render: renderAccounts,
+    destroy: destroyAccounts,
+    title: "账号",
+    subtitle: "管理各 provider 账号、渠道与登录",
+    eyebrow: "IDENTITIES",
+  },
+  relays: {
+    render: renderRelays,
+    destroy: destroyRelays,
+    title: "中继",
+    subtitle: "VPS / Cloudflare / Vercel / SOCKS 出网通道",
+    eyebrow: "RELAYS",
+  },
+  models: {
+    render: renderModels,
+    destroy: destroyModels,
+    title: "模型",
+    subtitle: "渠道独立模型目录；跨渠道请用分组管理",
+    eyebrow: "CATALOG",
+  },
+  groups: {
+    render: renderGroups,
+    destroy: destroyGroups,
+    title: "模型分组",
+    subtitle: "手动汇聚不同渠道的模型",
+    eyebrow: "GROUPS",
+  },
+  logs: {
+    render: renderLogs,
+    destroy: destroyLogs,
+    title: "调用记录",
+    subtitle: "请求耗时、渠道、账号与状态",
+    eyebrow: "REQUEST LOG",
+  },
+  "tasks-schedule": {
+    render: consoleSchedule.render,
+    destroy: consoleSchedule.destroy,
+    title: "任务计划",
+    subtitle: "各渠道定时任务的执行时间与开启状态",
+    eyebrow: "SCHEDULE",
+  },
+  "tasks-logs": {
+    render: consoleLogs.render,
+    destroy: consoleLogs.destroy,
+    title: "任务日志",
+    subtitle: "定时与手动任务的执行结果",
+    eyebrow: "TASK LOG",
+  },
+  "system-logs": {
+    render: consoleSystem.render,
+    destroy: consoleSystem.destroy,
+    title: "系统日志",
+    subtitle: "网关、任务、OAuth 与 API 的进程事件",
+    eyebrow: "SYSTEM",
+  },
+  apikeys: {
+    render: renderApiKeys,
+    destroy: destroyApiKeys,
+    title: "Key 管理",
+    subtitle: "创建与管理 /v1/* 客户端鉴权 API Key",
+    eyebrow: "API KEYS",
+  },
+  quotas: {
+    render: renderQuotas,
+    destroy: destroyQuotas,
+    title: "额度管理",
+    subtitle: "各渠道余额、套餐与额度窗口",
+    eyebrow: "CREDITS",
+  },
+  lab: {
+    render: renderLab,
+    destroy: destroyLab,
+    title: "实验室",
+    subtitle: "Token 节省器与 Purge 指令清洗（实验性）",
+    eyebrow: "LAB",
+  },
+  settings: {
+    render: renderSettings,
+    destroy: destroySettings,
+    title: "设置",
+    subtitle: "网关安全与默认路由",
+    eyebrow: "SETTINGS",
+  },
+};
+
+let current = null;
+let currentName = null;
+
+export function parseHash() {
+  const hash = window.location.hash || "#/overview";
+  const name = hash.replace(/^#\//, "").split("?")[0] || "overview";
+  return ROUTES[name] ? name : "overview";
+}
+
+function setHeading(meta) {
+  const title = $("#page-title");
+  const subtitle = $("#page-subtitle");
+  const eyebrow = $("#page-eyebrow");
+  if (title) title.textContent = meta.title;
+  if (subtitle) subtitle.textContent = meta.subtitle;
+  if (eyebrow) eyebrow.textContent = meta.eyebrow;
+  document.title = `${meta.title} · 白嫖 Agent 网关`;
+}
+
+export async function navigate() {
+  const name = parseHash();
+  if (name === currentName) return;
+  if (current && typeof current.destroy === "function") current.destroy();
+  currentName = name;
+  const route = ROUTES[name];
+  current = route;
+  setHeading(route);
+  document.querySelectorAll("[data-nav]").forEach((a) => {
+    a.classList.toggle("active", a.dataset.nav === name);
+    if (a.dataset.nav === name) a.setAttribute("aria-current", "page");
+    else a.removeAttribute("aria-current");
+  });
+  const view = $("#view");
+  view.innerHTML = "";
+  await route.render(view);
+}
+
+export function start() {
+  window.addEventListener("hashchange", () => {
+    navigate();
+  });
+  navigate();
+}
+
+export function refreshCurrent() {
+  document.dispatchEvent(new CustomEvent("app:refresh"));
+}

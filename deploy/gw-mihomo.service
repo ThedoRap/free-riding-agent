@@ -1,0 +1,31 @@
+[Unit]
+# Freeload Gateway 托管的 mihomo（Clash 订阅 → SOCKS 中继）。
+#
+# 为什么要有这个独立单元，而不是由网关进程自己 spawn：
+# systemd 默认 KillMode=control-group，服务停止/重启时会把该 cgroup 里的**所有**
+# 进程一起杀掉。网关 spawn 出来的 mihomo 即便 detached 也仍在网关的 cgroup 内，
+# 于是每次 `systemctl restart freeload-gateway` 都会把中继全弄死（2026-10-28 实测）。
+# 独立单元后两者是兄弟关系：网关重启不碰它，开机也由 systemd 自动拉起。
+#
+# 配置由网关写入（/root/.codebuddy-gateway/mihomo-sub/config.yaml），
+# 网关更新订阅后执行 `systemctl restart gw-mihomo` 让它重新加载。
+Description=Freeload Gateway managed mihomo (Clash subscription relays)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/mihomo -d /root/.codebuddy-gateway/mihomo-sub -f /root/.codebuddy-gateway/mihomo-sub/config.yaml
+Restart=on-failure
+RestartSec=3
+# 只监听 127.0.0.1:21001+，不需要任何特权
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=no
+# 需要读 /root 下的配置目录，所以 ProtectHome 不能是 yes
+ReadOnlyPaths=/root/.codebuddy-gateway/mihomo-sub
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

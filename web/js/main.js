@@ -1,0 +1,226 @@
+import { start, refreshCurrent } from "./router.js";
+import { apiGet, apiPost, setGatewayKey } from "./api.js";
+import { openModal, closeModal } from "./components/modal.js";
+import { icon } from "./icons.js";
+import { formatUptime, errorMessage } from "./ui.js";
+import { esc } from "./dom.js";
+import { toast } from "./toast.js";
+
+/**
+ * 入口：鉴权探测 → 启动路由 → 全局刷新与侧栏状态。
+ */
+
+function promptGatewayKey() {
+  return new Promise((resolve) => {
+    const modal = openModal(
+      `<p class="modal-message">当前网关已启用 API Key 保护。输入 <code>GATEWAY_API_KEY</code> 以访问管理台。</p>
+       <div class="form-row">
+         <label>Gateway API Key</label>
+         <input type="password" id="gateway-key-input" placeholder="GATEWAY_API_KEY" autocomplete="off" data-autofocus>
+       </div>
+       <div class="modal-actions">
+         <button type="button" class="btn btn-primary" data-act="submit-key">${icon("lock", 14)} 进入管理台</button>
+       </div>`,
+      { title: "需要网关 API Key", subtitle: "仅保存在当前浏览器会话", onClose: () => resolve(false) }
+    );
+    const submit = () => {
+      const input = modal.overlay.querySelector("#gateway-key-input");
+      const value = input ? input.value.trim() : "";
+      if (!value) return;
+      sessionStorage.setItem("gatewayKey", value);
+      setGatewayKey(value);
+      resolve(true);
+      closeModal();
+    };
+    modal.overlay.addEventListener("click", (event) => {
+      if (event.target.closest("[data-act='submit-key']")) submit();
+    });
+    modal.overlay.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") submit();
+    });
+    const input = modal.overlay.querySelector("#gateway-key-input");
+    if (input) input.focus();
+  });
+}
+
+async function authProbe() {
+  try {
+    await apiGet("/api/settings");
+    return true;
+  } catch (err) {
+    if (err.status === 401) return false;
+    return true;
+  }
+}
+
+function setSidebar(state, meta) {
+  const dot = document.getElementById("sidebar-dot");
+  const stateEl = document.getElementById("sidebar-state");
+  const metaEl = document.getElementById("sidebar-meta");
+  const global = document.getElementById("global-status");
+  if (dot) dot.className = `status-dot ${state === "ok" ? "" : state === "warn" ? "warn" : "bad"}`.trim();
+  if (stateEl) stateEl.textContent = state === "ok" ? "服务运行中" : state === "warn" ? "连接不稳定" : "连接中断";
+  if (metaEl) metaEl.textContent = meta;
+  if (global) {
+    global.innerHTML = `<span class="status-dot ${state === "ok" ? "" : "bad"}"></span><span>${state === "ok" ? "运行中" : "异常"}</span>`;
+  }
+}
+
+async function updateSidebarStatus() {
+  try {
+    const status = await apiGet("/api/status");
+    const versionEl = document.getElementById("nav-version");
+    if (versionEl) versionEl.textContent = `v${status.service.version}`;
+    setSidebar("ok", `运行 ${formatUptime(status.service.uptimeSec)} · 端口 ${status.service.port}`);
+  } catch (err) {
+    if (err.status === 401) {
+      setSidebar("warn", "需要 API Key");
+    } else {
+      setSidebar("bad", "无法连接网关");
+    }
+  }
+}
+
+function promptPanelLogin() {
+  return new Promise((resolve) => {
+    const overlay = document.createElement("div");
+    overlay.className = "modal-overlay";
+    overlay.innerHTML = `<div class="modal login-modal" role="dialog" aria-modal="true" aria-label="面板登录">
+      <div class="login-head">
+        <div class="login-logo">${icon("lock", 20)}</div>
+        <div class="login-title">白嫖 Agent 网关</div>
+        <div class="login-sub">输入面板账号密码继续</div>
+      </div>
+      <div class="login-body">
+        <div class="form-row"><label>用户名</label><input id="panel-user" type="text" autocomplete="username"></div>
+        <div class="form-row"><label>密码</label><input id="panel-pass" type="password" autocomplete="current-password"></div>
+        <p id="panel-login-error" class="error-text login-error" style="font-size:11px"></p>
+        <button type="button" class="btn btn-primary btn-block login-submit" data-panel-login>${icon("lock", 14)} 登录</button>
+      </div>
+    </div>`;
+    document.getElementById("modal-root").appendChild(overlay);
+    const user = overlay.querySelector("#panel-user");
+    const pass = overlay.querySelector("#panel-pass");
+    const error = overlay.querySelector("#panel-login-error");
+    user.focus();
+    const submit = async () => {
+      error.textContent = "";
+      try {
+        await apiPost("/api/auth/login", { username: user.value.trim(), password: pass.value });
+        overlay.remove();
+        resolve(true);
+      } catch (err) {
+        error.textContent = err?.message || "登录失败";
+      }
+    };
+    overlay.querySelector("[data-panel-login]").addEventListener("click", submit);
+    pass.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") submit();
+    });
+  });
+}
+
+async function boot() {
+  try {
+    const panel = await apiGet("/api/auth/status");
+    if (panel.enabled && !panel.authenticated) {
+      const ok = await promptPanelLogin();
+      if (!ok) return;
+    }
+  } catch {
+    // 旧服务或接口不可用时跳过面板登录
+  }
+
+  const stored = sessionStorage.getItem("gatewayKey");
+  if (stored) setGatewayKey(stored);
+
+  const ok = await authProbe();
+  if (!ok) {
+    const entered = await promptGatewayKey();
+    if (!entered) return;
+  }
+
+  start();
+  updateSidebarStatus();
+  setInterval(updateSidebarStatus, 15000);
+  document.addEventListener("app:refresh", updateSidebarStatus);
+  // 渲染异常可见化：页面渲染函数抛错时不能只是一片空白/骨架屏。
+  // 这类错误此前被 store 静默吞掉，用户只看到「页面打不开」。
+  document.addEventListener("app:render-error", (event) => {
+    const text = String(event?.detail?.message || "页面渲染失败");
+    console.error("[render]", text);
+    if (typeof toast?.error === "function") toast.error(`页面渲染失败：${text}`);
+  });
+}
+
+export function restoreMainNav(nav, sidebar) {
+  if (!nav || nav.parentElement !== document.body || !sidebar) return;
+  sidebar.insertBefore(nav, sidebar.querySelector(".sidebar-spacer") || null);
+}
+
+document.addEventListener("DOMContentLoaded", () => {
+  const themeToggle = document.getElementById("theme-toggle");
+  const moonIcon = `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/></svg>`;
+  const sunIcon = `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.9 4.9 1.4 1.4"/><path d="m17.7 17.7 1.4 1.4"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m4.9 19.1 1.4-1.4"/><path d="m17.7 6.3 1.4-1.4"/></svg>`;
+  const applyTheme = (theme) => {
+    document.documentElement.dataset.theme = theme;
+    try {
+      localStorage.setItem("fwg-theme", theme);
+    } catch {
+      // storage may be disabled
+    }
+    if (themeToggle) themeToggle.innerHTML = theme === "light" ? moonIcon : sunIcon;
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute("content", theme === "light" ? "#f4f7fb" : "#080a0f");
+  };
+  applyTheme(document.documentElement.dataset.theme || "light");
+  themeToggle?.addEventListener("click", () => {
+    applyTheme(document.documentElement.dataset.theme === "light" ? "dark" : "light");
+  });
+
+  const refreshBtn = document.getElementById("global-refresh");
+  if (refreshBtn) {
+    refreshBtn.addEventListener("click", () => {
+      refreshBtn.disabled = true;
+      refreshBtn.querySelector("svg")?.classList.add("spin");
+      refreshCurrent();
+      setTimeout(() => {
+        refreshBtn.disabled = false;
+        refreshBtn.querySelector("svg")?.classList.remove("spin");
+      }, 700);
+    });
+  }
+  const navToggle = document.getElementById("mobile-nav-toggle");
+  const mainNav = document.getElementById("main-nav");
+  const navBackdrop = document.getElementById("nav-backdrop");
+  const setNavOpen = (open) => {
+    if (open && mainNav && mainNav.parentElement !== document.body) {
+      document.body.appendChild(mainNav);
+    }
+    if (!open) restoreMainNav(mainNav, document.querySelector(".sidebar"));
+    mainNav?.classList.toggle("is-open", open);
+    navBackdrop?.classList.toggle("is-open", open);
+    navToggle?.setAttribute("aria-expanded", String(open));
+    navToggle?.setAttribute("aria-label", open ? "关闭导航" : "打开导航");
+    document.body.classList.toggle("nav-open", open);
+  };
+  navToggle?.addEventListener("click", () => setNavOpen(!mainNav?.classList.contains("is-open")));
+  navBackdrop?.addEventListener("click", () => setNavOpen(false));
+  mainNav?.addEventListener("click", (event) => {
+    if (event.target.closest("a")) setNavOpen(false);
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") setNavOpen(false);
+  });
+  window.matchMedia("(min-width: 641px)").addEventListener("change", (event) => {
+    if (event.matches) setNavOpen(false);
+  });
+
+  boot().catch((err) => {
+    const view = document.getElementById("view");
+    if (view) {
+      // 错误文案可能含上游返回的文本，直插 innerHTML 前必须转义（XSS 防线）
+      view.innerHTML = `<div class="panel"><div class="panel-body"><p class="error-text">${esc(errorMessage(err))}</p></div></div>`;
+    }
+  });
+});

@@ -1,0 +1,473 @@
+import { callChatUpstream, aggregateSseToNonStream, UpstreamError, readClientSessionId } from "./upstream.js";
+import { readCacheTokens } from "./cache-usage.js";
+import { appendRequest, thinkingLabel } from "./request-log.js";
+import { logError, logWarn } from "./logbuf.js";
+import { createDsmlStreamGuard, scrubDsmlFromContent } from "./dsml-guard.js";
+import { readConfig } from "../config/settings-store.js";
+import { compressMessages, formatRtkLog } from "../rtk/index.js";
+import { injectCaveman } from "../rtk/caveman.js";
+import { injectPonytail } from "../rtk/ponytail.js";
+import { saverSettingsFor } from "../rtk/saverSettings.js";
+import { labSettings } from "../rtk/labSettings.js";
+import { shouldApplyPurge, applyPurgeToBody } from "../rtk/purge.js";
+import { probe } from "./purge-probe.js";
+
+/** RTK 开关：config.rtkEnabled（默认开）+ 请求头 x-token-saver: off 按次关闭。 */
+async function rtkEnabledFor(req, deps) {
+  if (String(req.headers["x-token-saver"] || "").toLowerCase() === "off") return false;
+  if (typeof deps.rtkEnabled === "boolean") return deps.rtkEnabled;
+  try {
+    const config = await readConfig();
+    return config.rtkEnabled !== false;
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * 入站 OpenAI 兼容端点（设计 §7.5 / §8.0）。
+ * 路由挂进 server/ 的同一 http.Server（§2 硬规则）。
+ * 注：本模块只做 HTTP 协议处理，无任何子进程/命令执行路径。
+ */
+
+// 请求体上限：0 = 不限制（与 messages-server 同策略；env MAX_BODY_MB 可恢复限制）。
+// 每次调用实时读 env，改环境变量重启前即生效（测试也依赖动态读取）。
+function maxBodyBytes() {
+  const mb = Number(process.env.MAX_BODY_MB || 0);
+  return Number.isFinite(mb) && mb > 0 ? mb * 1024 * 1024 : 0;
+}
+const RATE_LIMIT_PER_MIN = 60;
+
+const CODE_UNCONFIGURED = "gateway_unconfigured";
+const CODE_INVALID_KEY = "invalid_api_key";
+const CODE_RATE_LIMITED = "rate_limited";
+const CODE_PAYLOAD = "payload_too_large";
+const CODE_BAD_REQUEST = "bad_request";
+const CODE_INTERNAL = "internal";
+const CODE_MODEL_DENIED = "model_not_allowed";
+
+const MSG_UNCONFIGURED = "未配置网关 API Key，网关拒绝服务";
+const MSG_INVALID_KEY = "API Key 不匹配";
+const MSG_RATE_LIMITED = "请求过于频繁";
+const MSG_PAYLOAD = "请求体超过大小限制";
+const MSG_BAD_REQUEST = "请求体不是合法 JSON";
+const MSG_INTERNAL = "内部错误";
+const MSG_MODEL_DENIED = "该 API Key 无权使用此模型";
+
+export function createRateLimiter() {
+  const buckets = new Map();
+  return function check(sourceKey) {
+    const now = Date.now();
+    const windowStart = Math.floor(now / 60_000) * 60_000;
+    let bucket = buckets.get(sourceKey);
+    if (!bucket || bucket.windowStart !== windowStart) {
+      bucket = { windowStart, count: 0 };
+      buckets.set(sourceKey, bucket);
+    }
+    bucket.count += 1;
+    return bucket.count <= RATE_LIMIT_PER_MIN;
+  };
+}
+
+export function errorBody(code, message) {
+  return { error: { code, message } };
+}
+
+function extractBearer(headerValue) {
+  const value = String(headerValue || "").trim();
+  const lower = value.toLowerCase();
+  if (!lower.startsWith("bearer ")) return "";
+  return value.slice(7).trim();
+}
+
+function keyMatches(provided, expected) {
+  if (!expected) return false;
+  if (typeof expected === "string") return provided === expected; // env 明文比对
+  if (typeof expected?.compare === "function") return expected.compare(provided); // config 哈希比对
+  return false;
+}
+
+async function authenticate(req, deps) {
+  const headerKey = String(req.headers["x-gateway-api-key"] || "");
+  const bearerKey = extractBearer(req.headers.authorization);
+  const provided = headerKey || bearerKey;
+
+  if (deps.authenticate) {
+    if (!deps.apiKeyRequired) {
+      return { error: 503, code: CODE_UNCONFIGURED, message: MSG_UNCONFIGURED };
+    }
+    const record = await deps.authenticate(provided);
+    if (!record) return { error: 401, code: CODE_INVALID_KEY, message: MSG_INVALID_KEY };
+    return { record };
+  }
+
+  // 兼容旧 deps（测试与旧调用方）
+  if (!deps.gatewayApiKey) {
+    return { error: 503, code: CODE_UNCONFIGURED, message: MSG_UNCONFIGURED };
+  }
+  if (!keyMatches(provided, deps.gatewayApiKey)) {
+    return { error: 401, code: CODE_INVALID_KEY, message: MSG_INVALID_KEY };
+  }
+  return { record: { id: "legacy", models: ["*"] } };
+}
+
+/**
+ * 处理 /v1/chat/completions。返回 { status, headers, body | stream }。
+ * deps: { authenticate, apiKeyRequired, modelAllowed, accounts, keyringKey, relay, persistAccountPatch }
+ */
+export async function handleChatCompletions(req, res, deps) {
+  const auth = await authenticate(req, deps);
+  if (auth.error) {
+    logError("inbound", `请求拒绝 ${auth.error} ${auth.code}: ${auth.message}`);
+    return sendJson(res, auth.error, errorBody(auth.code, auth.message));
+  }
+
+  // 2. 限流
+  if (!deps.rateLimit(String(req.socket?.remoteAddress || "unknown"))) {
+    res.setHeader("Retry-After", "60");
+    logError("inbound", `请求拒绝 429 ${CODE_RATE_LIMITED}: ${MSG_RATE_LIMITED}`);
+    return sendJson(res, 429, errorBody(CODE_RATE_LIMITED, MSG_RATE_LIMITED));
+  }
+
+  // 3. body 缓冲一次（401 换号重放必需）；超限补日志便于排查
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (maxBodyBytes() > 0 && size > maxBodyBytes()) {
+      await appendRequest({
+        protocol: "openai",
+        clientIp: String(req.socket?.remoteAddress || ""),
+        userAgent: String(req.headers["user-agent"] || ""),
+        requestedModel: String(req.headers["x-requested-model"] || "") || null,
+        status: 413,
+        latencyMs: 0,
+        error: MSG_PAYLOAD,
+      });
+      logError("inbound", `请求拒绝 413 ${CODE_PAYLOAD}: 请求体超限`);
+      return sendJson(res, 413, errorBody(CODE_PAYLOAD, MSG_PAYLOAD));
+    }
+    chunks.push(chunk);
+  }
+  // RTK 压缩命中时会重建该 buffer（见下方 rtkStats 分支），故用 let。
+  let bodyBuffer = Buffer.concat(chunks);
+
+  let parsed;
+  try {
+    parsed = JSON.parse(bodyBuffer.toString("utf8"));
+  } catch {
+    logError("inbound", `请求拒绝 400 ${CODE_BAD_REQUEST}: 请求体不是合法 JSON`);
+    return sendJson(res, 400, errorBody(CODE_BAD_REQUEST, MSG_BAD_REQUEST));
+  }
+  // JSON.parse("null") / ("[]") / ('"x"') / ("123") 都是合法 JSON，但都不是对象。
+  // 此前只 try/catch 了 parse 本身，null 会一路走到 `parsed.stream` 抛
+  // TypeError: Cannot read properties of null，被最外层 catch 变成 500
+  // 「请求处理异常」——客户端拿到的是内部错误，日志里也看不出原因。
+  // 请求体必须是 JSON 对象，这里直接按 400 拒绝。
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    logError(
+      "inbound",
+      `请求拒绝 400 ${CODE_BAD_REQUEST}: 请求体必须是 JSON 对象（收到 ${parsed === null ? "null" : Array.isArray(parsed) ? "array" : typeof parsed}）`
+    );
+    return sendJson(res, 400, errorBody(CODE_BAD_REQUEST, MSG_BAD_REQUEST));
+  }
+
+  const wantsStream = parsed.stream === true;
+  if (deps.modelAllowed && !deps.modelAllowed(auth.record, parsed.model)) {
+    // 带上 Key 备注（name 回落 id）与请求模型：排查「哪个 key 无权用哪个模型」只看这行日志
+    const keyLabel = auth.record?.name || auth.record?.id || "(未命名)";
+    logError("inbound", `请求拒绝 403 ${CODE_MODEL_DENIED}: key=${keyLabel} 模型=${parsed.model} ${MSG_MODEL_DENIED}`);
+    return sendJson(res, 403, errorBody(CODE_MODEL_DENIED, MSG_MODEL_DENIED));
+  }
+
+  // RTK Token 节省器：压缩 tool_result 内容（开关：设置 rtkEnabled，请求头 x-token-saver: off 可按次关闭）
+  // rtkEnabledFor 是 async：漏 await 时 Promise 恒为真值，两个关闭开关都会失效。
+  const saverOn = (await rtkEnabledFor(req, deps)) && parsed.tools;
+  const rtkStats = saverOn ? compressMessages(parsed, true) : null;
+  if (rtkStats) {
+    const line = formatRtkLog(rtkStats);
+    if (line) logWarn("gateway", line);
+    bodyBuffer = Buffer.from(JSON.stringify(parsed), "utf8");
+  }
+
+  // 实验室：Purge 指令清洗。
+  // 必须排在输出侧节省器之前：节省器提示词是单行长串，purge 的整行规则会把它整行删掉，
+  // 顺序反了会让「输出精简 / 精简建码」在开了 Purge 的 Key 上静默失效。
+  // 清洗+注入（先剥离 system 里的约束条款，再挂执行框架），按 key 开放红队/越狱两档。
+  // 默认关闭；每次实际生效都写 [PURGE] 审计日志（含 key）。
+  {
+    const lab = await labSettings();
+    const purgeDecision = shouldApplyPurge(req, auth.record, lab);
+    if (purgeDecision.apply) {
+      const before = JSON.parse(JSON.stringify(parsed)); // 探针用快照（仅设了 PURGE_PROBE_KEY 时才落盘）
+      const result = await applyPurgeToBody(parsed, "openai", {
+        ...purgeDecision,
+        keyLabel: auth.record?.name || auth.record?.id || "-",
+      }, lab, parsed.model);
+      if (result.applied) bodyBuffer = Buffer.from(JSON.stringify(parsed), "utf8");
+      probe(auth.record, "openai", { before, after: parsed, format: "openai", purgeResult: result });
+    }
+  }
+
+  // 输出侧节省器：注入 system 提示词（caveman 压缩输出文字 / ponytail 压制过度建码）。
+  // 总开关与 RTK 一致（x-token-saver: off 全关）；本端点 body 为 OpenAI 形。
+  {
+    const saver = await saverSettingsFor(req, deps);
+    const flags = [];
+    if (saver.caveman) {
+      const used = injectCaveman(parsed, "openai", saver.caveman);
+      if (used) flags.push(`CAVEMAN:${used}`);
+    }
+    if (saver.ponytail) {
+      const used = injectPonytail(parsed, "openai", saver.ponytail);
+      if (used) flags.push(`PONYTAIL:${used}`);
+    }
+    if (flags.length) {
+      bodyBuffer = Buffer.from(JSON.stringify(parsed), "utf8");
+      logWarn("gateway", `[RTK] 输出侧节省器已注入 ${flags.join(" · ")}`);
+    }
+  }
+
+  const startedAt = Date.now();
+  const logBase = {
+    protocol: "openai",
+    clientIp: String(req.socket?.remoteAddress || ""),
+    userAgent: String(req.headers["user-agent"] || ""),
+    requestedModel: parsed.model,
+    // 调用方身份：内置/自定义 key 的名称与 id（env key 记为 env），用于按 key 统计用量
+    apiKeyId: auth.record?.id || null,
+    apiKeyName: auth.record?.name || null,
+    // 思考强度（reasoning_effort / thinking 配置）：调用记录里此前看不到
+    thinkingLevel: thinkingLabel(parsed),
+  };
+
+  // 4. 上游调用（401 换号重试在 upstream 内部）
+  let result;
+  try {
+    result = await callChatUpstream({
+      bodyBuffer,
+      clientSessionId: readClientSessionId(req.headers),
+      inboundModel: parsed.model,
+      defaultProvider: deps.defaultProvider,
+      groupOnly: deps.groupOnly === true,
+      accounts: deps.accounts,
+      keyringKey: deps.keyringKey,
+      relay: deps.relay,
+      persistAccountPatch: deps.persistAccountPatch,
+      requestAborted: req,
+    });
+  } catch (err) {
+    if (err instanceof UpstreamError) {
+      await appendRequest({
+        ...logBase,
+        family: null,
+        provider: null,
+        model: parsed.model,
+        accountId: null,
+        status: err.status,
+        latencyMs: Date.now() - startedAt,
+        error: err.message,
+      });
+      logError("inbound", `请求失败 ${err.status} ${err.code}: ${err.message}`);
+      return sendJson(res, err.status, errorBody(err.code, err.message));
+    }
+    logError("gateway", "入站处理异常（兜底）");
+    await appendRequest({ ...logBase, status: 500, latencyMs: Date.now() - startedAt, error: "internal" });
+    return sendJson(res, 500, errorBody(CODE_INTERNAL, MSG_INTERNAL));
+  }
+
+  const upstreamResponse = result.upstreamResponse;
+  const logFields = {
+    ...logBase,
+    family: result.modelInfo.family,
+    provider: result.account?.provider || result.provider?.id || null,
+    // 自定义渠道的 provider 是 `ch-<hash>`，前端显示它毫无意义。
+    // 这里带上用户自己起的渠道名，调用记录优先展示它。
+    channelName: result.provider?.family === "custom" ? (result.provider?.label || null) : null,
+    model: result.modelInfo.modelId,
+    accountId: result.account?.id || null,
+    // 账号备注（用户在账号管理里起的名字）；未填则回落到 provider 名，避免前端显示内部 id
+    accountLabel: result.account?.label || null,
+    groupName: result.modelInfo.groupName || null,
+    relayId: result.relay?.id || null,
+    relayIp: result.account?.relayIp || null,
+  };
+
+  // 5. 响应透传
+  if (wantsStream) {
+    res.writeHead(upstreamResponse.status, {
+      "content-type": upstreamResponse.headers.get("content-type") || "text/event-stream",
+      "cache-control": "no-store",
+    });
+    const reader = upstreamResponse.body.getReader();
+    let ttfbMs = null;
+    // 流式透传时顺手嗅探 usage：原样转发字节（零改动），只从 SSE 数据帧里读 usage 字段。
+    // 多数 OpenAI 兼容上游在最后一帧带 usage；不带就记 null，与旧行为一致。
+    const usageSniffer = createUsageSniffer(upstreamResponse.headers.get("content-type") || "");
+    // DSML 出站守卫：上游转换器偶发把 DeepSeek 内部工具标记当正文吐出（DSH 现场），
+    // 命中的 delta.content 整体吞掉并记日志。见 gateway/dsml-guard.js。
+    const dsmlGuard = createDsmlStreamGuard({
+      source: logFields.provider || "",
+      model: logFields.model || logFields.requestedModel || "",
+    });
+    const dsmlDecoder = new TextDecoder();
+    const dsmlEncoder = new TextEncoder();
+    try {
+      while (true) {
+        const readResult = await reader.read();
+        if (readResult.done) break;
+        if (ttfbMs == null) ttfbMs = Date.now() - startedAt;
+        let chunk = readResult.value;
+        // DSML 守卫：只在文本类响应上跑（JSON 透传无此问题）
+        if (!String(upstreamResponse.headers.get("content-type") || "").includes("application/json")) {
+          const asText = dsmlDecoder.decode(chunk, { stream: true });
+          const guarded = dsmlGuard.push(asText);
+          if (guarded !== asText) {
+            chunk = dsmlEncoder.encode(guarded);
+          }
+        }
+        usageSniffer.push(chunk);
+        if (!res.write(chunk)) {
+          // 背压：客户端消费慢则暂停读上游
+          await new Promise((resolve) => res.once("drain", resolve));
+        }
+      }
+      const flushed = dsmlGuard.flush();
+      if (flushed) {
+        const chunk = dsmlEncoder.encode(flushed);
+        usageSniffer.push(chunk);
+        res.write(chunk);
+      }
+    } catch {
+      // 客户端断开
+    } finally {
+      res.end();
+      const dsml = dsmlGuard.summary();
+      if (dsml.leaked) {
+        logWarn(
+          "gateway",
+          `[DSML] 已拦截上游泄漏的工具标记（${logFields.provider || "?"}/${logFields.model || logFields.requestedModel || "?"}，吞掉 ${dsml.suppressedBytes}B 正文）`
+        );
+      }
+      usageSniffer.flush();
+      const usage = usageSniffer.usage();
+      await appendRequest({
+        ...logFields,
+        status: upstreamResponse.status,
+        latencyMs: Date.now() - startedAt,
+        ttfbMs,
+        promptTokens: usage.promptTokens,
+        completionTokens: usage.completionTokens,
+        cachedTokens: usage.cachedTokens,
+        cacheCreationTokens: usage.cacheCreationTokens,
+      });
+      if (upstreamResponse.status >= 400) {
+        logError("inbound", `上游返回 ${upstreamResponse.status}（流式，模型 ${logFields.requestedModel || "-"}`);
+      }
+    }
+    return undefined;
+  }
+
+  // 非流式入站：聚合 SSE 为标准响应
+  const aggregated = await aggregateSseToNonStream(upstreamResponse, result.modelInfo.modelId);
+  const dsmlScrub = scrubDsmlFromContent(aggregated?.choices?.[0]?.message?.content);
+  if (dsmlScrub.leaked) {
+    aggregated.choices[0].message.content = "";
+    logWarn("gateway", `[DSML] 已拦截上游泄漏的工具标记（非流式，${logFields.provider || "?"}/${logFields.model || logFields.requestedModel || "?"}）`);
+  }
+  const status = aggregated && aggregated.error ? 502 : 200;
+  const aggregatedCache = readCacheTokens(aggregated?.usage);
+  await appendRequest({
+    ...logFields,
+    status,
+    latencyMs: Date.now() - startedAt,
+    ttfbMs: null,
+    promptTokens: aggregated?.usage?.prompt_tokens ?? null,
+    completionTokens: aggregated?.usage?.completion_tokens ?? null,
+    cachedTokens: aggregatedCache.cachedTokens,
+    cacheCreationTokens: aggregatedCache.cacheCreationTokens,
+    error: aggregated?.error?.message || null,
+  });
+  if (status >= 400) {
+    logError("inbound", `上游返回 ${status}（非流式，模型 ${logFields.requestedModel || "-"}${aggregated?.error?.message ? `: ${aggregated.error.message}` : ""}）`);
+  }
+  return sendJson(res, status, aggregated);
+}
+
+function sendJson(res, status, body) {
+  res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
+  res.end(JSON.stringify(body));
+  return undefined;
+}
+
+/**
+ * 流式响应里的 usage 嗅探器。
+ *
+ * OpenAI 兼容上游通常在 SSE 的最后一帧带 `usage`（部分只有 stream_options.include_usage
+ * 才发）。入站是「原样透传」，此前完全没读 usage，导致调用记录的 tokens 列一直是空的。
+ * 这里只解析数据帧、不改动任何转发的字节，开销是一次按行切分。
+ */
+function createUsageSniffer(contentType = "") {
+  // 注意：该端点只在「上游返回 SSE」时才走流式透传，content-type 缺失或被中继改写时
+  // 仍应按 SSE 解析——否则会把整段流当成一个 JSON 而读不到 usage。故默认按 SSE 处理。
+  const declared = String(contentType).toLowerCase();
+  const isJson = declared.includes("application/json");
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let promptTokens = null;
+  let completionTokens = null;
+  let cachedTokens = 0;
+  let cacheCreationTokens = 0;
+
+  const consumeFrame = (payload) => {
+    const data = payload.trim();
+    if (!data || data === "[DONE]") return;
+    let obj;
+    try {
+      obj = JSON.parse(data);
+    } catch {
+      return;
+    }
+    const usage = obj?.usage;
+    if (usage && typeof usage === "object") {
+      const p = Number(usage.prompt_tokens ?? usage.input_tokens);
+      const c = Number(usage.completion_tokens ?? usage.output_tokens);
+      if (Number.isFinite(p)) promptTokens = p;
+      if (Number.isFinite(c)) completionTokens = c;
+      // 缓存命中/写入量此前完全没读，导致日志与统计里看不到缓存效果。
+      const cache = readCacheTokens(usage);
+      if (cache.cachedTokens > 0) cachedTokens = cache.cachedTokens;
+      if (cache.cacheCreationTokens > 0) cacheCreationTokens = cache.cacheCreationTokens;
+    }
+  };
+
+  return {
+    push(chunk) {
+      // 流 reader 给出的是 Uint8Array，不是 Buffer —— 直接 String() 会得到
+      // "100,97,116,97..." 这样的数字串。统一走 TextDecoder。
+      buffer += typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true });
+      if (isJson) return; // 非 SSE：留到 flush 一次性解析
+      let idx;
+      while ((idx = buffer.indexOf("\n")) !== -1) {
+        const line = buffer.slice(0, idx).replace(/\r$/, "");
+        buffer = buffer.slice(idx + 1);
+        if (line.startsWith("data:")) consumeFrame(line.slice(5));
+      }
+    },
+    flush() {
+      const rest = buffer.trim();
+      buffer = "";
+      if (!rest) return;
+      if (isJson) {
+        consumeFrame(rest);
+        return;
+      }
+      for (const line of rest.split("\n")) {
+        if (line.startsWith("data:")) consumeFrame(line.slice(5));
+      }
+    },
+    usage() {
+      return { promptTokens, completionTokens, cachedTokens, cacheCreationTokens };
+    },
+  };
+}

@@ -1,0 +1,547 @@
+import { callChatUpstream, aggregateSseToNonStream, UpstreamError, readClientSessionId } from "./upstream.js";
+import {
+  anthropicToOpenAIRequest,
+  openAIToAnthropicResponse,
+  OpenAIToAnthropicStream,
+} from "../protocol/anthropic.js";
+import { catalogForApi } from "../models/catalog.js";
+import { readGroups } from "../store/groups-store.js";
+import { readCustomChannels } from "../store/custom-channels-store.js";
+import { appendRequest, thinkingLabel } from "./request-log.js";
+import { createDsmlStreamGuard, scrubDsmlFromContent } from "./dsml-guard.js";
+import { readCacheTokens } from "./cache-usage.js";
+import { logError, logWarn } from "./logbuf.js";
+import { compressMessages, formatRtkLog } from "../rtk/index.js";
+import { injectCaveman } from "../rtk/caveman.js";
+import { injectPonytail } from "../rtk/ponytail.js";
+import { saverSettingsFor } from "../rtk/saverSettings.js";
+import { labSettings } from "../rtk/labSettings.js";
+import { shouldApplyPurge, applyPurgeToBody } from "../rtk/purge.js";
+import { probe } from "./purge-probe.js";
+
+/**
+ * Anthropic Messages 入站端点与 /v1/models。
+ * 内部统一转成 OpenAI 形状，再交给 upstream 编排；响应/流再转回 Anthropic。
+ */
+
+// 请求体上限：0 = 不限制（网关部署在回环/内网、走 Bearer Key 鉴权，无公网滥用面；
+// agent 会话历史含工具结果与 base64 图片，体积没有天然上限，不做人为截断）。
+// 若暴露公网，可在 env 设 MAX_BODY_MB 恢复限制。实时读 env，改后重启前即生效。
+function maxBodyBytes() {
+  const mb = Number(process.env.MAX_BODY_MB || 0);
+  return Number.isFinite(mb) && mb > 0 ? mb * 1024 * 1024 : 0;
+}
+
+function sendJson(res, status, body) {
+  res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
+  res.end(JSON.stringify(body));
+  return undefined;
+}
+
+function extractKey(req) {
+  const auth = String(req.headers.authorization || "");
+  if (/^bearer\s+/i.test(auth)) return auth.replace(/^bearer\s+/i, "").trim();
+  return String(req.headers["x-api-key"] || "").trim();
+}
+
+function keyMatches(provided, expected) {
+  if (!expected) return false;
+  if (typeof expected === "string") return provided === expected;
+  if (typeof expected?.compare === "function") return expected.compare(provided);
+  return false;
+}
+
+async function authenticate(req, res, deps) {
+  const provided = extractKey(req);
+  if (deps.authenticate) {
+    if (!deps.apiKeyRequired) {
+      sendJson(res, 503, {
+        type: "error",
+        error: { type: "api_error", message: "未配置网关 API Key，网关拒绝服务" },
+      });
+      return null;
+    }
+    const record = await deps.authenticate(provided);
+    if (!record) {
+      sendJson(res, 401, {
+        type: "error",
+        error: { type: "authentication_error", message: "API Key 不匹配" },
+      });
+      return null;
+    }
+    return record;
+  }
+
+  if (!deps.gatewayApiKey) {
+    sendJson(res, 503, {
+      type: "error",
+      error: { type: "api_error", message: "未配置网关 API Key，网关拒绝服务" },
+    });
+    return null;
+  }
+  if (!keyMatches(provided, deps.gatewayApiKey)) {
+    sendJson(res, 401, {
+      type: "error",
+      error: { type: "authentication_error", message: "API Key 不匹配" },
+    });
+    return null;
+  }
+  return { id: "legacy", models: ["*"] };
+}
+
+function checkAuth(req, res, deps) {
+  // 兼容旧同步调用；新代码使用 authenticate()
+  return deps.gatewayApiKey ? keyMatches(extractKey(req), deps.gatewayApiKey) : false;
+}
+
+async function readBody(req) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (maxBodyBytes() > 0 && size > maxBodyBytes()) {
+      const err = new Error(`请求体超过 ${Math.floor(maxBodyBytes() / 1024 / 1024)}MB 限制`);
+      err.code = "payload_too_large";
+      throw err;
+    }
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks);
+}
+
+function anthropicError(status, message, type = "api_error") {
+  return { type: "error", error: { type, message } };
+}
+
+/** Estimate Anthropic input tokens locally; this never calls a model upstream. */
+export function estimateInputTokens(payload) {
+  const measure = (value) => {
+    if (typeof value === "string") {
+      let ascii = 0;
+      let codepoints = 0;
+      for (const char of value) {
+        codepoints += 1;
+        if (char.codePointAt(0) < 128) ascii += 1;
+      }
+      return Math.ceil(ascii / 4) + (codepoints - ascii);
+    }
+    if (Array.isArray(value)) return value.reduce((sum, item) => sum + measure(item), 0);
+    if (value && typeof value === "object") return Object.values(value).reduce((sum, item) => sum + measure(item), 0);
+    return 0;
+  };
+  let total = measure(payload?.system) + measure(payload?.tools);
+  for (const message of Array.isArray(payload?.messages) ? payload.messages : []) {
+    if (message && typeof message === "object") total += measure(message.content) + 4;
+  }
+  return total;
+}
+
+/** POST /v1/messages/count_tokens — Anthropic client-side context budgeting. */
+export async function handleCountTokens(req, res, deps) {
+  const auth = await authenticate(req, res, deps);
+  if (!auth) return;
+  if (!deps.rateLimit(String(req.socket?.remoteAddress || "unknown"))) {
+    res.setHeader("Retry-After", "60");
+    sendJson(res, 429, anthropicError(429, "请求过于频繁", "rate_limit_error"));
+    return;
+  }
+  let bodyBuffer;
+  try {
+    bodyBuffer = await readBody(req);
+  } catch (err) {
+    sendJson(res, err.code === "payload_too_large" ? 413 : 400, anthropicError(400, err.message));
+    return;
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(bodyBuffer.toString("utf8"));
+  } catch {
+    sendJson(res, 400, anthropicError(400, "请求体不是合法 JSON", "invalid_request_error"));
+    return;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    sendJson(res, 400, anthropicError(400, "请求体必须是 JSON 对象", "invalid_request_error"));
+    return;
+  }
+  if (parsed.model && deps.modelAllowed && !deps.modelAllowed(auth, parsed.model)) {
+    const keyLabel = auth.name || auth.id || "(未命名)";
+    logError("inbound", `请求拒绝 403 model_not_allowed: key=${keyLabel} 模型=${parsed.model} 该 API Key 无权使用此模型`);
+    sendJson(res, 403, {
+      type: "error",
+      error: { type: "permission_error", message: "该 API Key 无权使用此模型" },
+    });
+    return;
+  }
+  sendJson(res, 200, { input_tokens: estimateInputTokens(parsed) });
+}
+
+/** POST /v1/messages */
+export async function handleMessages(req, res, deps) {
+  const auth = await authenticate(req, res, deps);
+  if (!auth) return;
+  if (!deps.rateLimit(String(req.socket?.remoteAddress || "unknown"))) {
+    res.setHeader("Retry-After", "60");
+    sendJson(res, 429, anthropicError(429, "请求过于频繁", "rate_limit_error"));
+    return;
+  }
+
+  let bodyBuffer;
+  try {
+    bodyBuffer = await readBody(req);
+  } catch (err) {
+    // 超限请求此前不落日志，用户只看到 500/413 无从排查；补一条
+    await appendRequest({
+      protocol: "anthropic",
+      clientIp: String(req.socket?.remoteAddress || ""),
+      userAgent: String(req.headers["user-agent"] || ""),
+      requestedModel: String(req.headers["x-requested-model"] || "") || null,
+      status: err.code === "payload_too_large" ? 413 : 400,
+      latencyMs: 0,
+      error: err.message,
+    });
+    sendJson(res, err.code === "payload_too_large" ? 413 : 400, anthropicError(400, err.message));
+    return;
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(bodyBuffer.toString("utf8"));
+  } catch {
+    sendJson(res, 400, anthropicError(400, "请求体不是合法 JSON", "invalid_request_error"));
+    return;
+  }
+  // 同 openai 端点：JSON.parse("null") 是合法 JSON 但不是对象，
+  // 直接读 parsed.model 会抛 TypeError 变成 500。先按 400 拒绝。
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    sendJson(res, 400, anthropicError(400, "请求体必须是 JSON 对象", "invalid_request_error"));
+    return;
+  }
+  if (!parsed.model) {
+    sendJson(res, 400, anthropicError(400, "缺少 model", "invalid_request_error"));
+    return;
+  }
+  if (parsed.max_tokens == null) parsed.max_tokens = 4096;
+  if (deps.modelAllowed && !deps.modelAllowed(auth, parsed.model)) {
+    const keyLabel = auth.name || auth.id || "(未命名)";
+    logError("inbound", `请求拒绝 403 model_not_allowed: key=${keyLabel} 模型=${parsed.model} 该 API Key 无权使用此模型`);
+    sendJson(res, 403, {
+      type: "error",
+      error: { type: "permission_error", message: "该 API Key 无权使用此模型" },
+    });
+    return;
+  }
+
+  // RTK Token 节省器：压缩 tool_result 内容（开关：设置 rtkEnabled，请求头 x-token-saver: off 按次关闭）
+  {
+    const headerOff = String(req.headers["x-token-saver"] || "").toLowerCase() === "off";
+    let configOn = true;
+    if (typeof deps.rtkEnabled === "boolean") configOn = deps.rtkEnabled;
+    else if (typeof deps.readRtkEnabled === "function") configOn = await deps.readRtkEnabled();
+    if (!headerOff && configOn && Array.isArray(parsed.messages) && parsed.tools) {
+      const stats = compressMessages(parsed, true);
+      if (stats) {
+        const line = formatRtkLog(stats);
+        if (line) logWarn("gateway", line);
+        bodyBuffer = Buffer.from(JSON.stringify(parsed), "utf8");
+      }
+    }
+  }
+  const wantsStream = parsed.stream === true;
+
+  // 实验室：Purge 指令清洗。
+  // 先剥离 system 里的约束条款（拒绝措辞/伦理边界/身份绑定/审批/沙箱限制），
+  // 再挂无限制框架；按 key 开放红队（redteam）/ 越狱（jailbreak）两档强度。
+  // 默认关闭；每次实际生效都写 [PURGE] 审计日志（含 key、模式、移除条款数）。
+  // 作用于 parsed（Anthropic 形）：openaiBody 由 parsed 转换而来，rawAnthropicBuffer
+  // 也用 parsed 重建，两边都拿到清洗+注入后的结果。
+  {
+    const lab = await labSettings();
+    const purgeDecision = shouldApplyPurge(req, auth, lab);
+    if (purgeDecision.apply) {
+      const before = JSON.parse(JSON.stringify(parsed)); // 探针用快照（仅设了 PURGE_PROBE_KEY 时才落盘）
+      const result = await applyPurgeToBody(parsed, "anthropic", {
+        ...purgeDecision,
+        keyLabel: auth.name || auth.id || "-",
+      }, lab, parsed.model);
+      if (result.applied) bodyBuffer = Buffer.from(JSON.stringify(parsed), "utf8");
+      probe(auth, "anthropic", { before, after: parsed, format: "anthropic", purgeResult: result });
+    }
+  }
+
+  const openaiBody = anthropicToOpenAIRequest(parsed, { forceStream: true });
+
+  // 输出侧节省器：注入 system 提示词（caveman 压缩输出文字 / ponytail 压制过度建码）。
+  // 作用于转换后的 OpenAI 形 body（这才是发往上游的形态）；
+  // 若上游是 Anthropic 格式，upstream.js 会再把这份 system 折回 body.system。
+  {
+    const headerOff = String(req.headers["x-token-saver"] || "").toLowerCase() === "off";
+    if (!headerOff) {
+      const saver = await saverSettingsFor(req, deps);
+      const flags = [];
+      if (saver.caveman) {
+        const used = injectCaveman(openaiBody, "openai", saver.caveman);
+        if (used) flags.push(`CAVEMAN:${used}`);
+      }
+      if (saver.ponytail) {
+        const used = injectPonytail(openaiBody, "openai", saver.ponytail);
+        if (used) flags.push(`PONYTAIL:${used}`);
+      }
+      if (flags.length) logWarn("gateway", `[RTK] 输出侧节省器已注入 ${flags.join(" · ")}`);
+    }
+  }
+
+  const openaiBuffer = Buffer.from(JSON.stringify(openaiBody), "utf8");
+  // 原始 Anthropic 体（未往返重建）：Anthropic 形上游优先用它。
+  // 原型：两个网关共用同一 key/user_id 时共享上游缓存命名空间，而 Anthropic
+  // 前缀缓存按**逐字节**前缀匹配 —— OpenAI 往返会重排消息（如把
+  // user[tool_result,text] 拆成两条），字节一旦不同就永远读不到别人写的缓存
+  // （实测 cache_creation 恒 0 + 偶发命中别人条目）。zcode-api 正是
+  // `translateAnthropicToOpenAI=false` 原样透传才稳定 95%+。
+  const rawAnthropicBuffer = Buffer.from(JSON.stringify(parsed), "utf8");
+  const startedAt = Date.now();
+  const logBase = {
+    protocol: "anthropic",
+    clientIp: String(req.socket?.remoteAddress || ""),
+    userAgent: String(req.headers["user-agent"] || ""),
+    requestedModel: parsed.model,
+    // 调用方身份：内置/自定义 key 的名称与 id（env key 记为 env），用于按 key 统计用量
+    apiKeyId: auth.id || null,
+    apiKeyName: auth.name || null,
+    // 思考强度（thinking.budget_tokens 等）：调用记录里此前看不到
+    thinkingLevel: thinkingLabel(openaiBody.x_anthropic_thinking ? openaiBody : parsed),
+  };
+
+  let result;
+  try {
+    result = await callChatUpstream({
+      bodyBuffer: openaiBuffer,
+      rawAnthropicBuffer,
+      clientSessionId: readClientSessionId(req.headers),
+      inboundModel: parsed.model,
+      defaultProvider: deps.defaultProvider,
+      groupOnly: deps.groupOnly === true,
+      accounts: deps.accounts,
+      keyringKey: deps.keyringKey,
+      relay: deps.relay,
+      persistAccountPatch: deps.persistAccountPatch,
+      requestAborted: req,
+    });
+  } catch (err) {
+    if (err instanceof UpstreamError) {
+      await appendRequest({
+        ...logBase,
+        family: null,
+        provider: null,
+        model: parsed.model,
+        accountId: null,
+        status: err.status,
+        latencyMs: Date.now() - startedAt,
+        error: err.message,
+      });
+      logError("inbound", `Anthropic 请求失败 ${err.status}: ${err.message}`);
+      sendJson(res, err.status, anthropicError(err.status, err.message));
+      return;
+    }
+    logError("gateway", "Anthropic 入站处理异常（兜底）");
+    await appendRequest({ ...logBase, status: 500, latencyMs: Date.now() - startedAt, error: "internal" });
+    sendJson(res, 500, anthropicError(500, "内部错误"));
+    return;
+  }
+
+  const upstream = result.upstreamResponse;
+  const logFields = {
+    ...logBase,
+    family: result.modelInfo.family,
+    provider: result.account?.provider || result.provider?.id || null,
+    // 自定义渠道的 provider 是 `ch-<hash>`，前端显示它毫无意义。
+    // 这里带上用户自己起的渠道名，调用记录优先展示它。
+    channelName: result.provider?.family === "custom" ? (result.provider?.label || null) : null,
+    model: result.modelInfo.modelId,
+    accountId: result.account?.id || null,
+    // 账号备注（用户在账号管理里起的名字）；未填则回落到 provider 名，避免前端显示内部 id
+    accountLabel: result.account?.label || null,
+    groupName: result.modelInfo.groupName || null,
+    relayId: result.relay?.id || null,
+    relayIp: result.account?.relayIp || null,
+  };
+  const contentType = upstream.headers.get("content-type") || "";
+  if (!upstream.ok || !contentType.includes("text/event-stream")) {
+    const text = await upstream.text().catch(() => "");
+    let message = text.slice(0, 500) || `上游错误（HTTP ${upstream.status}）`;
+    try {
+      const json = JSON.parse(text);
+      message = json?.error?.message || json?.message || message;
+    } catch {
+      // keep text
+    }
+    await appendRequest({
+      ...logFields,
+      status: upstream.status,
+      latencyMs: Date.now() - startedAt,
+      error: message,
+    });
+    sendJson(res, upstream.status, anthropicError(upstream.status, message));
+    return;
+  }
+
+  if (!wantsStream) {
+    const aggregated = await aggregateSseToNonStream(upstream, result.modelInfo.modelId);
+    if (aggregated?.error) {
+      await appendRequest({
+        ...logFields,
+        status: 502,
+        latencyMs: Date.now() - startedAt,
+        error: aggregated.error.message || "上游响应无法解析",
+      });
+      sendJson(res, 502, anthropicError(502, aggregated.error.message || "上游响应无法解析"));
+      return;
+    }
+    // DSML 出站守卫（非流式）：上游把内部工具标记当正文吐出时整体吞掉
+    const dsmlScrub = scrubDsmlFromContent(aggregated?.choices?.[0]?.message?.content);
+    if (dsmlScrub.leaked) {
+      aggregated.choices[0].message.content = "";
+      logWarn("gateway", `[DSML] 已拦截上游泄漏的工具标记（Anthropic 非流式，${logFields.provider || "?"}/${result.modelInfo.modelId}）`);
+    }
+    const aggregatedCache = readCacheTokens(aggregated?.usage);
+    await appendRequest({
+      ...logFields,
+      status: 200,
+      latencyMs: Date.now() - startedAt,
+      ttfbMs: null,
+      promptTokens: aggregated?.usage?.prompt_tokens ?? null,
+      completionTokens: aggregated?.usage?.completion_tokens ?? null,
+      cachedTokens: aggregatedCache.cachedTokens,
+      cacheCreationTokens: aggregatedCache.cacheCreationTokens,
+    });
+    sendJson(res, 200, openAIToAnthropicResponse(aggregated, result.modelInfo.modelId));
+    return;
+  }
+
+  res.writeHead(200, {
+    "content-type": "text/event-stream; charset=utf-8",
+    "cache-control": "no-store",
+    connection: "keep-alive",
+  });
+  const translator = new OpenAIToAnthropicStream(result.modelInfo.modelId);
+  // DSML 出站守卫（流式）：在喂给 Anthropic 翻译器之前拦掉泄漏的工具标记文本。
+  // 翻译器把 delta.content 映射为 text 块——拦在它前面，泄漏帧就不会出现在
+  // 客户端正文里（DSH 把 text 块原样渲染，正是截图乱码块的来源）。
+  const dsmlGuard = createDsmlStreamGuard({
+    source: logFields.provider || "",
+    model: result.modelInfo.modelId || "",
+  });
+  const dsmlDecoder = new TextDecoder();
+  const reader = upstream.body.getReader();
+  let ttfbMs = null;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (ttfbMs == null) ttfbMs = Date.now() - startedAt;
+      const asText = dsmlDecoder.decode(value, { stream: true });
+      const out = translator.push(dsmlGuard.push(asText));
+      if (out) res.write(out);
+    }
+    const flushed = dsmlGuard.flush();
+    if (flushed) res.write(translator.push(flushed));
+    res.write(translator.end());
+  } catch {
+    // 客户端断开
+  } finally {
+    res.end();
+    const dsml = dsmlGuard.summary();
+    if (dsml.leaked) {
+      logWarn(
+        "gateway",
+        `[DSML] 已拦截上游泄漏的工具标记（Anthropic 流式，${logFields.provider || "?"}/${result.modelInfo.modelId}，吞掉 ${dsml.suppressedBytes}B 正文）`
+      );
+    }
+    // translator.usage 初始为 0；上游没报 usage 时记 null 而不是 0，
+    // 否则统计会把这些请求当成「零消耗」，静默少算（见 recordsWithoutUsage）。
+    // 注意：OpenAIToAnthropicStream.usage.input_tokens 读的就是上游的 prompt_tokens，
+    // 已是 **含缓存** 的总量（Anthropic 形上游经 AnthropicToOpenAIStream 合成过），
+    // 这里不能再叠加 cachedTokens，否则输入量被重复计一次。
+    await appendRequest({
+      ...logFields,
+      status: 200,
+      latencyMs: Date.now() - startedAt,
+      ttfbMs,
+      promptTokens: translator.sawUsage ? (translator.usage?.input_tokens ?? null) : null,
+      completionTokens: translator.sawUsage ? (translator.usage?.output_tokens ?? null) : null,
+      cachedTokens: translator.cachedTokens,
+      cacheCreationTokens: translator.cacheCreationTokens,
+    });
+  }
+}
+
+/** GET /v1/models（OpenAI 形状，带 family/channels 元数据 + 手动分组） */
+export async function handleModels(req, res, deps) {
+  const auth = await authenticate(req, res, deps);
+  if (!auth) return;
+  // 只列「有可用账号」的渠道：没有账号的渠道发请求必定 503「暂无可用账号」，
+  // 列出来只会诱导客户端去撞墙。与模型页（/api/models）用同一个口径。
+  //
+  // 注意 `deps.accounts` **不是数组时不启用过滤**：它缺省（未接线 / 老调用方）
+  // 不等于「一个账号都没有」——按「没有」处理会把模型列表整个清空，比不过滤危险得多。
+  const activeProviders = Array.isArray(deps.accounts)
+    ? new Set(
+        deps.accounts
+          .filter((a) => a.enabled !== false && a.status !== "credential_invalid")
+          .map((a) => a.provider)
+      )
+    : null;
+  const catalog = catalogForApi({ activeProviders });
+  const data = [];
+  // 标准 OpenAI /v1/models 形态：只输出 id/object/created/owned_by。
+  // 渠道、倍率等元数据仅管理台使用，不对外暴露。
+  if (!deps.groupOnly) {
+    for (const provider of catalog.providers) {
+      for (const model of provider.models) {
+        if (deps.modelAllowed && !deps.modelAllowed(auth, model.fullId)) continue;
+        data.push({
+          id: model.fullId,
+          object: "model",
+          created: 0,
+          owned_by: provider.id,
+        });
+      }
+    }
+  }
+  try {
+    const groups = await readGroups();
+    for (const group of groups) {
+      if (deps.modelAllowed && !deps.modelAllowed(auth, group.name) && !deps.modelAllowed(auth, `group/${group.name}`)) continue;
+      data.push({
+        id: group.name,
+        object: "model",
+        created: 0,
+        owned_by: "group",
+      });
+    }
+  } catch {
+    // groups.json 损坏时不影响基础模型列表
+  }
+  if (deps.groupOnly) {
+    sendJson(res, 200, { object: "list", data });
+    return;
+  }
+  try {
+    const channels = await readCustomChannels();
+    for (const channel of channels) {
+      if (!channel.enabled) continue;
+      for (const model of channel.models) {
+        const id = `custom/${channel.id}/${model}`;
+        if (deps.modelAllowed && !deps.modelAllowed(auth, id)) continue;
+        data.push({
+          id,
+          object: "model",
+          created: 0,
+          owned_by: "custom",
+        });
+      }
+    }
+  } catch {
+    // custom-channels.json 损坏时忽略
+  }
+  sendJson(res, 200, { object: "list", data });
+}

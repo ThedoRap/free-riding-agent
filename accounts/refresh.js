@@ -1,0 +1,488 @@
+import { directFetch } from "../net/direct-fetch.js";
+import { getProvider } from "./providers.js";
+import { migrateProviderId } from "./store.js";
+
+/**
+ * X-Refresh-Token 头式刷新（
+ * **refresh 永远 directFetch**（硬约束 5）。失败返回 null 不抛异常（调用侧降级用旧 token）。
+ * 并发去重：同 refreshToken 的 in-flight promise 共享。
+ */
+
+const inFlight = new Map();
+
+/**
+ * 是否需要「重新登录」式续期（没有 refresh_token 的渠道）。
+ *
+ * Loomy 这类上游用手机号+密码换 14 天 session，根本不发 refresh_token，
+ * 因此不能因为 refreshToken 为空就跳过——它的续期方式是拿保存的密码重登。
+ */
+export function usesReloginRenewal(providerId) {
+  return providerId === "loomy" || providerId === "monkeycode" || providerId === "monkeycode-intl";
+}
+
+/**
+ * 纯判定：该渠道 + 该 meta 是否具备重新登录续期的条件。
+ *
+ * · loomy：手机号 + 密码（loginid / phone + encPassword）
+ * · monkeycode(-intl)：邮箱 + 密码（email + encPassword）
+ *   它上游没有 refresh 接口（实测 8 个候选端点全 404），只能重登。
+ *   微信扫码 / 短信登录的账号 has_password=false，拿不到密码，判 false。
+ */
+export function isReloginRenewableMeta(providerId, meta) {
+  if (!usesReloginRenewal(providerId)) return false;
+  if (providerId === "loomy") return Boolean(meta?.loginid && meta?.encPassword);
+  // monkeycode 系：email 优先，兼容早期只存 loginid 的账号
+  return Boolean((meta?.email || meta?.loginid) && meta?.encPassword);
+}
+
+/**
+ * 本渠道是否具备「自动续期」能力（纯判定，不发请求）。
+ *
+ * ── 为什么必须有这个函数 ────────────────────────────────────
+ * `doRefresh` 内部其实已经为十几个渠道写好了续期实现，但**请求路径的调用条件
+ * 是 `provider.oauth`**（见 gateway/upstream.js）。而 `provider.oauth` 只在
+ * providers.js 里给 codebuddy-cn / codebuddy-intl 两个渠道配过（它描述的是
+ * 「这个渠道用哪套 OAuth 刷新端点」）。结果是：
+ *
+ *   minimax / trae / qoder / cline / autoclaw / accio / codearts /
+ *   antigravity / orcaterm / xiaohuanxiong
+ *   —— 这 14 个渠道明明有续期实现，请求路径却**永远不会调用**。
+ *
+ * 后果不是「续期慢」，而是「续期不发生」：accessToken 一旦过期，请求直接拿 401，
+ * 而 401 的处置是 markAccountInvalid（把账号钉成 credential_invalid 并停用）。
+ * 用户看到的现象就是「很多账号突然失效，只能删掉重登」。
+ *
+ * 实际受影响的渠道共 14 个（NATIVE_REFRESH_PROVIDERS 里的那些）。
+ *
+ * officeace 曾在名单外，但**不是**因为「没有可续的东西」—— 它登录时就拿到了
+ * refreshToken + DPoP 私钥。2026-10-28 补齐了续期实现（gateway/officeace.js::
+ * refreshOfficeAce）后已入列。教训成立：名单必须与 doRefresh 的分支严格一一对应
+ * —— 加分支的同时必须加名字，反之亦然；只加一边会让 canAutoRefresh 撒谎
+ * （要么白挨一次注定失败的刷新，要么明明能刷却永不调度）。
+ *
+ * 所以能力判定必须由**续期实现是否存在**决定，而不是由 `provider.oauth`
+ * 这个无关字段决定。`provider.oauth` 只作为「该渠道用通用 OAuth 刷新」的一个来源。
+ *
+ * 注意：这里只判「有没有实现」，不判「现在该不该刷」。窗口与过期判定在
+ * accounts/selection.js 的 needsRefresh 里，两者职责分开。
+ */
+const RELOGIN_PROVIDERS = new Set(["loomy", "monkeycode", "monkeycode-intl"]);
+
+/** 有专属续期实现的渠道（与 doRefresh 的分支一一对应，改一处必须改两处）。 */
+const NATIVE_REFRESH_PROVIDERS = new Set([
+  "minimax",
+  "xiaohuanxiong",
+  "cline-free",
+  "cline-pass",
+  "autoclaw-cn",
+  "autoclaw-global",
+  "trae",
+  "trae-intl",
+  "qoder-cn",
+  "qoder-intl",
+  "accio",
+  "accio-cn",
+  "codearts",
+  "antigravity",
+  "orcaterm",
+  // CPA 六渠道里可刷新的五个（devin 的 session token 长效且无 refresh 接口）
+  "codex",
+  "claude",
+  "grok",
+  "kimicode",
+  "muse",
+  // KimiWork（Kimi 桌面账号）：AuthService/RefreshToken（gateway/kimiwork.js）
+  "kimiwork",
+  // OfficeAce：控制面临时 AK/SK/STS 约 2 小时到期，用 refresh_token + 登录那把
+  // DPoP 私钥换新的（gateway/officeace.js::refreshOfficeAce）。此前完全没有续期
+  // 实现，2 小时后余额/签到静默 401，而面板读起来像「上游未提供余额接口」。
+  "officeace",
+  // MuseWeb：Cookie 长效，但 notary token 短期 + vmId 可能因 VM 重建而变，
+  // 续期=重新跑 /api/session → /api/hatch/token（gateway/museweb.js）。
+  "museweb",
+]);
+
+/**
+ * 有续期接口、但凭据形态不支持「只靠 refresh_token」刷新的渠道。
+ *
+ * orcaterm：它的刷新请求体就是**旧的 accessToken 本身**（上游按 accessToken 换新
+ * token，没有独立 refresh_token）。所以「能不能刷」取决于手里有没有 accessToken，
+ * 而不是有没有 refreshToken。上游.js 的 hasCredential 判定需要知道这一点。
+ */
+export const TOKEN_ONLY_REFRESH_PROVIDERS = new Set(["orcaterm"]);
+
+/**
+ * 构造续期用的 meta —— **必须带上明文 accessToken**。
+ *
+ * ── 为什么不能只传 `account.meta` ─────────────────────────────
+ * 有几个渠道的续期材料本身就在（解密后的）accessToken 字段里，而不是 meta：
+ *   · orcaterm  —— 上游按**旧 accessToken** 换新 token（没有独立 refresh_token）
+ *   · codearts  —— accessToken 是 `{v:1,credential}` 载荷，与 meta.codeartsCredential
+ *                  互为副本；只读 meta 会在两份不一致时拿到**已被消费**的一次性
+ *                  refresh token，上游回 STS5.1806（2026-10-27 线上实锤）
+ * 调用方手里本来就有 `openOAuth()` 解出来的 accessToken，带上即可；其它渠道
+ * 多这一个字段无副作用。
+ *
+ * 凡是要调 `refreshToken(...)` 的地方都用这个函数拼 meta，不要再手写
+ * `account.meta || {}` —— 那正是上面两个渠道踩坑的写法。
+ */
+export function refreshMeta(account, accessToken) {
+  return {
+    ...(account?.meta || {}),
+    accessToken: accessToken ?? "",
+    relayId: account?.relayId || null,
+  };
+}
+
+export function canAutoRefresh(providerId, meta = null, provider = null) {
+  if (!providerId) return false;
+  // 历史 provider id（`kimi` → `kimicode`，2026-10-30 重命名）统一归一到现行 id，
+  // 否则旧账号（落盘还没被 accounts/store.js 读取时迁移过的）会被判成「不可续期」。
+  const id = migrateProviderId(providerId);
+  if (RELOGIN_PROVIDERS.has(id)) return isReloginRenewableMeta(id, meta);
+  if (NATIVE_REFRESH_PROVIDERS.has(id)) return true;
+  // 其余渠道（codebuddy-cn / codebuddy-intl）走 registry 里的通用 OAuth 刷新
+  const resolved = provider || getProvider(id);
+  return Boolean(resolved?.oauth);
+}
+
+export async function refreshToken(providerId, refreshTokenValue, fetchFn = directFetch, meta = null) {
+  // 没有 refresh_token 时是否还能刷：密码重登型（loomy）与 token-only 型（orcaterm）都可以，
+  // 其余渠道没有 refresh_token 就无从刷新。
+  const tokenOnly = TOKEN_ONLY_REFRESH_PROVIDERS.has(providerId);
+  if (!refreshTokenValue && !usesReloginRenewal(providerId) && !tokenOnly) return null;
+  if (tokenOnly && !meta?.accessToken) return null; // orcaterm 靠旧 accessToken 换新，缺了就没法刷
+  // 去重键必须能区分「哪个账号」。
+  //
+  // ── 曾经的 bug ──────────────────────────────────────────────
+  // 原先是 `refreshTokenValue ? provider:rt : provider:__relogin__`。对密码重登型
+  // 渠道（loomy）来说 refreshTokenValue 恒为空，于是**所有 loomy 账号共用同一个
+  // 键** `loomy:__relogin__`。同一时刻两个账号一起续期时，第二个会直接复用第一个
+  // 的 in-flight promise —— 拿到的是**别人账号**的 session，回写后两个账号的
+  // 凭据互相污染（表现为「一个账号能用、另一个莫名串号」）。
+  //
+  // 修正：用能唯一标识账号身份的信息参与组键。优先 loginid（密码重登型的天然主键），
+  // 兜底用密码密文摘要；两者都没有时退回 provider 维度（此时本来就无从续期）。
+  const identity = refreshTokenValue
+    || (meta?.loginid ? String(meta.loginid) : "")
+    || (meta?.accessToken ? `at:${String(meta.accessToken).slice(-24)}` : "")
+    || (meta?.encPassword ? String(meta.encPassword).slice(-24) : "");
+  const key = `${providerId}:${identity || "__nokey__"}`;
+  if (inFlight.has(key)) return inFlight.get(key);
+  const promise = doRefresh(providerId, refreshTokenValue, fetchFn, meta).finally(() => inFlight.delete(key));
+  inFlight.set(key, promise);
+  return promise;
+}
+
+async function doRefresh(providerId, refreshTokenValue, fetchFn, meta = null) {
+  const provider = getProvider(providerId);
+  if (!provider) return null;
+
+  // 账号绑了中继（登录时选定）且调用方没有显式传 fetcher 时，OAuth 端点经中继出海
+  // —— auth.x.ai / auth.meta.com 等从国内服务器直连不通。muse 的 mint 在其分支内部处理。
+  let effFetchFn = fetchFn;
+  if (fetchFn === directFetch && meta?.relayId) {
+    try {
+      const { getRelay } = await import("../store/relays-store.js");
+      const { relayFetch } = await import("../relays/client.js");
+      const relay = await getRelay(meta.relayId);
+      if (relay && relay.enabled !== false) {
+        effFetchFn = (url, init) => relayFetch(relay, url, init);
+      }
+    } catch {
+      // 中继不可用：回落直连（错误在请求层显形）
+    }
+  }
+  const D = effFetchFn;
+
+  if (providerId === "minimax") {
+    try {
+      const form = new URLSearchParams();
+      form.set("grant_type", "refresh_token");
+      form.set("refresh_token", refreshTokenValue);
+      form.set("client_id", "mcode-public");
+      form.set("scope", "agent.default");
+      form.set("audience", "agent-backend");
+      const res = await fetchFn("https://account.minimax.cn/oauth2/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
+        body: form.toString(),
+      });
+      if (!res.ok) {
+        // refresh_token 被上游吊销（invalid_grant）→ 凭证永久失效，重试无用。
+        // 向调用方抛 credential_invalid：账号状态打 credential_invalid，面板可见需重新授权。
+        const detail = await res.text().catch(() => "");
+        if (/invalid_grant|can no longer be used|invalid_refresh_token/i.test(detail)) {
+          const err = new Error(`MiniMax refresh_token 已失效（HTTP ${res.status}），需重新授权`);
+          err.code = "credential_invalid";
+          throw err;
+        }
+        return null;
+      }
+      const data = await res.json();
+      if (!data?.access_token) return null;
+      return {
+        accessToken: data.access_token,
+        refreshToken: data.refresh_token || refreshTokenValue,
+        expiresIn: Number(data.expires_in) || 3600,
+      };
+    } catch (err) {
+      if (err?.code === "credential_invalid") throw err;
+      return null;
+    }
+  }
+
+  if (providerId === "xiaohuanxiong") {
+    const { refreshXiaohuanxiong } = await import("../gateway/xiaohuanxiong.js");
+    return refreshXiaohuanxiong(refreshTokenValue);
+  }
+  if (providerId === "cline-free" || providerId === "cline-pass") {
+    const { refreshCline } = await import("../gateway/cline.js");
+    return refreshCline(refreshTokenValue);
+  }
+  if (providerId === "autoclaw-cn" || providerId === "autoclaw-global") {
+    const { autoclawRefresh } = await import("../gateway/autoclaw.js");
+    return autoclawRefresh(providerId, refreshTokenValue, meta || {});
+  }
+  if (providerId === "kimiwork") {
+    // KimiWork：Connect RPC RefreshToken。只刷账号 token 对，不重建 modelApiKey
+    //（每次刷新都建新 key 会让账号下 key 无限累积）。
+    const { kimiworkRefresh } = await import("../gateway/kimiwork.js");
+    try {
+      return await kimiworkRefresh(refreshTokenValue, meta || {});
+    } catch (err) {
+      if (err?.code === "credential_invalid") throw err;
+      return null;
+    }
+  }
+  if (providerId === "trae" || providerId === "trae-intl") {
+    const { refreshTrae } = await import("../gateway/trae.js");
+    return refreshTrae(refreshTokenValue);
+  }
+  if (providerId === "qoder-cn" || providerId === "qoder-intl") {
+    const { refreshQoder } = await import("../gateway/qoder.js");
+    return refreshQoder(providerId, refreshTokenValue);
+  }
+  if (providerId === "accio" || providerId === "accio-cn") {
+    // Accio 的 accessToken/refreshToken 是不透明串，正常导入即可续期；
+    // refreshTokenValue 为空说明是纯 accessToken 导入，无从续期（返回 null 走降级）。
+    const { refreshAccio } = await import("../gateway/accio.js");
+    return refreshAccio({ accessToken: meta?.accessToken || "", refreshToken: refreshTokenValue, providerId });
+  }
+  if (providerId === "codearts") {
+    // CodeArts 的「refresh」是一次性 refresh token + PKCE verifier + DPoP 私钥
+    // 三件一起换新的短期 AK/SK/STS。凭据整块存在 meta.codeartsCredential
+    // （accessToken 载荷是它的镜像），凭据句柄为空就无从续期。
+    // 单飞由本模块的 inFlight 表承担（同 refreshToken 只发一次）——上游的
+    // refresh token 是**一次性**的，换第二次会被拒甚至作废整份授权。
+    const { refreshCodearts } = await import("../gateway/codearts.js");
+    return refreshCodearts(meta || {});
+  }
+  if (providerId === "officeace") {
+    // OfficeAce 控制面临时凭据（约 2 小时）：一次性 refresh token + 登录那把
+    // DPoP 私钥 + client_id 换新的 AK/SK/STS。续期材料：oauth.refreshToken
+    // （由分派点传入）+ meta 里平铺的 dpopKeyPair/accessKeyId 等。
+    // 单飞由本模块的 inFlight 表承担（一次性令牌换第二次必拒）。
+    const { refreshOfficeAce } = await import("../gateway/officeace.js");
+    return refreshOfficeAce(meta || {}, refreshTokenValue);
+  }
+  if (providerId === "loomy") {
+    // Loomy 不发 refresh_token，续期=用保存的密码重新登录（见 login-flows.js）。
+    const { renewLoomySession } = await import("./login-flows.js");
+    return renewLoomySession({ meta: meta || {} });
+  }
+  if (providerId === "monkeycode" || providerId === "monkeycode-intl") {
+    // MonkeyCode 上游**没有 refresh 接口**（2026-11 实测 8 个候选端点全 404，
+    // 而 status/wallet/subscription 都是 200 证明 session 有效；普通请求也不
+    // 下发 Set-Cookie，即不会滑动续期）。session 是 30 天硬限制。
+    //
+    // 唯一能拿新 session 的方式就是重新登录，与 Loomy 同一套模式。
+    // 要求 meta 里有 email + encPassword（密码登录录入的账号才有；
+    // 微信扫码/短信登录的账号 has_password=false，无从重登）。
+    const { renewMonkeycodeSession } = await import("../gateway/monkeycode-login.js");
+    const base = providerId === "monkeycode-intl" ? "https://monkeycode-ai.net" : "https://monkeycode-ai.com";
+    return renewMonkeycodeSession(meta || {}, base);
+  }
+  if (providerId === "antigravity") {
+    // Google OAuth 标准刷新：client_id/secret + refresh_token 换新 token。
+    // 此前 gateway/antigravity.js 里已有 refreshAntigravity，但没接进本表，
+    // 等于「有实现、永远不被调用」——token 一过期就只能重登。
+    const { refreshAntigravity } = await import("../gateway/antigravity.js");
+    return refreshAntigravity(refreshTokenValue);
+  }
+  if (providerId === "orcaterm") {
+    // 特殊：上游按 **旧 accessToken** 换新 token，没有独立 refresh_token。
+    // 因此这里传的不是 refreshTokenValue，而是 meta 里的 accessToken。
+    const { refreshOrcaterm } = await import("../gateway/orcaterm.js");
+    return refreshOrcaterm(meta?.accessToken || "", meta || {});
+  }
+
+  // ── CPA 六渠道的 OAuth 续期（迁自 research/cpa/internal/auth/*，参数逐字段核对）──
+  if (providerId === "codex") {
+    // SIWC：刷新必须带**登录回调里发的 issued client_id**（meta.clientId），
+    // 缺了就只能重新登录。resource 常量与授权时一致。
+    const clientId = String(meta?.clientId || "").trim();
+    if (!clientId) return null;
+    const form = new URLSearchParams();
+    form.set("grant_type", "refresh_token");
+    form.set("client_id", clientId);
+    form.set("refresh_token", refreshTokenValue);
+    form.set("resource", "https://api.openai.com/v1");
+    const res = await D("https://auth.openai.com/api/accounts/oauth/token", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
+      body: form.toString(),
+    });
+    if (!res.ok) return await oauthRefreshFailure(res, "Codex");
+    const data = await res.json().catch(() => null);
+    if (!data?.access_token || !data?.refresh_token) return null;
+    return { accessToken: data.access_token, refreshToken: data.refresh_token, expiresIn: Number(data.expires_in) || 3600 };
+  }
+  if (providerId === "claude") {
+    // Claude Code：JSON 体（不是 form），scope 必须回传；端点是 platform.claude.com。
+    const res = await D("https://platform.claude.com/v1/oauth/token", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json, text/plain, */*",
+        "User-Agent": "axios/1.15.2",
+      },
+      body: JSON.stringify({
+        client_id: "9d1c250a-e61b-44d9-88ed-5944d1962f5e",
+        grant_type: "refresh_token",
+        refresh_token: refreshTokenValue,
+        scope: "user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload",
+      }),
+    });
+    if (!res.ok) return await oauthRefreshFailure(res, "Claude");
+    const data = await res.json().catch(() => null);
+    if (!data?.access_token) return null;
+    return { accessToken: data.access_token, refreshToken: data.refresh_token || refreshTokenValue, expiresIn: Number(data.expires_in) || 3600 };
+  }
+  if (providerId === "grok") {
+    const form = new URLSearchParams();
+    form.set("grant_type", "refresh_token");
+    form.set("client_id", "b1a00492-073a-47ea-816f-4c329264a828");
+    form.set("refresh_token", refreshTokenValue);
+    const res = await D("https://auth.x.ai/oauth2/token", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
+      body: form.toString(),
+    });
+    if (!res.ok) return await oauthRefreshFailure(res, "Grok");
+    const data = await res.json().catch(() => null);
+    if (!data?.access_token) return null;
+    return { accessToken: data.access_token, refreshToken: data.refresh_token || refreshTokenValue, expiresIn: Number(data.expires_in) || 3600 };
+  }
+  if (providerId === "kimicode") {
+    const { KIMI_CODE_OAUTH, kimiCodeIdentityHeaders, kimiCodeOAuthHost } = await import("../gateway/kimi-coding.js");
+    const form = new URLSearchParams();
+    form.set("grant_type", "refresh_token");
+    form.set("client_id", KIMI_CODE_OAUTH.clientId);
+    form.set("refresh_token", refreshTokenValue);
+    const res = await D(`${kimiCodeOAuthHost(meta || {})}${KIMI_CODE_OAUTH.tokenPath}`, {
+      method: "POST",
+      headers: {
+        ...kimiCodeIdentityHeaders(meta || {}),
+        "Content-Type": "application/x-www-form-urlencoded",
+        Accept: "application/json",
+      },
+      body: form.toString(),
+    });
+    if (!res.ok) return await oauthRefreshFailure(res, "Kimi");
+    const data = await res.json().catch(() => null);
+    if (!data?.access_token) return null;
+    return { accessToken: data.access_token, refreshToken: data.refresh_token || refreshTokenValue, expiresIn: Number(data.expires_in) || 3600 };
+  }
+  if (providerId === "muse") {
+    // Muse 的「续期」= 拿 DCA token 重新换一把 minted key。refreshToken 字段
+    // 存的就是 DCA token（dca: 前缀）；纯 API Key 导入的账号没有 DCA，无从续期。
+    if (!refreshTokenValue || !String(refreshTokenValue).startsWith("dca:")) return null;
+    const { mintMuseApiKey } = await import("../gateway/muse.js");
+    try {
+      const minted = await mintMuseApiKey(refreshTokenValue, { fetchFn: D });
+      return { accessToken: minted.apiKey, refreshToken: refreshTokenValue, expiresIn: 30 * 24 * 3600, metaPatch: { baseUrl: minted.baseUrl } };
+    } catch (err) {
+      if (err?.status === 401 || err?.status === 403) {
+        const e = new Error("Muse DCA token 已失效，需重新登录");
+        e.code = "credential_invalid";
+        throw e;
+      }
+      return null;
+    }
+  }
+  if (providerId === "museweb") {
+    // MuseWeb 的凭据主体是 Cookie（长效，数月），但要周期性刷新派生凭据：
+    //   ① Noise 通道的 notary token 有有效期（前端按 JWT restrictions 判过期）
+    //   ② vmId 可能因 VM 重建而变
+    // Cookie 本身失效时上游 401/403，抛 credential_invalid 让账号进重新登录态。
+    const cookie = String(meta?.cookie || refreshTokenValue || "").trim();
+    if (!cookie) {
+      const err = new Error("MuseWeb 缺少 Cookie，无法刷新 VM/Noise 派生凭据");
+      err.code = "museweb_refresh_failed";
+      throw err;
+    }
+    const { provisionMuseWebCredentials } = await import("../gateway/museweb.js");
+    try {
+      const provisioned = await provisionMuseWebCredentials(cookie, { fetchFn: D });
+      return {
+        accessToken: cookie, // chat 时 Cookie 就是凭据
+        refreshToken: cookie,
+        expiresIn: 12 * 3600,
+        metaPatch: { cookie, vmId: provisioned.vmId, notaryToken: provisioned.notaryToken || "", lastProvisionError: "" },
+      };
+    } catch (err) {
+      if (err?.status === 401 || err?.status === 403) {
+        const e = new Error("MuseWeb Cookie 已失效，需重新粘贴 Cookie 登录");
+        e.code = "credential_invalid";
+        throw e;
+      }
+      // VM 尚未分配、retryable、checkpoint、网络失败都不是 refresh_token 失效。
+      // 保留原始错误给维护任务和面板，不能吞成 null 后统一误报「重新登录」。
+      throw err;
+    }
+  }
+
+  if (!provider.oauth) return null;
+  try {
+    const res = await fetchFn(provider.oauth.refreshUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+        "User-Agent": provider.oauthUserAgent,
+        "X-Requested-With": "XMLHttpRequest",
+        "X-Domain": provider.host,
+        "X-Refresh-Token": refreshTokenValue,
+        "X-Auth-Refresh-Source": "plugin",
+        "X-Product": "SaaS",
+      },
+      body: "{}",
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    if (data.code !== 0 || !data.data?.accessToken) return null;
+    return {
+      accessToken: data.data.accessToken,
+      refreshToken: data.data.refreshToken || refreshTokenValue, // 响应给新值则替换，否则保留旧值
+      expiresIn: data.data.expiresIn,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * OAuth 刷新失败的统一分类：只有上游明确说「这个 refresh_token 不认了」
+ * （invalid_grant / access_denied / expired）才抛 credential_invalid 判死账号；
+ * 其余（网络抖动、5xx、限流）返回 null 走降级，调用侧保留账号只换号。
+ */
+async function oauthRefreshFailure(res, label) {
+  const detail = await res.text().catch(() => "");
+  if (/invalid_grant|access_denied|expired_token|invalid_request\b/i.test(detail) && res.status >= 400 && res.status < 500) {
+    const err = new Error(`${label} refresh_token 已失效（HTTP ${res.status}），需重新登录`);
+    err.code = "credential_invalid";
+    throw err;
+  }
+  return null;
+}

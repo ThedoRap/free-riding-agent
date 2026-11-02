@@ -1,0 +1,1408 @@
+import { randomUUID } from "node:crypto";
+import { zcodeModels } from "../../models/catalog/zcode.js";
+import { zcodeStartPlanModels } from "../../models/catalog/zcode-start-plan.js";
+import { readAccounts, writeAccounts, openOAuth, keyringKey, sealOAuth, applyRefreshResult, mergeAccountsMeta } from "../../accounts/store.js";
+import { providerMeta } from "../../accounts/providers.js";
+import { queryUsage } from "../../accounts/usage.js";
+import { directFetch } from "../../net/direct-fetch.js";
+import { cumulativeSpent } from "./usage-ledger.js";
+
+/**
+ * 积分 / 额度聚合：按 provider 调各自余额接口。
+ * 任一账号失败只影响该行，不阻塞整页。
+ */
+
+const TIMEOUT_MS = 8000;
+
+/**
+ * 上游只报「当前余额」、需要靠消费流水累加出累计消耗的渠道。
+ * 其余渠道上游直接给总额度与已用，无需翻流水。
+ *
+ * 小浣熊已改为 v2 收入明细的分笔发放/到期口径，不再让历史累计消耗
+ * 覆盖「限时包 + 永久奖励」的主展示；因此当前没有需要流水分母的渠道。
+ */
+const LEDGER_FAMILIES = new Set();
+
+/**
+ * 保留两位小数。积分本身是两位精度，但 `total - used` 这类减法会产生
+ * 浮点噪音（3700 - 2734.74 = 965.2600000000002），会把 17 位小数直接送到页面。
+ * 在出口统一收口，前端与 API 都不再需要各自处理。
+ */
+function round2(n) {
+  const v = Number(n);
+  if (!Number.isFinite(v)) return 0;
+  return Math.round(v * 100) / 100;
+}
+
+/**
+ * 积分类额度的汇总行名（CodeBuddy 用它表示「所有包加总」）。
+ * 有它在就代表已是全量口径，不再另挑主额度。
+ */
+const AGGREGATE_KEYS = ["Total Points"];
+
+/**
+ * 主额度名的挑选顺序：各渠道对「那个该被当成总积分」的额度项叫法不同，
+ * 按语义优先挑「可用 / 剩余 / 总额度」，最后回落到第一个有 total 的项。
+ */
+const PRIMARY_PREFERENCE = ["可用积分", "剩余积分", "积分额度", "套餐额度", "余额", "套餐积分", "赠送积分", "基础包积分", "按需付费积分"];
+
+/**
+ * 与主额度**相加**的项（Qoder 的附加额度是额外买量）。
+ * 其余多窗口额度（OpenCode 的 Rolling/Weekly/Monthly、小浣熊的每日/每月）
+ * 是同一份额度的不同观察窗口，不能相加，只取主项。
+ */
+const ADDITIVE_KEYS = ["附加额度"];
+
+/**
+ * 从 quota 表里取「当前余额」。
+ *
+ * 只报余额的渠道（Loomy / CatPaw / MiniMax / AutoClaw / KukuAI）会把余额塞进
+ * `{ used: 0, total: 余额 }` 这种形状，所以 total 就是余额。优先读明示的
+ * `balance` 字段（新代码会填），回落才用 total —— 不能反过来，否则
+ * 「每日配额」渠道会把配额当余额。
+ */
+function loadBalanceFrom(quotas) {
+  const entries = Object.values(quotas || {}).filter((q) => q && !q.percent);
+  const explicit = entries.find((q) => Number.isFinite(Number(q.balance)));
+  if (explicit) return Number(explicit.balance);
+  // 只有 used=0 的行才能当「纯余额」读；used>0 说明是真额度窗口，不是余额
+  const balanceOnly = entries.find((q) => !Number(q.used));
+  if (balanceOnly) return Number(balanceOnly.total);
+  return entries.reduce((sum, q) => sum + (Number(q.total) || 0), 0);
+}
+
+/**
+ * 哪些渠道的上游**真的提供总额度**（可算比例）。
+ *
+ * 其余渠道上游只返回「当前余额」，我们把余额塞进 total 只是为了让卡片能画进度条，
+ * 这个 total 不能当分母：计入后分母虚高、已用恒 0，比例完全失真
+ * （实测 12 个账号里 8 个属于此类，合计 11094 分污染了汇总）。
+ *
+ * 用显式白名单而不是猜额度项名字：minimax 恰好复用了「剩余积分」这个名字，
+ * 但它的 op_credit_summary 只有 total_remaining_amount，没有总额度。
+ */
+const PROVIDERS_WITH_TRUE_TOTAL = new Set([
+  "codebuddy",   // Total Points（含 Monthly/Bonus 汇总）
+  "trae",        // limit + used 都由上游给出
+  "zcode",       // balances[].total_units / used_units
+  "qoder",       // 套餐额度 + 附加额度
+  "codearts",    // package_credit_amount / package_credit_used / remain
+  "officeace",   // officeace_points sku_value / used_value
+  "ollama",      // included.allowance_usd / balance_usd
+  "commandcode", // monthlyCredits + monthlyCreditsGranted（上游直接给总额度）
+]);
+
+/**
+ * 「每日配额」渠道：上游每天把额度刷到一个固定值，用完当天归零、次日重置。
+ *
+ * 这些渠道**没有「剩余 / 总额度」的概念**，真实口径是「今天的配额用了多少」：
+ *   dailyQuota = 每日发放量（固定）
+ *   dailyUsed  = 今天已消耗
+ *   remaining  = 今天还能用多少
+ *
+ * 把它们塞进「余额 / 累计」口径会得到完全错误的结论：
+ *   · Loomy 每天 5000，当天用完 → balance=0，旧代码拿「累计消耗 68 万」当分母，
+ *     于是卡片显示「剩余 0 / 共 682275 → 0%」，看起来像账号废了；
+ *   · MiniMax / AutoClaw / CatPaw / KukuAI 只报余额，旧代码把余额当分母，
+ *     分母跟着余额一起变小、used 恒为 0，进度条**永远是 100%**。
+ */
+const DAILY_QUOTA_FAMILIES = new Map([
+  // Loomy：客户端每天登录把「每日赠送积分」刷回 5000（accounts/tasks.js 已记录该事实）
+  ["loomy", { quota: 5000, label: "每日积分" }],
+]);
+
+/**
+ * 把某渠道的 quotas 归成一个统一口径的「剩余积分」，供前后端共用。
+ *
+ * 为什么必须归一：`credits` 字段此前语义在各 provider 里各不相同
+ * （CodeBuddy 给的是**总额度**、BigModel 直接信上游 remaining、其余是 total-used），
+ * 于是同名的「积分」在同一页里出现几个互不相等的值；而且 BigModel 上游给的
+ * remaining 与它自己的 total-used 并不一致（实测 23168 vs 8110），
+ * 数字和旁边的进度条因此自相矛盾。
+ *
+ * 统一规则（数字与进度条必然同源，不会再打架）：
+ *   remaining = total - used   ← 始终自己算，不信上游 remaining
+ *   total = 主额度 total（附加额度累加）
+ *
+ * 另外标记 `hasTrueTotal`：只有分母确实是「总额度」时才为 true。
+ * 仅有余额的渠道（loomy/catpaw/minimax/小浣熊/opencode）为 false，
+ * 汇总时必须把它们排除在比例之外，只作为「余额」单独展示。
+ *
+ * @param {object} quotas 形如 { 名称: { used, total, resetAt } }
+ *        行可带 `percent:true`（上游只给百分比，total 恒 100：kimiwork 窗口 /
+ *        accio / antigravity / opencode）——它们是**百分比轴**，绝不与积分轴相加。
+ * @returns {{remaining:number, total:number, used:number, hasTotal:boolean,
+ *            hasTrueTotal:boolean, primaryName:string|null,
+ *            percentMode:boolean, remainPct:number|null}}
+ *   percentMode=true 时 remaining/used 是「剩余百分比 / 已用百分比」，不是积分数。
+ *   remainPct = 双轴合并后的「最紧剩余比例」（0~100），前端统一进度条直接用。
+ */
+export function summarizeQuota(quotas, family = null, totalsOverride = null) {
+  // ── 每日配额渠道（Loomy）：先按固定日额算，余额只作辅助信息 ──────────
+  // 必须在 totalsOverride 之前处理：Loomy 的 override 来自「累计消耗」，
+  // 那个分母是历史总额，跟「今天还能用多少」完全不是一回事。
+  const daily = family ? DAILY_QUOTA_FAMILIES.get(family) : null;
+  if (daily) {
+    const balance = round2(Math.max(0, Number(loadBalanceFrom(quotas)) || 0));
+    const quota = round2(daily.quota);
+    const remaining = round2(Math.min(balance, quota));
+    const used = round2(Math.max(0, quota - remaining));
+    return {
+      remaining,
+      total: quota,
+      used,
+      hasTotal: true,
+      hasTrueTotal: true, // 每日配额是真分母（固定值，不随余额变化）
+      primaryName: daily.label,
+      percentMode: false,
+      remainPct: quota > 0 ? round2((remaining / quota) * 100) : null,
+      dailyQuota: { quota, balance, label: daily.label },
+    };
+  }
+  // 有外部给定的「余额 + 累计消耗」口径时直接采用（小浣熊）：
+  // 上游不给总额度，靠流水累加才能得出真实分母。
+  if (totalsOverride && Number(totalsOverride.spent) > 0) {
+    const remaining = round2(Math.max(0, Number(totalsOverride.remaining) || 0));
+    const spent = round2(Math.max(0, Number(totalsOverride.spent) || 0));
+    const total = round2(remaining + spent);
+    return {
+      remaining,
+      total,
+      used: spent,
+      hasTotal: true,
+      hasTrueTotal: true, // 分母由「余额 + 累计消耗」推出，是真实的总额度
+      primaryName: "累计消耗",
+      percentMode: false,
+      remainPct: total > 0 ? round2((remaining / total) * 100) : null,
+    };
+  }
+  const entries = Object.entries(quotas || {}).filter(([, v]) => {
+    if (v?.percent) return true; // 百分比轴行恒有 total=100，used=0 也参与
+    // 余额为 0 也是**有效读数**：上游接口通了、就是 0 分。
+    // 排除它会让页面误报「上游未提供余额接口」（AutoClaw 用完即触发），
+    // 两者是完全不同的结论：一个是「这个渠道不支持查余额」，一个是「查到了，是 0」。
+    // 注意用 `!= null` 而不是 Number.isFinite(Number(...))：Number(null) === 0 会误判。
+    if (v?.balance != null && Number.isFinite(Number(v.balance))) return true;
+    return Number(v?.total) > 0;
+  });
+  if (entries.length === 0) {
+    return { remaining: 0, total: 0, used: 0, hasTotal: false, hasTrueTotal: false, primaryName: null, percentMode: false, remainPct: null };
+  }
+
+  const numericRows = entries.filter(([, v]) => !v?.percent);
+  const percentRows = entries.filter(([, v]) => v?.percent);
+  // 百分比轴的绑定窗口：剩余比例取所有窗口的最小值（最紧的约束说了算）
+  const bindingPct = (rows) => {
+    let pct = null;
+    for (const [, v] of rows) {
+      const total = Number(v.total) || 100;
+      const used = Math.min(Math.max(0, Number(v.used) || 0), total);
+      const remain = ((total - used) / total) * 100;
+      pct = pct === null ? remain : Math.min(pct, remain);
+    }
+    return pct === null ? null : round2(pct);
+  };
+
+  // ── 纯百分比渠道（KimiWork Free / OpenCode 等）：无积分数，只有比例 ──
+  if (numericRows.length === 0) {
+    const remainPct = bindingPct(percentRows) ?? 0;
+    return {
+      remaining: remainPct,
+      total: 100,
+      used: round2(100 - remainPct),
+      hasTotal: true,
+      hasTrueTotal: true, // 分母是 100%，真实的百分比轴
+      primaryName: percentRows[0][0],
+      percentMode: true,
+      remainPct,
+    };
+  }
+
+  const aggregate = numericRows.find(([name]) => AGGREGATE_KEYS.includes(name));
+  const primary =
+    aggregate ||
+    PRIMARY_PREFERENCE.map((name) => numericRows.find(([n]) => n === name)).find(Boolean) ||
+    numericRows[0];
+
+  const toNumbers = ([name, q]) => {
+    const total = round2(Number(q?.total) || 0);
+    const used = round2(Math.min(Math.max(0, Number(q?.used) || 0), total));
+    // 自己算 remaining：上游的 remaining 常与 total-used 对不上（实测 23168 vs 8110）。
+    // round2 收口浮点噪音（3700-2734.74 会得到 965.2600000000002），
+    // 否则这种 17 位小数会直接出现在页面上。
+    return { name, total, used, remaining: round2(Math.max(0, total - used)) };
+  };
+
+  const main = toNumbers(primary);
+  const additive = numericRows
+    .filter(([name]) => name !== main.name && ADDITIVE_KEYS.includes(name))
+    .map(toNumbers);
+
+  const total = round2(main.total + additive.reduce((sum, x) => sum + x.total, 0));
+  const used = round2(main.used + additive.reduce((sum, x) => sum + x.used, 0));
+  const hasTrueTotal = family == null ? true : PROVIDERS_WITH_TRUE_TOTAL.has(family);
+  // 双轴合并的绑定比例：积分轴自己的剩余比例，与百分比轴窗口取更紧的一个
+  const numericPct = total > 0 ? ((total - used) / total) * 100 : null;
+  const percentPct = bindingPct(percentRows);
+  const bindList = (hasTrueTotal ? [numericPct, percentPct] : [percentPct])
+    .filter((v) => v !== null && v !== undefined);
+  const remainPct = bindList.length ? round2(Math.min(...bindList)) : null;
+  return {
+    remaining: round2(Math.max(0, total - used)),
+    total,
+    used,
+    // hasTotal 表示「这个数字是不是剩余量」；余额型渠道仍是（剩余 = 余额）。
+    hasTotal: true,
+    // 分母是否为「真总额度」。仅余额渠道（余额被塞进 total）为 false，
+    // 汇总卡片必须排除它们，否则分母虚高、已用恒 0，比例失真。
+    // 传入 family 时用显式白名单判定；未传（老调用/单测）时沿用「有 total 即算」。
+    hasTrueTotal,
+    // 只有余额、没有分母的渠道：remaining/used 仍是有效余额，但**不能画比例**。
+    // 旧实现给出 remainPct=100、used=0，前端进度条就永远是满格（用户反馈
+    // 「进度条好像永远都是百分百」）。这里把比例置空，让调用方退化成分行数字。
+    balanceOnly: !hasTrueTotal && numericRows.length > 0,
+    primaryName: main.name,
+    percentMode: false,
+    remainPct,
+  };
+}
+
+async function getToken(account) {
+  const oauth = openOAuth(keyringKey(), account.oauth);
+  let token = oauth.accessToken || null;
+  // kimiwork 的 access_token 是 1 小时短命 JWT：查询前过期就用 refresh_token 续一把，
+  // 否则"套餐显示 0/报错"其实只是 token 过期（此前 0365 账号的表象）。
+  if (account.provider === "kimiwork"
+    && oauth.expiresAt && new Date(oauth.expiresAt).getTime() <= Date.now() && oauth.refreshToken) {
+    // kimiwork 的 access_token 是 1 小时短命 JWT：查询前过期就用 refresh_token 续一把，
+    // 否则"套餐显示 0/报错"其实只是 token 过期（此前 0365 账号的表象）。
+    const { refreshToken: doRefresh, refreshMeta } = await import("../../accounts/refresh.js");
+    try {
+      const refreshed = await doRefresh(account.provider, oauth.refreshToken, undefined, refreshMeta(account, oauth.accessToken));
+      if (refreshed) {
+        token = refreshed.accessToken;
+        // 回写：查询路径顺手续期，让下次查询继续可用。oauth 与 metaPatch 一起落
+        // （CodeArts 等渠道的凭据块在 meta 里，只写 oauth 会留旧 refresh token）。
+        const accounts = await readAccounts();
+        const cur = accounts.find((x) => x.id === account.id);
+        if (cur) {
+          applyRefreshResult(cur, refreshed);
+          await writeAccounts(accounts);
+        }
+      }
+    } catch { /* 续期失败不影响本次查询（原 token 打一次试试） */ }
+    if (!token) token = oauth.accessToken;
+  }
+  return token;
+}
+
+async function withTimeout(fn) {
+  try {
+    return await Promise.race([
+      fn(),
+      new Promise((_, reject) => setTimeout(() => reject(new Error("查询超时")), TIMEOUT_MS)),
+    ]);
+  } catch (err) {
+    throw new Error(err.message || String(err));
+  }
+}
+
+async function codebuddyQuota(account, token) {
+  const result = await queryUsage(account.provider, token);
+  if (!result.ok) throw new Error(result.message || "用量查询失败");
+  const total = result.quotas?.["Total Points"] || null;
+  return {
+    plan: result.plan || "CodeBuddy",
+    credits: total?.total ?? null,
+    quotas: result.quotas || {},
+  };
+}
+
+export async function minimaxQuota(account, token) {
+  const res = await directFetch("https://agent.minimax.cn/matrix/api/v1/commerce/get_membership_info", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", Accept: "application/json" },
+    body: "{}",
+    signal: AbortSignal.timeout(TIMEOUT_MS),
+  });
+  const json = await res.json().catch(() => null);
+  if (!res.ok) throw new Error(`MiniMax HTTP ${res.status}`);
+  const summary = json?.op_credit_summary || {};
+  const total = Number(summary.total_remaining_amount ?? json?.total_remains_credit) || 0;
+  const expiresAtSeconds = Number(json?.expires_at) || 0;
+  const resetAt = expiresAtSeconds > 0 ? new Date(expiresAtSeconds < 1e12 ? expiresAtSeconds * 1000 : expiresAtSeconds).toISOString() : null;
+  // 上游只有 total_remaining_amount（当前余额），没有「总额度」字段。
+  // 余额到 0 也要如实展示成「0 分」，不能当成查不到（见 summarizeQuota 的 balance 判定）。
+  return {
+    plan: json?.plan_name || json?.membership_name || "MiniMax",
+    credits: total,
+    quotas: {
+      剩余积分: { used: 0, total, balance: total, resetAt },
+    },
+  };
+}
+
+async function catpawQuota(account, token) {
+  const res = await directFetch("https://catx.nocode.cn/api/gateway/credit/balance", {
+    headers: { "X-Auth-Token": token, Accept: "application/json" },
+    signal: AbortSignal.timeout(TIMEOUT_MS),
+  });
+  const json = await res.json().catch(() => null);
+  if (!res.ok) throw new Error(`CatPaw HTTP ${res.status}`);
+  const credits = Number(json?.data?.availableCredits ?? json?.availableCredits) || 0;
+  return {
+    plan: "CatPaw",
+    credits,
+    quotas: {
+      // balance 明示「这是余额」：0 分也是有效读数（上游有 nextRefreshTime 表明会重置）
+      可用积分: { used: 0, total: credits, balance: credits, resetAt: null },
+    },
+  };
+}
+
+async function loomyQuota(account, token) {
+  const res = await directFetch(
+    "https://loomyad.xunfei.cn/api/v1/points/records?record_type=all&page_no=1&page_size=1",
+    {
+      headers: {
+        Authorization: `Bearer ${token}`,
+        token,
+        "loomy-version": "0.9.38",
+        Accept: "application/json",
+      },
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    }
+  );
+  const json = await res.json().catch(() => null);
+  if (!res.ok) throw new Error(`Loomy HTTP ${res.status}`);
+  const data = json?.data || {};
+  const available = Number(data.availableBalance ?? data.balance) || 0;
+  const dailyQuota = DAILY_QUOTA_FAMILIES.get("loomy").quota;
+  // 每日配额渠道的口径：分母固定是「每日发放量」，余额只是当天没用完的部分。
+  // 上游 0 点（dailyCycleDate）刷新，所以「余额」天然 ≤ 日额，不需要额外裁剪，
+  // 但旧账号刷出历史累计时可能超过日额，这里按 min 收口。
+  const remaining = Math.min(available, dailyQuota);
+  return {
+    plan: "Loomy",
+    credits: remaining,
+    quotas: {
+      // balance 字段明示「这是余额」，让 summarizeQuota 不必靠猜测形状
+      "每日积分": { used: 0, total: remaining, balance: remaining, resetAt: null },
+      ...(data.dailyBalance != null
+        ? { "今日发放": { used: 0, total: Number(data.dailyBalance) || 0, resetAt: null } }
+        : {}),
+    },
+  };
+}
+
+export function bigmodelLimitLabel(item) {
+  const unit = Number(item?.unit);
+  const number = Number(item?.number);
+  if (unit === 3 && number === 5) return "5小时窗口";
+  if (unit === 6 && number === 1) return "周限额";
+  const type = String(item?.type || "");
+  return type === "TOKENS_LIMIT"
+    ? "提示次数"
+    : type === "TIME_LIMIT"
+      ? "使用时长"
+      : type === "CREDIT_LIMIT"
+        ? "积分额度"
+        : (type || "额度");
+}
+
+function bigmodelSubscriptionEnd(valid) {
+  const text = String(valid || "").trim();
+  if (!text) return null;
+  const parts = text.match(/\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/g);
+  const end = parts?.at(-1) || text;
+  const ms = Date.parse(end.replace(" ", "T"));
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+}
+
+function bigmodelSubscriptionStart(valid) {
+  const text = String(valid || "").trim();
+  if (!text) return null;
+  const parts = text.match(/\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/g);
+  const start = parts?.[0] || null;
+  if (!start) return null;
+  const ms = Date.parse(start.replace(" ", "T"));
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+}
+
+export async function bigmodelQuota(token) {
+  const headers = {
+    Authorization: `Bearer ${token}`,
+    "User-Agent": "ZCode/3.16.2",
+    "x-request-id": randomUUID(),
+    Accept: "application/json",
+  };
+  const limitRes = await directFetch("https://open.bigmodel.cn/api/monitor/usage/quota/limit", {
+    headers,
+    signal: AbortSignal.timeout(TIMEOUT_MS),
+  });
+  const limitJson = await limitRes.json().catch(() => null);
+  if (limitRes.status === 401 || limitRes.status === 403) {
+    return {
+      plan: "智谱 BigModel",
+      credits: null,
+      quotas: {},
+      note: "BigModel 凭证被拒绝（401/403），请重新登录",
+    };
+  }
+  if (!limitRes.ok) throw new Error(`BigModel HTTP ${limitRes.status}`);
+  if (limitJson?.success === false) {
+    return {
+      plan: "智谱 BigModel",
+      credits: null,
+      quotas: {},
+      note: limitJson?.msg || "BigModel 返回无可用套餐",
+    };
+  }
+
+  const limits = Array.isArray(limitJson?.data?.limits) ? limitJson.data.limits : [];
+  const quotas = {};
+  const parts = [];
+  for (const item of limits) {
+    const name = bigmodelLimitLabel(item);
+    const uniqueName = quotas[name] ? `${name}（${String(item?.type || "额度")}）` : name;
+    const total = Number(item?.usage);
+    const used = Number(item?.currentValue);
+    const remaining = Number.isFinite(Number(item?.remaining))
+      ? Number(item.remaining)
+      : Math.max(0, (Number.isFinite(total) ? total : 0) - (Number.isFinite(used) ? used : 0));
+    const rawReset = Number(item?.nextResetTime);
+    let resetAt = null;
+    if (Number.isFinite(rawReset) && rawReset > 0) {
+      resetAt = new Date(rawReset < 1e12 ? rawReset * 1000 : rawReset).toISOString();
+    }
+    if (!Number.isFinite(total) && !Number.isFinite(used) && !remaining) continue;
+    quotas[uniqueName] = {
+      used: Number.isFinite(used) ? used : 0,
+      total: Number.isFinite(total) ? total : remaining,
+      remaining,
+      resetAt,
+    };
+    parts.push({ name: uniqueName, total, used, remaining });
+  }
+
+  let plan = "智谱 BigModel";
+  const planDetails = [];
+  try {
+    const subRes = await directFetch("https://open.bigmodel.cn/api/biz/subscription/list", {
+      headers,
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    });
+    const subJson = await subRes.json().catch(() => null);
+    const rows = Array.isArray(subJson?.data) ? subJson.data : [];
+    const valid = rows.filter((row) => row?.status === "VALID" && row?.productName);
+    if (valid.length) {
+      plan = valid.map((row) => String(row.productName)).join(" / ");
+      for (const subscription of valid) {
+        const resetAt = bigmodelSubscriptionEnd(subscription.valid);
+        const startedAt = bigmodelSubscriptionStart(subscription.valid);
+        quotas[`套餐：${String(subscription.productName)}`] = {
+          used: 0,
+          total: null,
+          remaining: null,
+          resetAt,
+          startedAt,
+          kind: "monthly",
+        };
+        planDetails.push({
+          name: String(subscription.productName),
+          provider: "zcode-bigmodel",
+          channel: "BigModel（x-api-key）",
+          endpoint: "https://open.bigmodel.cn/api/anthropic/v1/messages",
+          models: zcodeModels.map((model) => model.id),
+          startedAt,
+          expiresAt: resetAt,
+        });
+      }
+    } else if (rows[0]?.productName) {
+      plan = String(rows[0].productName);
+    }
+  } catch {
+    // 套餐名查询失败不影响额度
+  }
+
+  const main = parts.find((p) => p.name === "使用时长" && p.total > 0) || parts.find((p) => p.total > 0) || null;
+  return {
+    plan,
+    planDetails,
+    credits: main ? Math.max(0, Math.round(main.remaining * 100) / 100) : null,
+    quotas,
+    ...(parts.length === 0 ? { note: "BigModel 当前没有返回额度项" } : {}),
+  };
+}
+
+function zcodePlanTimestamp(data, keys) {
+  const wanted = new Set(keys);
+  const parse = (value) => {
+    if (value == null || value === "") return null;
+    const numeric = Number(value);
+    if (Number.isFinite(numeric) && numeric > 0) {
+      const ms = numeric < 1e12 ? numeric * 1000 : numeric;
+      return new Date(ms).toISOString();
+    }
+    const ms = Date.parse(String(value));
+    return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+  };
+  const visit = (value, depth) => {
+    if (!value || typeof value !== "object" || depth > 3) return null;
+    for (const [key, child] of Object.entries(value)) {
+      if (wanted.has(key)) {
+        const parsed = parse(child);
+        if (parsed) return parsed;
+      }
+      const nested = visit(child, depth + 1);
+      if (nested) return nested;
+    }
+    return null;
+  };
+  return visit(data, 0);
+}
+
+const ZCODE_PLAN_START_KEYS = ["start_at", "startTime", "start_time", "valid_from", "current_period_start", "currentPeriodStart", "purchase_time", "purchaseTime", "created_at", "createdAt"];
+const ZCODE_PLAN_END_KEYS = ["expire_at", "expires_at", "end_at", "endTime", "end_time", "valid_until", "current_period_end", "currentPeriodEnd", "next_renew_time", "nextRenewTime"];
+
+export async function zcodeQuota(account, token) {
+  // 只有 Coding Plan JWT 能打 billing 家族；API Key / BigModel 通道上游没有
+  // 套餐余额接口，直接返回说明，避免把 401 当成页面错误。
+  if (account.provider === "zcode-bigmodel") {
+    return bigmodelQuota(token);
+  }
+  const isJwt = String(token).split(".").length === 3;
+  if (!isJwt) {
+    return {
+      plan: "ZCode API Key",
+      credits: null,
+      quotas: {},
+      note: "API Key 通道没有套餐余额接口（仅 Coding Plan JWT 支持）",
+    };
+  }
+  const { zcodeDeviceMid, zcodeBillingStatus } = await import("../../accounts/tasks.js");
+  const mid = zcodeDeviceMid(account.meta || {});
+  const headers = {
+    Authorization: `Bearer ${token}`,
+    Accept: "application/json",
+    "Content-Type": "application/json",
+    "User-Agent": "ZCode/3.16.2",
+    "HTTP-Referer": "https://zcode.z.ai",
+    "X-Title": "Z Code@electron",
+    "X-ZCode-App-Version": "3.16.2",
+    "X-Platform": "darwin-arm64",
+    "X-Release-Channel": "stable",
+    "X-Client-Language": "zh-CN",
+    "X-Client-Timezone": "Asia/Shanghai",
+    "X-Os-Category": "darwin",
+    "X-Os-Version": "14.5",
+    "X-Device-Mid": mid,
+  };
+  const currentPromise = zcodeBillingStatus(token, account.meta || {});
+  const res = await directFetch("https://zcode.z.ai/api/v1/zcode-plan/billing/balance", {
+    headers,
+    signal: AbortSignal.timeout(TIMEOUT_MS),
+  });
+  const json = await res.json().catch(() => null);
+  if (res.status === 401 || res.status === 403) {
+    return {
+      plan: "ZCode",
+      credits: null,
+      quotas: {},
+      note: "上游拒绝套餐查询（仅 Coding Plan JWT 支持，API Key/OAuth 通道无此接口）",
+    };
+  }
+  if (!res.ok) throw new Error(`ZCode HTTP ${res.status}`);
+
+  const data = json?.data || {};
+  const quotas = {};
+  let credits = 0;
+  for (const item of Array.isArray(data.balances) ? data.balances : []) {
+    const baseName = String(item?.show_name || item?.model || "额度");
+    const name = quotas[baseName] ? `${baseName}（${String(item?.model || "套餐")}）` : baseName;
+    const total = Number(item?.total_units) || 0;
+    const used = Number(item?.used_units) || 0;
+    const remaining = Number(item?.remaining_units);
+    const remain = Number.isFinite(remaining) ? remaining : Math.max(0, total - used);
+    if (total <= 0 && remain <= 0) continue;
+    quotas[name] = {
+      used,
+      total: total || remain,
+      remaining: remain,
+      resetAt: zcodePlanTimestamp({ expires_at: item?.expires_at }, ["expires_at"]),
+    };
+    credits += remain;
+  }
+  const current = await currentPromise;
+  const currentData = current?.ok ? current.data : null;
+  const balanceExpiries = Object.values(quotas).map((quota) => quota.resetAt).filter(Boolean).sort();
+  const startedAt = zcodePlanTimestamp(currentData, ZCODE_PLAN_START_KEYS) || zcodePlanTimestamp(data, ZCODE_PLAN_START_KEYS);
+  const expiresAt = zcodePlanTimestamp(currentData, ZCODE_PLAN_END_KEYS) || zcodePlanTimestamp(data, ZCODE_PLAN_END_KEYS) || balanceExpiries[0] || null;
+  const planName = data.plan_name || "Start Plan";
+  const isStartPlan = /^start plan$/i.test(planName);
+  const planDetails = [{
+    name: planName,
+    provider: account.provider,
+    channel: `${planName}（Bearer）`,
+    endpoint: "https://zcode.z.ai/api/v1/zcode-plan/anthropic/v1/messages",
+    models: (isStartPlan ? zcodeStartPlanModels : zcodeModels).map((model) => model.id),
+    startedAt,
+    expiresAt,
+    quotas,
+  }];
+  return {
+    plan: planName,
+    planDetails,
+    credits,
+    quotas,
+  };
+}
+
+export async function xhxQuota(token) {
+  const { xiaohuanxiongBalance } = await import("../../gateway/xiaohuanxiong.js");
+  const data = await xiaohuanxiongBalance(token);
+  if (data.error) throw new Error(data.error);
+  const total = Number(data.available) || 0;
+  const now = Date.now();
+  const activeGrants = (Array.isArray(data.grants) ? data.grants : []).filter((grant) => {
+    if (!(Number(grant?.points) > 0)) return false;
+    if (!grant?.expireAt) return true;
+    const expiry = Date.parse(grant.expireAt);
+    return !Number.isFinite(expiry) || expiry > now;
+  });
+
+  // ── 限时积分：用「每包 300」反推实际到期时间 ───────────────────────
+  // 上游的每日积分发放是：每天 00:00 发 300 分，各自在第 7 天 23:59:59 过期。
+  // 所以手上任何时刻都是**若干 300 的包叠加**，余额 ÷ 300 = 还剩几个包。
+  //
+  // 用户要求（2026-11）：不要展示一堆 bonus/奖励/加油包行，只留「限时积分」一行，
+  // 并且到期时间要按「剩几个包」算出来 —— 而不是笼统地取最近一个包的 expire_at。
+  //
+  // 算法：
+  //   · 按 expire_at 升序排包（上游先消耗最早到期的）
+  //   · 从最早那个包开始逐个「吃掉」余额，余额在哪一个包里耗尽，
+  //     那个包的 expire_at 就是**实际到期时间**
+  //     —— 因为排在它之后的包都还没轮到消耗，不会先到期
+  //   · 包大小不固定时（有 500 之类的），仍按每个包自己的 points 逐个扣
+  const UNIT = 300; // 每日积分单包分值，用于「第几个到期」的直观换算
+  const expiringGrants = activeGrants
+    .filter((grant) => grant.expireAt && Number.isFinite(Date.parse(grant.expireAt)))
+    .sort((a, b) => Date.parse(a.expireAt) - Date.parse(b.expireAt));
+  const expiringTotal = round2(
+    expiringGrants.reduce((sum, grant) => sum + (Number(grant.points) || 0), 0),
+  );
+  const dailyRemaining = Number(data.daily);
+  const remaining = Number.isFinite(dailyRemaining)
+    ? round2(Math.max(0, dailyRemaining))
+    : expiringTotal;
+
+  // 余额在哪个包里耗尽，就在那个包的到期时刻失效
+  let actualExpiry = null;
+  if (remaining > 0 && expiringGrants.length) {
+    let left = remaining;
+    for (const grant of expiringGrants) {
+      const pts = Number(grant.points) || 0;
+      if (left <= pts) {
+        actualExpiry = grant.expireAt;
+        break;
+      }
+      left -= pts;
+    }
+    // 余额比所有限时包加起来还多（上游口径差异），退回最后一个包的到期时刻
+    if (!actualExpiry) actualExpiry = expiringGrants[expiringGrants.length - 1].expireAt;
+  }
+
+  // 「几个包 × 300」——给用户一个直观的换算（前端 note 里也用它）
+  const packsLeft = remaining > 0 ? Math.ceil(remaining / UNIT) : 0;
+
+  const quotas = {};
+
+  // ── 两条进度条：限时积分 / 永久积分 ──────────────────────────────
+  // 用户要求（2026-11，第二次澄清）：
+  //   · 只针对「限时积分」做按包 300 的到期推算
+  //   · 限时积分的**发放记录不要显示**（不再把 grants 传给前端）
+  //   · 永久积分要保留，并且**合并成一条**，不要再拆成
+  //     奖励积分 / 桌面端登录奖励 / 新人注册礼包 / 加油包 四行
+  //
+  // 永久积分口径：上游 available_points 是「限时 + 永久」的合计，
+  // 所以永久 = max(0, available - 限时余额)。这样三条数永远自洽
+  // （限时 + 永久 = 可用），不会出现「各包加起来对不上可用分」。
+  const permanentRemaining = round2(Math.max(0, total - remaining));
+  // 永久积分的「总量」= 所有不过期发放之和（含已消耗），拿不到就退回当前余额
+  const permanentGranted = round2(
+    activeGrants
+      .filter((grant) => !grant.expireAt || !Number.isFinite(Date.parse(grant.expireAt)))
+      .reduce((sum, grant) => sum + (Number(grant.points) || 0), 0),
+  );
+
+  if (expiringTotal > 0 || remaining > 0) {
+    quotas["限时积分"] = {
+      used: round2(Math.max(0, expiringTotal - remaining)),
+      total: Math.max(expiringTotal, remaining),
+      remaining,
+      resetAt: actualExpiry,
+      // 不传 grants —— 用户明确不要看发放记录
+      // 实际到期 = 余额在第几个包里耗尽，那个包的过期时刻。
+      // 时区固定 Asia/Shanghai：服务器跑 UTC，不指定的话会显示成 15:59:59
+      // 而不是上游真实的 23:59:59，看起来像「提前 8 小时到期」。
+      note: actualExpiry
+        ? `剩 ${packsLeft} 个包（每包 ${UNIT}），${new Date(actualExpiry).toLocaleString("zh-CN", { hour12: false, timeZone: "Asia/Shanghai" })} 到期`
+        : "无限时积分",
+    };
+  }
+
+  if (permanentRemaining > 0 || permanentGranted > 0) {
+    quotas["永久积分"] = {
+      used: round2(Math.max(0, permanentGranted - permanentRemaining)),
+      total: Math.max(permanentGranted, permanentRemaining),
+      remaining: permanentRemaining,
+      resetAt: null,
+      // 合并说明：这一行现在是「奖励积分 + 桌面端登录奖励 + 新人礼包 + 加油包」的总和
+      note: "奖励 / 桌面端登录奖励 / 新人礼包 / 加油包 已合并",
+    };
+  }
+
+  return {
+    plan: "小浣熊",
+    credits: total,
+    quotas,
+  };
+}
+
+async function traeQuota(token, meta) {
+  const { traeUsage } = await import("../../gateway/trae.js");
+  const data = await traeUsage(token, meta);
+  if (data.error) throw new Error(data.error);
+
+  // ── 按权益包分桶（每个包有自己的到期时间）────────────────────
+  // 客户端用量页是一行一个包：「每月登录赠送 500/500 2026/11/30 23:59 到期」。
+  // 旧实现把所有包合成一行 `剩余积分` 且 `resetAt: null`，
+  // 于是页面上全部显示「永久」—— 与官方界面完全不符。
+  //
+  // 同名包会重复发放（每日签到攒下 7~10 批），逐条列会变成
+  // 「签到奖励 (3)(4)(5)…」一长串。这里按名字合并：
+  //   金额累加，到期时间取**最早**的那批 —— 系统和官方提示一致，
+  //   「优先使用快到期积分」，最早到期的最该被看见。
+  //
+  // 例外：只要有一批是**永久**（无 expiresAt），合并行就标永久。
+  // 否则「100 限时 + 200 永久」会被标成限时，让人以为 300 分全要过期。
+  const quotas = {};
+  const buckets = Array.isArray(data.buckets) ? data.buckets : [];
+  for (const bucket of buckets) {
+    const name = String(bucket?.name || "Trae 积分").trim();
+    const total = Number(bucket?.total) || 0;
+    const used = Math.max(0, Number(bucket?.used) || 0);
+    const expiresAt = bucket?.expiresAt || null;
+    const existing = quotas[name];
+    if (existing) {
+      existing.used += used;
+      if (bucket?.unlimited) {
+        existing.unlimited = true;
+        existing.remaining = -1;
+      } else {
+        existing.total += total;
+        existing.remaining = Math.max(0, existing.total - existing.used);
+      }
+      if (!expiresAt) {
+        // 出现永久批次 → 整体标永久
+        existing.permanent = true;
+        existing.resetAt = null;
+      } else if (!existing.permanent) {
+        const prev = existing.resetAt ? Date.parse(existing.resetAt) : null;
+        if (prev == null || expiresAt < prev) existing.resetAt = new Date(expiresAt).toISOString();
+      }
+      continue;
+    }
+    quotas[name] = {
+      used,
+      total,
+      remaining: bucket?.unlimited ? -1 : Math.max(0, total - used),
+      resetAt: expiresAt ? new Date(expiresAt).toISOString() : null,
+      ...(bucket?.unlimited ? { unlimited: true } : {}),
+      ...(!expiresAt ? { permanent: true } : {}),
+    };
+  }
+  // 全都没有分桶信息时退回单行合计（至少数字是对的）
+  if (Object.keys(quotas).length === 0) {
+    quotas["剩余积分"] = { used: data.used, total: data.limit, resetAt: null };
+  }
+
+  return {
+    plan: data.plan || "Trae SOLO",
+    credits: data.remain,
+    quotas,
+  };
+}
+
+/**
+ * OpenCode Go 账号的套餐标签（三档）。usage 请求三档共用真实的
+ * /zen/go/v1/usage（上游不按档位分端点，编造新端点必 404），
+ * 标签只随 meta.opencodePlan 变，让三档账号的卡片认得出自己是谁。
+ */
+const OPENCODE_PLAN_LABELS = {
+  go: "OpenCode Go",
+  "go-plus": "OpenCode Go Plus",
+  "go-teams": "OpenCode Go Teams",
+};
+
+async function opencodeQuota(token, meta = null) {
+  // usage 端点固定：Go 系三档全是 /zen/go/v1/usage（不要编造 /zen/go-plus/v1/usage
+  // 这类端点——上游没有它）；只有 opencode-zen 才是 /zen/v1/usage。
+  const usageUrl = "https://opencode.ai/zen/go/v1/usage";
+  const planLabel = OPENCODE_PLAN_LABELS[meta?.opencodePlan] || OPENCODE_PLAN_LABELS.go;
+  const res = await directFetch(usageUrl, {
+    headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
+    signal: AbortSignal.timeout(TIMEOUT_MS),
+  });
+  const json = await res.json().catch(() => null);
+  if (!res.ok) throw new Error(`${planLabel} HTTP ${res.status}`);
+  const usage = json?.usage || {};
+  const quotas = {};
+  for (const [key, name] of [["rolling", "Rolling"], ["weekly", "Weekly"], ["monthly", "Monthly"]]) {
+    const window = usage[key];
+    if (!window || typeof window !== "object") continue;
+    const consumed = Math.max(0, Math.min(100, Number(window.percent) || 0));
+    quotas[name] = {
+      used: consumed,
+      total: 100,
+      percent: true,
+      resetAt: window.resetsAt || null,
+    };
+  }
+  const rolling = quotas.Rolling;
+  return {
+    plan: planLabel,
+    credits: rolling ? Math.round(100 - rolling.used) : null,
+    quotas,
+  };
+}
+
+async function qoderQuota(account, token) {
+  const { qoderBalance } = await import("../../gateway/qoder.js");
+  const realm = account.provider === "qoder-cn" ? "cn" : "intl";
+  const body = await qoderBalance(token, realm, account.meta?.uid || "");
+  if (body?.error) throw new Error(body.error);
+  const quota = body.userQuota || {};
+  const remaining = Number(quota.remaining ?? quota.remain ?? quota.total - quota.used) || 0;
+  const limit = Number(quota.total ?? quota.limit) || 0;
+  const used = Number(quota.used) || 0;
+  const addOn = Number(body.addOnQuota?.remaining) || 0;
+  return {
+    plan: body.planName || body.plan || "Qoder",
+    credits: remaining + addOn,
+    quotas: {
+      套餐额度: { used, total: limit, resetAt: quota.expiresAt || null },
+      ...(addOn > 0 ? { 附加额度: { used: 0, total: addOn, resetAt: null } } : {}),
+    },
+  };
+}
+
+function museWebTopupDisplay(q) {
+  const text = String(q?.topupText || "");
+  const usedMatch = text.match(/已使用\s*([\d.]+)\s*%/);
+  const remainingMatch = text.match(/剩余\s*([\d.]+)\s*(亿|万)?\s*个?词元/);
+  const usedPercent = usedMatch ? Number(usedMatch[1]) : null;
+  let displayValue = null;
+  if (remainingMatch) {
+    const unit = remainingMatch[2];
+    displayValue = Number(remainingMatch[1]) * (unit === "亿" ? 100_000_000 : unit === "万" ? 10_000 : 1);
+  }
+  const total = Number(q?.topupTotal) || 0;
+  const balance = Number(q?.topupBalance) || 0;
+  return {
+    displayText: text,
+    displayValue: Number.isFinite(displayValue) ? displayValue : balance,
+    usedPercent: Number.isFinite(usedPercent) ? usedPercent : (total > 0 ? (100 * (total - balance)) / total : null),
+  };
+}
+
+export function buildMuseWebCreditDetails(q) {
+  const topupTotal = Number(q?.topupTotal) || 0;
+  const topupBalance = Number(q?.topupBalance) || 0;
+  const display = museWebTopupDisplay(q);
+  return {
+    weekly: {
+      used: q?.percentUsed ?? null,
+      total: 100,
+      remaining: q?.remainingPercent ?? null,
+      resetAt: q?.resetsAt || null,
+      note: q?.resetText || null,
+      percent: true,
+    },
+    extraTokens: {
+      used: Math.max(0, topupTotal - topupBalance),
+      total: topupTotal,
+      remaining: topupBalance,
+      unit: "词元",
+      note: "从不过期",
+      displayText: display.displayText,
+      displayValue: display.displayValue,
+      usedPercent: display.usedPercent,
+    },
+  };
+}
+
+const DAILY_QUOTA_NAME_RE = /今日|每日|当天|日结|daily/i;
+const MONTHLY_QUOTA_NAME_RE = /每月|月度|月限额|monthly/i;
+const DAY_MS = 24 * 60 * 60_000;
+const DAILY_RESET_OFFSET_MS = 8 * 60 * 60_000;
+
+function quotaResetMs(raw) {
+  if (raw == null || raw === "") return null;
+  const numeric = Number(raw);
+  const parsed = Number.isFinite(numeric) ? numeric : Date.parse(raw);
+  const ms = parsed > 0 && parsed < 100_000_000_000 ? parsed * 1000 : parsed;
+  return Number.isFinite(ms) && ms > 0 ? ms : null;
+}
+
+function nextDailyResetMs(now) {
+  const local = new Date(now + DAILY_RESET_OFFSET_MS);
+  local.setUTCHours(0, 0, 0, 0);
+  return local.getTime() + DAY_MS - DAILY_RESET_OFFSET_MS;
+}
+
+function quotaRowRemaining(q) {
+  if (q?.balance != null && Number.isFinite(Number(q.balance))) return Number(q.balance);
+  if (q?.remaining != null && Number.isFinite(Number(q.remaining))) return Number(q.remaining);
+  const total = Number(q?.total);
+  if (!Number.isFinite(total)) return null;
+  const used = Number.isFinite(Number(q?.used)) ? Number(q.used) : 0;
+  return Math.max(0, total - used);
+}
+
+/**
+ * 额度制式：决定「账号之间按什么排」。
+ *
+ *   积分制（credits）—— 上游给的是可累加的积分数（CodeBuddy / 小浣熊 / Qoder /
+ *     CodeArts / OfficeAce …）。积分是**会被烧掉的存量**，谁先见底谁先没得用，
+ *     所以按「最早到期的那个桶」排：Bonus Pack / 限时包这类过期就作废的必须先用。
+ *
+ *   进度条额度制（percent）—— 上游只给已用比例（OpenCode 的 Rolling/Weekly/Monthly、
+ *     KimiCode 的 5小时/周/月限额、Muse、Accio …）。这类套餐没有可烧的存量，
+ *     真正的总闸门是**月限额**：月窗口用满就整体不可用，周/日窗口自己会刷回。
+ *     所以按「月额度到期时间」排，而不是按最近一次窗口重置时间排。
+ *
+ * 两种制式不能共用一条规则：进度条渠道按月排是对的，把它按「最近窗口重置」
+ * 排会让所有账号挤在同一个滚动窗口上，反而失去区分度。
+ *
+ * ── 只认 `percent` 字段，不认名字 ──────────────────────────
+ * CodeBuddy 也有叫「Monthly」的补量包，但它是**积分数**（有 total/used 数值）；
+ * 按名字匹配会把它误判成进度条制，进而把「Bonus Pack 优先」整条规则跳掉。
+ * 制式由上游数据的形状决定，名字只是展示文案。
+ */
+function isPercentModeQuota(q) {
+  return q?.percent === true;
+}
+
+const WEEK_WINDOW_NAME_RE = /week|周/i;
+
+/**
+ * 进度条制渠道的「节奏窗口」：真正限制消费速度的那一层。
+ *
+ * 进度条套餐常常同时有月总额度和周上限。**周上限才是节奏闸门**：
+ * 一周内根本用不完月额度（OpenCode 就是典型），所以「这个账号还能不能再烧」
+ * 由周窗口决定，不是由月到期日决定。按周排 = 优先消费「本周窗口马上要刷新、
+ * 剩余额度即将作废」的账号，和积分制那边的 Bonus Pack 逻辑同源。
+ *
+ * 取窗口的顺序：
+ *   1. 有周窗口 → 周（速度闸门；OpenCode / KimiCode / Ollama / Muse 都属这类）
+ *   2. 没周窗口、有月窗口 → 月（没有周限速时，月就是总量闸门）
+ *   3. 两者都没有（Accio / KimiWork 那种只有一条额度行）→ 按它自己的到期时间
+ *
+ * Ollama 的 Session(5小时) 不参与排序：它两小时后就重置，按它排比不出区别，
+ * 只作可用性闸门用（见 accounts/selection.js 的 ollamaSessionWeeklyPriority）。
+ */
+function pickPaceCandidate(candidates) {
+  if (!Array.isArray(candidates) || candidates.length === 0) return null;
+  const week = candidates.find((candidate) => WEEK_WINDOW_NAME_RE.test(String(candidate?.name || "")));
+  if (week) return week;
+  const month = candidates.find(isMonthlyQuotaCandidate);
+  if (month) return month;
+  // 只有一条额度行 / 只有小时窗口：没有可比的更长窗口，按最早的到期时间走
+  return candidates
+    .slice()
+    .sort((a, b) => Date.parse(a?.expiresAt) - Date.parse(b?.expiresAt))[0];
+}
+
+function isMonthlyQuotaCandidate(candidate) {
+  return candidate?.kind === "monthly" || MONTHLY_QUOTA_NAME_RE.test(String(candidate?.name || ""));
+}
+
+export function quotaExpiryMeta(quotas) {
+  const now = Date.now();
+  const entries = Object.entries(quotas || {})
+    // 汇总行（`summary: true`，如小浣熊的「可用积分」）不是额度桶，不参与排序：
+    // 它是「限时 + 永久」的合计，混进来会让限时额度耗尽的账号看着还有额度。
+    .filter(([, q]) => q?.summary !== true);
+  // 制式看整体：只要存在百分比轴的行，这就是进度条额度制渠道。
+  // 混装（加油包这种真额度 + 百分比窗口，如 KimiCode）仍算百分比制 ——
+  // 它真正的总闸门是月限额，加油包只是额外买量。
+  const mode = entries.some(([, q]) => isPercentModeQuota(q)) ? "percent" : "credits";
+  const candidates = entries
+    .map(([name, q]) => {
+    // 「限时积分」是**日结**的限时包（小浣熊：每天发 300、7 天过期），
+    // 必须按 daily 处理 —— 否则它落到 kind="window" 拿不到日额度优先级，
+    // 账号已经烧到永久积分了还排在前面（用户实测「用完不切号」）。
+    const daily = DAILY_QUOTA_NAME_RE.test(name) || /限时/.test(name);
+    const monthly = !daily && (q?.kind === "monthly" || MONTHLY_QUOTA_NAME_RE.test(name));
+    const resetAt = quotaResetMs(q?.resetAt)
+      ?? (daily ? nextDailyResetMs(now) : null);
+    return {
+      name,
+      kind: daily ? "daily" : monthly ? "monthly" : resetAt == null ? "permanent" : "window",
+      daily,
+      percent: q?.percent === true,
+      // refill 由 provider 侧判定（accounts/usage.js：补量包 true、Bonus 包 false）。
+      // 这里只做透传：积分制排序要区分「到期会补回」和「到期即作废」，光看名字分不出来。
+      ...(typeof q?.refill === "boolean" ? { refill: q.refill } : {}),
+      state: resetAt == null ? "permanent" : resetAt > now ? "time_limited" : "expired",
+      expiresAt: resetAt == null ? null : new Date(resetAt).toISOString(),
+      remaining: quotaRowRemaining(q),
+    };
+  });
+  const future = candidates
+    .filter((item) => item.state === "time_limited")
+    .sort((a, b) => Date.parse(a.expiresAt) - Date.parse(b.expiresAt));
+  // 进度条制渠道额外给出「节奏窗口」：排序按它走，见 pickPaceCandidate 的注释。
+  const pace = mode === "percent" ? pickPaceCandidate(candidates) : null;
+  const paceName = pace ? pace.name : null;
+  if (future.length) {
+    const daily = future.find((item) => item.daily);
+    const monthly = future.find((item) => item.kind === "monthly");
+    // 今日桶独立优先；OpenCode 等多窗口套餐由月限额代表账号总到期时间。
+    const representative = daily || monthly || future[0];
+    return { state: "time_limited", expiresAt: representative.expiresAt, candidates, mode, paceName };
+  }
+  const past = candidates
+    .filter((item) => item.state === "expired")
+    .sort((a, b) => Date.parse(b.expiresAt) - Date.parse(a.expiresAt));
+  if (past.length) return { state: "expired", expiresAt: past[0].expiresAt, candidates, mode, paceName };
+  return { state: Object.keys(quotas || {}).length ? "permanent" : "unknown", expiresAt: null, candidates, mode, paceName };
+}
+
+let expiredQuotaRefresh = null;
+/**
+ * 上次刷新尝试的时间戳 + 连续失败次数。
+ *
+ * 为什么需要节流：`hasExpiredQuotaMetadata` 只看「有没有过期的到期时刻」，
+ * 如果某个账号的额度接口恰好查不通（凭据失效 / 上游 5xx），元数据会**保持过期**，
+ * 于是每次请求都判定「该刷新」→ 全量查询所有账号（每个 8s 超时），
+ * 把网关打进「每请求都先等额度查询」的死循环。
+ *
+ * 直连路径本来没有这次刷新，是本次改动加上的，影响面比分组路径大得多，
+ * 所以必须有冷却：失败后按指数退避封顶 QUOTA_REFRESH_MAX_BACKOFF_MS。
+ */
+let lastQuotaRefreshAt = 0;
+let quotaRefreshFailures = 0;
+const QUOTA_REFRESH_MIN_INTERVAL_MS = 60_000;
+const QUOTA_REFRESH_MAX_BACKOFF_MS = 30 * 60_000;
+
+export function hasExpiredQuotaMetadata(accounts) {
+  const now = Date.now();
+  return (accounts || []).some((account) => {
+    const expiry = account?.meta?.quotaExpiry;
+    if (Array.isArray(expiry?.candidates)) {
+      return expiry.candidates.some((candidate) => {
+        const at = Date.parse(candidate?.expiresAt);
+        return Number.isFinite(at) && at <= now;
+      });
+    }
+    const at = Date.parse(expiry?.expiresAt);
+    return Number.isFinite(at) && at <= now;
+  });
+}
+
+/** 距上次刷新尝试是否已经过了退避窗口。 */
+function quotaRefreshAllowed(now = Date.now()) {
+  const backoff = quotaRefreshFailures === 0
+    ? QUOTA_REFRESH_MIN_INTERVAL_MS
+    : Math.min(QUOTA_REFRESH_MIN_INTERVAL_MS * 2 ** quotaRefreshFailures, QUOTA_REFRESH_MAX_BACKOFF_MS);
+  return now - lastQuotaRefreshAt >= backoff;
+}
+
+/** 到期后首次调用先刷新元数据，避免午夜后仍按昨天的余额和耗尽状态排队。 */
+export async function refreshExpiredQuotas(accounts, { refreshFn = queryAllQuotas, readFn = readAccounts } = {}) {
+  if (!hasExpiredQuotaMetadata(accounts)) return false;
+  if (!quotaRefreshAllowed()) return false;
+  lastQuotaRefreshAt = Date.now();
+  if (!expiredQuotaRefresh) expiredQuotaRefresh = (async () => refreshFn())();
+  try {
+    await expiredQuotaRefresh;
+    quotaRefreshFailures = 0;
+  } catch (err) {
+    // 失败也要推进退避计数：否则查不通的账号会让每个请求都重试一次全量查询。
+    quotaRefreshFailures = Math.min(quotaRefreshFailures + 1, 8);
+    throw err;
+  } finally {
+    expiredQuotaRefresh = null;
+  }
+  const latest = await readFn();
+  accounts.splice(0, accounts.length, ...latest);
+  return true;
+}
+
+export async function queryAllQuotas() {
+  const accounts = await readAccounts();
+  let expiryDirty = false;
+  const results = await Promise.all(accounts.map(async (account) => {
+    const meta = providerMeta(account.provider) || {};
+    const base = {
+      id: account.id,
+      provider: account.provider,
+      family: meta.family || account.provider,
+      label: account.label || "",
+      checkedAt: new Date().toISOString(),
+      plan: null,
+      credits: null,
+      quotas: {},
+      error: null,
+    };
+    try {
+      const token = await getToken(account);
+      if (!token) throw new Error("凭据不可用");
+      let result;
+      if (base.family === "codebuddy") result = await withTimeout(() => codebuddyQuota(account, token));
+      else if (base.family === "minimax") result = await withTimeout(() => minimaxQuota(account, token));
+      else if (base.family === "catpaw") result = await withTimeout(() => catpawQuota(account, token));
+      else if (base.family === "loomy") result = await withTimeout(() => loomyQuota(account, token));
+      else if (base.family === "zcode") result = await withTimeout(() => zcodeQuota(account, token));
+      else if (base.family === "monkeycode") {
+        const { monkeycodeBalance } = await import("../../gateway/monkeycode.js");
+        result = await withTimeout(() => monkeycodeBalance(account.provider, token, account.meta || {}));
+      }
+      else if (base.family === "xiaohuanxiong") result = await withTimeout(() => xhxQuota(token));
+      else if (base.family === "trae") result = await withTimeout(() => traeQuota(token, account.meta || {}));
+      else if (base.family === "qoder") result = await withTimeout(() => qoderQuota(account, token));
+      else if (base.family === "officeace") {
+        const { officeAceBalance } = await import("../../gateway/officeace.js");
+        result = await withTimeout(() => officeAceBalance(token, { ...(account.meta || {}), accountId: account.id }));
+        if (result.error) throw new Error(result.error);
+      }
+    else if (base.family === "dumate") {
+        const { dumateBalance } = await import("../../gateway/dumate.js");
+        result = await withTimeout(() => dumateBalance(token));
+        if (result.error) throw new Error(result.error);
+      }
+      else if (base.family === "museweb") {
+        // 额度走 POST Server Action；账号绑定的中继对这条查询同样生效。
+        const { fetchMuseWebQuota } = await import("../../gateway/museweb.js");
+        const { loginFetchByRelayId } = await import("../../net/login-scope.js");
+        const fetchFn = await loginFetchByRelayId(account.relayId);
+        const q = await withTimeout(() => fetchMuseWebQuota(token, { fetchFn }));
+        const musewebDetails = buildMuseWebCreditDetails(q);
+        result = {
+          plan: q.plan || "Muse",
+          credits: musewebDetails.extraTokens.displayValue > 0 ? musewebDetails.extraTokens.displayValue : null,
+          quotas: {
+            // 每周配额（Muse 免费版按周重置）
+            Weekly: {
+              used: q.percentUsed ?? null,
+              total: 100,
+              remaining: q.remainingPercent ?? null,
+              resetAt: q.resetsAt || null,
+              note: q.resetText || null,
+              percent: true,
+            },
+            ...(q.topupTotal > 0
+              ? {
+                  "Extra Tokens": {
+                    used: q.topupTotal - q.topupBalance,
+                    total: q.topupTotal,
+                    remaining: q.topupBalance,
+                    unit: "词元",
+                    note: q.topupText || null,
+                  },
+                }
+              : {}),
+          },
+          note: q.quotaStatus ? `quotaStatus=${q.quotaStatus}` : null,
+          museweb: musewebDetails,
+        };
+      }
+      else if (base.family === "opencode") {
+        // opencode-zen 走 Zen 的按量付费口径（/zen/v1/usage）；opencode-go 的
+        // 三档套餐（go/go-plus/go-teams）走 /zen/go/v1/usage，标签由 meta 区分。
+        if (account.provider === "opencode-zen") {
+          result = await withTimeout(() => opencodeQuota(token, { opencodePlan: "zen" }));
+        } else {
+          result = await withTimeout(() => opencodeQuota(token, account.meta || {}));
+        }
+      }
+      else if (base.family === "ollama") {
+        const { ollamaBalance } = await import("../../gateway/ollama.js");
+        const { loginFetchByRelayId } = await import("../../net/login-scope.js");
+        const fetchFn = await loginFetchByRelayId(account.relayId);
+        result = await withTimeout(() => ollamaBalance(token, { fetchFn: fetchFn || undefined }));
+      }
+      else if (base.family === "cline") {
+        const { clineBalance } = await import("../../gateway/cline.js");
+        result = await withTimeout(() => clineBalance(token, account.provider));
+      }
+      else if (base.family === "autoclaw") {
+        const { autoclawBalance } = await import("../../gateway/autoclaw.js");
+        result = await withTimeout(() => autoclawBalance(account.provider, token, account.meta || {}));
+      }
+      else if (base.family === "commandcode") {
+        // /alpha/billing/credits（月度额度 + 滚动窗口）+ /alpha/billing/subscriptions
+        // （套餐识别）；倍率随套餐自动从官方文档四页抓取（30 分钟缓存）。
+        const { commandcodeBalance } = await import("../../gateway/commandcode.js");
+        result = await withTimeout(() => commandcodeBalance(token));
+        if (result.error) throw new Error(result.error);
+      }
+      else if (base.family === "teleagent") {
+        result = {
+          plan: "TeleAgent",
+          credits: null,
+          quotas: {},
+          note: "TeleAgent 上游未公开余额接口；每日签到仍可执行",
+        };
+      }
+      else if (base.family === "kuku") {
+        const { kukuBalance } = await import("../../gateway/kuku.js");
+        const data = await withTimeout(() => kukuBalance(token));
+        if (data.error) throw new Error(data.error);
+        // available=null（上游没回 totalPoint）时如实报错，不能落
+        // 可用积分{total:0}——那会让 summarizeQuota 得出「余额 0」的假象
+        //（用户报「积分显示不正常」）。
+        if (data.available == null) throw new Error("KukuAI 上游未返回积分余额（登录态可能失效），请重新登录该账号");
+        result = {
+          plan: "KukuAI",
+          credits: data.available,
+          quotas: {
+            // totalPoint 是「当前余额」（token 额度），上游不给总额度。
+            // balance 显式标注：0 分也是有效读数，不是「查不到」。
+            可用积分: { used: 0, total: data.available, balance: data.available, resetAt: null },
+          },
+        };
+      }
+      else if (base.family === "accio") {
+        // Accio 只有已用百分比，没有绝对剩余量（credits=null，quota 卡显示 %）
+        const { accioBalance } = await import("../../gateway/accio.js");
+        const data = await withTimeout(() => accioBalance(token, account.provider));
+        if (data.error) throw new Error(data.error);
+        result = data;
+      }
+      else if (base.family === "codearts") {
+        // 两份账（订阅统计 + 福利网关）并发读；查到「无福利档案」自动补注册再重查
+        const { codeartsBalanceWithHeal, readCredential } = await import("../../gateway/codearts.js");
+        const credential = readCredential(account);
+        if (!credential) throw new Error("CodeArts 凭据缺失，请重新登录");
+        result = await withTimeout(() => codeartsBalanceWithHeal(account, credential));
+      }
+      else if (base.family === "antigravity") {
+        // 上游只给剩余比例（5h / weekly 两个窗口），没有绝对 token 数
+        const { antigravityBalance } = await import("../../gateway/antigravity.js");
+        const data = await withTimeout(() => antigravityBalance(token, account.meta || {}));
+        if (data.error) throw new Error(data.error);
+        result = data;
+      }
+      else if (base.family === "kimiwork") {
+        // KimiWork：MembershipService/GetSubscription（www.kimi.com/apiv2，proto 逆向见 REVERSE.md §9）
+        const { kimiworkBalance } = await import("../../gateway/kimiwork.js");
+        result = await withTimeout(() => kimiworkBalance(token, account.meta || {}));
+      }
+      else if (["codex", "claude", "grok", "muse", "devin"].includes(base.family)) {
+        // CPA 其余渠道：上游不提供独立的余额/配额查询端点（xAI 的用量走响应头，
+        // Claude OAuth 无 balance API），额度以调用记录页的统计为准。
+        result = {
+          plan: "CPA 订阅",
+          credits: null,
+          quotas: {},
+          note: "上游未公开余额接口；订阅额度以官方面板与调用记录为准",
+        };
+      }
+      else if (base.family === "kimicode") {
+        // KimiCode（Kimi Code 桌面端 / Kimi For Coding 订阅，2026-10-30 逆向）：
+        //   GET /coding/v1/me     → user_level_name 档位
+        //   GET /coding/v1/usages → usages.limit_5h / limit_7d / limit_month_total /
+        //                           limit_month_code 各含 used_ratio + reset_time；
+        //                           boosterWallet 是加油包（单位「分」）
+        // 上游**只给比例**（used_ratio 0..1），没有绝对积分 → 全走百分比轴。
+        const { kimiCodeQuota } = await import("../../gateway/kimi-coding.js");
+        const data = await withTimeout(() => kimiCodeQuota(token, account.meta || {}));
+        const quotas = {};
+        for (const [label, win] of Object.entries(data.windows || {})) {
+          const used = Math.min(100, Math.max(0, (Number(win.usedRatio) || 0) * 100));
+          quotas[label] = {
+            used: round2(used),
+            total: 100,
+            percent: true,
+            resetAt: win.resetAt || null,
+          };
+        }
+        // 加油包是真额度（有总数），单独一行；余额 0 也是有效读数。
+        if (data.booster) {
+          quotas["加油包"] = {
+            used: Math.max(0, data.booster.total - data.booster.remaining),
+            total: data.booster.total,
+            remaining: data.booster.remaining,
+            resetAt: null,
+          };
+        }
+        result = {
+          plan: data.plan,
+          credits: null,
+          quotas,
+          ...(Object.keys(quotas).length === 0
+            ? { note: "用量端点暂未返回窗口数据；模型列表经 /coding/v1/models 同步" }
+            : {}),
+          ...(data.profile?.nickname ? { detail: { nickname: data.profile.nickname } } : {}),
+        };
+      }
+      else throw new Error("该 provider 暂不支持额度查询");
+
+      // 「只报余额」的渠道额外累加消费流水，凑出真实总额度：
+      //   total = 当前余额 + 累计消耗
+      // 这样它们的「已用」不再是 0，也能参与比例统计。
+      // 流水累加有本地缓存 + 增量游标（见 usage-ledger.js），不会每次翻几十页。
+      //
+      // Loomy 不在其中：它是**每日配额**渠道（每天刷回 5000），
+      // 「余额 + 历史累计消耗」得到的分母是 68 万量级，与「今天还能用多少」
+      // 毫无关系（旧实现正是这样把 Loomy 显示成 0%）。
+      if (LEDGER_FAMILIES.has(base.family) && !DAILY_QUOTA_FAMILIES.has(base.family)) {
+        const ledger = await cumulativeSpent(base.family, account, token);
+        const spent = Number(ledger?.spent) || 0;
+        const balance = Number(result.credits) || 0;
+        if (spent > 0) {
+          result.quotas = {
+            ...(result.quotas || {}),
+            累计消耗: { used: spent, total: spent, resetAt: null },
+          };
+          // 用「余额 + 累计消耗」作为总额度口径，交给 summarizeQuota 汇总
+          result.totalsOverride = { remaining: balance, spent };
+        }
+      }
+
+      // 统一口径：credits 一律是「剩余积分」，并由 quotas 自己算出来
+      // （不再沿用各 provider 五花八门的算法，见 summarizeQuota 注释）。
+      // 百分比渠道（percentMode）没有绝对积分数——credits 保持 null，
+      // 页面按「剩余百分比」展示，不能把 87 这种百分比值冒充积分。
+      // 前端两个页面都消费这两个字段，口径一致、数字与进度条同源。
+      const summary = summarizeQuota(result.quotas, base.family, result.totalsOverride);
+      if (result.quotaUnit) summary.unit = result.quotaUnit;
+      if (result.museweb) {
+        summary.displayKind = "museweb";
+        summary.museweb = result.museweb;
+      }
+      const credits =
+        summary.percentMode
+          ? null
+          : summary.hasTotal ? summary.remaining : (result.credits ?? null);
+      const quotaExpiry = { ...quotaExpiryMeta(result.quotas), remaining: summary.remaining ?? null };
+      if (JSON.stringify(account.meta?.quotaExpiry || null) !== JSON.stringify(quotaExpiry)) {
+        account.meta = { ...(account.meta || {}), quotaExpiry };
+        expiryDirty = true;
+      }
+      return { ...base, ...result, credits, creditSummary: summary };
+    } catch (err) {
+      return { ...base, error: err.message || String(err) };
+    }
+  }));
+  if (expiryDirty) {
+    const patches = Object.fromEntries(accounts
+      .filter((account) => account.meta?.quotaExpiry)
+      .map((account) => [account.id, account.meta.quotaExpiry]));
+    await mergeAccountsMeta(patches);
+  }
+  return results;
+}

@@ -1,0 +1,301 @@
+import {
+  readAccounts,
+  writeAccounts,
+  keyringKey,
+  openOAuth,
+  applyRefreshResult,
+} from "../../accounts/store.js";
+import { refreshToken as doRefresh, refreshMeta, isReloginRenewableMeta } from "../../accounts/refresh.js";
+import { logInfo, logWarn } from "../../gateway/logbuf.js";
+
+/**
+ * 账号维护：提前刷新即将过期的 token，避免账号卡长时间显示 expired。
+ * 只在后台做，不在页面请求路径里阻塞；失败不标记 credential_invalid。
+ *
+ * ── 为什么窗口是 24 小时而不是 15 分钟 ──────────────────────
+ * 原先是 15 分钟：只有「15 分钟内就要过期」的账号才会被续。这个窗口对
+ * CodeBuddy 这种 accessToken 活 30 天的渠道几乎等于不存在 —— 一旦那 15 分钟里
+ * 恰好撞上服务重启、上游抖动或一次 5xx，账号就直接跨过到期时刻变成 expired，
+ * 且要等下一轮（10 分钟后）才重试，那时已经过期。用户侧看到的就是
+ * 「很多账号莫名失效」。改成 24 小时窗口后，每个账号在过期前有约 144 次
+ * 重试机会，单次失败不再等于永久失效。
+ *
+ * ── 失败也要留证 ────────────────────────────────────────────
+ * 原来上游拒绝续期只返回 null，日志里什么都没有。现在把失败原因记进
+ * lastRefreshError 并写日志，账号卡片上能看到「为什么没续上」。
+ */
+
+const DEFAULT_WINDOW_MS = 24 * 60 * 60_000;
+const MUSEWEB_DERIVED_REFRESH_INTERVAL_MS = 12 * 60 * 60_000;
+
+/**
+ * MuseWeb 的 oauth 时钟跟踪的是 12 小时派生凭据，不是长期 Cookie。
+ * 24 小时临期窗口会让它每轮都命中，因此成功后 12 小时内不重复刷新；
+ * VM 尚未分配时不节流，保留后台自动恢复机会。
+ */
+export function shouldThrottleMuseWebRefresh(account, now = Date.now()) {
+  if (account?.provider !== "museweb" || !account?.meta?.vmId) return false;
+  const obtainedAt = Date.parse(account?.oauth?.obtainedAt || "");
+  if (!Number.isFinite(obtainedAt)) return false;
+  const age = now - obtainedAt;
+  return age >= 0 && age < MUSEWEB_DERIVED_REFRESH_INTERVAL_MS;
+}
+
+/**
+ * 该账号「真正决定能否干活」的到期时刻（毫秒），拿不到就 NaN。
+ *
+ * ── 为什么不能一律用 oauth.expiresAt ───────────────────────
+ * 有些渠道有**两层凭据**，寿命差着两个数量级：
+ *   · OfficeAce：`oauth.accessToken`（网关 Basic，chat 用）落盘时写了 365 天，
+ *     但真正会先死的是 `meta.expiresAt`（控制面临时 AK/SK/STS，实测 ~2 小时）。
+ * 只用 oauth.expiresAt 判断，账号会在「还剩 364 天」的假象里**永不续期**，
+ * 2 小时后余额/签到静默 401，面板看起来像「上游未提供余额接口」。
+ *
+ * 取两者里**更早**的一个：谁先到期谁决定「这账号还能不能完整干活」。
+ */
+export function effectiveExpiryMs(account, oauth) {
+  const times = [];
+  const oauthExpiry = oauth?.expiresAt ? new Date(oauth.expiresAt).getTime() : NaN;
+  if (Number.isFinite(oauthExpiry)) times.push(oauthExpiry);
+  // 控制面短期凭据（OfficeAce）：meta.expiresAt 是它的真到期
+  const controlExpiry = account?.meta?.expiresAt ? new Date(account.meta.expiresAt).getTime() : NaN;
+  // 只有当账号确实带控制面材料时才参与判断（别让别的渠道误用同名 meta 字段）
+  const hasControlPlane = Boolean(account?.meta?.dpopKeyPair) && Boolean(account?.meta?.accessKeyId);
+  if (hasControlPlane && Number.isFinite(controlExpiry)) times.push(controlExpiry);
+  if (!times.length) return NaN;
+  return Math.min(...times);
+}
+
+/**
+ * 单轮最多尝试的账号数：避免一次维护把上游打爆。
+ *
+ * 说明：这是**每轮的截断**，不是总量限制。被截掉的账号下一轮（10 分钟后）继续，
+ * 且过期最近的排在前面（见下方排序），所以最紧急的账号永远优先被处理。
+ */
+const MAX_PER_RUN = 40;
+/**
+ * 每轮最多重试多少个「上次续期失败」的账号。
+ *
+ * 上限存在的意义是**配额隔离**：失败账号可以优先重试，但不能无限制地
+ * 占用名额，否则账号多时正常账号会被挤出本轮、迟迟等不到续期。
+ * 取 MAX_PER_RUN 的一半，留一半给正常账号。
+ */
+const MAX_RETRY_PER_RUN = 20;
+let running = null;
+let lastRunAt = 0;
+
+export async function refreshExpiringAccounts({ windowMs = DEFAULT_WINDOW_MS } = {}) {
+  if (running) return running;
+  running = (async () => {
+    const accounts = await readAccounts();
+    const now = Date.now();
+    const results = [];
+    let updated = 0;
+
+    // 先筛出需要续期的账号，再按「过期最近」排序后截断。
+    //
+    // 为什么排序：账号少时无所谓，但账号多到超过 MAX_PER_RUN 时，按文件顺序截断
+    // 会导致排在后面的账号**永远轮不到**（每轮都从头的 40 个开始）。按 expiresAt
+    // 升序排列，最接近过期的先续，即使被截断也是「把最不紧急的留到下一轮」。
+    const pending = [];
+    for (const account of accounts) {
+      const oauth = openOAuth(keyringKey(), account.oauth);
+      // 密码重登型渠道（Loomy）没有 refresh_token，但依然能续签：
+      // 用 meta 里加密保存的手机号+密码重新登录换新 session。
+      // 此前这里直接按 refreshToken 为空跳过，这类账号 14 天到期后永久失效，
+      // 永远等不到自动续期（用户反馈的「loomy 不能自动续签」即此）。
+      const canRelogin = isReloginRenewableMeta(account.provider, account.meta);
+      if (!oauth.refreshToken && !canRelogin) continue;
+      const invalid = account.status === "credential_invalid";
+      if (!invalid && shouldThrottleMuseWebRefresh(account, now)) continue;
+      // 用「真正会先死的那个凭据」的到期时刻排队与判定窗口：OfficeAce 的
+      // oauth 写了 365 天，但控制面临时凭据 ~2 小时就没了 —— 只看 oauth 会
+      // 永不续期（见 effectiveExpiryMs 注释）。
+      const expiresAt = effectiveExpiryMs(account, oauth);
+      if (!invalid && (!Number.isFinite(expiresAt) || expiresAt - now > windowMs)) continue;
+      pending.push({
+        account,
+        refreshToken: oauth.refreshToken || null,
+        // accessToken 也要带上：CodeArts/orcaterm 的续期材料就在它里面
+        // （refreshMeta 会把它拼进 meta），不带就只能拿旧副本刷。
+        accessToken: oauth.accessToken || "",
+        expiresAt: Number.isFinite(expiresAt) ? expiresAt : 0,
+        invalid,
+      });
+    }
+    pending.sort((a, b) => a.expiresAt - b.expiresAt);
+    // ── 上次失败的账号优先重试，但限额防止饿死正常账号 ────────────
+    // 维护每 10 分钟一轮、每轮最多 MAX_PER_RUN(40) 个。
+    //
+    // 问题：账号数超过上限时，如果只是把失败账号排到前面，它们会
+    // 长期占住名额，把后面本来能成功的账号挤出本轮 —— 表现为
+    // 「某些号永远不自动续签，只能手动点一下」。
+    //
+    // 修法：失败账号给**独立配额**（最多 MAX_RETRY_PER_RUN 个），
+    // 剩下的名额留给正常账号。这样：
+    //   · 失败账号每轮都会被再试（不会被遗忘）
+    //   · 正常账号不会被失败账号饿死（配额隔离）
+    const retryCandidates = pending.filter((p) => p.account?.lastRefreshError);
+    const retryIds = new Set(retryCandidates.map((p) => p.account.id));
+    const freshCandidates = pending.filter((p) => !retryIds.has(p.account.id));
+    const retryCapped = retryCandidates.slice(0, MAX_RETRY_PER_RUN);
+    const freshQuota = Math.max(0, MAX_PER_RUN - retryCapped.length);
+    const capped = [...retryCapped, ...freshCandidates.slice(0, freshQuota)];
+    const skipped = pending.length - capped.length;
+    // 本轮实际改动（按账号 id）：oauth 新值 / status / lastRefreshError 增删。
+    // 收集成 patch 而不是直接写整份快照——落盘时重读合并（见下方）。
+    const patches = new Map();
+
+    for (const { account, refreshToken, accessToken } of capped) {
+      try {
+        const refreshed = await doRefresh(
+          account.provider,
+          refreshToken,
+          undefined,
+          refreshMeta(account, accessToken)
+        );
+        if (refreshed) {
+          // oauth 与 metaPatch 一起落；只写 oauth 会让 CodeArts 的 meta 副本
+          // 停在已消费的 refresh token 上 → 下一轮 STS5.1806。
+          applyRefreshResult(account, refreshed);
+          account.status = "valid";
+          // 续期成功后清掉上一次的失败痕迹，否则卡片会一直挂着旧错误
+          if (account.lastRefreshError) delete account.lastRefreshError;
+          updated += 1;
+          patches.set(account.id, {
+            oauth: account.oauth,
+            meta: account.meta,
+            status: "valid",
+            clearRefreshError: true,
+          });
+          results.push({ id: account.id, provider: account.provider, ok: true });
+        } else {
+          const reason = describeRefreshRejection(account.provider);
+          account.lastRefreshError = { at: new Date().toISOString(), message: reason };
+          patches.set(account.id, { lastRefreshError: account.lastRefreshError });
+          results.push({
+            id: account.id,
+            provider: account.provider,
+            ok: false,
+            error: reason,
+          });
+          logWarn("oauth", `${account.provider} 续期被上游拒绝：${reason}（账号 ${account.id}）`);
+        }
+      } catch (err) {
+        const message = err.message || String(err);
+        account.lastRefreshError = { at: new Date().toISOString(), message };
+        patches.set(account.id, { lastRefreshError: account.lastRefreshError });
+        results.push({
+          id: account.id,
+          provider: account.provider,
+          ok: false,
+          error: message,
+        });
+        logWarn("oauth", `账号自动续期失败：${account.provider}（${message}）`);
+      }
+    }
+
+    // 失败的账号也要落盘：lastRefreshError 不写进去，面板与下一次维护都看不到
+    // 「上一次为什么没续上」，排查时只能靠猜。
+    if (patches.size > 0) {
+      // 本轮循环最长可达数分钟（≤40 个账号 × 网络往返），期间请求路径的 401 强刷
+      // （applyRefreshedToken）或手动任务都可能已写过 accounts.json。用开头读的旧
+      // 快照整体回写会把它们冲掉：别的账号 token 回退成刷新前的死 token、
+      // lastTasks 时间戳丢回旧值。落盘前必须重读，只合并本轮触碰账号的字段
+      // （与 tasks-service 写 lastTasks 前重读同一模式）。
+      const latest = await readAccounts();
+      applyMaintenancePatches(latest, patches);
+      await writeAccounts(latest);
+    }
+    if (updated > 0) {
+      logInfo("oauth", `账号自动续期完成：${updated} 个（本轮处理 ${capped.length} 个${skipped > 0 ? `，跳过 ${skipped} 个留待下轮` : ""}）`);
+    }
+    // 没有任何账号需要续期时也留一行痕迹：否则日志里「7 天没有续期记录」
+    // 与「续期根本没被调度」无法区分（真实排查时踩过）。
+    else if (pending.length === 0) {
+      logInfo("oauth", `账号自动续期：本轮无需续期（窗口 ${Math.round(windowMs / 3600_000)} 小时内有 ${accounts.length} 个账号，均未临期）`);
+    }
+    if (skipped > 0) {
+      // 被截断要留痕：否则「还有 20 个账号没续」在面板上完全看不出来，
+      // 用户只会看到部分账号莫名其妙仍是过期状态。
+      logWarn("oauth", `账号自动续期本轮达到上限（${MAX_PER_RUN}），还有 ${skipped} 个待下一轮处理`);
+    }
+    lastRunAt = Date.now();
+    return {
+      checked: results.length,
+      updated,
+      pending: pending.length,
+      skipped,
+      results,
+      checkedAt: new Date().toISOString(),
+    };
+  })();
+
+  try {
+    return await running;
+  } finally {
+    running = null;
+  }
+}
+
+export function accountMaintenanceStatus() {
+  return { lastRunAt: lastRunAt ? new Date(lastRunAt).toISOString() : null };
+}
+
+/**
+ * 把本轮维护的改动合并进「最新读到的账号列表」（纯函数，便于测试）。
+ *
+ * 只动本轮触碰账号的 oauth / status / lastRefreshError；其余账号（含维护循环
+ * 运行期间被并发写入的新 oauth、lastTasks）原样保留，防止旧快照整体回写把
+ * 并发更新冲掉。账号若在循环期间被删除，自然跳过。
+ */
+export function applyMaintenancePatches(latestAccounts, patches) {
+  for (const fresh of latestAccounts) {
+    const patch = patches.get(fresh.id);
+    if (!patch) continue;
+    if (patch.oauth) fresh.oauth = patch.oauth;
+    // meta 也要合（CodeArts 刷新后凭据块在 metaPatch 里；漏了它 oauth 是新的、
+    // meta 还是旧的，两条读取路径会分叉）。
+    if (patch.meta) fresh.meta = { ...(fresh.meta || {}), ...patch.meta };
+    if (patch.status) fresh.status = patch.status;
+    if (patch.lastRefreshError) {
+      fresh.lastRefreshError = patch.lastRefreshError;
+    } else if (patch.clearRefreshError) {
+      delete fresh.lastRefreshError;
+    }
+  }
+  return latestAccounts;
+}
+
+/**
+ * 上游拒绝刷新时给人看的原因。
+ *
+ * `doRefresh` 用 null 表示「上游没给新 token」，但 null 本身不含任何信息：
+ * 可能是 refresh_token 被吊销、可能是上游 5xx、也可能是响应体形状变了。
+ * 面板上显示一句「上游拒绝刷新」等于没说，至少要把「该重新登录了」这个
+ * 可行动结论讲清楚。
+ */
+function describeRefreshRejection(providerId) {
+  const hint = "上游未返回新 token";
+  if (providerId === "loomy") {
+    return `${hint}：保存的账号/密码可能已失效，请重新登录 Loomy`;
+  }
+  return `${hint}：refresh_token 可能已过期或被吊销，请重新登录该渠道`;
+}
+
+let timer = null;
+let kick = null;
+
+export function startAccountMaintenance({ intervalMs = 10 * 60_000, initialDelayMs = 5_000 } = {}) {
+  if (timer) return timer;
+  const run = () => {
+    refreshExpiringAccounts().catch((err) => {
+      logWarn("oauth", `账号维护失败：${err.message || err}`);
+    });
+  };
+  timer = setInterval(run, intervalMs);
+  timer.unref?.();
+  kick = setTimeout(run, initialDelayMs);
+  kick.unref?.();
+  return timer;
+}

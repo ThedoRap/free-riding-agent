@@ -1,0 +1,738 @@
+import { esc, on } from "../dom.js";
+import { apiGet, apiPut, apiPost, subscribeSse } from "../api.js";
+import { toast } from "../toast.js";
+import { icon } from "../icons.js";
+import { createStore } from "../store.js";
+import {
+  providerTag,
+  familyMeta,
+  emptyState,
+  loadingBlock,
+  formatDateTime,
+  errorMessage,
+} from "../ui.js";
+
+/**
+ * 控制台三页共用引擎（2026-10-27 从单一「控制台日志」页拆出）：
+ *   · tasks-schedule（#/tasks-schedule）—— 定时任务计划（批量 + 单项配置）
+ *   · tasks-logs    （#/tasks-logs）     —— 任务执行日志
+ *   · system-logs   （#/system-logs）    —— 系统日志（终端窗口，SSE 持续输出）
+ *
+ * 前两页数据同源（GET /api/console），按 mode 渲染对应区块；
+ * 系统日志走 GET /api/system-logs/events（SSE）——它是「终端」，需要实时追加，
+ * 不能沿用 5 秒轮询（那样丢行且看不出正在发生什么）。
+ */
+
+const AUTO_REFRESH_MS = 5000;
+/** 终端行缓冲上限：超过后从头丢弃，防止长时间挂机把内存吃满。 */
+const TERM_MAX_LINES = 4000;
+/** 判定「用户还在底部」的像素容差：小于它才自动跟随最新。 */
+const TERM_STICK_PX = 48;
+
+function createStoreFor() {
+  return createStore({
+    logs: [],
+    schedule: [],
+    autoTasks: {},
+    autoTaskTimes: {},
+    systemLogs: [],
+    loading: true,
+    error: null,
+    provider: "all",
+    status: "all",
+    task: "all",
+    trigger: "all",
+    auto: true,
+    updatedAt: null,
+    page: 1,
+    pageSize: 50,
+  });
+}
+
+function statusGroup(status) {
+  const value = String(status || "").toLowerCase();
+  if (["failed", "error"].includes(value)) return "failed";
+  if (["skipped", "no_account", "deferred"].includes(value)) return "skipped";
+  if (["checked-in", "already", "ok", "success", "claimed", "scheduled"].includes(value)) return "success";
+  return "other";
+}
+
+function statusTone(status) {
+  const group = statusGroup(status);
+  if (group === "success") return "pill-healthy";
+  if (group === "failed") return "pill-unreachable";
+  if (group === "skipped") return "pill-unknown";
+  return "pill-misconfigured";
+}
+
+function triggerLabel(trigger) {
+  if (trigger === "scheduled") return "定时";
+  if (trigger === "manual") return "手动";
+  return trigger || "—";
+}
+
+function taskLabel(key, schedule) {
+  return schedule.find((task) => task.key === key)?.label || key;
+}
+
+function matches(row, s) {
+  if (s.provider !== "all" && row.provider !== s.provider) return false;
+  if (s.status !== "all" && statusGroup(row.status) !== s.status) return false;
+  if (s.task !== "all" && row.task !== s.task) return false;
+  if (s.trigger !== "all" && row.trigger !== s.trigger) return false;
+  return true;
+}
+
+function logRow(row, schedule) {
+  const family = row.family || "";
+  return `<tr>
+    <td class="nowrap muted">${esc(formatDateTime(row.ts))}</td>
+    <td><span class="tag">${esc(triggerLabel(row.trigger))}</span></td>
+    <td>
+      <div style="font-size:11.5px;color:var(--text-soft)">${esc(taskLabel(row.task, schedule))}</div>
+      <div class="muted" style="font-size:10px">${esc(family ? familyMeta(family).label : "")}${row.provider ? ` · ${esc(row.provider)}` : ""}</div>
+    </td>
+    <td class="mono" style="font-size:10.5px">${esc(String(row.accountId || "—").slice(0, 12))}${row.label ? `<div class="muted">${esc(row.label)}</div>` : ""}</td>
+    <td><span class="pill ${statusTone(row.status)}">${esc(row.status || "—")}</span></td>
+    <td class="mono" style="font-size:11px;color:${row.points != null ? "var(--success)" : "var(--muted)"}">${row.points != null ? `+${esc(row.points)}` : "—"}</td>
+    <td class="mono" style="font-size:10.5px">${row.latencyMs != null ? `${esc(row.latencyMs)} ms` : "—"}</td>
+    <td class="muted" style="font-size:10.5px;max-width:300px;word-break:break-word">${esc(row.error || row.message || "")}</td>
+  </tr>`;
+}
+
+/* ────────────────────────── 任务计划 ────────────────────────── */
+
+function scheduleRow(task) {
+  return `<tr data-schedule-row="${esc(task.key)}">
+    <td>
+      <div style="font-size:12px;color:var(--text)">${esc(task.label)}</div>
+      <div class="muted mono" style="font-size:10px">${esc(task.key)}</div>
+    </td>
+    <td>${task.providers.map((provider) => providerTag(provider)).join(" ")}</td>
+    <td>
+      <label class="switch" title="${task.enabled ? "已开启" : "未开启"}">
+        <input type="checkbox" data-schedule-enable="${esc(task.key)}" ${task.enabled ? "checked" : ""}>
+        <span class="slider"></span>
+      </label>
+    </td>
+    <td>${task.arrivalDriven
+      ? `<span class="muted" style="font-size:11px">按上游到家时间自动；失败延后 10 分钟</span>`
+      : `<input type="time" data-schedule-time="${esc(task.key)}" value="${esc(task.time)}" aria-label="${esc(task.label)}执行时间" style="width:118px;min-height:32px;padding:4px 8px;font-size:12px">`}</td>
+    <td class="muted mono" style="font-size:11px">${esc(task.lastRun || "—")}</td>
+    <td style="text-align:right"><button type="button" class="btn btn-sm" data-schedule-run="${esc(task.key)}" title="立即执行（不受计划时间限制）">${icon("sparkles", 12)} 立即执行</button></td>
+  </tr>`;
+}
+
+function scheduleSection(s) {
+  const enabledCount = s.schedule.filter((task) => task.enabled).length;
+  return `<div class="page-stack">
+    <section class="panel">
+      <div class="panel-head">
+        <div>
+          <div class="panel-title">批量设置</div>
+          <div class="panel-desc">一次改完所有任务的时间；也可以直接在下面表格里单独改某一个。</div>
+        </div>
+        <span class="tag">${enabledCount} / ${s.schedule.length} 已开启</span>
+      </div>
+      <div class="panel-body">
+        <div class="schedule-bulk">
+          <div class="schedule-bulk-group">
+            <span class="schedule-bulk-title">按序填充</span>
+            <label>起始 <input type="time" id="bulk-start" value="${esc(s.schedule[0]?.time || "00:10")}"></label>
+            <label>间隔 <input type="number" id="bulk-step" value="5" min="0" max="180" step="1" style="width:74px"> 分钟</label>
+            <button type="button" class="btn btn-sm btn-primary" data-act="bulk-fill">${icon("clock", 13)} 按顺序铺开</button>
+          </div>
+          <div class="schedule-bulk-group">
+            <span class="schedule-bulk-title">统一时间</span>
+            <label><input type="time" id="bulk-same" value="00:10"></label>
+            <button type="button" class="btn btn-sm" data-act="bulk-same">${icon("check", 13)} 全部设为该时间</button>
+          </div>
+          <div class="schedule-bulk-group">
+            <span class="schedule-bulk-title">开关</span>
+            <button type="button" class="btn btn-sm" data-act="bulk-enable">全部开启</button>
+            <button type="button" class="btn btn-sm" data-act="bulk-disable">全部关闭</button>
+          </div>
+        </div>
+        <p class="form-hint" style="margin-top:10px">「按序填充」按上表顺序，从起始时间开始每隔 N 分钟排一个；时间按 TASK_TIMEZONE（默认 Asia/Shanghai）判定。</p>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <div><div class="panel-title">任务计划</div><div class="panel-desc">普通任务每天在设定时间执行；猫猫旅行按各账号的上游到家时间自动执行。</div></div>
+        <button type="button" class="btn btn-sm" data-act="reload">${icon("refresh", 13)} 刷新</button>
+      </div>
+      <div class="panel-body">
+        ${s.schedule.length === 0
+          ? emptyState({ iconName: "clock", title: "暂无任务计划", text: "后端没有可展示的任务定义。" })
+          : `<div style="overflow-x:auto"><table class="table">
+              <thead><tr><th>任务</th><th>目标渠道</th><th>启用</th><th>执行方式 / 每天时间</th><th>最近自动执行</th><th></th></tr></thead>
+              <tbody>${s.schedule.map(scheduleRow).join("")}</tbody>
+            </table></div>`}
+        <p class="form-hint" style="margin-top:10px">开关与时间改动即时保存。隐藏任务（未在列表中的）保持原有配置不变。</p>
+      </div>
+    </section>
+  </div>`;
+}
+
+/* ────────────────────────── 任务日志 ────────────────────────── */
+
+function logsSection(s) {
+  const allLogs = s.logs.filter((row) => matches(row, s));
+  const totalPages = Math.max(1, Math.ceil(allLogs.length / s.pageSize));
+  const page = Math.min(Math.max(1, s.page), totalPages);
+  const logs = allLogs.slice((page - 1) * s.pageSize, page * s.pageSize);
+  const providers = [...new Set(s.logs.map((row) => row.provider).filter(Boolean))];
+  const tasks = [...new Set(s.logs.map((row) => row.task).filter(Boolean))];
+  const statusOptions = [
+    ["all", "全部状态"],
+    ["success", "成功 / 已签到"],
+    ["failed", "失败"],
+    ["skipped", "跳过"],
+    ["other", "其他"],
+  ];
+  const providerOptions = ["all", ...providers].map((provider) =>
+    `<option value="${esc(provider)}" ${s.provider === provider ? "selected" : ""}>${provider === "all" ? "全部渠道" : esc(provider)}</option>`
+  ).join("");
+  const taskOptions = ["all", ...tasks].map((task) =>
+    `<option value="${esc(task)}" ${s.task === task ? "selected" : ""}>${task === "all" ? "全部任务" : esc(taskLabel(task, s.schedule))}</option>`
+  ).join("");
+  const statusSelect = statusOptions.map(([value, label]) =>
+    `<option value="${value}" ${s.status === value ? "selected" : ""}>${label}</option>`
+  ).join("");
+
+  return `<div class="page-stack">
+    <div class="model-toolbar">
+      <select id="console-provider" style="width:auto;min-width:140px">${providerOptions}</select>
+      <select id="console-task" style="width:auto;min-width:160px">${taskOptions}</select>
+      <select id="console-status" style="width:auto;min-width:140px">${statusSelect}</select>
+      <select id="console-trigger" style="width:auto;min-width:120px">
+        <option value="all" ${s.trigger === "all" ? "selected" : ""}>全部触发</option>
+        <option value="scheduled" ${s.trigger === "scheduled" ? "selected" : ""}>定时任务</option>
+        <option value="manual" ${s.trigger === "manual" ? "selected" : ""}>手动执行</option>
+      </select>
+      <label class="muted" style="display:flex;align-items:center;gap:6px;font-size:11.5px;white-space:nowrap">
+        <input type="checkbox" data-console-auto ${s.auto ? "checked" : ""}> 自动刷新
+      </label>
+      <button type="button" class="btn btn-sm" data-act="reload">${icon("refresh", 13)} 刷新</button>
+      <span class="muted" style="font-size:10.5px;margin-left:auto">更新于 ${esc(String(s.updatedAt || "").slice(11, 19) || "—")}</span>
+    </div>
+
+    <section class="panel">
+      <div class="panel-head">
+        <div><div class="panel-title">任务执行日志</div><div class="panel-desc">记录定时与手动任务的渠道、账号、状态与耗时 · 最近 ${s.logs.length} 条 · 每页 ${s.pageSize} 条</div></div>
+        <span class="tag">${logs.length} 条</span>
+      </div>
+      <div class="panel-body">
+        ${logs.length === 0
+          ? emptyState({ iconName: "activity", title: "暂无任务记录", text: "在账号页点击「任务」或等待定时任务执行后，这里会显示每个渠道的结果。" })
+          : `<div style="overflow-x:auto"><table class="table">
+              <thead><tr><th>时间</th><th>触发</th><th>任务 / 渠道</th><th>账号</th><th>状态</th><th>积分</th><th>耗时</th><th>信息</th></tr></thead>
+              <tbody>${logs.map((row) => logRow(row, s.schedule)).join("")}</tbody>
+            </table></div>`}
+        ${allLogs.length > s.pageSize ? `<div class="pager" style="display:flex;align-items:center;gap:10px;justify-content:flex-end;margin-top:10px;font-size:11.5px">
+          <button type="button" class="btn btn-sm" data-console-page="prev" ${page <= 1 ? "disabled" : ""}>上一页</button>
+          <span class="muted">第 ${page} / ${totalPages} 页 · 共 ${allLogs.length} 条</span>
+          <button type="button" class="btn btn-sm" data-console-page="next" ${page >= totalPages ? "disabled" : ""}>下一页</button>
+        </div>` : ""}
+      </div>
+    </section>
+  </div>`;
+}
+
+/* ───────────────────── 系统日志（终端窗口） ───────────────────── */
+
+function systemShell() {
+  return `<div class="page-stack">
+    <div class="model-toolbar">
+      <select id="term-level" style="width:auto;min-width:150px">
+        <option value="all">全部级别</option>
+        <option value="warn">警告 + 错误</option>
+        <option value="error">仅错误</option>
+      </select>
+      <label class="muted" style="display:flex;align-items:center;gap:6px;font-size:11.5px;white-space:nowrap">
+        <input type="checkbox" id="term-follow" checked> 自动滚动
+      </label>
+      <button type="button" class="btn btn-sm" data-term-pause>${icon("activity", 13)} <span data-term-pause-text>暂停</span></button>
+      <button type="button" class="btn btn-sm" data-term-clear>${icon("trash", 13)} 清屏</button>
+      <span class="muted" style="font-size:10.5px;margin-left:auto"><span data-term-count>0</span> 行 · 共 <span data-term-total>0</span> 行</span>
+    </div>
+    <section class="panel">
+      <div class="panel-head">
+        <div><div class="panel-title">系统日志</div><div class="panel-desc">进程内网关、任务、OAuth、部署与 API 事件；实时追加，可向上滚动查看历史。</div></div>
+      </div>
+      <div class="panel-body">
+        <div class="term">
+          <div class="term-bar">
+            <span class="term-dots"><span></span><span></span><span></span></span>
+            <span class="term-bar-title">freeload-gateway · system log</span>
+            <span class="term-status" data-term-status><span class="term-status-dot"></span><span data-term-status-text>连接中</span></span>
+          </div>
+          <div class="term-body" data-term-body role="log" aria-live="polite">
+            <div class="term-empty">等待日志…</div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>`;
+}
+
+function termLineHtml(entry) {
+  const level = String(entry.level || "info");
+  const time = String(entry.ts || "").slice(11, 19);
+  return `<div class="term-line lv-${esc(level)}" data-level="${esc(level)}" data-source="${esc(entry.source || "")}">`
+    + `<span class="term-time">${esc(time)}</span>`
+    + `<span class="term-source">${esc(entry.source || "system")}</span>`
+    + `<span class="term-msg">${esc(entry.message || "")}</span>`
+    + `</div>`;
+}
+
+/** 按当前级别过滤判断某条是否可见（用于切换筛选时重绘）。 */
+function levelMatches(level, filter) {
+  const value = String(level || "info");
+  if (filter === "error") return value === "error";
+  if (filter === "warn") return value === "warn" || value === "error";
+  return true;
+}
+
+export function createConsolePage(mode) {
+  const store = createStoreFor();
+  let container = null;
+  let unsubscribe = null;
+  let refreshHandler = null;
+  let autoTimer = null;
+
+  // 终端专用状态（系统日志页）
+  // termHistory = 已渲染进 DOM 的完整窗口（供切换筛选时重绘）；
+  // termQueue   = 待渲染队列（每帧批量 flush 一次）。
+  let termHistory = [];
+  let termQueue = [];
+  let termSubscription = null;
+  let termFlushQueued = false;
+  let termPaused = false;
+  let termLevel = "all";
+  let termFollow = true;
+  let termTotalSeen = 0;
+
+  function view(s) {
+    if (s.loading && s.logs.length === 0 && s.schedule.length === 0) {
+      return `<div class="panel"><div class="panel-body">${loadingBlock(5)}</div></div>`;
+    }
+    if (s.error && s.logs.length === 0 && s.schedule.length === 0) {
+      return `<div class="panel"><div class="panel-body">${emptyState({
+        iconName: "alert",
+        title: "加载失败",
+        text: s.error,
+        action: `<button type="button" class="btn btn-primary" data-act="reload">${icon("refresh", 14)} 重试</button>`,
+      })}</div></div>`;
+    }
+    if (mode === "schedule") return scheduleSection(s);
+    return logsSection(s);
+  }
+
+  async function refresh(silent = false) {
+    try {
+      const data = await apiGet("/api/console?limit=300");
+      store.set({
+        logs: data.logs || [],
+        schedule: data.schedule || [],
+        autoTasks: data.autoTasks || {},
+        autoTaskTimes: data.autoTaskTimes || {},
+        systemLogs: data.systemLogs || [],
+        updatedAt: data.serverTime || new Date().toISOString(),
+        loading: false,
+        error: null,
+      });
+    } catch (err) {
+      store.set({ loading: false, error: errorMessage(err) });
+      if (!silent) toast.error(errorMessage(err));
+    }
+  }
+
+  function syncAutoTimer() {
+    if (autoTimer) clearInterval(autoTimer);
+    autoTimer = null;
+    if (!store.get().auto) return;
+    autoTimer = setInterval(() => refresh(true), AUTO_REFRESH_MS);
+  }
+
+  function renderView() {
+    if (!container || mode === "system") return;
+    container.innerHTML = view(store.get());
+  }
+
+  /* ── 任务计划：保存 ───────────────────────────────────────── */
+
+  /**
+   * 保存 autoTasks 全表。
+   *
+   * saveSettings 的 normalizeAutoTasks 会**整表重建**：patch 里没出现的 key
+   * 一律置 false。所以这里必须基于后端下发的原始配置拼全表，只覆盖本次要改的
+   * 那几项——直接发 {key: true} 会把其它任务全关掉。
+   */
+  async function saveAutoTasks(patch) {
+    const next = { ...(store.get().autoTasks || {}), ...patch };
+    const data = await apiPut("/api/settings", { autoTasks: next });
+    store.set({ autoTasks: data.autoTasks || next });
+    await refresh();
+  }
+
+  /** 保存 autoTaskTimes（端口按 key 增量合并，全表发也安全）。 */
+  async function saveAutoTaskTimes(times) {
+    const data = await apiPut("/api/settings", { autoTaskTimes: times });
+    store.set({ autoTaskTimes: data.autoTaskTimes || times });
+    await refresh();
+  }
+
+  function toMinutes(value) {
+    const [h, m] = String(value || "").split(":").map(Number);
+    if (!Number.isFinite(h) || !Number.isFinite(m)) return null;
+    return h * 60 + m;
+  }
+
+  function fromMinutes(total) {
+    const normalized = ((total % 1440) + 1440) % 1440;
+    const h = Math.floor(normalized / 60);
+    const m = normalized % 60;
+    return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
+  }
+
+  function scheduleHandlers() {
+    on(container, "change", "[data-schedule-enable]", async (_e, el) => {
+      const key = el.dataset.scheduleEnable;
+      try {
+        await saveAutoTasks({ [key]: el.checked });
+        toast.success(el.checked ? "已开启" : "已关闭");
+      } catch (err) {
+        el.checked = !el.checked;
+        toast.error(errorMessage(err));
+      }
+    });
+
+    on(container, "change", "[data-schedule-time]", async (_e, el) => {
+      const key = el.dataset.scheduleTime;
+      const previous = store.get().autoTaskTimes?.[key];
+      try {
+        await saveAutoTaskTimes({ [key]: el.value });
+        toast.success(`已设为每天 ${el.value}`);
+      } catch (err) {
+        if (previous) el.value = previous;
+        toast.error(errorMessage(err));
+      }
+    });
+
+    on(container, "click", "[data-schedule-run]", async (_e, el) => {
+      const key = el.dataset.scheduleRun;
+      const task = store.get().schedule.find((item) => item.key === key);
+      if (!task) return;
+      el.disabled = true;
+      try {
+        const data = await apiPost("/api/tasks/run", { tasks: [key], providers: task.providers });
+        const count = data?.results?.length || 0;
+        toast.success(`已执行 ${count} 个账号`);
+        await refresh();
+      } catch (err) {
+        toast.error(errorMessage(err));
+      } finally {
+        el.disabled = false;
+      }
+    });
+
+    on(container, "click", "[data-act='bulk-fill']", async (_e, el) => {
+      const start = container.querySelector("#bulk-start")?.value || "00:10";
+      const step = Number(container.querySelector("#bulk-step")?.value ?? 5);
+      const startMinutes = toMinutes(start);
+      if (startMinutes == null) {
+        toast.error("起始时间不合法");
+        return;
+      }
+      if (!Number.isFinite(step) || step < 0) {
+        toast.error("间隔必须是非负整数");
+        return;
+      }
+      const times = {};
+      store.get().schedule.filter((task) => !task.arrivalDriven).forEach((task, index) => {
+        times[task.key] = fromMinutes(startMinutes + index * step);
+      });
+      el.disabled = true;
+      try {
+        await saveAutoTaskTimes(times);
+        toast.success(`已按 ${start} 起每 ${step} 分钟铺开 ${Object.keys(times).length} 个任务`);
+      } catch (err) {
+        toast.error(errorMessage(err));
+      } finally {
+        el.disabled = false;
+      }
+    });
+
+    on(container, "click", "[data-act='bulk-same']", async (_e, el) => {
+      const value = container.querySelector("#bulk-same")?.value;
+      if (toMinutes(value) == null) {
+        toast.error("时间不合法");
+        return;
+      }
+      const times = {};
+      for (const task of store.get().schedule) {
+        if (!task.arrivalDriven) times[task.key] = value;
+      }
+      el.disabled = true;
+      try {
+        await saveAutoTaskTimes(times);
+        toast.success(`全部任务已设为 ${value}`);
+      } catch (err) {
+        toast.error(errorMessage(err));
+      } finally {
+        el.disabled = false;
+      }
+    });
+
+    on(container, "click", "[data-act='bulk-enable']", async (_e, el) => {
+      const patch = {};
+      for (const task of store.get().schedule) patch[task.key] = true;
+      el.disabled = true;
+      try {
+        await saveAutoTasks(patch);
+        toast.success("已开启全部任务");
+      } catch (err) {
+        toast.error(errorMessage(err));
+      } finally {
+        el.disabled = false;
+      }
+    });
+
+    on(container, "click", "[data-act='bulk-disable']", async (_e, el) => {
+      const patch = {};
+      for (const task of store.get().schedule) patch[task.key] = false;
+      el.disabled = true;
+      try {
+        await saveAutoTasks(patch);
+        toast.success("已关闭全部任务");
+      } catch (err) {
+        toast.error(errorMessage(err));
+      } finally {
+        el.disabled = false;
+      }
+    });
+  }
+
+  /* ── 系统日志：终端 ───────────────────────────────────────── */
+
+  function termEls() {
+    if (!container) return null;
+    return {
+      body: container.querySelector("[data-term-body]"),
+      status: container.querySelector("[data-term-status]"),
+      statusText: container.querySelector("[data-term-status-text]"),
+      count: container.querySelector("[data-term-count]"),
+      total: container.querySelector("[data-term-total]"),
+      pauseText: container.querySelector("[data-term-pause-text]"),
+    };
+  }
+
+  function setTermStatus(state, text) {
+    const els = termEls();
+    if (!els?.status) return;
+    els.status.classList.toggle("is-live", state === "live");
+    els.status.classList.toggle("is-offline", state === "offline");
+    if (els.statusText) els.statusText.textContent = text;
+  }
+
+  /** 更新「N 行 / 共 M 行」计数。N 必须数 DOM —— 缓冲会被 flush 清空。 */
+  function updateTermCounters() {
+    const els = termEls();
+    if (els?.count) els.count.textContent = String(els.body?.querySelectorAll(".term-line").length || 0);
+    if (els?.total) els.total.textContent = String(termTotalSeen);
+  }
+
+  /**
+   * 整体重绘（切换级别筛选 / 清屏时用）。
+   *
+   * 数据源必须是**全历史窗口 termHistory**，不能是待渲染队列 termQueue
+   * ——后者被 flush 清空后就是空的，用它重绘会把终端清空白。
+   */
+  function redrawTerminal() {
+    const els = termEls();
+    if (!els?.body) return;
+    if (termHistory.length === 0) {
+      els.body.innerHTML = `<div class="term-empty">等待日志…</div>`;
+      updateTermCounters();
+      return;
+    }
+    const visible = termHistory.filter((entry) => levelMatches(entry.level, termLevel));
+    els.body.innerHTML = visible.length === 0
+      ? `<div class="term-empty">当前筛选下没有日志。</div>`
+      : visible.map(termLineHtml).join("");
+    updateTermCounters();
+    if (termFollow) scrollTermToBottom();
+  }
+
+  function scrollTermToBottom() {
+    const els = termEls();
+    if (!els?.body) return;
+    els.body.scrollTop = els.body.scrollHeight;
+  }
+
+  /** 是否已滚到底部（粘性跟随判定）。 */
+  function termAtBottom() {
+    const els = termEls();
+    if (!els?.body) return true;
+    const { scrollTop, scrollHeight, clientHeight } = els.body;
+    return scrollHeight - scrollTop - clientHeight <= TERM_STICK_PX;
+  }
+
+  /**
+   * 追加式渲染：一次事件循环里最多刷一帧。
+   * 建连补发历史时可能一次进来上千条，逐条 innerHTML 拼接会卡住主线程。
+   * 渲染过的条目同时进 termHistory（切换筛选时按它重绘）。
+   */
+  function scheduleTermFlush() {
+    if (termFlushQueued) return;
+    termFlushQueued = true;
+    const run = () => {
+      termFlushQueued = false;
+      const els = termEls();
+      if (!els?.body) return;
+      const pending = termQueue.splice(0, termQueue.length);
+      if (pending.length === 0) return;
+
+      // 历史窗口与 DOM 行数同步裁剪，避免长时间挂机把内存/DOM 撑爆
+      termHistory.push(...pending);
+      const overflow = termHistory.length - TERM_MAX_LINES;
+      if (overflow > 0) termHistory.splice(0, overflow);
+
+      const visible = pending.filter((entry) => levelMatches(entry.level, termLevel));
+      const empty = els.body.querySelector(".term-empty");
+      if (empty) empty.remove();
+      if (visible.length > 0) {
+        const stick = termFollow && termAtBottom();
+        els.body.insertAdjacentHTML("beforeend", visible.map(termLineHtml).join(""));
+        let excess = els.body.querySelectorAll(".term-line").length - TERM_MAX_LINES;
+        while (excess > 0) {
+          const first = els.body.querySelector(".term-line");
+          if (!first) break;
+          first.remove();
+          excess -= 1;
+        }
+        if (stick) scrollTermToBottom();
+      }
+      updateTermCounters();
+    };
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(run);
+    else setTimeout(run, 16);
+  }
+
+  function pushTermEntry(entry) {
+    termTotalSeen += 1;
+    if (termPaused) {
+      // 暂停时不入缓冲，但仍计数——用户能看到「暂停期间还在产生」。
+      updateTermCounters();
+      return;
+    }
+    termQueue.push(entry);
+    scheduleTermFlush();
+  }
+
+  function startTerminal() {
+    if (termSubscription) termSubscription.abort();
+    setTermStatus("connecting", "连接中");
+    // since=0：让服务端把环形缓冲里的历史一次性补发（最多 2000 条）
+    termSubscription = subscribeSse("/api/system-logs/events?since=0", {
+      onOpen: () => setTermStatus("live", "实时"),
+      onEvent: (eventName, data) => {
+        if (eventName === "log" && data && typeof data === "object") pushTermEntry(data);
+      },
+      onError: () => setTermStatus("offline", "已断开，重连中"),
+    });
+  }
+
+  function systemHandlers() {
+    on(container, "change", "#term-level", (_e, el) => {
+      termLevel = el.value;
+      redrawTerminal();
+    });
+    on(container, "change", "#term-follow", (_e, el) => {
+      termFollow = el.checked;
+      if (termFollow) scrollTermToBottom();
+    });
+    on(container, "click", "[data-term-pause]", (_e, el) => {
+      termPaused = !termPaused;
+      const text = termEls()?.pauseText;
+      if (text) text.textContent = termPaused ? "继续" : "暂停";
+      el.classList.toggle("btn-primary", termPaused);
+      if (!termPaused) setTermStatus("live", "实时");
+      else setTermStatus("idle", "已暂停");
+    });
+    on(container, "click", "[data-term-clear]", () => {
+      termHistory = [];
+      termQueue = [];
+      termTotalSeen = 0;
+      redrawTerminal();
+    });
+    // 用户往上翻看历史 → 取消自动滚动；滚回底部 → 自动恢复跟随。
+    // scroll 事件不冒泡，必须用 capture 才能在容器上捕获到内部终端窗口的滚动。
+    on(container, "scroll", "[data-term-body]", () => {
+      const follow = container.querySelector("#term-follow");
+      if (!follow) return;
+      const atBottom = termAtBottom();
+      if (follow.checked === atBottom) return;
+      follow.checked = atBottom;
+      termFollow = atBottom;
+    }, { capture: true });
+  }
+
+  /* ── 生命周期 ─────────────────────────────────────────────── */
+
+  function bind() {
+    on(container, "click", "[data-act='reload']", () => refresh());
+    on(container, "click", "[data-console-page]", (_e, el) => {
+      const dir = el.dataset.consolePage;
+      store.set({ page: dir === "prev" ? store.get().page - 1 : store.get().page + 1 });
+    });
+    on(container, "change", "#console-provider", (_e, el) => store.set({ provider: el.value, page: 1 }));
+    on(container, "change", "#console-task", (_e, el) => store.set({ task: el.value, page: 1 }));
+    on(container, "change", "#console-status", (_e, el) => store.set({ status: el.value, page: 1 }));
+    on(container, "change", "#console-trigger", (_e, el) => store.set({ trigger: el.value, page: 1 }));
+    on(container, "change", "[data-console-auto]", (_e, el) => {
+      store.set({ auto: el.checked });
+      syncAutoTimer();
+    });
+    if (mode === "schedule") scheduleHandlers();
+    if (mode === "system") systemHandlers();
+  }
+
+  return {
+    async render(target) {
+      container = target;
+      if (mode === "system") {
+        container.innerHTML = systemShell();
+        bind();
+        redrawTerminal();
+        startTerminal();
+        return;
+      }
+      unsubscribe = store.subscribe(renderView);
+      bind();
+      renderView();
+      refreshHandler = () => refresh();
+      document.addEventListener("app:refresh", refreshHandler);
+      await refresh();
+      syncAutoTimer();
+    },
+    destroy() {
+      if (autoTimer) clearInterval(autoTimer);
+      autoTimer = null;
+      if (refreshHandler) document.removeEventListener("app:refresh", refreshHandler);
+      refreshHandler = null;
+      if (unsubscribe) unsubscribe();
+      unsubscribe = null;
+      if (termSubscription) termSubscription.abort();
+      termSubscription = null;
+      termHistory = [];
+      termQueue = [];
+      termTotalSeen = 0;
+      termPaused = false;
+      termFlushQueued = false;
+      container = null;
+    },
+  };
+}

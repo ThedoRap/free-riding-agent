@@ -1,0 +1,2118 @@
+import { createHash, randomBytes, randomInt, randomUUID } from "node:crypto";
+import { directFetch } from "../net/direct-fetch.js";
+import { relayFetch } from "../relays/client.js";
+import { resolveModel } from "../models/catalog.js";
+import { selectAccount, selectAccountByUrgency, accountUrgencyAt, markAccountInvalid, listEnabledAccounts, orderByExpiryPriority, markAccountQuotaExhausted, dailyQuotaCooldownMs, quotaResetCooldownMs } from "../accounts/selection.js";
+import { mergeAccountsMeta } from "../accounts/store.js";
+import { refreshExpiredQuotas } from "../server/services/quota-service.js";
+import { refreshToken, canAutoRefresh, usesReloginRenewal, TOKEN_ONLY_REFRESH_PROVIDERS, refreshMeta } from "../accounts/refresh.js";
+import { getProvider, headersFor, providerMeta } from "../accounts/providers.js";
+import { getRelay } from "../store/relays-store.js";
+import { findGroup } from "../store/groups-store.js";
+import { resolveCustomModel, readCustomChannels } from "../store/custom-channels-store.js";
+import {
+  openAIToAnthropicRequest,
+  anthropicToOpenAIResponse,
+  AnthropicToOpenAIStream,
+  stripCacheControlBuffer,
+  applyAnthropicCacheControl,
+  applySystemCacheControl,
+  fillToolResultContent,
+  normalizeToolUseInput,
+  stripOrphanToolResults,
+} from "../protocol/anthropic.js";
+import { sanitizeToolPairing } from "./tool-pairing.js";
+import { sanitizeDshBuffer } from "./dsh-sanitize.js";
+import { fetchCodeBuddyWithChannelFallback } from "./codebuddy-compat.js";
+import { getVerifyParam, CAPTCHA_HEADER } from "./captcha.js";
+import { logError, logInfo, logWarn } from "./logbuf.js";
+import { callCatpawChat } from "./catpaw.js";
+import { callXiaohuanxiongChat } from "./xiaohuanxiong.js";
+import { callTraeChat, wrapTraeResponse } from "./trae.js";
+import { callQoderChat } from "./qoder.js";
+import { callDumateChat } from "./dumate.js";
+import { callTeleagentChat } from "./teleagent.js";
+import { callAutoclawChat } from "./autoclaw.js";
+import { callKimiworkChat } from "./kimiwork.js";
+import { callKimiCodeResponsesChat, kimiCodeMessagesUrl } from "./kimi-coding.js";
+import { callClineChat } from "./cline.js";
+import { callKukuChat, kukuSseToOpenAI } from "./kuku.js";
+import { callMonkeycodeChat } from "./monkeycode.js";
+import { callCommandcodeChat, commandcodeNdjsonToOpenAI } from "./commandcode.js";
+import { callAccioChat } from "./accio.js";
+import { callCodeartsChat } from "./codearts.js";
+import { callAntigravityChat } from "./antigravity.js";
+import { callOfficeAceChat } from "./officeace.js";
+import { callOrcatermChat } from "./orcaterm.js";
+import { callCodexChat } from "./codex.js";
+import { callGrokChat } from "./grok.js";
+import { callMuseChat } from "./muse.js";
+import { callMuseWebChat } from "./museweb-chat.js";
+import { callDevinChat } from "./devin.js";
+import { routeZcodeUrl } from "./zcode-endpoint.js";
+
+/**
+ * 上游调用编排：
+ * - 统一 OpenAI 内部请求形状；
+ * - OpenAI 格式上游直接转发；Anthropic 格式上游（ZCode）做双向转换；
+ * - 账号可绑定中继 / 出口 IP；
+ * - 上游任何报错（不限状态码）都换号/换渠道重试：已知账号级失败（401/402/403/429/5xx）
+ *   按各自冷却语义处理，其余一律视为请求级失败、不冷却只切换。
+ */
+
+/**
+ * 首字节超时。2026-10-30 线上复盘：30s 会掐断「活着的慢上游」——
+ * 小环熊 sn- 系列 TTFB 实测 78~80s、Kimi 长思考首字节 >30s，用户侧表现就是
+ * 「deepseek-v4.1-flash 总断连」「KimiCode 调用不了」（request-log 里 502/504
+ * 的 latency 恰好 30s 出头）。放宽到 120s，可用环境变量按部署调整（下限 5s）。
+ */
+const FIRST_BYTE_TIMEOUT_MS = (() => {
+  const raw = Number(process.env.FIRST_BYTE_TIMEOUT_MS);
+  if (Number.isFinite(raw) && raw >= 5_000) return raw;
+  return 120_000;
+})();
+const MAX_ATTEMPTS = 4;
+
+/**
+ * 构造续期用的 meta —— 实现已上移到 accounts/refresh.js 的 `refreshMeta`，
+ * 这里只做 re-export 保持既有调用点不变。原先本地这份与 tasks-service /
+ * account-maintenance / quota-service 里的写法各自为政，正是 CodeArts
+ * 「两份 refresh token 副本只更新一份」的温床（2026-10-27 线上 STS5.1806）。
+ */
+export { refreshMeta };
+
+/**
+ * 401 后的强制续期（三条路径共用：单模型 / 分组 / 专用通道）。
+ *
+ * 返回值语义：
+ *   · `{ accessToken }`  —— 续期成功，调用方用新 token 重试一次并回写
+ *   · `{ invalid: true, message }` —— 凭据确定性失效（invalid_grant 等），
+ *     调用方应标记账号失效并换号。这是**唯一**该把账号判死的情形。
+ *   · `null` —— 续期失败但不确定失效（网络抖动、上游 5xx、没有续期能力）。
+ *     调用方按原来的失败路径处理（冷却 + 换号），**不**标记账号失效。
+ *
+ * 为什么要区分 null 与 invalid：原来的代码把任何 401 都当成「账号失效」，
+ * 于是一次上游抖动就能把健康账号永久停用。只有上游明确说「这个 refresh_token
+ * 我不认了」才该判死。
+ */
+async function forceRefreshOn401(account, rt, accessToken, persistAccountPatch) {
+  try {
+    const forced = await refreshToken(account.provider, rt, undefined, refreshMeta(account, accessToken));
+    if (forced?.accessToken) {
+      if (persistAccountPatch) await persistAccountPatch(account.id, forced);
+      return forced;
+    }
+    return null;
+  } catch (err) {
+    if (err?.code === "credential_invalid") {
+      return { invalid: true, message: err.message };
+    }
+    return null;
+  }
+}
+
+/**
+ * 401 已经无法通过续期挽回时，决定「判账号失效」还是「只冷却换号」。
+ *
+ * ── 为什么不能一律判失效 ────────────────────────────────────
+ * 401 只说明「本次用的这个 token 不被接受」，它有两种完全不同的成因：
+ *   · 凭据确定性失效（refresh_token 被吊销、账号被封）→ 重试无意义，该判失效
+ *   · token 恰好过期 / 上游提前作废 / 刷新时上游抖动 → 账号是健康的，该冷却换号
+ * 原来的代码把两者都按第一种处理，一次上游抖动就能把好账号钉成 credential_invalid，
+ * 用户看到的就是「很多账号莫名失效，只能删掉重登」。
+ *
+ * ── 判据是「这个账号有没有可用来刷新的凭据」，不是「渠道支不支持刷新」──
+ * 这里曾经写错过一次：用渠道能力（`canAutoRefresh`）判断，结果把一个
+ * **没有 refresh_token** 的账号也当成「可挽回」，只冷却不判失效 —— 而它其实
+ * 换不出新凭据，每次请求都要白撞一次 401。正确判据是账号自身的
+ * `hasCredential`（有 refresh_token / 能重登 / orcaterm 有旧 token）：
+ *   · 有 → 我们已经试过（或本来能试）刷新，失败多为临时，冷却保留账号
+ *   · 没有 → 换不出新的，只能重新登录，判失效
+ *
+ * 确定性失效的情形在 `forceRefreshOn401` 里已被拦截（返回 invalid），
+ * 走到这里的基本都是「刷不动」或「刷了还是 401」。
+ *
+ * @param {boolean} hasCredential 该账号是否具备可用来刷新的凭据
+ */
+export async function handleUnrecoverable401(account, hasCredential, opts, { evict, message }) {
+  if (evict) evict();
+  if (hasCredential) {
+    // 有凭据却仍 401：当作临时失效，冷却后换号，保留账号
+    setCooldown(account.id, REFRESHABLE_401_COOLDOWN_MS);
+    logWarn(
+      "gateway",
+      `上游 401 且续期未成功：${account.id.slice(0, 12)}（账号保留，${REFRESHABLE_401_COOLDOWN_MS / 60_000} 分钟后重试）`
+    );
+  } else {
+    // 没有可刷新凭据 → 换不出新的，只能重新登录。
+    // 这条路径一定要留日志：先前它静默标记失效，用户只看到账号莫名消失、
+    // 日志里查不到任何线索。现在至少能明确看到「因为 401 且无从续期」。
+    await markAccountInvalid(account, opts.persistAccountPatch);
+    setCooldown(account.id, 60_000);
+    logWarn(
+      "gateway",
+      `上游 401 且账号无可续期凭据，已标记失效：${account.id.slice(0, 12)}（需重新登录）`
+    );
+  }
+  return new UpstreamError(401, "upstream_auth", message);
+}
+
+/** 可续期渠道的 401 冷却时长（比不可续期的 60s 长一些，避免反复白打）。 */
+const REFRESHABLE_401_COOLDOWN_MS = 5 * 60_000;
+const SESSION_TTL_MS = 30 * 60 * 1000;
+
+const cooldowns = new Map(); // accountId → untilMs
+const sessions = new Map(); // sessionKey → { accountId, untilMs }
+/**
+ * 账号粘性（按「入站模型 + 供应商」而非会话 ID）。
+ *
+ * 为什么不复用 `sessions`：它用 `system + 首条 user` 的哈希做键，
+ * 客户端换一轮对话、或 system 里带时间戳/目录树，键就变了 —— 粘性看起来"失效"，
+ * 请求于是在同一分组的各个账号之间来回跳。实测日志里 acct-1336 / acct-89ac /
+ * acct-db9 交替出现，正是这个现象。
+ *
+ * 这里按模型维度记住「当前用哪个账号、它的到期时刻」，切换判据是
+ * 「出现了到期更早的账号」这个阈值事件（见 selectAccountByUrgency），
+ * 与会话是否可识别无关。
+ */
+const sticky = new Map(); // `<model>|<providerIds>` → { accountId, provider, at }
+const STICKY_MAX_ENTRIES = 500;
+
+function isCooling(accountId) {
+  const until = cooldowns.get(accountId);
+  if (!until) return false;
+  if (until <= Date.now()) {
+    cooldowns.delete(accountId);
+    return false;
+  }
+  return true;
+}
+
+function setCooldown(accountId, ms) {
+  if (ms > 0) cooldowns.set(accountId, Date.now() + ms);
+}
+
+/**
+ * 会话粘性键：优先 conversation_id，否则 system + 首条 user 的哈希。
+ * system 正文可能是字符串，也可能是带 cache_control 的 parts 数组，统一取文本，
+ * 否则 String(数组) 会退化成 "[object Object]"，不同会话算出同一个键。
+ */
+function sessionKeyFrom(bodyBuffer) {
+  try {
+    const body = JSON.parse(bodyBuffer.toString("utf8"));
+    if (body?.conversation_id) return `c:${body.conversation_id}`;
+    const messages = Array.isArray(body?.messages) ? body.messages : [];
+    const textOfContent = (content) => {
+      if (typeof content === "string") return content;
+      if (Array.isArray(content)) return content.map((part) => part?.text || "").join("");
+      return "";
+    };
+    const system = messages.filter((m) => m?.role === "system").map((m) => textOfContent(m.content)).join("\n");
+    const firstUser = messages.find((m) => m?.role === "user");
+    const userText = textOfContent(firstUser?.content);
+    if (!system && !userText) return null;
+    return `h:${createHash("sha256").update(`${system}\n${userText}`).digest("hex").slice(0, 24)}`;
+  } catch {
+    return null;
+  }
+}
+
+/** 读取客户端已经携带的 ZCode 会话 ID；Node 入站头名已归一小写。 */
+export function readClientSessionId(headers) {
+  const raw = headers?.["x-session-id"];
+  const value = Array.isArray(raw) ? raw[0] : raw;
+  return String(value || "").trim() || null;
+}
+
+/**
+ * ZCode 上游按 x-session-id 做缓存会话亲和：优先透传客户端值，缺失时按
+ * 账号+会话稳定派生。无法识别会话时也只在本轮请求内随机，401 重试不换 ID。
+ */
+export function resolveZcodeSessionId(explicitId, sessionKey, accountId) {
+  const explicit = String(explicitId || "").trim();
+  if (explicit) return explicit;
+  if (!sessionKey) return randomUUID();
+  const h = createHash("sha256").update(`zcode-session:${accountId}\n${sessionKey}`).digest("hex");
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`;
+}
+
+/**
+ * CodeBuddy / WorkBuddy 的 WAF 需要会话身份头；缺失时会被判成
+ * 11128「unapproved channel」。X-Conversation-ID 按会话稳定派生，
+ * 请求 ID 每次调用随机。
+ *
+ * `X-Root-Request-ID` 与 `X-Conversation-Request-ID` **同值**（不是各自新生成）。
+ *
+ * `X-Conversation-Prompt-Cache-Key` 是**费用开关**：同一段 8k token 前缀，
+ * 不带该键 `prompt_cache_hit_tokens=0, credit≈0.34`；带上 `hit=7808,
+ * credit≈0.02` —— 费用降约 17 倍。
+ *
+ * **uid 是硬隔离因子**：两个账号共用同一个 cache key 会命中**另一个账号**的
+ * 前缀缓存——不只是计费错乱，更是对话内容泄露。因此键里必须带账号 uid；
+ * 取不到 uid 时宁可不带这个键（退回无缓存），也不能退化成跨账号共用。
+ */
+export function codebuddyConversationHeaders(sessionKey, accountMeta = {}, accessToken = "", domain = "") {
+  const meta = accountMeta && typeof accountMeta === "object" ? accountMeta : {};
+  let claims = {};
+  try {
+    const part = String(accessToken || "").split(".")[1];
+    if (part) claims = JSON.parse(Buffer.from(part.replace(/-/g, "+").replace(/_/g, "/"), "base64").toString("utf8"));
+  } catch {
+    claims = {};
+  }
+  const uid = String(meta.uid || meta.userId || claims.sub || "").trim();
+  const hash = sessionKey
+    ? createHash("sha256").update(sessionKey).digest("hex")
+    : randomBytes(16).toString("hex");
+  const conversationId = `${hash.slice(0, 8)}-${hash.slice(8, 12)}-4${hash.slice(13, 16)}-a${hash.slice(17, 20)}-${hash.slice(20, 32)}`;
+  const conversationRequestId = createHash("sha256").update(`wb-conversation-request:${sessionKey || conversationId}`).digest("hex").slice(0, 32);
+  const requestId = randomBytes(16).toString("hex");
+  const headers = {
+    "X-Conversation-ID": conversationId,
+    "X-Conversation-Request-ID": conversationRequestId,
+    "X-Root-Request-ID": conversationRequestId,
+    "X-Conversation-Message-ID": requestId,
+    "X-Request-ID": requestId,
+    "X-Agent-Intent": "craft",
+    "X-Agent-Runtime": "local-agent",
+    "X-Agent-Type": "main",
+    "X-IDE-Type": "CLI",
+    "X-IDE-Name": "WorkBuddy",
+    "X-IDE-Version": "5.9.3",
+    "X-Private-Data": "true",
+  };
+  const enterpriseId = String(meta.enterpriseId || claims.enterprise_id || "").trim();
+  const idSource = String(meta.idSource || claims.id_source || "").trim();
+  const authMethod = String(meta.authMethod || claims.method || claims.auth_method || "").trim();
+  if (uid) {
+    headers["X-User-Id"] = uid;
+    const uidPart = createHash("sha256").update(uid).digest("hex").slice(0, 8);
+    headers["X-Conversation-Prompt-Cache-Key"] = `wb2a-${uidPart}-${conversationId}`;
+    if (enterpriseId || idSource || authMethod) {
+      const identity = { uin: uid };
+      if (enterpriseId) identity.owner_uin = enterpriseId;
+      if (idSource) identity.id_source = idSource;
+      if (authMethod) identity.token_source = authMethod;
+      headers["X-Userinfo"] = Buffer.from(JSON.stringify(identity)).toString("base64");
+    }
+  }
+  if (enterpriseId) headers["X-Enterprise-Id"] = enterpriseId;
+  if (idSource) headers["X-Id-Source"] = idSource;
+  if (authMethod) headers["X-Auth-Method"] = authMethod;
+  if (domain) headers["X-Domain"] = String(meta.domain || domain);
+  return headers;
+}
+
+/**
+ * 组装 Anthropic 形上游的出站体。
+ *
+ * ── 为什么优先用**原始**客户端体 ────────────────────────────
+ * Anthropic 前缀缓存按**逐字节前缀**匹配。网关内部的 anthropic→openai→anthropic
+ * 往返会重排消息（最典型：客户端原样发的一条 `user:[tool_result, text]` 被拆成
+ * `user:[tool_result]` + `user:[text]` 两条），字节与客户端原始请求不同 →
+ * 即便共用同一 key/user_id、共享上游缓存命名空间，也**永远读不到那份缓存**
+ * （实测 cache_creation_input_tokens 恒 0，只偶尔撞上别人的条目）。
+ * 上游实测 zcode-api 的 `translateAnthropicToOpenAI=false` 正是原样透传，
+ * 因此稳定 95%+。
+ *
+ * 拿到原始体时只做最小必要处理：替换 model、强制 stream、按需补缓存断点 +
+ * metadata.user_id。拿不到（OpenAI 入站 / 无原始体）才退回往返重建。
+ */
+function buildAnthropicUpstreamBody({ rawAnthropicBuffer, bodyBuffer, modelId, provider, account }) {
+  let body = null;
+  if (rawAnthropicBuffer) {
+    try {
+      const parsed = JSON.parse(rawAnthropicBuffer.toString("utf8"));
+      // 仅当确实是 Anthropic 形（有 messages 且是 anthropic 的 system 形态）才透传
+      if (parsed && Array.isArray(parsed.messages)) {
+        body = parsed;
+      }
+    } catch {
+      body = null;
+    }
+  }
+  if (body) {
+    body.model = modelId;
+    body.stream = true;
+    delete body.x_anthropic_thinking; // 内部承载字段不下发
+    fillToolResultContent(body); // Kimi 等上游必填 tool_result.content（见函数注释）
+    normalizeToolUseInput(body); // 字符串 tool_use.input 对严格上游直接 400（见函数注释）
+    stripOrphanToolResults(body); // 客户端裁剪历史留下的孤儿 tool_result，Kimi 直接 400
+    if (provider.chat?.anthropicApplyCacheControl) {
+      applyAnthropicCacheControl(body, {
+        userId: account?.meta?.userId || account?.meta?.uid || account?.id || "",
+      });
+      applySystemCacheControl(body);
+    }
+    return body;
+  }
+  let openaiBody;
+  try {
+    openaiBody = JSON.parse(bodyBuffer.toString("utf8"));
+  } catch {
+    throw new UpstreamError(400, "bad_request", "请求体不是合法 JSON");
+  }
+  const anthropicBody = openAIToAnthropicRequest(
+    { ...openaiBody, model: modelId },
+    {
+      forceStream: true,
+      applyCacheControl: provider.chat?.anthropicApplyCacheControl === true,
+      cacheUserId: account?.meta?.userId || account?.meta?.uid || account?.id || "",
+    }
+  );
+  anthropicBody.model = modelId;
+  anthropicBody.stream = true;
+  stripOrphanToolResults(anthropicBody); // OpenAI→Anthropic 重建体同样清孤儿 tool_result
+  if (provider.chat?.anthropicApplyCacheControl) applySystemCacheControl(anthropicBody);
+  return anthropicBody;
+}
+
+function nextDayFourAm(now = Date.now()) {
+  const date = new Date(now);
+  const target = new Date(date);
+  target.setHours(4, 0, 0, 0);
+  if (target.getTime() <= now) target.setDate(target.getDate() + 1);
+  return target.getTime() - now;
+}
+
+function retryAfterMs(res, fallback = 60_000) {
+  const raw = res.headers.get("retry-after");
+  if (!raw) return fallback;
+  const seconds = Number(raw);
+  if (Number.isFinite(seconds) && seconds > 0) return Math.min(seconds * 1000, 10 * 60_000);
+  const date = new Date(raw).getTime();
+  return Number.isFinite(date) ? Math.max(1000, Math.min(date - Date.now(), 10 * 60_000)) : fallback;
+}
+
+/** 文案指向账号额度耗尽（部分渠道用 400/404 等承载「积分/余额不足」）时按 402 语义处理。 */
+const QUOTA_TEXT_RE =
+  /积分.{0,8}不足|余额.{0,8}不足|额度.{0,8}不足|insufficient\s+(quota|balance|credit|points?)|quota\s+(exceeded|exhausted)|out\s+of\s+(credits?|quota|points?)/i;
+
+/**
+ * 哪些渠道的 429 表示「额度用完」而不是「短时限流」。
+ *
+ * ── 为什么只限 CodeBuddy ─────────────────────────────────
+ * 用户实测：只有 CodeBuddy 是这样的 —— 它的 429 是当日额度烧完了，
+ * 冷却到额度重置前重试都没用。其它渠道（GLM 官方、DeepSeek、Trae…）
+ * 的 429 多数是真·限流，过几十秒就好，按 retry-after 处理才对。
+ *
+ * 所以这里用**渠道白名单**，不做全局文案猜测 —— 避免把别家的
+ * 短时限流误判成「锁到明天」，那会造成账号利用率无故下降。
+ */
+const QUOTA_429_PROVIDERS = /^codebuddy/i;
+
+/** 该账号的 429 是否应按「额度用完」处理（而不是短时限流）。 */
+function isQuotaExhaustion429(account) {
+  return QUOTA_429_PROVIDERS.test(String(account?.provider || ""));
+}
+
+/**
+ * 429 额度用完时的冷却时长：按该号**自己的**额度重置时间，不写死。
+ *
+ * CodeBuddy 的重置时间每个号、每个包都不一样（实测：
+ * Monthly 到 11-30，Bonus Pack 1 到次日 08:54，Bonus Pack 2 到后天 09:58…），
+ * 所以用 quotaResetCooldownMs 取最近的将来重置点，
+ * 而不是统一「次日 04:00」。
+ */
+function quotaExhaustedCooldownMs(account) {
+  return quotaResetCooldownMs(account, nextDayFourAm());
+}
+
+/**
+ * 从 400 文案里识别「改参数就能过」的确定性错误（2026-10-30 线上复盘）：
+ *   · max_tokens 超上限：`supports at most 131072 completion tokens` /
+ *     `field MaxTokens invalid, should be in [1, 16384]` —— 客户端（各家 CLI）
+ *     常发 262144 / 99999999，上游逐模型上限不同，只有报错时才知道；
+ *   · reasoning_effort 非法：上游枚举 none/low/medium/high，ZCode thinkingLevel=max
+ *     会透传 "max"。约定映射 max → high。
+ * 返回补丁 { maxTokens?, reasoningEffort? }；识别不了返回 null（维持换号语义）。
+ * 只在这两类明确可修时重发一次，避免把真正的坏请求放大成重试风暴。
+ */
+export function paramFixFrom400(message) {
+  const text = String(message || "");
+  const fix = {};
+  const mt = text.match(/supports at most (\d+) completion/i)
+    || text.match(/should be in \[1,\s*(\d+)\]/i);
+  if (mt) fix.maxTokens = Number(mt[1]);
+  if (/reasoning_effort/i.test(text)) {
+    const allowed = [...text.matchAll(/'(none|low|medium|high)'/gi)].map((m) => m[1]);
+    fix.reasoningEffort = allowed.includes("high") ? "high" : (allowed[allowed.length - 1] || "high");
+  }
+  return fix.maxTokens || fix.reasoningEffort ? fix : null;
+}
+
+/** 按 400 补丁改写出站体（只在字段真的需要改时返回新 Buffer，否则 null）。 */
+export function applyParamFixToBody(buffer, fix) {
+  if (!fix || !Buffer.isBuffer(buffer)) return null;
+  try {
+    const body = JSON.parse(buffer.toString("utf8"));
+    let changed = false;
+    if (fix.maxTokens && Number(body.max_tokens) > fix.maxTokens) {
+      body.max_tokens = fix.maxTokens;
+      changed = true;
+    }
+    if (fix.reasoningEffort && body.reasoning_effort && body.reasoning_effort !== fix.reasoningEffort) {
+      body.reasoning_effort = fix.reasoningEffort;
+      changed = true;
+    }
+    return changed ? Buffer.from(JSON.stringify(body), "utf8") : null;
+  } catch {
+    return null;
+  }
+}
+
+/** 读取上游错误响应的可读文案（供换号前的 lastError 与额度文案嗅探）；读不出退回 fallback。 */
+async function upstreamErrorMessage(res, fallback) {
+  try {
+    const text = await res.text();
+    if (!text) return fallback;
+    try {
+      const json = JSON.parse(text);
+      return json?.error?.message || json?.message || text.slice(0, 200);
+    } catch {
+      return text.slice(0, 200);
+    }
+  } catch {
+    return fallback;
+  }
+}
+
+export class UpstreamError extends Error {
+  constructor(status, code, message) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+/**
+ * 需要专用上游形态的 provider（非通用 OpenAI/Anthropic 转发）。
+ * 返回 Response 或 null（走通用链路）。
+ */
+async function callSpecialProvider({ provider, token, refreshToken, account, bodyBuffer, modelId, modelFormat, persistAccount }) {
+  if (provider.id === "kimicode" && modelFormat === "openai_responses") {
+    return callKimiCodeResponsesChat({ token, meta: account.meta || {}, bodyBuffer, modelId });
+  }
+  if (provider.id === "xiaohuanxiong") {
+    return callXiaohuanxiongChat({ token, bodyBuffer, modelId });
+  }
+  if (provider.id === "trae" || provider.id === "trae-intl") {
+    // 区域端点由 providerId 决定（trae → CN，trae-intl → 国际）
+    const res = await callTraeChat({ token, meta: account.meta || {}, bodyBuffer, modelId, providerId: provider.id });
+    return res.ok ? wrapTraeResponse(res, modelId) : res;
+  }
+  if (provider.id === "qoder-cn" || provider.id === "qoder-intl") {
+    return callQoderChat({ token, refreshToken, account, bodyBuffer, modelId, providerId: provider.id });
+  }
+  if (provider.id === "dumate") {
+    return callDumateChat({ cookie: token, bodyBuffer, modelId });
+  }
+  if (provider.id === "teleagent") {
+    return callTeleagentChat({ token, meta: account.meta || {}, bodyBuffer, modelId });
+  }
+  if (provider.id === "autoclaw-cn" || provider.id === "autoclaw-global") {
+    return callAutoclawChat({ providerId: provider.id, token, bodyBuffer, modelId });
+  }
+  if (provider.id === "kimiwork") {
+    // 鉴权凭证是 meta.modelApiKey（WORK API key），不是账号 access_token；
+    // mint/reuse 出的 key 经 persistAccount 落 meta（modelApiKey/modelApiKeyId），
+    // 缺落库的话每次聊天都要走一遍 ListAPIKeys/CreateAPIKey。
+    // apiKey 失效时通道内部会先删旧 key 重换一次再重试。
+    return callKimiworkChat({ token, meta: account.meta || {}, bodyBuffer, modelId, persist: persistAccount });
+  }
+  if (provider.id === "cline-free" || provider.id === "cline-pass") {
+    return callClineChat({ providerId: provider.id, token, bodyBuffer, modelId });
+  }
+  if (provider.id === "kuku") {
+    // 上游流是自有 SSE 词表（TEXT_BLOCK_DELTA/REPLY_END/DIALOGUE_END/ERROR），
+    // 成功响应先翻成 OpenAI chat SSE 再交编排层（与 trae 的 wrap 同一时机）。
+    // agent 路径（带 tools/历史 tool_calls）在 kuku.js 内部已聚合为
+    // chat.completion JSON（connector 桥无法流式——tool_calls 要收齐才交回），
+    // content-type application/json 时原样返回即可。
+    const res = await callKukuChat({ token, bodyBuffer, modelId });
+    const contentType = String(res.headers.get("content-type") || "");
+    if (contentType.includes("application/json")) return res;
+    if (!res.ok) return res;
+    return new Response(kukuSseToOpenAI(res.body, modelId), { status: res.status, headers: res.headers });
+  }
+  if (provider.id === "monkeycode" || provider.id === "monkeycode-intl") {
+    return callMonkeycodeChat({ providerId: provider.id, token, meta: account.meta || {}, bodyBuffer, modelId });
+  }
+  if (provider.id === "commandcode") {
+    // 上游是 NDJSON（HTTP 恒 200、错误在流内），成功响应翻成 OpenAI chat SSE
+    const res = await callCommandcodeChat({ token, bodyBuffer, modelId });
+    if (!res.ok) return res;
+    return new Response(commandcodeNdjsonToOpenAI(res.body, modelId), { status: res.status, headers: res.headers });
+  }
+  if (provider.id === "accio" || provider.id === "accio-cn") {
+    // 鉴权只是「body 里放 token」，没有签名层；但请求体要先转成 Gemini 信封、
+    // 响应要拆 ADK 的帧，必须走专用通道（适配器已翻成 OpenAI SSE）。
+    return callAccioChat({ providerId: provider.id, token, bodyBuffer, modelId });
+  }
+  if (provider.id === "codearts") {
+    // 凭据是整块 AK/SK/STS + PKCE/DPoP（存进 accessToken 载荷），适配器自己从
+    // 账号记录读回；每个请求还要先占会话槽（每账号 3 路并发）再签名。
+    return callCodeartsChat({ account, bodyBuffer, modelId });
+  }
+  if (provider.id === "antigravity") {
+    // 推理走 Cloud Code Assist（v1internal 信封 + Gemini 字段路径），适配器已把
+    // 响应翻成 OpenAI SSE。凭据以 refresh_token 为准（access 只活一小时）。
+    return callAntigravityChat({ token, meta: account.meta || {}, bodyBuffer, modelId });
+  }
+  if (provider.id === "officeace") {
+    // 上游本身 OpenAI 兼容，只是 base 随账号走（meta.baseUrl）、鉴权是 Basic。
+    return callOfficeAceChat({ token, meta: account.meta || {}, bodyBuffer, modelId });
+  }
+  if (provider.id === "orcaterm") {
+    // 建会话 → assistant SSE 两步；错误帧不是 JSON（`data: [ERROR]: ...`）。
+    return callOrcatermChat({ token, meta: account.meta || {}, bodyBuffer, modelId });
+  }
+  if (provider.id === "codex") {
+    // ChatGPT SIWC 凭据 + Responses 协议（chatgpt.com backend-api/codex）。
+    return callCodexChat({ token, meta: account.meta || {}, bodyBuffer, modelId });
+  }
+  if (provider.id === "grok") {
+    // xAI 设备码 OAuth + Responses 协议（api.x.ai/v1）。account 供账号级中继出网。
+    return callGrokChat({ token, bodyBuffer, modelId, account });
+  }
+  if (provider.id === "muse") {
+    // DCA token 换出的 minted key + Responses 协议（api.meta.ai/v1，base 随账号）。
+    return callMuseChat({ token, meta: account.meta || {}, bodyBuffer, modelId, account });
+  }
+  if (provider.id === "museweb") {
+    // 网页端：Cookie → /api/hatch/token → Noise_XX 通道内 HTTP。
+    return callMuseWebChat({ account, meta: account.meta || {}, bodyBuffer, modelId });
+  }
+  if (provider.id === "devin") {
+    // session token + Connect-RPC protobuf（server.codeium.com exa 后端）。
+    return callDevinChat({ token, meta: account.meta || {}, bodyBuffer, modelId });
+  }
+  return null;
+}
+
+/**
+ * 执行一次 chat completions 上游调用。
+ * @returns { upstreamResponse: Response, account, modelInfo, provider }
+ */
+export async function callChatUpstream(opts) {
+  const { bodyBuffer, rawAnthropicBuffer = null, inboundModel, defaultProvider = "auto", accounts, keyringKey, relay, groupOnly } = opts;
+
+  const group = await findGroup(inboundModel);
+  if (group) return callGroupUpstream(opts, group);
+
+  // groupOnly 下公开 API 只允许手动分组；自定义渠道与内置模型目录都不再暴露。
+  if (groupOnly) {
+    throw new UpstreamError(404, "model_not_found", "该网关只允许调用手动配置的模型分组");
+  }
+
+  const custom = await resolveCustomModel(inboundModel);
+  if (custom) return callCustomUpstream(opts, custom);
+
+  const modelInfo = resolveModel(inboundModel, defaultProvider);
+  if (!modelInfo) {
+    throw new UpstreamError(
+      404,
+      "model_not_found",
+      "模型不存在或同名模型分布在多个渠道；请用渠道前缀（如 cbcn/glm-5.3）或手动分组（直接用分组名）"
+    );
+  }
+
+  // 选号前先确保额度元数据不是「昨天留下的」：分组路径一直有这个刷新，
+  // 直连路径此前没有，于是过期时刻已过的 Bonus/限时包仍参与排序，
+  // 而新刷出来的 Bonus 又要等下次手动查额度才进排序。
+  try {
+    await refreshExpiredQuotas(accounts);
+  } catch (err) {
+    logWarn("gateway", `到期额度自动刷新失败：${err.message || err}`);
+  }
+
+  let lastError = null;
+  const attempts = Math.min(MAX_ATTEMPTS, Math.max(1, accounts.length));
+  const sessionKey = sessionKeyFrom(bodyBuffer);
+  // 粘性键：入站模型 + 该模型可路由到的供应商集合。与会话 ID 无关，
+  // 所以客户端不带 x-session-id、或 system 文本变化时粘性依然成立。
+  const stickyKey = `${inboundModel}|${[...modelInfo.providerIds].sort().join(",")}`;
+  // 400 确定性失败（同 body 同账号必现）：不进全局冷却，仅本请求内跳过已试账号，
+  // 避免单个坏请求把整渠道打入冷却、放大成其他会话 503。
+  const tried400 = new Set();
+  // 「参数修复重试已用过」：max_tokens 超限 / reasoning_effort 非法这类确定性 400，
+  // 按上游给的界改写参数后同账号原地重发一次；每请求最多一次，防重试风暴。
+  let paramFixTried = false;
+  // 「该账号已因 401 强制续期重试过」：保证每个账号每请求最多续期重试一次，
+  // 否则续期后仍是 401 会陷入「刷新→重试→401→刷新」的循环。
+  const refreshedOn401 = new Set();
+
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    const available = accounts.filter(
+      (a) =>
+        a.enabled !== false &&
+        a.status !== "credential_invalid" &&
+        modelInfo.providerIds.includes(a.provider) &&
+        !isCooling(a.id) &&
+        !tried400.has(a.id)
+    );
+    if (available.length === 0) {
+      if (tried400.size > 0 && lastError) throw lastError; // 全部账号 400：透传真实报文
+      throw new UpstreamError(503, "no_available_account", "该模型暂无可用账号（可能正在冷却）");
+    }
+
+    let picked = null;
+    if (sessionKey) {
+      const binding = sessions.get(sessionKey);
+      if (binding && binding.untilMs > Date.now()) {
+        // 绑定账号必须同时在本轮 available 池里。
+        // 注意：跨 provider 时这里会找不到（available 已按 providerIds 过滤），
+        // 于是丢弃绑定、交给下面的 sticky 逻辑 —— sticky 会记住 provider，
+        // 从而在同一 provider 内保持稳定，不会甩到别的渠道。
+        const bound = available.find((a) => a.id === binding.accountId);
+        // 绑定账号已被冷却（402/429/403/5xx）→ 丢弃粘性绑定换号，否则每次请求
+        // 都先冷却短路、再走轮询，白白多打一轮失败账号。
+        if (bound && !isCooling(bound.id)) {
+          picked = selectAccount([bound], modelInfo.providerIds, keyringKey);
+        } else {
+          sessions.delete(sessionKey);
+        }
+      }
+    }
+    if (!picked) {
+      // 直连路径的选号规则（用户明确要求）：
+      //   一直用当前账号；只有当另一个账号**到期时间更早**时才切；
+      //   当前账号不可用（冷却/失效）时才换。
+      // 不能每次请求重新排序 —— 那样同一个分组会在账号间来回跳，
+      // 上游提示词缓存按账号隔离，跳一次就冷启动一次。
+      const stick = sticky.get(stickyKey) || null;
+      // ── 必须同时匹配 provider ──────────────────────────────────
+      // 同一个模型名可能被多个 provider 提供（实测 deepseek-v4.1-flash
+      // 同时挂在 ollama 与 trae 上，requestedModel 完全相同，所以
+      // stickyKey 也相同）。此前只按 accountId 找，一旦那个账号
+      // 不在本轮 available 池里（换 provider 了），就退化成
+      // selectAccountByUrgency 的「到期更早」重选 —— 于是同一个会话
+      // 在 ollama 与 trae 之间来回跳（日志实测 10 秒内切两次）。
+      // 现在记住 provider，只有同 provider 的账号才算「当前账号」。
+      const stickAccount = stick
+        ? available.find((a) => a.id === stick.accountId && a.provider === stick.provider)
+        : null;
+      // 粘性账号不在本次可用池里（被冷却/禁用/换模型）→ 视为不可用，重新选。
+      const stickUsable = Boolean(stickAccount) && !isCooling(stickAccount.id);
+      // 锁定 provider：粘性记录有效时只在同 provider 的账号里挑，
+      // 避免「跨 provider 按到期时间比较」把会话甩到另一个渠道。
+      const pinnedProvider = stickUsable ? stickAccount.provider : null;
+      const pool = pinnedProvider
+        ? available.filter((a) => a.provider === pinnedProvider)
+        : available;
+      picked = selectAccountByUrgency(pool.length ? pool : available, modelInfo.providerIds, keyringKey, {
+        current: stickAccount || null,
+        currentAt: stick ? stick.at : null,
+        currentUsable: stickUsable,
+      });
+      if (picked && sessionKey) {
+        sessions.set(sessionKey, { accountId: picked.account.id, untilMs: Date.now() + SESSION_TTL_MS });
+      }
+      if (picked) {
+        // 按「模型 + 供应商」粘住，不依赖会话 ID（客户端不一定带，哈希也可能变）
+        if (sticky.size >= STICKY_MAX_ENTRIES && !sticky.has(stickyKey)) {
+          // 简单淘汰：删最早插入的一条，防止模型维度无限增长
+          sticky.delete(sticky.keys().next().value);
+        }
+        sticky.set(stickyKey, {
+          accountId: picked.account.id,
+          provider: picked.account.provider,
+          at: accountUrgencyAt(picked.account),
+        });
+      }
+    }
+    if (!picked) {
+      throw new UpstreamError(503, "no_available_account", "该模型暂无可用账号");
+    }
+    const { account, accessToken, refreshToken: rt, needsRefresh } = picked;
+    // 该账号本次失败：粘性会话不再指回它，下轮 attempt 换号后重绑新账号。
+    // 必须在 catpaw/special 分支之前定义（那边失败路径也要 evict）。
+    const evictBinding = () => {
+      if (sessionKey && sessions.get(sessionKey)?.accountId === account.id) sessions.delete(sessionKey);
+      // 粘性也必须松开，否则失败账号会被下一轮继续选中（冷却判断虽能兜住，
+      // 但粘性记录会一直挂着坏号，切回来的时机被拖到冷却结束）。
+      if (sticky.get(stickyKey)?.accountId === account.id) sticky.delete(stickyKey);
+    };
+    const provider = getProvider(account.provider);
+    if (!provider) {
+      lastError = new UpstreamError(500, "provider_missing", `未知 provider：${account.provider}`);
+      // 失效绑定不再保留：该账号连 provider 都缺失，粘住只会重复失败
+      evictBinding();
+      continue;
+    }
+
+    let token = accessToken;
+    // 门控用 canAutoRefresh（按「有没有续期实现」判），不再用 provider.oauth。
+    // provider.oauth 只对 codebuddy-cn/intl 有值，此前把 minimax/trae/qoder/cline/
+    // autoclaw/accio/codearts/antigravity/orcaterm/xiaohuanxiong 等渠道的续期整段短路掉了
+    // —— token 一过期就 401、直接判账号失效。详见 accounts/refresh.js。
+    const refreshable = canAutoRefresh(account.provider, refreshMeta(account, accessToken), provider);
+    // 密码重登型渠道（loomy）没有 refresh_token，用「能不能重登」作为是否具备凭据的判据
+    const hasCredential = Boolean(rt)
+      || (usesReloginRenewal(account.provider) && refreshable)
+      || (TOKEN_ONLY_REFRESH_PROVIDERS.has(account.provider) && Boolean(accessToken));
+    if (needsRefresh && hasCredential && refreshable) {
+      let refreshed = null;
+      try {
+        refreshed = await refreshToken(account.provider, rt, undefined, refreshMeta(account, accessToken)); // 固定直连
+      } catch (err) {
+        // refresh_token 被吊销（invalid_grant）→ 凭证永久失效：标记账号、冷却，换号
+        if (err?.code === "credential_invalid") {
+          if (sessionKey && sessions.get(sessionKey)?.accountId === account.id) sessions.delete(sessionKey);
+          await markAccountInvalid(account, opts.persistAccountPatch, err.message);
+          setCooldown(account.id, 300_000);
+          lastError = new UpstreamError(401, "upstream_auth", err.message);
+          continue;
+        }
+        logWarn("oauth", `临期续期失败，继续使用现有凭据：${account.provider}（${err?.message || err}）`);
+      }
+      if (refreshed) {
+        token = refreshed.accessToken;
+        if (opts.persistAccountPatch) await opts.persistAccountPatch(account.id, refreshed);
+      }
+    }
+
+    const isAnthropic = provider.id === "kimicode"
+      ? modelInfo.format === "anthropic"
+      : modelInfo.format === "anthropic" || provider.chat?.format === "anthropic";
+    // 内部形态里的 cache_control 承载字段（见 protocol/anthropic.js）只对 Anthropic 形
+    // 上游有意义：那里由 openAIToAnthropicRequest 还原成真正的断点。发给 OpenAI 形上游 // 及其专用适配器前必须清掉——它们不认这个非标准字段，严格上游会直接 400。
+    const outboundBuffer = isAnthropic ? bodyBuffer : stripCacheControlBuffer(bodyBuffer);
+    // catpaw 的 chat 为 null（专用通道），chatUrl 在其分支内不使用，先判空防 500
+    const chatUrl = provider.id === "kimicode"
+      ? kimiCodeMessagesUrl(account.meta || {}, { betaApi: modelInfo.betaApi === true })
+      : provider.chat
+        ? (isAnthropic && provider.chat.anthropicBaseUrl ? provider.chat.anthropicBaseUrl : provider.chat.baseUrl)
+        : null;
+    const upstreamSessionId = String(account.provider).startsWith("zcode")
+      ? resolveZcodeSessionId(opts.clientSessionId, sessionKey, account.id)
+      : "";
+    if (provider.id === "catpaw") {
+      // requestAborted 是入站 HTTP 请求对象（IncomingMessage），不是 AbortSignal；
+      // 直接当 signal 传会触发 fetch 的 "member signal is not of type AbortSignal"。
+      // 这里用真正的 AbortController，把「客户端断开」翻译成 signal 再交给适配器。
+      const catpawAbort = new AbortController();
+      if (opts.requestAborted) {
+        opts.requestAborted.on?.("close", () => {
+          if (opts.requestAborted.destroyed) catpawAbort.abort();
+        });
+      }
+      try {
+        const upstreamResponse = await callCatpawChat({
+          token,
+          uid: account.meta?.uid,
+          bodyBuffer: outboundBuffer,
+          modelId: modelInfo.modelId,
+          signal: catpawAbort.signal,
+        });
+        return { upstreamResponse, account, modelInfo, provider, relay: null };
+      } catch (err) {
+        // 客户端主动断开：不是上游故障，不冷却账号，直接结束本轮
+        if (catpawAbort.signal.aborted) {
+          lastError = new UpstreamError(499, "client_closed_request", "客户端已断开");
+          break;
+        }
+        // 与分组路径同语义：冷却本账号、记错误、换下一个账号，而不是直接中止整个循环。
+        // 直接 throw 会跳过其它 provider 的账号（同名模型可能同时挂在 codebuddy 等渠道上）。
+        evictBinding();
+        setCooldown(account.id, 30_000);
+        lastError = new UpstreamError(502, "catpaw_error", err.message || "CatPaw 上游失败");
+        continue;
+      }
+      // callCatpawChat 失败一律抛错（上方 catch 已按账号粒度切号），成功则同步
+      // return —— 这里不再有「返回错误 Response」的路径需要单独判 ok。
+    }
+    let special;
+    try {
+      special = await callSpecialProvider({
+        provider,
+        token,
+        refreshToken: rt,
+        account,
+        bodyBuffer: outboundBuffer,
+        modelId: modelInfo.modelId,
+        modelFormat: modelInfo.format,
+        persistAccount: opts.persistAccountPatch
+          ? (patch) => opts.persistAccountPatch(account.id, patch)
+          : null,
+      });
+    } catch (err) {
+      setCooldown(account.id, 30_000);
+      lastError = new UpstreamError(502, "upstream_error", err.message || "上游不可达");
+      continue;
+    }
+    // 专用通道（catpaw / minimax / trae / qoder / cline / autoclaw / accio /
+    // codearts / antigravity / orcaterm / xiaohuanxiong 等，全部 chat: null）
+    // 也享受「401 → 强制续期 → 重试一次」。
+    //
+    // 这些渠道**正是**本次修好门控的那批：它们的 token 寿命短（minimax 1h、
+    // cline 1h、orcaterm 2h），预判窗口（临期 5 分钟）常常来不及覆盖
+    // 「上游提前作废」或「恰好在这一刻过期」的情况。此前 401 直接
+    // markAccountInvalid —— 把账号钉成 credential_invalid，而手里明明有能刷新的凭据。
+    // 不补这一段，前面的门控修复对这 14 个渠道等于白做。
+    if (special && special.status === 401 && refreshable && !refreshedOn401.has(account.id)) {
+      refreshedOn401.add(account.id);
+      const forced = await forceRefreshOn401(account, rt, token, opts.persistAccountPatch);
+      if (forced?.invalid) {
+        evictBinding();
+        await markAccountInvalid(account, opts.persistAccountPatch, forced.message);
+        setCooldown(account.id, 300_000);
+        lastError = new UpstreamError(401, "upstream_auth", forced.message);
+        continue;
+      }
+      if (forced?.accessToken) {
+        token = forced.accessToken;
+        logInfo("gateway", `上游 401，已强制续期并重试：${account.id.slice(0, 12)}`);
+        try {
+          special = await callSpecialProvider({
+            provider,
+            token,
+            refreshToken: rt,
+            account,
+            bodyBuffer: outboundBuffer,
+            modelId: modelInfo.modelId,
+            modelFormat: modelInfo.format,
+            persistAccount: opts.persistAccountPatch
+              ? (patch) => opts.persistAccountPatch(account.id, patch)
+              : null,
+          });
+        } catch (err) {
+          setCooldown(account.id, 30_000);
+          lastError = new UpstreamError(502, "upstream_error", err.message || "上游不可达");
+          continue;
+        }
+      }
+    }
+    if (special) {
+      if (special.status >= 200 && special.status < 300) {
+        // kimiwork 上游是 Anthropic Messages：SSE/JSON 先归一成 OpenAI 形再交编排层，
+        // 与通用 anthropic 上游（normalizeAnthropicUpstream）同一时机、同一转换。
+        const upstreamResponse = provider.id === "kimiwork"
+          ? normalizeAnthropicUpstream(special, modelInfo.modelId)
+          : special;
+        return { upstreamResponse, account, modelInfo, provider, relay: null };
+      }
+      // 上游任何报错都换号/换渠道：先读错误文案，已知账号级失败按冷却语义处理，
+      // 其余（含 400/404 等请求级失败，以及用 400 承载「积分不足」的渠道）按文案分流。
+      const message = await upstreamErrorMessage(special, `上游错误（HTTP ${special.status}）`);
+      evictBinding();
+      if (special.status === 401) {
+        lastError = await handleUnrecoverable401(account, hasCredential, opts, {
+          evict: evictBinding,
+          message,
+        });
+      } else if (special.status === 429) {
+        // 429 分两种：CodeBuddy 是额度用完 → 冷却到该号自己的重置时刻；
+      // 其余渠道按 retry-after。
+        // 详见 isQuotaExhaustion429() 的注释。
+        if (isQuotaExhaustion429(account)) {
+          setCooldown(account.id, quotaExhaustedCooldownMs(account));
+          lastError = new UpstreamError(429, "upstream_quota", message);
+          logInfo("gateway", `上游 429 额度用完：${account.id.slice(0, 12)}（冷却至该号额度重置时刻）`);
+        } else {
+          setCooldown(account.id, retryAfterMs(special));
+          lastError = new UpstreamError(429, "upstream_rate_limited", message);
+        }
+      } else if (special.status === 402 || QUOTA_TEXT_RE.test(message)) {
+        setCooldown(account.id, dailyQuotaCooldownMs(account, nextDayFourAm()));
+        lastError = new UpstreamError(402, "upstream_quota", message);
+      } else if (special.status === 403) {
+        setCooldown(account.id, 5 * 60_000);
+        lastError = new UpstreamError(403, "upstream_forbidden", message);
+      } else if (special.status >= 500) {
+        setCooldown(account.id, 60_000);
+        lastError = new UpstreamError(special.status, "upstream_unavailable", message);
+      } else {
+        // 请求级失败（400/404/409…）：同渠道重放无意义，不冷却，换号/换渠道重试
+        tried400.add(account.id);
+        lastError = new UpstreamError(special.status, "upstream_rejected", message);
+        logInfo("gateway", `上游 ${special.status}：${account.id.slice(0, 12)}（换号/换渠道重试）`, { message });
+      }
+      continue;
+    }
+    let upstreamBody;
+    if (isAnthropic) {
+      const anthropicBody = buildAnthropicUpstreamBody({
+        rawAnthropicBuffer,
+        bodyBuffer,
+        modelId: modelInfo.modelId,
+        provider,
+        account,
+      });
+      upstreamBody = Buffer.from(JSON.stringify(anthropicBody), "utf8");
+    } else {
+      // 出站前清孤儿 tool_call↔tool 配对，防上游「工具记录不完整」400 顶死会话
+      upstreamBody = replaceModelInBody(sanitizeToolPairing(outboundBuffer), modelInfo.modelId);
+    }
+    // 腾讯 WorkBuddy / CodeBuddy 的 WAF 会对 "DeepSeek Harness" 直接返回 11128，
+    // 属于请求入口的纯文本拦截而非模型拒绝。仅在 codebuddy 渠道插入零宽空格规避，
+    // 其它渠道不动（无必要，且避免无谓改报文）。见 gateway/dsh-sanitize.js。
+    if (String(account.provider).startsWith("codebuddy-")) {
+      upstreamBody = sanitizeDshBuffer(upstreamBody);
+    }
+    if (provider.chat?.forceStream && provider.chat.format === "openai") {
+      try {
+        const forced = JSON.parse(upstreamBody.toString("utf8"));
+        forced.stream = true;
+        upstreamBody = Buffer.from(JSON.stringify(forced), "utf8");
+      } catch {
+        // 保持原样，交给上游判断
+      }
+    }
+
+    const effectiveRelay = await resolveAccountRelay(account, relay);
+    const doFetch = effectiveRelay
+      ? (url, init) => relayFetch(effectiveRelay, url, init)
+      : (url, init) => directFetch(url, init);
+
+    /**
+     * 发一次上游请求。
+     *
+     * 抽成函数是为了支持「401 → 强制续期 → 原样重试一次」：重试必须复用完全相同的
+     * 请求体与头，只换 token，否则重试出来的结果不可比。
+     */
+    const performFetch = async (tokenValue, bodyOverride = null) => {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), FIRST_BYTE_TIMEOUT_MS);
+      if (opts.requestAborted) {
+        opts.requestAborted.on?.("close", () => {
+          if (opts.requestAborted.destroyed) controller.abort();
+        });
+      }
+      // Z.AI Coding Plan（JWT）通道要求阿里云无痕验证参数，否则上游按风控拒绝。
+      // 用凭据形态判断：JWT 是 3 段点分；API Key 形态（apiKey.secret 或裸 key）不需要验证码。
+      // 取参数走预解池，稳态下是内存命中。
+      let captchaHeaders = {};
+      const tokenStr = String(tokenValue || "");
+      const isJwt = tokenStr.split(".").length === 3 && !tokenStr.includes(" ");
+      if (account.provider === "zcode-zai" && isJwt) {
+        const verify = await getVerifyParam();
+        if (verify) captchaHeaders = { [CAPTCHA_HEADER]: verify };
+      }
+        // ZCode 系渠道（bigmodel/zai）：服务端会把开放平台端点改写到
+        // zcode.z.ai/api/v1/ultra（并改用 X-Zcode-Authorization）。打旧端点照样
+        // 200，但前缀缓存命中率塌到 0~20%（2026-10-25 实测）。映射表由上游下发，
+        // 失败 fail-open 保持原 URL。见 gateway/zcode-endpoint.js。
+        let fetchUrl = chatUrl;
+        let zcodeAuthHeader = null;
+        if (String(account.provider).startsWith("zcode")) {
+          const routed = await routeZcodeUrl(chatUrl, tokenValue, account.meta || {});
+          fetchUrl = routed.url;
+          zcodeAuthHeader = routed.authHeader;
+        }
+      try {
+        const response = await fetchCodeBuddyWithChannelFallback(doFetch, fetchUrl, {
+          method: "POST",
+          headers: {
+            ...headersFor(provider, tokenValue, account.meta, upstreamSessionId),
+            ...(account.provider.startsWith("codebuddy-") ? codebuddyConversationHeaders(sessionKey, account.meta, tokenValue, provider.host) : {}),
+            ...(isAnthropic && (provider.id === "opencode-zen" || provider.id === "opencode-go")
+              ? { "x-api-key": tokenValue, "anthropic-version": "2023-06-01" }
+              : {}),
+            ...captchaHeaders,
+            // 端点映射指定的鉴权头（如 X-Zcode-Authorization），与原有头并存
+            ...(zcodeAuthHeader ? { [zcodeAuthHeader]: tokenValue } : {}),
+            "Content-Type": "application/json",
+            Accept: "text/event-stream",
+          },
+          body: bodyOverride || upstreamBody,
+          signal: controller.signal,
+        }, account.provider);
+        clearTimeout(timeout);
+        return response;
+      } catch (err) {
+        clearTimeout(timeout);
+        if (controller.signal.aborted && !opts.requestAborted?.aborted) {
+          throw new UpstreamError(504, "upstream_timeout", "上游首字节超时");
+        }
+        throw new UpstreamError(502, "upstream_error", "上游不可达");
+      }
+    };
+
+    let res = await performFetch(token);
+
+    /**
+     * 401 → 强制续期 → 重试一次（同账号）。
+     *
+     * ── 为什么必须这么做 ──────────────────────────────────────
+     * 选账号时的 `needsRefresh` 只在**临期 5 分钟**内为真。token 恰好在这一瞬过期、
+     * 或上游提前作废旧 token 时，到这里就是一个 401。原逻辑对 401 直接
+     * `markAccountInvalid` —— 把账号钉成 `credential_invalid` 并停用，而实际上
+     * 手里就握着一个能刷新它的 refresh_token。
+     *
+     * 实测后果：用户看到「很多账号莫名失效，只能删掉重登」，而账号本身完全健康。
+     * 上游实测 的统一做法是：401 时强制刷一次并原地重试一次，
+     * 用 `refreshed` 标志保证每账号每请求最多重试一次，避免打转。
+     *
+     * 与上方 `needsRefresh` 分支的区别：那个是「预判将过期」，这个是「已被拒绝」，
+     * 后者的证据更强，所以这里用 force 语义（忽略时间窗口）刷。
+     */
+    if (res.status === 401 && refreshable && !refreshedOn401.has(account.id)) {
+      refreshedOn401.add(account.id);
+      const forced = await forceRefreshOn401(account, rt, token, opts.persistAccountPatch);
+      if (forced?.invalid) {
+        evictBinding();
+        await markAccountInvalid(account, opts.persistAccountPatch, forced.message);
+        setCooldown(account.id, 300_000);
+        lastError = new UpstreamError(401, "upstream_auth", forced.message);
+        continue;
+      }
+      if (forced?.accessToken) {
+        token = forced.accessToken;
+        logInfo("gateway", `上游 401，已强制续期并重试：${account.id.slice(0, 12)}`);
+        res = await performFetch(token);
+      }
+    }
+
+    // 确定性参数 400（max_tokens 超上限 / reasoning_effort 非法）：按上游给的界改写
+    // 出站体后同账号原地重发一次。换号救不了这类错误——所有账号拿到的请求体相同。
+    if (res.status === 400 && !paramFixTried) {
+      let fix = null;
+      try {
+        fix = paramFixFrom400(await upstreamErrorMessage(res.clone(), ""));
+      } catch {
+        fix = null;
+      }
+      const fixed = fix && applyParamFixToBody(upstreamBody, fix);
+      if (fixed) {
+        paramFixTried = true;
+        logInfo("gateway", `上游 400 参数修复重试：${account.id.slice(0, 12)}`);
+        res = await performFetch(token, fixed);
+      }
+    }
+
+    if (res.status === 401) {
+      logError("gateway", `上游 401：${account.id.slice(0, 12)}（换号重试）`);
+      lastError = await handleUnrecoverable401(account, hasCredential, opts, {
+        evict: evictBinding,
+        message: "上游鉴权失败",
+      });
+      continue;
+    }
+
+    if (res.status === 429) {
+      evictBinding();
+      // ── 429 要分两种，不能一律按「临时限流」冷却 60 秒 ────────────
+      // CodeBuddy 的 429 是**额度用完**（日/周/月包 + 各 Bonus Pack 都烧光），
+      // 冷却几十秒再试必然还是失败。用户实测其它渠道不是这样 —— 它们的 429
+      // 多为真·限流，几十秒后就恢复，按 retry-after 处理才对。
+      // 所以按**渠道白名单**分（isQuotaExhaustion429），不做全局文案猜测。
+      //
+      // 冷却时长也不写死「次日 04:00」：CodeBuddy 每个号、每个包的重置时刻
+      // 都不同（实测 Monthly 到 11-30、Bonus Pack 1 到次日 08:54、
+      // Bonus Pack 2 到后天 09:58…），用 quotaExhaustedCooldownMs 取该号
+      // 最近的将来重置点。
+      const limitedText = await res.text().catch(() => "");
+      if (isQuotaExhaustion429(account)) {
+        setCooldown(account.id, quotaExhaustedCooldownMs(account));
+        lastError = new UpstreamError(429, "upstream_quota", "上游日额度已用完（冷却至次日）");
+        logInfo(
+          "gateway",
+          `上游 429 额度用完：${account.id.slice(0, 12)}（冷却至该号额度重置时刻）`
+        );
+      } else {
+        setCooldown(account.id, retryAfterMs(res));
+        lastError = new UpstreamError(429, "upstream_rate_limited", "上游限流");
+        logInfo("gateway", `上游 429：${account.id.slice(0, 12)}（冷却后换号）`);
+      }
+      continue;
+    }
+    if (res.status === 402) {
+      evictBinding();
+      setCooldown(account.id, dailyQuotaCooldownMs(account, nextDayFourAm()));
+      lastError = new UpstreamError(402, "upstream_quota", "上游额度不足");
+      continue;
+    }
+    if (res.status === 403) {
+      evictBinding();
+      setCooldown(account.id, 5 * 60_000);
+      lastError = new UpstreamError(403, "upstream_forbidden", "上游拒绝访问");
+      continue;
+    }
+    if (res.status === 400) {
+      // 11148 工具配对校验：不冷却、不重复撞号；真实限流/额度错误按响应分流。
+      evictBinding();
+      tried400.add(account.id);
+      const message = await upstreamErrorMessage(res, `上游错误（HTTP 400，${account.provider}）`);
+      const pairing = /11148|tool calls and tool results do not match/i.test(message);
+      if (QUOTA_TEXT_RE.test(message)) {
+        const retryMs = retryAfterMs(res, 0);
+        setCooldown(account.id, retryMs > 0 ? retryMs : dailyQuotaCooldownMs(account, nextDayFourAm()));
+        lastError = new UpstreamError(402, "upstream_quota", message);
+      } else {
+        const retryMs = pairing ? 0 : retryAfterMs(res, 0);
+        if (retryMs > 0) setCooldown(account.id, retryMs);
+        lastError = new UpstreamError(400, "upstream_rejected", message);
+        logInfo("gateway", `上游 400：${account.id.slice(0, 12)}（换号/换渠道重试）`, { message });
+      }
+      continue;
+    }
+    if (res.status >= 500) {
+      evictBinding();
+      setCooldown(account.id, 60_000);
+      lastError = new UpstreamError(res.status, "upstream_unavailable", "上游临时不可用");
+      continue;
+    }
+    if (res.status >= 300) {
+      // 兜底：任何未列举的上游报错（3xx/404/409/422…）同样换号/换渠道，不透传给客户端
+      evictBinding();
+      tried400.add(account.id);
+      const message = await upstreamErrorMessage(res, `上游错误（HTTP ${res.status}）`);
+      if (QUOTA_TEXT_RE.test(message)) {
+        const retryMs = retryAfterMs(res, 0);
+        setCooldown(account.id, retryMs > 0 ? retryMs : dailyQuotaCooldownMs(account, nextDayFourAm()));
+        lastError = new UpstreamError(402, "upstream_quota", message);
+      } else {
+        lastError = new UpstreamError(res.status, "upstream_rejected", message);
+        logInfo("gateway", `上游 ${res.status}：${account.id.slice(0, 12)}（换号/换渠道重试）`, { message });
+      }
+      continue;
+    }
+
+    cooldowns.delete(account.id);
+    logInfo("gateway", "上游调用完成", {
+      provider: account.provider,
+      status: res.status,
+      relay: effectiveRelay?.id || null,
+    });
+
+    const normalized = isAnthropic ? normalizeAnthropicUpstream(res, modelInfo.modelId) : res;
+    return { upstreamResponse: normalized, account, modelInfo, provider, relay: effectiveRelay || null };
+  }
+
+  if (listEnabledAccounts(accounts, modelInfo.providerIds).length === 0) {
+    throw new UpstreamError(503, "no_available_account", "该模型暂无可用账号");
+  }
+  throw lastError || new UpstreamError(503, "no_available_account", "无可用账号");
+}
+
+const groupCursors = new Map();
+
+function memberWeight(member) {
+  const weight = Math.round(Number(member?.weight));
+  if (!Number.isFinite(weight)) return 1;
+  return Math.min(100, Math.max(1, weight));
+}
+
+/** 权重随机排序；全部权重为 1 时保持原顺序，避免改变旧分组行为。 */
+function weightedOrder(candidates) {
+  if (!candidates.some((candidate) => memberWeight(candidate.member) > 1)) return candidates;
+  return candidates
+    .map((candidate) => ({
+      candidate,
+      // 负载均衡用随机数，不使用 Math.random，避免被安全扫描标记为可预测。
+      rank: (randomInt(0, 2 ** 32) / 2 ** 32) ** (1 / memberWeight(candidate.member)),
+    }))
+    .sort((a, b) => b.rank - a.rank)
+    .map((item) => item.candidate);
+}
+
+/**
+ * 手动模型分组：成员可以来自不同 provider/channel，使用各自不同的上游模型 id。
+ * - sticky：会话绑定成员+账号；首次按权重随机（全 1 时按配置顺序），失败才切下一个。
+ * - round_robin：按成员顺序轮换，权重决定一个轮次内的出现次数。
+ * - weighted：每次请求按权重随机，不做会话绑定。
+ */
+async function recordGroupQuotaExhaustion(account, group) {
+  if (group.expiryPriority === false || !account?.meta?.quotaExpiry) return;
+  const expiry = markAccountQuotaExhausted(account);
+  if (!expiry) return;
+  try {
+    await mergeAccountsMeta({ [account.id]: expiry });
+  } catch (err) {
+    logWarn("gateway", `额度耗尽元数据落盘失败：${account.id.slice(0, 12)}（${err.message || err}）`);
+  }
+}
+
+async function callGroupUpstream(opts, group) {
+  const { bodyBuffer, rawAnthropicBuffer = null, accounts, keyringKey, relay } = opts;
+  const sessionKey = sessionKeyFrom(bodyBuffer);
+  const bindKey = sessionKey ? `g:${group.id}:${sessionKey}` : null;
+  const binding = bindKey ? sessions.get(bindKey) : null;
+
+  if (group.expiryPriority !== false) {
+    try {
+      await refreshExpiredQuotas(accounts);
+    } catch (err) {
+      logWarn("gateway", `到期额度自动刷新失败：${err.message || err}`);
+    }
+  }
+
+  const candidates = [];
+  // 自定义渠道成员没有账号：provider 为渠道 id（ch-…）时直接作为候选，用渠道自身凭据。
+  const customChannels = await readCustomChannels({ withSecrets: true }).catch(() => []);
+  for (let index = 0; index < group.members.length; index++) {
+    const member = group.members[index];
+    const channel = customChannels.find((c) => c.id === member.provider);
+    if (channel) {
+      if (channel.enabled === false) continue;
+      const hit = channel.models.find((id) => id === member.model);
+      if (!hit) continue;
+      candidates.push({
+        index,
+        member,
+        customChannel: channel,
+        // 自定义渠道无账号：伪造稳定 id 供冷却/粘性绑定使用
+        account: { id: `custom:${channel.id}`, provider: channel.id },
+      });
+      continue;
+    }
+    const available = accounts.filter(
+      (a) =>
+        a.enabled !== false &&
+        a.status !== "credential_invalid" &&
+        a.provider === member.provider &&
+        !isCooling(a.id)
+    );
+    if (available.length === 0) continue;
+    if (group.expiryPriority !== false) {
+      // 全账号候选池：先按所有成员的额度到期时间统一排序，失败才尝试全局下一账号。
+      for (const account of available) {
+        const picked = selectAccount([account], [member.provider], keyringKey, { expiryPriority: true });
+        if (picked) candidates.push({ index, member, ...picked });
+      }
+    } else {
+      const picked = selectAccount(available, [member.provider], keyringKey);
+      if (picked) candidates.push({ index, member, ...picked });
+    }
+  }
+  if (candidates.length === 0) {
+    throw new UpstreamError(503, "no_available_account", `分组 ${group.name} 暂无可用账号（可能正在冷却）`);
+  }
+
+  // 「该账号已因 401 强制续期重试过」：每个账号每请求最多续期重试一次，
+  // 否则续期后仍是 401 会陷入「刷新→重试→401→刷新」的循环。
+  // 必须在本函数内声明——它是 callGroupUpstream 私有的，与单模型路径那个同名 Set 无关
+  // （各自管自己这次调用的账号集合）。
+  const refreshedOn401 = new Set();
+  // 参数修复重试（同非分组路径）：max_tokens 超限 / reasoning_effort 非法的确定性 400，
+  // 改参后同成员重发一次，每请求最多一次。
+  let paramFixTried = false;
+
+  let ordered = candidates;
+  if (group.strategy === "round_robin") {
+    // 权重展开成轮转环：权重 3 的成员在一个轮次里出现 3 次。
+    const ring = candidates.flatMap((candidate) =>
+      Array.from({ length: memberWeight(candidate.member) }, () => candidate)
+    );
+    const key = `group:${group.id}`;
+    const start = (groupCursors.get(key) || 0) % ring.length;
+    groupCursors.set(key, start + 1);
+    const seen = new Set();
+    ordered = [...ring.slice(start), ...ring.slice(0, start)].filter((candidate) => {
+      const id = `${candidate.account.id}:${candidate.index}`;
+      if (seen.has(id)) return false;
+      seen.add(id);
+      return true;
+    });
+  } else if (group.strategy === "weighted") {
+    ordered = weightedOrder(candidates);
+  } else if (binding) {
+    const idx = ordered.findIndex(
+      (candidate) => candidate.account.id === binding.accountId && candidate.index === binding.memberIndex
+    );
+    // 绑定账号已被冷却 → 丢弃粘性绑定按权重重排，避免每轮先撞失败账号
+    if (idx >= 0 && !isCooling(ordered[idx].account.id)) {
+      const [bound] = ordered.splice(idx, 1);
+      ordered = [bound, ...weightedOrder(ordered)];
+    } else if (idx >= 0) {
+      sessions.delete(bindKey);
+      ordered = weightedOrder(ordered);
+    }
+  } else {
+    ordered = weightedOrder(candidates);
+  }
+  // 到期优先是跨渠道的绝对主排序；同到期时间按分组配置顺序，不再随机漂移。
+  if (group.expiryPriority !== false) {
+    ordered = orderByExpiryPriority(ordered, (candidate) => candidate.account, (candidate) => candidate.index);
+    // 同 provider 重复成员只合并「账号 + 模型」完全相同的候选，不吞掉该账号的其它模型。
+    const seenAccounts = new Set();
+    ordered = ordered.filter((candidate) => {
+      const key = `${candidate.account.id}::${candidate.member.model}`;
+      if (seenAccounts.has(key)) return false;
+      seenAccounts.add(key);
+      return true;
+    });
+  }
+
+  let lastError = null;
+  // 该成员账号本次失败：粘性绑定不再指回它（与单模型路径 evictBinding 同语义）
+  const evictBinding = (account) => {
+    if (bindKey && sessions.get(bindKey)?.accountId === account.id) sessions.delete(bindKey);
+  };
+  const queue = ordered.slice(0, MAX_ATTEMPTS);
+  let attempts = 0;
+  for (const candidate of queue) {
+    if (isCooling(candidate.account.id)) continue;
+    if (attempts >= MAX_ATTEMPTS) break;
+    attempts += 1;
+    const { account, accessToken, refreshToken: rt, needsRefresh, member, index, customChannel } = candidate;
+    if (customChannel) {
+      // 自定义渠道成员：走渠道自身凭据与协议，不参与账号刷新/冷却语义
+      try {
+        const custom = await callCustomUpstream(opts, {
+          channel: customChannel,
+          modelId: member.model,
+          fullId: `custom/${customChannel.id}/${member.model}`,
+        });
+        // 渠道内多密钥轮换只处理鉴权/限流/额度/5xx；其余失败状态（400/404…）
+        // 会被原样返回——分组层不透传，读出文案切下一个成员（额度文案按 402 语义冷却）。
+        if (custom.upstreamResponse.status >= 300) {
+          const message = await upstreamErrorMessage(
+            custom.upstreamResponse,
+            `自定义渠道错误（HTTP ${custom.upstreamResponse.status}）`
+          );
+          evictBinding(account);
+          if (QUOTA_TEXT_RE.test(message)) {
+            setCooldown(account.id, dailyQuotaCooldownMs(account, nextDayFourAm()));
+            lastError = new UpstreamError(402, "upstream_quota", message);
+          } else {
+            lastError = new UpstreamError(custom.upstreamResponse.status, "upstream_rejected", message);
+            logInfo("gateway", `分组 ${group.name} 自定义渠道 ${customChannel.name} HTTP ${custom.upstreamResponse.status}（切下个成员）`, { message });
+          }
+          continue;
+        }
+        if (bindKey) {
+          sessions.set(bindKey, { accountId: account.id, memberIndex: index, untilMs: Date.now() + SESSION_TTL_MS });
+        }
+        logInfo("gateway", `分组 ${group.name} → 自定义渠道 ${customChannel.name}/${member.model}`, {
+          status: custom.upstreamResponse.status,
+        });
+        return {
+          ...custom,
+          modelInfo: {
+            family: "custom",
+            groupId: group.id,
+            groupName: group.name,
+            modelId: member.model,
+            fullId: `group/${group.name}`,
+            providerIds: [customChannel.id],
+          },
+        };
+      } catch (err) {
+        evictBinding(account);
+        // 4xx 鉴权/请求错误不重试同一个渠道，但仍切下一个成员
+        lastError = err instanceof UpstreamError
+          ? err
+          : new UpstreamError(502, "custom_channel_error", err.message || "自定义渠道不可达");
+        continue;
+      }
+    }
+    const provider = getProvider(account.provider);
+    if (!provider) continue;
+
+    let token = accessToken;
+    // 与非分组路径同一门控：按「有没有续期实现」判，而不是 provider.oauth
+    const refreshable = canAutoRefresh(account.provider, refreshMeta(account, accessToken), provider);
+    const hasCredential = Boolean(rt)
+      || (usesReloginRenewal(account.provider) && refreshable)
+      || (TOKEN_ONLY_REFRESH_PROVIDERS.has(account.provider) && Boolean(accessToken));
+    if (needsRefresh && hasCredential && refreshable) {
+      // 与单模型路径同语义：refresh_token 吊销 → 标记账号失效并冷却换成员，而非整组 500
+      let refreshed = null;
+      try {
+        refreshed = await refreshToken(account.provider, rt, undefined, refreshMeta(account, accessToken));
+      } catch (err) {
+        if (err?.code === "credential_invalid") {
+          evictBinding(account);
+          await markAccountInvalid(account, opts.persistAccountPatch, err.message);
+          setCooldown(account.id, 300_000);
+          lastError = new UpstreamError(401, "upstream_auth", err.message);
+          continue;
+        }
+        evictBinding(account);
+        setCooldown(account.id, 30_000);
+        lastError = new UpstreamError(502, "upstream_error", err.message || "令牌刷新失败");
+        continue;
+      }
+      if (refreshed) {
+        token = refreshed.accessToken;
+        if (opts.persistAccountPatch) await opts.persistAccountPatch(account.id, refreshed);
+      }
+    }
+
+    // catpaw 走专用通道（chat: null），chatUrl 在它的分支里不使用；
+    // 提前算 URL 必须先判空，否则 catpaw 排在分组首位时请求直接 500。
+    const memberModelInfo = resolveModel(`${member.provider}/${member.model}`);
+    const isAnthropic = provider.id === "kimicode"
+      ? memberModelInfo?.format === "anthropic"
+      : memberModelInfo?.format === "anthropic" || provider.chat?.format === "anthropic";
+    // 同非分组路径：内部 cache_control 承载字段只对 Anthropic 形上游有意义
+    const outboundBuffer = isAnthropic ? bodyBuffer : stripCacheControlBuffer(bodyBuffer);
+    const chatUrl = provider.id === "kimicode"
+      ? kimiCodeMessagesUrl(account.meta || {}, { betaApi: memberModelInfo?.betaApi === true })
+      : provider.chat
+        ? (isAnthropic && provider.chat.anthropicBaseUrl ? provider.chat.anthropicBaseUrl : provider.chat.baseUrl)
+        : null;
+    const upstreamSessionId = String(account.provider).startsWith("zcode")
+      ? resolveZcodeSessionId(opts.clientSessionId, sessionKey, account.id)
+      : "";
+    if (provider.id === "catpaw") {
+      // 同上：requestAborted 不是 AbortSignal，先翻译成真正的 controller.signal
+      const catpawAbort = new AbortController();
+      if (opts.requestAborted) {
+        opts.requestAborted.on?.("close", () => {
+          if (opts.requestAborted.destroyed) catpawAbort.abort();
+        });
+      }
+      try {
+        const upstreamResponse = await callCatpawChat({
+          token,
+          uid: account.meta?.uid,
+          bodyBuffer: outboundBuffer,
+          modelId: member.model,
+          signal: catpawAbort.signal,
+        });
+        return {
+          upstreamResponse,
+          account,
+          modelInfo: {
+            family: "catpaw",
+            groupId: group.id,
+            groupName: group.name,
+            modelId: member.model,
+            fullId: `group/${group.name}`,
+            providerIds: [account.provider],
+          },
+          provider,
+          relay: null,
+        };
+      } catch (err) {
+        // 客户端主动断开：不冷却成员，直接结束整组尝试
+        if (catpawAbort.signal.aborted) {
+          lastError = new UpstreamError(499, "client_closed_request", "客户端已断开");
+          break;
+        }
+        const status = Number(err?.status || err?.statusCode) || 502;
+        const message = err?.message || "CatPaw 上游失败";
+        evictBinding(account);
+        if (status === 402 || QUOTA_TEXT_RE.test(message)) {
+          await recordGroupQuotaExhaustion(account, group);
+          setCooldown(account.id, dailyQuotaCooldownMs(account, nextDayFourAm()));
+              lastError = new UpstreamError(402, "upstream_quota", message);
+        } else if (status === 401 || status === 403) {
+          setCooldown(account.id, status === 401 ? 60_000 : 5 * 60_000);
+          lastError = new UpstreamError(status, "upstream_auth", message);
+        } else if (status === 429) {
+          // 429 分两种：CodeBuddy 是额度用完 → 冷却到该号自己的重置时刻；其余按 60 秒。
+          if (isQuotaExhaustion429(account)) {
+            setCooldown(account.id, quotaExhaustedCooldownMs(account));
+            lastError = new UpstreamError(429, "upstream_quota", message);
+            logInfo("gateway", `上游 429 额度用完：${account.id.slice(0, 12)}（冷却至该号额度重置时刻）`);
+          } else {
+            setCooldown(account.id, 60_000);
+            lastError = new UpstreamError(429, "upstream_rate_limited", message);
+          }
+        } else if (status >= 500) {
+          setCooldown(account.id, 60_000);
+          lastError = new UpstreamError(status, "upstream_unavailable", message);
+        } else {
+          setCooldown(account.id, 30_000);
+          lastError = new UpstreamError(status, "catpaw_error", message);
+        }
+        continue;
+      }
+    }
+    let special;
+    try {
+      special = await callSpecialProvider({
+        provider,
+        token,
+        refreshToken: rt,
+        account,
+        bodyBuffer: outboundBuffer,
+        modelId: member.model,
+        modelFormat: memberModelInfo?.format,
+        persistAccount: opts.persistAccountPatch
+          ? (patch) => opts.persistAccountPatch(account.id, patch)
+          : null,
+      });
+    } catch (err) {
+      evictBinding(account);
+      setCooldown(account.id, 30_000);
+      lastError = new UpstreamError(502, "upstream_error", err.message || "上游不可达");
+      continue;
+    }
+    // 专用通道成员的 401 → 强制续期 → 重试一次（与非分组路径同语义）。
+    // 这些渠道（minimax/trae/qoder/cline/autoclaw/accio/codearts/antigravity/
+    // orcaterm/xiaohuanxiong…）全部 chat: null，只会走到这里；不补这一段，
+    // 分组里用它们时 401 依然会把健康账号直接判成 credential_invalid。
+    if (special && special.status === 401 && refreshable && !refreshedOn401.has(account.id)) {
+      refreshedOn401.add(account.id);
+      const forced = await forceRefreshOn401(account, rt, token, opts.persistAccountPatch);
+      if (forced?.invalid) {
+        evictBinding(account);
+        await markAccountInvalid(account, opts.persistAccountPatch, forced.message);
+        setCooldown(account.id, 300_000);
+        lastError = new UpstreamError(401, "upstream_auth", forced.message);
+        continue;
+      }
+      if (forced?.accessToken) {
+        token = forced.accessToken;
+        logInfo("gateway", `上游 401，已强制续期并重试：${account.id.slice(0, 12)}`);
+        try {
+          special = await callSpecialProvider({
+            provider,
+            token,
+            refreshToken: rt,
+            account,
+            bodyBuffer: outboundBuffer,
+            modelId: member.model,
+            modelFormat: memberModelInfo?.format,
+            persistAccount: opts.persistAccountPatch
+              ? (patch) => opts.persistAccountPatch(account.id, patch)
+              : null,
+          });
+        } catch (err) {
+          evictBinding(account);
+          setCooldown(account.id, 30_000);
+          lastError = new UpstreamError(502, "upstream_error", err.message || "上游不可达");
+          continue;
+        }
+      }
+    }
+    if (special) {
+      if (special.status >= 200 && special.status < 300) {
+        // kimiwork 上游是 Anthropic Messages：响应先归一成 OpenAI 形（同主路径）
+        const upstreamResponse = provider.id === "kimiwork"
+          ? normalizeAnthropicUpstream(special, member.model)
+          : special;
+        return {
+          upstreamResponse,
+          account,
+          modelInfo: {
+            family: provider.family,
+            groupId: group.id,
+            groupName: group.name,
+            modelId: member.model,
+            fullId: `group/${group.name}`,
+            providerIds: [account.provider],
+          },
+          provider,
+          relay: null,
+        };
+      }
+      // 上游任何报错都切下一个成员：错误文案先读出来，已知账号级失败按冷却语义处理，
+      // 其余（含用 400 承载「积分不足」的渠道）按文案分流，请求级失败不冷却。
+      const message = await upstreamErrorMessage(special, `上游错误（HTTP ${special.status}）`);
+      evictBinding(account);
+      if (special.status === 401) {
+        lastError = await handleUnrecoverable401(account, hasCredential, opts, {
+          evict: () => evictBinding(account),
+          message,
+        });
+      } else if (special.status === 429) {
+        // 429 分两种：CodeBuddy 是额度用完 → 冷却到该号自己的重置时刻；
+      // 其余渠道按 retry-after。
+        // 详见 isQuotaExhaustion429() 的注释。
+        if (isQuotaExhaustion429(account)) {
+          setCooldown(account.id, quotaExhaustedCooldownMs(account));
+          lastError = new UpstreamError(429, "upstream_quota", message);
+          logInfo("gateway", `上游 429 额度用完：${account.id.slice(0, 12)}（冷却至该号额度重置时刻）`);
+        } else {
+          setCooldown(account.id, retryAfterMs(special));
+          lastError = new UpstreamError(429, "upstream_rate_limited", message);
+        }
+      } else if (special.status === 402 || QUOTA_TEXT_RE.test(message)) {
+        await recordGroupQuotaExhaustion(account, group);
+        setCooldown(account.id, dailyQuotaCooldownMs(account, nextDayFourAm()));
+          lastError = new UpstreamError(402, "upstream_quota", message);
+      } else if (special.status === 403) {
+        setCooldown(account.id, 5 * 60_000);
+        lastError = new UpstreamError(403, "upstream_forbidden", message);
+      } else if (special.status >= 500) {
+        setCooldown(account.id, 60_000);
+        lastError = new UpstreamError(special.status, "upstream_unavailable", message);
+      } else {
+        lastError = new UpstreamError(special.status, "upstream_rejected", message);
+        logInfo("gateway", `分组 ${group.name} 上游 ${special.status}：${account.id.slice(0, 12)}（切下个成员）`, { message });
+      }
+      continue;
+    }
+    let upstreamBody;
+    if (isAnthropic) {
+      let openaiBody;
+      try {
+        openaiBody = JSON.parse(bodyBuffer.toString("utf8"));
+      } catch {
+        throw new UpstreamError(400, "bad_request", "请求体不是合法 JSON");
+      }
+      const anthropicBody = buildAnthropicUpstreamBody({
+        rawAnthropicBuffer,
+        bodyBuffer,
+        modelId: member.model,
+        provider,
+        account,
+      });
+      upstreamBody = Buffer.from(JSON.stringify(anthropicBody), "utf8");
+    } else {
+      upstreamBody = replaceModelInBody(sanitizeToolPairing(outboundBuffer), member.model);
+    }
+    // 同非分组路径：codebuddy 渠道需规避 WAF 的 DeepSeek Harness 关键词拦截
+    if (String(account.provider).startsWith("codebuddy-")) {
+      upstreamBody = sanitizeDshBuffer(upstreamBody);
+    }
+    if (provider.chat?.forceStream && provider.chat.format === "openai") {
+      try {
+        const forced = JSON.parse(upstreamBody.toString("utf8"));
+        forced.stream = true;
+        upstreamBody = Buffer.from(JSON.stringify(forced), "utf8");
+      } catch {
+        // 保持原样，交给上游判断
+      }
+    }
+
+    const effectiveRelay = await resolveAccountRelay(account, relay);
+    const doFetch = effectiveRelay
+      ? (url, init) => relayFetch(effectiveRelay, url, init)
+      : (url, init) => directFetch(url, init);
+
+    // 与非分组路径同一套：发一次请求（可换 token 重发），支持 401 后续期重试
+    const performFetch = async (tokenValue, bodyOverride = null) => {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), FIRST_BYTE_TIMEOUT_MS);
+      if (opts.requestAborted) {
+        opts.requestAborted.on?.("close", () => {
+          if (opts.requestAborted.destroyed) controller.abort();
+        });
+      }
+      // Z.AI Coding Plan（JWT）通道要求阿里云无痕验证参数，否则上游按风控拒绝。
+      let captchaHeaders = {};
+      const tokenStr = String(tokenValue || "");
+      const isJwt = tokenStr.split(".").length === 3 && !tokenStr.includes(" ");
+      if (account.provider === "zcode-zai" && isJwt) {
+        const verify = await getVerifyParam();
+        if (verify) captchaHeaders = { [CAPTCHA_HEADER]: verify };
+      }
+        // ZCode 系渠道（bigmodel/zai）：服务端会把开放平台端点改写到
+        // zcode.z.ai/api/v1/ultra（并改用 X-Zcode-Authorization）。打旧端点照样
+        // 200，但前缀缓存命中率塌到 0~20%（2026-10-25 实测）。映射表由上游下发，
+        // 失败 fail-open 保持原 URL。见 gateway/zcode-endpoint.js。
+        let fetchUrl = chatUrl;
+        let zcodeAuthHeader = null;
+        if (String(account.provider).startsWith("zcode")) {
+          const routed = await routeZcodeUrl(chatUrl, tokenValue, account.meta || {});
+          fetchUrl = routed.url;
+          zcodeAuthHeader = routed.authHeader;
+        }
+      try {
+        const response = await fetchCodeBuddyWithChannelFallback(doFetch, fetchUrl, {
+          method: "POST",
+          headers: {
+            ...headersFor(provider, tokenValue, account.meta, upstreamSessionId),
+            ...(account.provider.startsWith("codebuddy-") ? codebuddyConversationHeaders(sessionKey, account.meta, tokenValue, provider.host) : {}),
+            ...(isAnthropic && (provider.id === "opencode-zen" || provider.id === "opencode-go")
+              ? { "x-api-key": tokenValue, "anthropic-version": "2023-06-01" }
+              : {}),
+            ...captchaHeaders,
+            // 端点映射指定的鉴权头（如 X-Zcode-Authorization），与原有头并存
+            ...(zcodeAuthHeader ? { [zcodeAuthHeader]: tokenValue } : {}),
+            "Content-Type": "application/json",
+            Accept: "text/event-stream",
+          },
+          body: bodyOverride || upstreamBody,
+          signal: controller.signal,
+        }, account.provider);
+        clearTimeout(timeout);
+        return response;
+      } catch {
+        clearTimeout(timeout);
+        evictBinding(account);
+        setCooldown(account.id, 30_000);
+        lastError = new UpstreamError(502, "upstream_error", "上游不可达");
+        return null;
+      }
+    };
+
+    let res = await performFetch(token);
+    if (!res) continue;
+
+    // 401 → 强制续期 → 重试一次（与非分组路径同语义，理由见那边的注释）。
+    // 分组路径此前同样是「401 直接判账号失效」，会把可续期的账号永久停用。
+    if (res.status === 401 && refreshable && !refreshedOn401.has(account.id)) {
+      refreshedOn401.add(account.id);
+      const forced = await forceRefreshOn401(account, rt, token, opts.persistAccountPatch);
+      if (forced?.invalid) {
+        evictBinding(account);
+        await markAccountInvalid(account, opts.persistAccountPatch, forced.message);
+        setCooldown(account.id, 300_000);
+        lastError = new UpstreamError(401, "upstream_auth", forced.message);
+        continue;
+      }
+      if (forced?.accessToken) {
+        token = forced.accessToken;
+        logInfo("gateway", `上游 401，已强制续期并重试：${account.id.slice(0, 12)}`);
+        const retried = await performFetch(token);
+        if (!retried) continue;
+        res = retried;
+      }
+    }
+
+    // 确定性参数 400：按上游给的界改写出站体后同成员重发一次（同非分组路径）。
+    if (res.status === 400 && !paramFixTried) {
+      let fix = null;
+      try {
+        fix = paramFixFrom400(await upstreamErrorMessage(res.clone(), ""));
+      } catch {
+        fix = null;
+      }
+      const fixed = fix && applyParamFixToBody(upstreamBody, fix);
+      if (fixed) {
+        paramFixTried = true;
+        logInfo("gateway", `分组 ${group.name} 上游 400 参数修复重试：${account.id.slice(0, 12)}`);
+        const retried = await performFetch(token, fixed);
+        if (!retried) continue;
+        res = retried;
+      }
+    }
+
+    if (res.status === 401) {
+      lastError = await handleUnrecoverable401(account, hasCredential, opts, {
+        evict: () => evictBinding(account),
+        message: "上游鉴权失败",
+      });
+      continue;
+    }
+    if (res.status === 429) {
+      evictBinding(account);
+      // 429 分两种：CodeBuddy 是额度用完 → 冷却到该号自己的重置时刻；
+      // 其余渠道按 retry-after。
+      // 必须读响应体才知道是哪一种（上游不给专门错误码）。
+      const limitedText = await res.text().catch(() => "");
+      if (isQuotaExhaustion429(account)) {
+        setCooldown(account.id, quotaExhaustedCooldownMs(account));
+        lastError = new UpstreamError(429, "upstream_quota", "上游日额度已用完（冷却至次日）");
+        logInfo("gateway", `上游 429 额度用完：${account.id.slice(0, 12)}（冷却至该号额度重置时刻）`);
+      } else {
+        setCooldown(account.id, retryAfterMs(res));
+        lastError = new UpstreamError(429, "upstream_rate_limited", "上游限流");
+      }
+      continue;
+    }
+    if (res.status === 402) {
+      evictBinding(account);
+      await recordGroupQuotaExhaustion(account, group);
+      setCooldown(account.id, dailyQuotaCooldownMs(account, nextDayFourAm()));
+      lastError = new UpstreamError(402, "upstream_quota", "上游额度不足");
+      continue;
+    }
+    if (res.status === 403) {
+      evictBinding(account);
+      setCooldown(account.id, 5 * 60_000);
+      lastError = new UpstreamError(403, "upstream_forbidden", "上游拒绝访问");
+      continue;
+    }
+    if (res.status === 400) {
+      evictBinding(account);
+      const message = await upstreamErrorMessage(res, `上游错误（HTTP 400，${account.provider}）`);
+      const pairing = /11148|tool calls and tool results do not match/i.test(message);
+      if (QUOTA_TEXT_RE.test(message)) {
+        await recordGroupQuotaExhaustion(account, group);
+        const retryMs = retryAfterMs(res, 0);
+        setCooldown(account.id, retryMs > 0 ? retryMs : dailyQuotaCooldownMs(account, nextDayFourAm()));
+          lastError = new UpstreamError(402, "upstream_quota", message);
+      } else {
+        const retryMs = pairing ? 0 : retryAfterMs(res, 0);
+        if (retryMs > 0) setCooldown(account.id, retryMs);
+        lastError = new UpstreamError(400, "upstream_rejected", message);
+        logInfo("gateway", `分组 ${group.name} 上游 400：${account.id.slice(0, 12)}（切下个成员）`, { message });
+      }
+      continue;
+    }
+    if (res.status >= 500) {
+      evictBinding(account);
+      setCooldown(account.id, 60_000);
+      lastError = new UpstreamError(res.status, "upstream_unavailable", "上游临时不可用");
+      continue;
+    }
+    if (res.status >= 300) {
+      // 兜底：任何未列举的上游报错（3xx/404/409/422…）同样切下一个成员，不透传给客户端
+      evictBinding(account);
+      const message = await upstreamErrorMessage(res, `上游错误（HTTP ${res.status}）`);
+      if (QUOTA_TEXT_RE.test(message)) {
+        await recordGroupQuotaExhaustion(account, group);
+        const retryMs = retryAfterMs(res, 0);
+        setCooldown(account.id, retryMs > 0 ? retryMs : dailyQuotaCooldownMs(account, nextDayFourAm()));
+          lastError = new UpstreamError(402, "upstream_quota", message);
+      } else {
+        lastError = new UpstreamError(res.status, "upstream_rejected", message);
+        logInfo("gateway", `分组 ${group.name} 上游 ${res.status}：${account.id.slice(0, 12)}（切下个成员）`, { message });
+      }
+      continue;
+    }
+
+    cooldowns.delete(account.id);
+    if (bindKey) {
+      sessions.set(bindKey, { accountId: account.id, memberIndex: index, untilMs: Date.now() + SESSION_TTL_MS });
+    }
+    logInfo("gateway", `分组 ${group.name} → ${account.provider}/${member.model}`, {
+      status: res.status,
+      relay: effectiveRelay?.id || null,
+    });
+    const normalized = isAnthropic ? normalizeAnthropicUpstream(res, member.model) : res;
+    return {
+      upstreamResponse: normalized,
+      account,
+      modelInfo: {
+        family: providerMeta(account.provider)?.family || "group",
+        groupId: group.id,
+        groupName: group.name,
+        modelId: member.model,
+        fullId: `group/${group.name}`,
+        providerIds: [account.provider],
+      },
+      provider,
+      relay: effectiveRelay || null,
+    };
+  }
+
+  throw lastError || new UpstreamError(503, "no_available_account", `分组 ${group.name} 暂无可用成员`);
+}
+
+/** 自定义接口渠道：任意 OpenAI / Anthropic 兼容第三方网关。
+ *
+ * 一个渠道可配多把密钥（轮换 / 多额度）。调度策略：
+ *   按顺序尝试每把 key；鉴权失败(401/403)、限流(429)、额度(402)、5xx 换下一把；
+ *   其它 4xx 属于请求级错误，换 key 也不会成功，直接返回。
+ * 全部失败时抛最后一个错误，并带上尝试过的密钥数。
+ */
+async function callCustomUpstream(opts, { channel, modelId, fullId }) {
+  const { bodyBuffer } = opts;
+  const isAnthropic = channel.protocol === "anthropic";
+  let body;
+  try {
+    body = JSON.parse(bodyBuffer.toString("utf8"));
+  } catch {
+    throw new UpstreamError(400, "bad_request", "请求体不是合法 JSON");
+  }
+  let upstreamBody;
+  if (isAnthropic) {
+    const anthropic = openAIToAnthropicRequest({ ...body, model: modelId }, { forceStream: true });
+    anthropic.model = modelId;
+    anthropic.stream = true;
+    upstreamBody = Buffer.from(JSON.stringify(anthropic), "utf8");
+  } else {
+    // 自定义渠道按 protocol 区分：anthropic 走上面的还原，openai 形同样要清掉承载字段
+    upstreamBody = replaceModelInBody(sanitizeToolPairing(stripCacheControlBuffer(bodyBuffer)), modelId);
+  }
+  const base = channel.baseUrl.replace(/\/+$/, "");
+  const url = /\/chat\/completions$|\/messages$/.test(base)
+    ? base
+    : `${base}${isAnthropic ? "/messages" : "/chat/completions"}`;
+
+  const keyEntries = Array.isArray(channel.apiKeys) && channel.apiKeys.length > 0
+    ? channel.apiKeys
+    : channel.apiKey ? [{ apiKey: channel.apiKey, label: "" }] : [];
+  // 没有配置密钥也要发一次（部分自建网关无需鉴权）
+  const attempts = keyEntries.length > 0 ? keyEntries : [{ apiKey: null, label: "" }];
+
+  let lastError = null;
+  for (let i = 0; i < attempts.length; i++) {
+    const entry = attempts[i];
+    const headers = {
+      "Content-Type": "application/json",
+      Accept: "text/event-stream",
+      ...(isAnthropic ? { "anthropic-version": "2023-06-01" } : {}),
+    };
+    if (entry.apiKey) {
+      if (channel.auth === "x-api-key") headers["x-api-key"] = entry.apiKey;
+      else headers.Authorization = `Bearer ${entry.apiKey}`;
+    }
+
+    let res;
+    try {
+      res = await directFetch(url, { method: "POST", headers, body: upstreamBody, signal: AbortSignal.timeout(300_000) });
+    } catch (err) {
+      lastError = new UpstreamError(502, "custom_channel_error", err.message || "自定义渠道不可达");
+      continue;
+    }
+
+    const retryable = res.status === 401 || res.status === 403 || res.status === 429 || res.status === 402 || res.status >= 500;
+    if (!retryable) {
+      if (attempts.length > 1 && i > 0) {
+        logInfo("gateway", `自定义渠道 ${channel.name} 第 ${i + 1}/${attempts.length} 把密钥可用`);
+      }
+      const normalized = isAnthropic ? normalizeAnthropicUpstream(res, modelId) : res;
+      return {
+        upstreamResponse: normalized,
+        account: null,
+        modelInfo: { family: "custom", modelId, fullId, providerIds: ["custom"] },
+        provider: { id: "custom", family: "custom", label: channel.name, chat: { format: channel.protocol } },
+        relay: null,
+      };
+    }
+
+    const why = res.status === 401 || res.status === 403
+      ? "鉴权失败"
+      : res.status === 429 ? "限流" : res.status === 402 ? "额度不足" : "上游不可用";
+    lastError = new UpstreamError(
+      res.status === 401 || res.status === 403 ? 502 : res.status,
+      res.status === 401 || res.status === 403 ? "custom_channel_auth" : "custom_channel_error",
+      `自定义渠道${why}（密钥 ${i + 1}/${attempts.length}）`
+    );
+    try { await res.body?.cancel(); } catch { /* ignore */ }
+    if (attempts.length > 1) {
+      logInfo("gateway", `自定义渠道 ${channel.name} 密钥 ${i + 1}/${attempts.length} ${why}，换下一把`);
+    }
+  }
+  throw lastError || new UpstreamError(502, "custom_channel_error", "自定义渠道不可达");
+}
+
+/** 账号级中继优先；其次全局中继；账号可再覆盖出口 IP。 */
+async function resolveAccountRelay(account, globalRelay) {
+  let relay = globalRelay || null;
+  if (account.relayId) {
+    try {
+      const selected = await getRelay(account.relayId);
+      if (selected && selected.enabled !== false) relay = selected;
+    } catch {
+      // 中继存储不可读时退回全局中继
+    }
+  }
+  if (relay && account.relayIp) return { ...relay, ip: account.relayIp };
+  return relay;
+}
+
+/** 入站 body 的 model 字段替换为裸 id，并强制 stream。 */
+export function replaceModelInBody(bodyBuffer, modelId) {
+  try {
+    const obj = JSON.parse(bodyBuffer.toString("utf8"));
+    obj.model = modelId;
+    obj.stream = true;
+    // 强制让上游在流末帧带 usage。
+    // OpenAI 兼容上游默认**不一定**发 usage，只有显式传 stream_options.include_usage
+    // 才保证有。不带的话统计拿到的就是 null —— 这正是「同一渠道 OpenAI 协议有数据、
+    // Anthropic 协议全是 —」的原因（两条路径发出的流式请求参数不同）。
+    // 对不支持该字段的上游通常是无害的忽略；真被拒的话由上层重试/换号处理。
+    if (obj.stream === true) {
+      obj.stream_options = { ...(obj.stream_options || {}), include_usage: true };
+    }
+    return Buffer.from(JSON.stringify(obj), "utf8");
+  } catch {
+    return bodyBuffer;
+  }
+}
+
+/** 把 Anthropic 格式上游的 JSON/SSE 归一成 OpenAI 形状。 */
+export function normalizeAnthropicUpstream(res, fallbackModel) {
+  const contentType = res.headers.get("content-type") || "";
+  if (!res.ok || !contentType.includes("text/event-stream")) {
+    // 非流式 JSON：复制响应体后转换；错误体原样保留。
+    return res;
+  }
+  const translator = new AnthropicToOpenAIStream(fallbackModel);
+  const decoder = new TextDecoder();
+  const encoder = new TextEncoder();
+  const stream = res.body.pipeThrough(
+    new TransformStream({
+      transform(chunk, controller) {
+        const text = decoder.decode(chunk, { stream: true });
+        const out = translator.push(text);
+        if (out) controller.enqueue(encoder.encode(out));
+      },
+      flush(controller) {
+        const out = translator.end();
+        if (out) controller.enqueue(encoder.encode(out));
+      },
+    })
+  );
+  return new Response(stream, {
+    status: res.status,
+    headers: { "content-type": "text/event-stream", "cache-control": "no-store" },
+  });
+}
+
+/** 非流式聚合：把 Anthropic JSON 转成 OpenAI JSON（供 aggregateSseToNonStream 的非 SSE 分支复用）。 */
+export function anthropicJsonToOpenAI(json, fallbackModel) {
+  if (json?.type === "message" && Array.isArray(json.content)) {
+    return anthropicToOpenAIResponse(json, fallbackModel);
+  }
+  return json;
+}
+
+/** 聚合 OpenAI SSE 为非流式 OpenAI 兼容响应。 */
+export async function aggregateSseToNonStream(upstreamResponse, fallbackModel = "") {
+  const text = await upstreamResponse.text();
+  const dataLines = text
+    .split(/\r?\n/)
+    .filter((line) => line.trim().startsWith("data:"));
+
+  if (dataLines.length === 0) {
+    try {
+      return anthropicJsonToOpenAI(JSON.parse(text), fallbackModel);
+    } catch {
+      return { error: { message: "上游响应无法解析" } };
+    }
+  }
+
+  let id = "";
+  let created = 0;
+  let model = "";
+  let finishReason = "stop";
+  let usage = null;
+  let content = "";
+  let reasoning = "";
+  const toolMap = new Map();
+
+  for (const line of dataLines) {
+    const payload = line.trim().slice(5).trim();
+    if (!payload || payload === "[DONE]") continue;
+    let obj;
+    try {
+      obj = JSON.parse(payload);
+    } catch {
+      continue;
+    }
+    if (obj?.error) return { error: obj.error };
+    if (!id && obj?.id) id = obj.id;
+    if (!created && obj?.created) created = obj.created;
+    if (!model && obj?.model) model = obj.model;
+    if (obj?.usage && typeof obj.usage === "object") usage = obj.usage;
+
+    const choice = obj?.choices?.[0];
+    if (!choice) continue;
+    const delta = choice.delta || {};
+    if (typeof delta.content === "string") content += delta.content;
+    if (typeof delta.reasoning_content === "string") reasoning += delta.reasoning_content;
+    else if (typeof delta.reasoning === "string") reasoning += delta.reasoning;
+    if (choice.finish_reason) finishReason = choice.finish_reason;
+
+    if (Array.isArray(delta.tool_calls)) {
+      for (const tc of delta.tool_calls) {
+        const idx = Number.isInteger(tc?.index) ? tc.index : 0;
+        if (!toolMap.has(idx)) {
+          toolMap.set(idx, { id: "", type: "function", function: { name: "", arguments: "" } });
+        }
+        const acc = toolMap.get(idx);
+        if (tc?.id) acc.id = tc.id;
+        if (tc?.type) acc.type = tc.type;
+        if (typeof tc?.function?.name === "string" && tc.function.name) {
+          acc.function.name = tc.function.name;
+        }
+        if (typeof tc?.function?.arguments === "string") {
+          acc.function.arguments += tc.function.arguments;
+        }
+      }
+    }
+  }
+
+  const message = {
+    role: "assistant",
+    content: toolMap.size > 0 && content === "" ? null : content,
+  };
+  if (reasoning) message.reasoning_content = reasoning;
+  if (toolMap.size > 0) {
+    message.tool_calls = [...toolMap.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([, value]) => value);
+  }
+
+  return {
+    id: id || "chatcmpl-gateway",
+    object: "chat.completion",
+    created: created || Math.floor(Date.now() / 1000),
+    model: model || fallbackModel,
+    choices: [{ index: 0, message, finish_reason: finishReason }],
+    ...(usage ? { usage } : {}),
+  };
+}

@@ -1,0 +1,217 @@
+import { directFetch } from "../net/direct-fetch.js";
+
+/**
+ * Cline（cline.bot）网关。
+ * - Free / Pass 两个池，聊天都是 OpenAI 兼容 SSE；
+ * - 模型列表公开：GET /api/v1/ai/cline/recommended-models
+ * - 余额：GET /api/v1/users/{userId}/balance（微积分，除以 1e6）
+ */
+
+const BASE = "https://api.cline.bot/api/v1";
+const CLIENT_VERSION = "3.0.62";
+
+function headersFor(token) {
+  return {
+    Authorization: `Bearer ${String(token || "").trim()}`,
+    "Content-Type": "application/json",
+    Accept: "application/json",
+    "X-CLIENT-TYPE": "cline-sdk",
+    "X-CLIENT-VERSION": CLIENT_VERSION,
+    "X-PLATFORM": "terminal",
+    "X-PLATFORM-VERSION": CLIENT_VERSION,
+    "X-CORE-VERSION": "0.0.70",
+    "HTTP-Referer": "https://cline.bot",
+    "X-Title": "Cline",
+    "X-IS-MULTIROOT": "false",
+    "User-Agent": `Cline/${CLIENT_VERSION}`,
+  };
+}
+
+function upstreamModel(providerId, modelId) {
+  const model = String(modelId || "").trim();
+  // 带斜杠的是 vendor 裸 ID（如 z-ai/glm-5.3-flash），按原样转发；
+  // 否则补上当前池前缀，作为 Cline 的计费通道选择器。
+  return model.includes("/") ? model : `${providerId}/${model}`;
+}
+
+/**
+ * Cline 的权威拒绝（403）。参考实现明确把它与配额失败区分开：
+ * 403 换账号重试同样会失败，标记 noRetry 让上层别在账号间空转。
+ */
+export class ClineFatalError extends Error {
+  constructor(message, status = 403) {
+    super(message);
+    this.name = "ClineFatalError";
+    this.status = status;
+    this.noRetry = true;
+  }
+}
+
+export async function callClineChat({ providerId, token, bodyBuffer, modelId }) {
+  let body;
+  try {
+    body = JSON.parse(bodyBuffer.toString("utf8"));
+  } catch {
+    throw new Error("请求体不是合法 JSON");
+  }
+  const sessionId = body.session_id || `sess_${Date.now()}`;
+  const requestedModel = modelId;
+  body.model = upstreamModel(providerId, modelId);
+  body.stream = true;
+  body.session_id = sessionId;
+  if (body.max_tokens == null) body.max_tokens = 128000;
+  const res = await directFetch(`${BASE}/chat/completions`, {
+    method: "POST",
+    headers: {
+      ...headersFor(token),
+      Accept: "text/event-stream",
+      "X-Task-ID": sessionId,
+    },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(300_000),
+  });
+  if (res.status === 403) {
+    const text = await res.text().catch(() => "");
+    throw new ClineFatalError(
+      `Cline 拒绝了本次请求（HTTP 403）：${text.slice(0, 200) || "权益不足或客户端标识不符"}`
+    );
+  }
+  // 上游 SSE 帧里的 model 是**内部名**（请求 cline-free/deepseek-v4.1-flash
+  // 会回 deepseek/deepseek-v4.1-flash）。客户端按自己请求的名字匹配响应，
+  // 不回写会让它认不出这帧属于哪次请求。
+  return requestedModel && res.ok ? rewriteStreamModel(res, requestedModel) : res;
+}
+
+/** 把 SSE 帧里的 `"model":"..."` 改写成客户端请求的名字（只改完整行）。 */
+function rewriteStreamModel(res, model) {
+  if (!res.body) return res;
+  const decoder = new TextDecoder();
+  const encoder = new TextEncoder();
+  const swap = (line) => (line.includes('"model"') ? line.replace(/"model"\s*:\s*"[^"]*"/g, `"model":"${model}"`) : line);
+  const stream = new ReadableStream({
+    async start(controller) {
+      const reader = res.body.getReader();
+      let buffer = "";
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let index;
+        while ((index = buffer.indexOf("\n")) >= 0) {
+          controller.enqueue(encoder.encode(swap(buffer.slice(0, index + 1))));
+          buffer = buffer.slice(index + 1);
+        }
+      }
+      if (buffer) controller.enqueue(encoder.encode(swap(buffer)));
+      controller.close();
+    },
+  });
+  return new Response(stream, { status: res.status, headers: res.headers });
+}
+
+/**
+ * 拉取 Cline 的推荐模型目录（**无需鉴权**）。
+ *
+ * 参考实现实测：`GET {BASE}/ai/cline/recommended-models` 免鉴权可拉，
+ * 订阅池有 14 条，而静态表只有几条。归池一律以响应里的分组为准，
+ * 不按 id 前缀猜（免费池里混着别家的裸 id）。
+ */
+export async function clineRecommendedModels() {
+  const res = await directFetch(`${BASE}/ai/cline/recommended-models`, {
+    headers: { Accept: "application/json" },
+    signal: AbortSignal.timeout(20_000),
+  });
+  if (!res.ok) throw new Error(`Cline 模型目录 HTTP ${res.status}`);
+  const json = await res.json().catch(() => null);
+  const root = json?.data && typeof json.data === "object" ? json.data : json;
+  const list = Array.isArray(root) ? root : Array.isArray(root?.models) ? root.models : [];
+  const out = [];
+  const seen = new Set();
+  for (const item of list) {
+    const id = String(item?.id || item?.model || "").trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push({
+      id,
+      name: String(item?.name || item?.displayName || id).slice(0, 64),
+      // 分组以响应为准（免费池 / 订阅池），不按 id 前缀推断
+      group: String(item?.group || item?.pool || "").trim() || null,
+    });
+  }
+  return out;
+}
+
+export async function refreshCline(refreshTokenValue) {
+  const res = await directFetch(`${BASE}/auth/refresh`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify({ refreshToken: refreshTokenValue, grantType: "refresh_token" }),
+    signal: AbortSignal.timeout(30_000),
+  });
+  const json = await res.json().catch(() => null);
+  if (!res.ok) return null;
+  const data = json?.data || json;
+  let accessToken = String(data?.accessToken || data?.access_token || "");
+  if (!accessToken) return null;
+  if (!/^workos:/i.test(accessToken)) accessToken = `workos:${accessToken}`;
+  let expiresIn = 3600;
+  const expiresAt = data?.expiresAt || data?.expires_at;
+  if (expiresAt) {
+    const time = typeof expiresAt === "number" ? expiresAt : new Date(expiresAt).getTime();
+    if (Number.isFinite(time)) expiresIn = Math.max(60, Math.floor((time - Date.now()) / 1000));
+  }
+  return {
+    accessToken,
+    refreshToken: String(data?.refreshToken || data?.refresh_token || refreshTokenValue),
+    expiresIn,
+  };
+}
+
+export async function clineBalance(token, providerId) {
+  const headers = headersFor(token);
+  let userId = null;
+  try {
+    const me = await directFetch(`${BASE}/users/me`, { headers, signal: AbortSignal.timeout(20_000) });
+    const json = await me.json().catch(() => null);
+    userId = json?.data?.id || json?.id || null;
+  } catch {
+    userId = null;
+  }
+  if (!userId) {
+    return {
+      plan: providerId === "cline-pass" ? "Cline Pass" : "Cline Free",
+      credits: null,
+      quotas: {},
+      note: "无法获取 Cline 用户 ID，暂不能查询余额",
+    };
+  }
+  const res = await directFetch(`${BASE}/users/${encodeURIComponent(userId)}/balance`, {
+    headers,
+    signal: AbortSignal.timeout(20_000),
+  });
+  const json = await res.json().catch(() => null);
+  if (!res.ok) throw new Error(`Cline 余额 HTTP ${res.status}`);
+  const raw = Number(json?.data?.balance) || 0;
+  const credits = Math.round((raw / 1_000_000) * 100) / 100;
+  let plan = providerId === "cline-pass" ? "Cline Pass" : "Cline Free";
+  try {
+    const planRes = await directFetch(`${BASE}/users/me/plan`, {
+      headers,
+      signal: AbortSignal.timeout(20_000),
+    });
+    if (planRes.ok) {
+      const planJson = await planRes.json().catch(() => null);
+      const node = planJson?.data || planJson;
+      plan = node?.displayName || node?.name || node?.plan?.displayName || node?.plan?.name || plan;
+    }
+  } catch {
+    // 套餐查询失败不影响余额
+  }
+  return {
+    plan,
+    credits,
+    quotas: {
+      "Cline 余额": { used: 0, total: credits, resetAt: null },
+    },
+  };
+}

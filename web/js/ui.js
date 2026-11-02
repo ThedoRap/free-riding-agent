@@ -1,0 +1,338 @@
+import { esc } from "./dom.js";
+import { icon, platformIcon, PLATFORM_META, PROVIDER_META, FAMILY_META } from "./icons.js";
+
+/**
+ * ui.js — 展示层小工具（纯函数，返回 HTML 字符串）。
+ */
+
+export { PLATFORM_META, PROVIDER_META, FAMILY_META };
+
+export function familyMeta(id) {
+  return FAMILY_META[id] || { label: id, short: id, tone: "cb" };
+}
+
+export function providerMeta(id) {
+  return PROVIDER_META[id] || { label: id, short: id, tone: "cn" };
+}
+
+export function platformMeta(id) {
+  return PLATFORM_META[id] || { label: id, short: id, tone: "cloudflare" };
+}
+
+export function formatUptime(seconds) {
+  const s = Math.max(0, Number(seconds) || 0);
+  if (s < 60) return `${s} 秒`;
+  const minutes = Math.floor(s / 60);
+  if (minutes < 60) return `${minutes} 分钟`;
+  const hours = Math.floor(minutes / 60);
+  const rest = minutes % 60;
+  if (hours < 24) return rest ? `${hours} 小时 ${rest} 分` : `${hours} 小时`;
+  const days = Math.floor(hours / 24);
+  return `${days} 天 ${hours % 24} 小时`;
+}
+
+export function formatDateTime(value) {
+  if (!value) return "—";
+  const date = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(date.getTime())) return String(value);
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+export function percent(used, total) {
+  const u = Number(used) || 0;
+  const t = Number(total) || 0;
+  if (t <= 0) return 0;
+  return Math.max(0, Math.min(100, (u / t) * 100));
+}
+
+/**
+ * 积分口径与进度条的统一实现（账号页 / 积分页共用同一份，避免两页各写一套后走样）。
+ *
+ * 口径：一律以「剩余积分」为主数字，进度条长度 = 剩余比例（越短越危险）。
+ * 后端 quota-service.summarizeQuota 已把各渠道的额度归一到这个口径并给出
+ * creditSummary；前端只做展示，不再自己推导，保证两个页面数字必然一致。
+ */
+
+/** 数字展示：去掉浮点尾巴，最多两位小数。 */
+export function fmtCredit(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return "—";
+  const rounded = Math.round(n * 100) / 100;
+  return String(rounded);
+}
+
+export function fmtToken(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return "—";
+  const abs = Math.abs(n);
+  if (abs >= 100_000_000) return `${fmtCredit(n / 100_000_000)}亿`;
+  if (abs >= 10_000) return `${fmtCredit(n / 10_000)}万`;
+  return fmtCredit(n);
+}
+
+/**
+ * 取某个额度项的展示口径，返回 { remaining, total, pct, tone }。
+ * 数字与百分比同源（都由 total/used 算出），不会再出现「数字说剩很多、条却见底」。
+ */
+export function creditBar(name, quota) {
+  const total = Number(quota?.total) || 0;
+  if (total <= 0) return "";
+  const used = Math.min(Math.max(0, Number(quota?.used) || 0), total);
+  const remaining = Math.max(0, total - used);
+  // 条长 = 剩余比例：进度条越短越危险，与主数字「剩余积分」方向一致。
+  const pct = percent(remaining, total);
+  const tone = pct <= 10 ? "danger" : pct <= 30 ? "warn" : "";
+  const expiry = quota?.resetAt ? new Date(quota.resetAt) : null;
+  const expiryText = expiry && !Number.isNaN(expiry.getTime())
+    ? `到期 ${expiry.getFullYear()}-${String(expiry.getMonth() + 1).padStart(2, "0")}-${String(expiry.getDate()).padStart(2, "0")} ${String(expiry.getHours()).padStart(2, "0")}:${String(expiry.getMinutes()).padStart(2, "0")}:${String(expiry.getSeconds()).padStart(2, "0")}`
+    : "";
+  // 百分比轴（上游只给比例，total 恒 100）：右侧只说「剩余 N%」，
+  // 不把 100 当成 100 积分展示（此前 kimiwork 窗口会把 0% 已用显示成「剩余 0」）。
+  const formatNumber = quota?.unit === "词元" ? fmtToken : fmtCredit;
+  const unit = quota?.unit ? ` ${quota.unit}` : "";
+  const right = quota?.percent
+    ? (quota?.used == null ? "占比未知" : `剩余 ${pct.toFixed(0)}%`)
+    : `剩余 ${esc(formatNumber(remaining))} / 共 ${esc(formatNumber(total))}${esc(unit)}`;
+  const note = quota?.note ? ` <span class="muted" style="font-size:10.5px">${esc(quota.note)}</span>` : "";
+  // 纯余额行（balance 标注、used 恒 0）：没有分母可算，不画满格进度条。
+  // 画了就是「永远 100%」——那正是用户看到的问题。
+  const balanceOnly = quota?.balance != null && !quota?.percent && !Number(quota?.used);
+  const unknownPercent = quota?.percent && quota?.used == null;
+  const track = balanceOnly || unknownPercent
+    ? ""
+    : `<div class="usage-track"><div class="usage-fill ${tone}" style="width:${pct.toFixed(1)}%"></div></div>`;
+  const rightText = balanceOnly
+    ? `余额 ${esc(formatNumber(remaining))}${esc(unit)}`
+    : right;
+  const usedPct = total > 0 ? Math.max(0, Math.min(100, (used / total) * 100)) : 0;
+  const decoratedRight = quota?.displayText ? esc(quota.displayText) : (quota?.showUsedPercent ? `${rightText} · 已用 ${usedPct.toFixed(0)}%` : rightText);
+  const lifetime = quota?.lifetime ? ` <span class="muted" style="font-size:10.5px">${esc(quota.lifetime)}</span>` : "";
+  const grantRows = (Array.isArray(quota?.grants) ? quota.grants : [])
+    .filter((grant) => grant?.expireAt && !Number.isNaN(new Date(grant.expireAt).getTime()))
+    .sort((a, b) => new Date(a.expireAt) - new Date(b.expireAt))
+    .map((grant) => {
+      const expiry = new Date(grant.expireAt);
+      const expiryText = `${expiry.getFullYear()}-${String(expiry.getMonth() + 1).padStart(2, "0")}-${String(expiry.getDate()).padStart(2, "0")} ${String(expiry.getHours()).padStart(2, "0")}:${String(expiry.getMinutes()).padStart(2, "0")}:${String(expiry.getSeconds()).padStart(2, "0")}`;
+      const granted = grant.grantAt && !Number.isNaN(new Date(grant.grantAt).getTime())
+        ? `发放 ${new Date(grant.grantAt).getFullYear()}-${String(new Date(grant.grantAt).getMonth() + 1).padStart(2, "0")}-${String(new Date(grant.grantAt).getDate()).padStart(2, "0")} · `
+        : "";
+      return `<div class="muted" style="font-size:10.5px">${esc(grant.eventName || "积分包")} +${esc(fmtCredit(Number(grant.points) || 0))} · ${granted}到期 ${esc(expiryText)}</div>`;
+    }).join("");
+  return `<div class="usage-wrap">
+    <div class="usage-top">
+      <span>${esc(name)}${lifetime}${expiryText ? ` <span class="muted" style="font-size:10.5px">${esc(expiryText)}</span>` : ""}${note}</span>
+      <span>${decoratedRight}</span>
+    </div>
+    ${track}
+    ${grantRows}
+  </div>`;
+}
+
+/**
+ * 账号卡主行：剩余积分（大数字）+ 占比 + 进度条 + 已用。
+ * 无总额度（例如只报了一个剩余值的渠道）时退化成单行数字，不画空条。
+ * percentMode（上游只给比例的渠道）：主数字是「剩余百分比」。
+ * dailyQuota（每日配额渠道，如 Loomy 每天 5000）：主数字是「今天还剩多少」。
+ */
+export function creditHeadline(summary) {
+  const remaining = Number(summary?.remaining) || 0;
+  const total = Number(summary?.total) || 0;
+  const unit = summary?.unit ? ` ${summary.unit}` : "";
+
+  // ── 每日配额渠道：分母固定是每日发放量，进度条表达「今天用了多少」 ──
+  if (summary?.dailyQuota) {
+    const quota = Number(summary.dailyQuota.quota) || 0;
+    const used = Math.max(0, quota - Math.min(remaining, quota));
+    const pct = percent(Math.min(remaining, quota), quota);
+    const tone = pct <= 10 ? "danger" : pct <= 30 ? "warn" : "";
+    return `<div class="credit-head">
+      <span class="credit-main">${esc(fmtCredit(remaining))}</span>
+      <span class="credit-unit">/ ${esc(fmtCredit(quota))} 今日剩余</span>
+      <span class="credit-pct ${tone}">${pct.toFixed(0)}%</span>
+    </div>
+    <div class="usage-track"><div class="usage-fill ${tone}" style="width:${pct.toFixed(1)}%"></div></div>
+    <div class="credit-foot">今日已用 ${esc(fmtCredit(used))} · 每日 ${esc(fmtCredit(quota))}（次日 0 点刷新）</div>`;
+  }
+
+  if (summary?.percentMode) {
+    const pct = Math.max(0, Math.min(100, remaining));
+    const tone = pct <= 10 ? "danger" : pct <= 30 ? "warn" : "";
+    return `<div class="credit-head">
+      <span class="credit-main">${pct.toFixed(0)}%</span>
+      <span class="credit-unit">剩余额度</span>
+    </div>
+    <div class="usage-track"><div class="usage-fill ${tone}" style="width:${pct.toFixed(1)}%"></div></div>
+    <div class="credit-foot">已用 ${(100 - pct).toFixed(0)}%（上游只提供比例，无绝对积分数）</div>`;
+  }
+  // 只有余额、没有真分母：**不画进度条**。
+  // 旧实现拿余额当分母，于是 used 恒 0 → 进度条永远满格（用户反馈
+  // 「进度条好像永远都是百分百」）。这里退化成分行数字，把「没有分母」如实表现出来。
+  if (!summary?.hasTotal || total <= 0 || summary?.balanceOnly || summary?.hasTrueTotal === false) {
+    return `<div class="credit-head">
+      <span class="credit-main">${esc(fmtCredit(remaining))}</span>
+      <span class="credit-unit">${summary?.unit ? `剩余额度${esc(unit)}` : "剩余积分"}</span>
+    </div>
+    <div class="credit-foot muted">上游只返回当前余额，没有总额度，无法计算占比</div>`;
+  }
+  const used = Math.min(Math.max(0, Number(summary.used) || 0), total);
+  const pct = percent(remaining, total);
+  const tone = pct <= 10 ? "danger" : pct <= 30 ? "warn" : "";
+  return `<div class="credit-head">
+    <span class="credit-main">${esc(fmtCredit(remaining))}</span>
+    <span class="credit-unit">/ ${esc(fmtCredit(total))} ${summary?.unit ? `剩余额度${esc(unit)}` : "剩余积分"}</span>
+    <span class="credit-pct ${tone}">${pct.toFixed(0)}%</span>
+  </div>
+  <div class="usage-track"><div class="usage-fill ${tone}" style="width:${pct.toFixed(1)}%"></div></div>
+  <div class="credit-foot">已用 ${esc(fmtCredit(used))}${esc(unit)}</div>`;
+}
+
+export function museWebCreditBlock(summary) {
+  const detail = summary?.museweb || {};
+  const extra = detail.extraTokens || {};
+  const usedPercent = Number(extra.usedPercent);
+  const extraRow = extra.displayText
+    ? {
+        ...extra,
+        used: Number.isFinite(usedPercent) ? usedPercent : 0,
+        total: 100,
+        remaining: Number.isFinite(usedPercent) ? 100 - usedPercent : 100,
+        percent: true,
+      }
+    : {
+        ...extra,
+        total: Number(extra.displayValue ?? extra.total) || 0,
+        remaining: Number(extra.displayValue ?? extra.remaining) || 0,
+        used: Number.isFinite(usedPercent)
+          ? (Number(extra.displayValue ?? extra.total) || 0) * usedPercent / 100
+          : extra.used,
+        showUsedPercent: true,
+      };
+  return `<div class="credit-block museweb-credit">
+    ${creditBar("免费版 · 每周限额", detail.weekly || {})}
+    ${creditBar("永久额度", extraRow)}
+  </div>`;
+}
+
+export function quotaBars(item, { maxVisible = 6 } = {}) {
+  const now = Date.now();
+  const rows = Object.entries(item?.quotas || {})
+    .filter(([name, q]) => name !== "Total Points" && name !== "累计消耗" && q && (Number(q.total) > 0 || q.balance != null || q.percent))
+    .map(([name, q]) => {
+      const raw = q.resetAt;
+      const numeric = Number(raw);
+      const parsed = Number.isFinite(numeric) ? numeric : Date.parse(raw);
+      const resetAt = parsed > 0 && parsed < 100_000_000_000 ? parsed * 1000 : parsed || 0;
+      const expired = resetAt > 0 && resetAt <= now;
+      const rank = resetAt > now ? 0 : resetAt > 0 && expired ? 3 : 1;
+      let lifetime = "永久";
+      if (resetAt) lifetime = "限时";
+      else if (/每日|今日|daily/i.test(name)) lifetime = "每日";
+      else if (/每周|周限额|weekly/i.test(name)) lifetime = "每周";
+      else if (/每月|monthly/i.test(name)) lifetime = "每月";
+      return { name, q, resetAt, expired, rank, lifetime };
+    })
+    .filter(({ q, resetAt }) => {
+      if (!resetAt) return true;
+      const used = Math.max(0, Number(q.used) || 0);
+      const remaining = q.percent
+        ? 100 - used
+        : Number.isFinite(Number(q.remaining)) ? Number(q.remaining) : (Number(q.total) || 0) - used;
+      return remaining > 0;
+    })
+    .sort((a, b) => a.rank - b.rank || a.resetAt - b.resetAt || a.name.localeCompare(b.name));
+  const render = ({ name, q, resetAt, lifetime }) => creditBar(name, {
+    ...q,
+    resetAt: resetAt || q.resetAt,
+    lifetime,
+    showUsedPercent: q.unit === "词元",
+  });
+  if (rows.length === 0) return "";
+  const visible = rows.slice(0, Math.max(1, maxVisible));
+  const hidden = rows.slice(visible.length);
+  return `<div class="credit-block quota-bars">
+    ${visible.map(render).join("")}
+    ${hidden.length ? `<details class="quota-more"><summary>另有 ${hidden.length} 项额度</summary>${hidden.map(render).join("")}</details>` : ""}
+  </div>`;
+}
+
+export function sectionHead(title, desc, actions = "") {
+  return `<div class="section-head"><div><h2>${esc(title)}</h2>${desc ? `<p>${esc(desc)}</p>` : ""}</div>${actions ? `<div class="panel-actions">${actions}</div>` : ""}</div>`;
+}
+
+export function statCard({ iconName = "activity", tone = "", value = "—", label = "", sub = "" }) {
+  return `<div class="stat-card">
+    <div class="stat-icon ${tone}">${icon(iconName, 19)}</div>
+    <div class="stat-value">${esc(value)}</div>
+    <div class="stat-label">${esc(label)}</div>
+    ${sub ? `<div class="stat-sub">${esc(sub)}</div>` : ""}
+  </div>`;
+}
+
+export function emptyState({ iconName = "info", title = "暂无数据", text = "", action = "" }) {
+  return `<div class="empty">
+    <div class="empty-icon">${icon(iconName, 21)}</div>
+    <div class="empty-title">${esc(title)}</div>
+    ${text ? `<div class="empty-text">${esc(text)}</div>` : ""}
+    ${action || ""}
+  </div>`;
+}
+
+export function loadingBlock(rows = 3) {
+  return `<div class="loading-block">${Array.from({ length: rows }, (_, i) => `<div class="skeleton ${i === 0 ? "w80" : i === 1 ? "w60" : "w40"}"></div>`).join("")}</div>`;
+}
+
+/**
+ * 渠道标签。
+ *
+ * `label` 可选：自定义渠道的 provider 是内部 id（`ch-…`），PROVIDER_META 认不出，
+ * 不传 label 会显示成一串 hex。调用方若有渠道名就传进来。
+ */
+export function providerTag(provider, label = "") {
+  const meta = providerMeta(provider);
+  return `<span class="tag tag-${esc(meta.tone)}">${esc(label || meta.short)}</span>`;
+}
+
+export function familyTag(family) {
+  const meta = familyMeta(family);
+  return `<span class="tag tag-${esc(meta.tone)}">${esc(meta.short)}</span>`;
+}
+
+export function platformTag(platform) {
+  const meta = platformMeta(platform);
+  return `<span class="tag tag-${esc(meta.tone)}">${esc(meta.short)}</span>`;
+}
+
+export function platformLogo(platform, size = 20) {
+  const meta = platformMeta(platform);
+  return `<span class="platform-logo ${esc(meta.tone)}">${platformIcon(platform, size)}</span>`;
+}
+
+export function rateBadge(model) {
+  if (model.rateMultiplier === undefined || model.rateMultiplier === null) {
+    return `<span class="pill pill-unknown">倍率未公布</span>`;
+  }
+  if (model.rateMultiplier === 0) {
+    return `<span class="pill pill-healthy">免费</span>`;
+  }
+  const details = [];
+  if (model.valueMultiple != null) details.push(`每 $1 换回 $${model.valueMultiple} 官方额度`);
+  if (model.planCostRatio != null) details.push(`套餐单价倍率 ${model.planCostRatio}x（支付价 / 额度，越小越划算）`);
+  if (model.monthlyLimitUsd != null) details.push(`Monthly limit $${model.monthlyLimitUsd}`);
+  if (model.costMultiplier != null) details.push(`模型单价倍率 ${model.costMultiplier}x`);
+  if (model.tokenPrices) {
+    const prices = model.tokenPrices;
+    details.push(`Input $${prices.input ?? "-"} / Output $${prices.output ?? "-"} / Cached Read $${prices.cachedRead ?? "-"} / Cached Write $${prices.cachedWrite ?? "-"}`);
+  }
+  return `<span class="pill pill-rate" title="${esc(details.join("；"))}">${esc(model.rateMultiplier)}x</span>`;
+}
+
+export function copyIconButton(text, label = "复制") {
+  return `<button type="button" class="btn btn-sm btn-ghost" data-copy-text="${esc(text)}" title="${esc(label)}">${icon("copy", 14)}<span>${esc(label)}</span></button>`;
+}
+
+export function errorMessage(err) {
+  if (!err) return "未知错误";
+  if (err.status === 401) return "需要网关 API Key";
+  return err.message || String(err);
+}

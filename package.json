@@ -1,0 +1,31 @@
+{
+  "name": "freeload-agent-gateway",
+  "version": "1.0.0",
+  "description": "多 provider AI 订阅额度聚合网关：42 个渠道、OpenAI + Anthropic 双协议、中继管理与自动续期",
+  "type": "module",
+  "private": true,
+  "license": "MIT",
+  "engines": {
+    "node": ">=18"
+  },
+  "bin": {
+    "freeload-agent-gateway": "bin/cli.js"
+  },
+  "scripts": {
+    "start": "node bin/cli.js serve",
+    "test": "node --test"
+  },
+  "keywords": [
+    "llm-gateway",
+    "openai-compatible",
+    "anthropic-compatible",
+    "api-aggregator",
+    "sse-proxy"
+  ],
+  "dependencies": {
+    "playwright-core": "^1.55.0",
+    "puppeteer-core": "^25.16.0",
+    "qrcode": "^1.5.4",
+    "ssh2": "^1.17.0"
+  }
+}

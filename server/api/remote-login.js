@@ -1,0 +1,1176 @@
+import {
+  startRemoteLogin,
+  remoteLoginState,
+  remoteLoginFrame,
+  remoteLoginInput,
+  remoteLoginFinish,
+  cancelRemoteLogin,
+  remoteLoginReadiness,
+  remoteCapableProviders,
+  remoteLoginPanel,
+  remoteLoginQrImage,
+  remoteLoginAct,
+  handleOAuthCallback,
+} from "../../gateway/remote-login.js";
+import { logWarn } from "../../gateway/logbuf.js";
+export { baiduBrowserProxyHandler } from "../../gateway/baidu-browser-proxy.js";
+
+/** 网页内远程浏览器登录的 REST 端点（见 gateway/remote-login.js 模块头）。 */
+
+/** POST /api/accounts/remote/start { provider } */
+export async function startHandler(params, ctx, body) {
+  const provider = String(body?.provider || "").trim();
+  if (!provider) return err(422, "validation_failed", "provider 必填");
+  try {
+    const data = await startRemoteLogin({ provider, port: ctx?.port || 8790 });
+    return { ok: true, data };
+  } catch (e) {
+    if (e?.code === "unsupported") return err(422, "unsupported_provider", e.message);
+    if (e?.code === "no_display" || e?.code === "browser_missing") {
+      return err(501, e.code, `${e.message}。可改用「粘贴凭据」导入，或在服务器上执行 deploy/dumate-browser-setup.sh 配置虚拟屏幕。`);
+    }
+    return err(502, "remote_login_failed", e.message || "无法启动网页内登录");
+  }
+}
+
+/** GET /api/accounts/remote/status?flowId= */
+export async function statusHandler(params, ctx, body, req, res, searchParams) {
+  const flowId = String(searchParams?.get("flowId") || "").trim();
+  if (!flowId) return err(422, "validation_failed", "flowId 必填");
+  const state = remoteLoginState(flowId);
+  if (!state) return err(404, "login_flow_expired", "登录会话不存在或已过期");
+  return { ok: true, data: state };
+}
+
+/**
+ * GET /api/accounts/remote/frame?flowId=
+ * 直接写 JPEG（不走 JSON 信封）。画面里可能含账号信息，因此这条路由
+ * 与其它 API 一样受 guard（同源 + 网关 key/面板会话）保护。
+ */
+export async function frameHandler(params, ctx, body, req, res, searchParams) {
+  const flowId = String(searchParams?.get("flowId") || "").trim();
+  if (!flowId) {
+    res.writeHead(422, { "content-type": "application/json; charset=utf-8" });
+    res.end(JSON.stringify({ ok: false, error: { code: "validation_failed", message: "flowId 必填" } }));
+    return true;
+  }
+  const frame = await remoteLoginFrame(flowId);
+  if (!frame) {
+    res.writeHead(404, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+    res.end(JSON.stringify({ ok: false, error: { code: "login_flow_expired", message: "登录会话不存在或已过期" } }));
+    return true;
+  }
+  res.writeHead(200, {
+    "content-type": "image/jpeg",
+    "content-length": String(frame.length),
+    // 画面逐帧变化，任何缓存都会让用户看到过期画面
+    "cache-control": "no-store, no-cache, must-revalidate",
+    "x-content-type-options": "nosniff",
+  });
+  res.end(frame);
+  return true;
+}
+
+/** POST /api/accounts/remote/input { flowId, event } */
+export async function inputHandler(params, ctx, body) {
+  const flowId = String(body?.flowId || "").trim();
+  const event = body?.event;
+  if (!flowId || !event || typeof event !== "object") {
+    return err(422, "validation_failed", "flowId 与 event 必填");
+  }
+  try {
+    const data = await remoteLoginInput(flowId, event);
+    return { ok: true, data };
+  } catch (e) {
+    if (e?.code === "not_found") return err(404, "login_flow_expired", e.message);
+    if (/地址不被允许/.test(e.message || "")) return err(400, "validation_failed", e.message);
+    return err(400, "remote_input_failed", e.message || "输入回放失败");
+  }
+}
+
+/** POST /api/accounts/remote/finish { flowId } */
+export async function finishHandler(params, ctx, body) {
+  const flowId = String(body?.flowId || "").trim();
+  if (!flowId) return err(422, "validation_failed", "flowId 必填");
+  try {
+    const data = await remoteLoginFinish(flowId);
+    return { ok: true, data };
+  } catch (e) {
+    if (e?.code === "not_found") return err(404, "login_flow_expired", e.message);
+    return err(400, "remote_login_failed", e.message || "提取凭据失败");
+  }
+}
+
+/** POST /api/accounts/remote/cancel { flowId } */
+export async function cancelHandler(params, ctx, body) {
+  const flowId = String(body?.flowId || "").trim();
+  if (!flowId) return err(422, "validation_failed", "flowId 必填");
+  await cancelRemoteLogin(flowId);
+  return { ok: true, data: { cancelled: true } };
+}
+
+async function importMonkeycodeAccount(provider, session, loginVia, label) {
+  const { verifyMonkeycodeSession, discoverMonkeycodeImageId } = await import("../../gateway/monkeycode.js");
+  let effective = { ...session };
+  if (provider === "monkeycode" && session.cookieName === "baizhi_session") {
+    const { monkeycodeAccountBase, monkeycodeBase, bridgeMonkeycodeSession } = await import("../../gateway/monkeycode-login.js");
+    const accountBase = monkeycodeAccountBase();
+    // 先验百智会话，再桥接兑换 MonkeyCode 会话；模型/聊天只使用后者。
+    await verifyMonkeycodeSession(provider, session.cookie, { cookieName: "baizhi_session", baseUrl: accountBase });
+    effective = await bridgeMonkeycodeSession(accountBase, monkeycodeBase(provider), session.cookie);
+  }
+  const cookieName = effective.cookieName || "monkeycode_ai_session";
+  const info = await verifyMonkeycodeSession(provider, effective.cookie, { cookieName });
+  const imageId = await discoverMonkeycodeImageId(provider, info.session, { cookieName }).catch(() => "");
+  const { importAccount } = await import("../services/accounts-service.js");
+  return importAccount({
+    provider,
+    accessToken: info.session,
+    refreshToken: null,
+    expiresIn: 30 * 24 * 3600,
+    label: info.name || label,
+    meta: {
+      loginVia,
+      sessionCookieName: cookieName,
+      userId: info.userId || "",
+      ...(imageId ? { imageId } : {}),
+    },
+  });
+}
+
+/**
+ * POST /api/accounts/monkeycode/login { provider, email, password }
+ * 纯 HTTP 邮箱密码登录：@cap.js 的工作量证明在服务端算（见 gateway/monkeycode-login.js）。
+ */
+export async function monkeycodeLoginHandler(params, ctx, body) {
+  const provider = String(body?.provider || "monkeycode").trim();
+  if (provider !== "monkeycode" && provider !== "monkeycode-intl") {
+    return err(422, "unsupported_provider", "该渠道不支持邮箱密码登录");
+  }
+  const email = String(body?.email || "").trim();
+  const password = String(body?.password || "");
+  if (!email || !password) return err(422, "validation_failed", "邮箱与密码必填");
+  try {
+    const { monkeycodePasswordLogin, monkeycodeBase } = await import("../../gateway/monkeycode-login.js");
+    const base = monkeycodeBase(provider);
+    const { cookie, email: accountEmail } = await monkeycodePasswordLogin(base, email, password);
+    const account = await importMonkeycodeAccount(provider, { cookie, cookieName: "monkeycode_ai_session" }, "password", accountEmail);
+    return { ok: true, data: { account } };
+  } catch (e) {
+    const message = e?.message || "MonkeyCode 登录失败";
+    // 账号密码错用 401（前端据此提示「检查账号密码」而不是「服务异常」）；
+    // 验证码问题用 502，因为它不是用户输入造成的。
+    if (e?.code === "invalid_credentials" || /邮箱或密码|认证失败|invalid|incorrect/i.test(message)) {
+      return err(401, "invalid_credentials", message);
+    }
+    return err(502, "monkeycode_login_failed", message);
+  }
+}
+
+/** 国内版短信发码。 */
+export async function monkeycodePhoneSendHandler(params, ctx, body) {
+  const phone = String(body?.phone || "").trim();
+  try {
+    const { monkeycodePhoneSendCode, monkeycodeAccountBase } = await import("../../gateway/monkeycode-login.js");
+    const result = await monkeycodePhoneSendCode(monkeycodeAccountBase(), phone);
+    return { ok: true, data: result };
+  } catch (e) {
+    return err(502, "monkeycode_sms_failed", e.message || "短信发送失败");
+  }
+}
+
+/** 国内版短信验证码登录并入池。 */
+export async function monkeycodePhoneLoginHandler(params, ctx, body) {
+  const phone = String(body?.phone || "").trim();
+  const code = String(body?.code || "").trim();
+  if (!phone || !code) return err(422, "validation_failed", "手机号与短信验证码必填");
+  try {
+    const { monkeycodePhoneLogin, monkeycodeAccountBase } = await import("../../gateway/monkeycode-login.js");
+    const session = await monkeycodePhoneLogin(monkeycodeAccountBase(), phone, code);
+    const account = await importMonkeycodeAccount("monkeycode", session, "phone", phone);
+    return { ok: true, data: { account } };
+  } catch (e) {
+    return err(502, "monkeycode_login_failed", e.message || "短信登录失败");
+  }
+}
+
+/** 国内版微信扫码开始。 */
+export async function monkeycodeWechatStartHandler() {
+  try {
+    const { startMonkeycodeWechatLogin, monkeycodeAccountBase } = await import("../../gateway/monkeycode-login.js");
+    const result = await startMonkeycodeWechatLogin(monkeycodeAccountBase());
+    return { ok: true, data: result };
+  } catch (e) {
+    return err(502, "monkeycode_wechat_failed", e.message || "微信扫码初始化失败");
+  }
+}
+
+/** 国内版微信扫码轮询；成功后入池。 */
+export async function monkeycodeWechatPollHandler(params, ctx, body) {
+  const flowId = String(body?.flowId || "").trim();
+  if (!flowId) return err(422, "validation_failed", "flowId 必填");
+  try {
+    const { pollMonkeycodeWechatLogin } = await import("../../gateway/monkeycode-login.js");
+    const result = await pollMonkeycodeWechatLogin(flowId);
+    if (result.status !== "ok") return { ok: true, data: result };
+    const account = await importMonkeycodeAccount("monkeycode", result, "wechat", "微信用户");
+    return { ok: true, data: { status: "ok", account } };
+  } catch (e) {
+    return err(502, "monkeycode_wechat_failed", e.message || "微信扫码登录失败");
+  }
+}
+
+// ── 腾讯云短信登录（纯 HTTP，OrcaTerm 用） ───────────────────────────────
+//
+// 之前 OrcaTerm 只能走浏览器：cloud.tencent.com 首屏是一段混淆 JS 反爬。
+// 逆向下来那是「让客户端算个数」的 cookie 挑战，可以纯 HTTP 过
+// （见 gateway/tencent-tst.js），之后 auth-api 的发码/验码都是普通 JSON 接口。
+
+/** POST /api/accounts/tencent/sms/send { phone } */
+export async function tencentSmsSendHandler(params, ctx, body) {
+  const phone = String(body?.phone || "").trim();
+  if (!phone) return err(422, "validation_failed", "手机号必填");
+  try {
+    const { tencentSendSmsCode } = await import("../../gateway/tencent-login.js");
+    const data = await tencentSendSmsCode(phone);
+    return { ok: true, data };
+  } catch (e) {
+    if (e?.code === "phone_not_registered") return err(422, "phone_not_registered", e.message);
+    if (/格式不正确/.test(e?.message || "")) return err(422, "validation_failed", e.message);
+    return err(502, "tencent_sms_failed", e.message || "验证码发送失败");
+  }
+}
+
+/** POST /api/accounts/tencent/sms/verify { phone, code } */
+export async function tencentSmsVerifyHandler(params, ctx, body) {
+  const phone = String(body?.phone || "").trim();
+  const code = String(body?.code || "").trim();
+  if (!phone || !code) return err(422, "validation_failed", "手机号与验证码必填");
+  try {
+    const { tencentLoginWithSmsCode } = await import("../../gateway/tencent-login.js");
+    const session = await tencentLoginWithSmsCode(phone, code);
+    const account = await importTencentSession(session, "sms", phone);
+    return { ok: true, data: { account } };
+  } catch (e) {
+    if (e?.code === "invalid_code") return err(400, "invalid_code", e.message);
+    if (/未授权|开通/.test(e?.message || "")) return err(422, "orcaterm_not_enabled", e.message);
+    return err(502, "tencent_login_failed", e.message || "登录失败");
+  }
+}
+
+async function importTencentSession(session, loginVia, fallbackLabel) {
+  const { exchangeTencentCookieForOrcaterm } = await import("../../gateway/tencent-login.js");
+  const credential = await exchangeTencentCookieForOrcaterm(session);
+  const { importAccount } = await import("../services/accounts-service.js");
+  return importAccount({
+    provider: "orcaterm",
+    accessToken: credential.accessToken,
+    refreshToken: null,
+    expiresIn: credential.expiresIn,
+    label: credential.nickname || `腾讯云 ${session.uin || fallbackLabel}`,
+    meta: {
+      loginVia,
+      userId: credential.userId || "",
+      ownerUin: credential.ownerUin || "",
+    },
+  });
+}
+
+/** POST /api/accounts/tencent/email/login { mail, password } */
+export async function tencentEmailLoginHandler(params, ctx, body) {
+  const mail = String(body?.mail || "").trim();
+  const password = String(body?.password || "");
+  if (!mail || !password) return err(422, "validation_failed", "邮箱与密码必填");
+  try {
+    const { tencentLoginWithEmail } = await import("../../gateway/tencent-login.js");
+    const session = await tencentLoginWithEmail(mail, password);
+    const account = await importTencentSession(session, "email", mail);
+    return { ok: true, data: { account } };
+  } catch (e) {
+    if (["invalid_credentials", "validation_failed"].includes(e?.code)) {
+      return err(400, e.code, e.message);
+    }
+    if (["captcha_required", "email_activation_required", "login_limited"].includes(e?.code)) {
+      return err(422, e.code, e.message);
+    }
+    if (/未授权|开通/.test(e?.message || "")) return err(422, "orcaterm_not_enabled", e.message);
+    return err(502, "tencent_login_failed", e.message || "邮箱登录失败");
+  }
+}
+
+/** POST /api/accounts/tencent/wechat/start */
+export async function tencentWechatStartHandler() {
+  try {
+    const { startTencentWechatLogin } = await import("../../gateway/tencent-login.js");
+    return { ok: true, data: await startTencentWechatLogin() };
+  } catch (e) {
+    return err(502, "tencent_wechat_failed", e.message || "微信扫码初始化失败");
+  }
+}
+
+/** POST /api/accounts/tencent/wechat/poll { flowId } */
+export async function tencentWechatPollHandler(params, ctx, body) {
+  const flowId = String(body?.flowId || "").trim();
+  if (!flowId) return err(422, "validation_failed", "flowId 必填");
+  try {
+    const { pollTencentWechatLogin } = await import("../../gateway/tencent-login.js");
+    const result = await pollTencentWechatLogin(flowId);
+    if (result.status !== "ok") return { ok: true, data: result };
+    const account = await importTencentSession(result, "wechat", "微信用户");
+    return { ok: true, data: { status: "ok", account } };
+  } catch (e) {
+    if (/未授权|开通/.test(e?.message || "")) return err(422, "orcaterm_not_enabled", e.message);
+    return err(502, "tencent_wechat_failed", e.message || "微信扫码登录失败");
+  }
+}
+
+/** POST /api/accounts/tencent/wework/start */
+export async function tencentWeworkStartHandler() {
+  try {
+    const { startTencentWeworkLogin } = await import("../../gateway/tencent-login.js");
+    return { ok: true, data: await startTencentWeworkLogin() };
+  } catch (e) {
+    return err(502, "tencent_wework_failed", e.message || "企业微信扫码初始化失败");
+  }
+}
+
+/** POST /api/accounts/tencent/wework/poll { flowId } */
+export async function tencentWeworkPollHandler(params, ctx, body) {
+  const flowId = String(body?.flowId || "").trim();
+  if (!flowId) return err(422, "validation_failed", "flowId 必填");
+  try {
+    const { pollTencentWeworkLogin } = await import("../../gateway/tencent-login.js");
+    const result = await pollTencentWeworkLogin(flowId);
+    if (result.status !== "ok") return { ok: true, data: result };
+    const account = await importTencentSession(result, "wework", "企业微信用户");
+    return { ok: true, data: { status: "ok", account } };
+  } catch (e) {
+    if (/未授权|开通/.test(e?.message || "")) return err(422, "orcaterm_not_enabled", e.message);
+    return err(502, "tencent_wework_failed", e.message || "企业微信扫码登录失败");
+  }
+}
+
+// ── 华为云扫码登录（纯 HTTP，CodeArts / OfficeAce 用） ────────────────────
+//
+// 华为云 authui 的 Furion 行为风控与图形验证码只拦「账号密码/短信」提交，
+// 扫码是 qrcode + qrcode/status 两个普通 JSON 接口，不受影响 —— 也就是说
+// 「拿到华为云门户会话」这一步可以完全纯 HTTP。
+//
+// ⚠️ 但门户会话不等于渠道凭据：CodeArts 要的是一次 OAuth/PKCE + DPoP 授权换来的
+// 临时 AK/SK/STS，而那个授权页是纯前端 JS 应用（804 字节的壳，靠前端路由渲染，
+// 没有服务端重定向），服务端无法替它完成。所以本接口只负责「扫码登录门户」，
+// 是否继续走应用授权由前端明确告知用户，绝不谎报成「账号已可用」。
+
+/** POST /api/accounts/huawei/qr/start { provider } */
+export async function huaweiQrStartHandler(params, ctx, body) {
+  const provider = String(body?.provider || "").trim();
+  if (!["codearts", "officeace"].includes(provider)) {
+    return err(422, "unsupported_provider", "该渠道不支持华为云扫码登录");
+  }
+  try {
+    const { startHuaweiQrLogin } = await import("../../gateway/huawei-login.js");
+    const data = await startHuaweiQrLogin();
+    return { ok: true, data: { ...data, provider } };
+  } catch (e) {
+    return err(502, "huawei_qr_failed", e.message || "华为云二维码获取失败");
+  }
+}
+
+/** POST /api/accounts/huawei/qr/poll { flowId, provider } */
+export async function huaweiQrPollHandler(params, ctx, body) {
+  const flowId = String(body?.flowId || "").trim();
+  const provider = String(body?.provider || "").trim();
+  if (!flowId) return err(422, "validation_failed", "flowId 必填");
+  try {
+    const { pollHuaweiQrLogin, huaweiSessionFromQr, forgetHuaweiFlow } = await import(
+      "../../gateway/huawei-login.js"
+    );
+    const result = await pollHuaweiQrLogin(flowId);
+    if (result.status !== "ready") return { ok: true, data: { status: "pending", message: result.message } };
+
+    const session = await huaweiSessionFromQr(flowId);
+    forgetHuaweiFlow(flowId);
+
+    // 只回报「门户会话已建立」这个事实。CodeArts 的凭据还需应用授权，
+    // 这里不入池（存进去也调不通），由前端引导用户走最后一步。
+    return {
+      ok: true,
+      data: {
+        status: "portal-ready",
+        provider,
+        message: "华为云账号已登录，还需完成一次应用授权才能拿到调用凭据。",
+        portalCookieTail: String(session.cookie || "").slice(-8),
+      },
+    };
+  } catch (e) {
+    return err(400, "huawei_qr_failed", e.message || "扫码登录失败");
+  }
+}
+
+// ── OfficeAce 纯 HTTP OAuth（服务端轮询，零浏览器） ───────────────────────
+//
+// 授权回调页在云端、不往本机跳，所以只要轮询 /v1/claw/auth/code 就能取码。
+// 上游约束。
+
+/** POST /api/accounts/officeace/login/start */
+export async function officeAceStartHandler() {
+  try {
+    const { startOfficeAceLogin } = await import("../../gateway/officeace-login.js");
+    const data = await startOfficeAceLogin();
+    return { ok: true, data };
+  } catch (e) {
+    return err(502, "officeace_login_failed", e.message || "无法发起 OfficeAce 登录");
+  }
+}
+
+/** POST /api/accounts/officeace/login/poll { flowId } */
+export async function officeAcePollHandler(params, ctx, body) {
+  const flowId = String(body?.flowId || "").trim();
+  if (!flowId) return err(422, "validation_failed", "flowId 必填");
+  try {
+    const { pollOfficeAceLogin } = await import("../../gateway/officeace-login.js");
+    const result = await pollOfficeAceLogin(flowId);
+    if (result.status !== "ready") {
+      // needsPaste：云端没回传 code（上游 /auth/callback 自己 500），
+      // 前端据此展开「粘贴回调链接」输入框。
+      return {
+        ok: true,
+        data: { status: "pending", message: result.message, needsPaste: result.needsPaste === true },
+      };
+    }
+    return { ok: true, data: await importOfficeAceAccount(flowId, result.credential) };
+  } catch (e) {
+    if (e?.code === "no_flow") return err(404, "login_flow_expired", e.message);
+    if (e?.code === "expired") return err(400, "login_expired", e.message);
+    return err(400, "officeace_login_failed", e.message || "OfficeAce 登录失败");
+  }
+}
+
+/**
+ * POST /api/accounts/officeace/login/complete { flowId, callbackUrl }
+ *
+ * 云端轮询拿不到码时的正路：用户从浏览器地址栏复制
+ * `…/v1/claw/auth/callback?code=…&state=…` 粘回来，服务端用发起时保存的
+ * PKCE verifier 换 token（不依赖云端存码）。
+ */
+export async function officeAceCompleteHandler(params, ctx, body) {
+  const flowId = String(body?.flowId || "").trim();
+  const callbackUrl = String(body?.callbackUrl || "").trim();
+  if (!flowId) return err(422, "validation_failed", "flowId 必填");
+  if (!callbackUrl) return err(422, "validation_failed", "请粘贴授权后浏览器地址栏里的整条链接");
+  try {
+    const { completeOfficeAceLoginWithCallbackUrl } = await import("../../gateway/officeace-login.js");
+    const result = await completeOfficeAceLoginWithCallbackUrl(flowId, callbackUrl);
+    return { ok: true, data: await importOfficeAceAccount(flowId, result.credential) };
+  } catch (e) {
+    if (e?.code === "no_flow") return err(404, "login_flow_expired", e.message);
+    if (e?.code === "expired") return err(400, "login_expired", e.message);
+    return err(400, "officeace_login_failed", e.message || "OfficeAce 登录失败");
+  }
+}
+
+/** 把凭据落成账号：轮询与粘贴两条路共用，避免两处口径分叉。 */
+async function importOfficeAceAccount(flowId, credential) {
+  const cred = credential || {};
+  const { forgetOfficeAceFlow } = await import("../../gateway/officeace-login.js");
+  forgetOfficeAceFlow(flowId);
+  // 聊天用的是不过期的 model_app_key/secret；临时 AK/SK 用来续期与查配额
+  const token = `${cred.modelAppKey}||${cred.modelAppSecret}${cred.baseUrl ? `@${cred.baseUrl}` : ""}`;
+  const { importAccount } = await import("../services/accounts-service.js");
+  const account = await importAccount({
+    provider: "officeace",
+    accessToken: token,
+    refreshToken: cred.refreshToken || null,
+    expiresIn: 365 * 24 * 3600,
+    label: `OfficeAce ${String(cred.principalId || cred.accountId || "").slice(-8)}`.trim(),
+    meta: {
+      loginVia: "oauth",
+      baseUrl: cred.baseUrl || "",
+      accessKeyId: cred.accessKeyId || "",
+      secretAccessKey: cred.secretAccessKey || "",
+      securityToken: cred.securityToken || "",
+      projectId: cred.projectId || "",
+      expiresAt: cred.expiresAt || "",
+      dpopKeyPair: cred.dpopKeyPair || null,
+    },
+  });
+  return { status: "success", account };
+}
+
+// ── 百度通行证短信 / 账号密码登录（纯 HTTP） ──────────────────────────────
+//
+// sig 用 tk 做 AES key（算法见 gateway/baidu-sig.js），图形验证码透传给用户填。
+
+/** POST /api/accounts/baidu/login/start */
+export async function baiduLoginStartHandler(params, ctx, body) {
+  const provider = String(body?.provider || "").trim();
+  if (!["dumate", "kuku"].includes(provider)) return err(422, "unsupported_provider", "provider 不合法");
+  try {
+    const { startBaiduSession } = await import("../../gateway/baidu-login.js");
+    const data = await startBaiduSession(
+      provider,
+      String(body?.fuid || "").trim(),
+      String(body?.screen || "").trim(),
+      String(body?.userAgent || "").trim(),
+      String(body?.sdkSession || "").trim()
+    );
+    return { ok: true, data };
+  } catch (e) {
+    return err(502, "baidu_session_failed", e.message || "无法建立百度登录会话");
+  }
+}
+
+/** GET /api/accounts/baidu/login/captcha?sessionId= → PNG */
+export async function baiduCaptchaHandler(params, ctx, body, req, res, searchParams) {
+  const sessionId = String(searchParams?.get("sessionId") || "").trim();
+  if (!sessionId) {
+    res.writeHead(422, { "content-type": "application/json; charset=utf-8" });
+    res.end(JSON.stringify({ ok: false, error: { code: "validation_failed", message: "sessionId 必填" } }));
+    return true;
+  }
+  try {
+    const { baiduCaptchaImage } = await import("../../gateway/baidu-login.js");
+    const { buffer } = await baiduCaptchaImage(sessionId);
+    res.writeHead(200, {
+      "content-type": "image/png",
+      "content-length": String(buffer.length),
+      "cache-control": "no-store, no-cache, must-revalidate",
+      "x-content-type-options": "nosniff",
+    });
+    res.end(buffer);
+    return true;
+  } catch (e) {
+    res.writeHead(404, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+    res.end(JSON.stringify({ ok: false, error: { code: e?.code || "captcha_failed", message: e.message } }));
+    return true;
+  }
+}
+
+/** POST /api/accounts/baidu/login/sms/send { sessionId, phone, verifyCode? } */
+export async function baiduSmsSendHandler(params, ctx, body) {
+  const sessionId = String(body?.sessionId || "").trim();
+  const phone = String(body?.phone || "").trim();
+  if (!sessionId || !phone) return err(422, "validation_failed", "sessionId 与手机号必填");
+  try {
+    const { setBaiduVerifyCode, baiduSendSmsCode } = await import("../../gateway/baidu-login.js");
+    if (body?.verifyCode) setBaiduVerifyCode(sessionId, body.verifyCode);
+    const proof = Object.fromEntries(["fuid", "ds", "tk", "s", "k", "dv", "screen", "userAgent", "sdkSession"].map((key) => [key, String(body?.[key] || "")]));
+    const data = await baiduSendSmsCode(sessionId, phone, proof);
+    return { ok: true, data };
+  } catch (e) {
+    if (e?.code === "no_session") return err(404, "login_flow_expired", e.message);
+    if (/格式不正确/.test(e?.message || "")) return err(422, "validation_failed", e.message);
+    if (e?.code === "rate_limited") return err(429, "rate_limited", e.message);
+    return err(502, "baidu_sms_failed", e.message || "短信发送失败");
+  }
+}
+
+/** POST /api/accounts/baidu/login/sms/verify { sessionId, phone, code, provider } */
+export async function baiduSmsVerifyHandler(params, ctx, body) {
+  const sessionId = String(body?.sessionId || "").trim();
+  const phone = String(body?.phone || "").trim();
+  const code = String(body?.code || "").trim();
+  const provider = String(body?.provider || "dumate").trim();
+  if (!sessionId || !phone || !code) return err(422, "validation_failed", "sessionId / 手机号 / 验证码必填");
+  if (!["dumate", "kuku"].includes(provider)) return err(422, "unsupported_provider", "provider 不合法");
+  try {
+    const { baiduLoginWithSms, forgetBaiduSession } = await import("../../gateway/baidu-login.js");
+    const result = await baiduLoginWithSms(sessionId, phone, code, provider);
+    // err_no=400704/400706：手机号关联多个百度账号——直接把账号列表带回去让用户选
+    if (result?.needAccountSelect) {
+      const mod = await import("../../gateway/baidu-login.js");
+      const accounts = await mod.baiduSecondCardList(sessionId, provider).catch(() => ({ users: [] }));
+      return { ok: true, data: { needAccountSelect: true, sessionId, provider, message: result.message, users: accounts.users } };
+    }
+    let { cookie } = result;
+
+    // 必须真的换到渠道会话才算成功
+    if (provider === "dumate") {
+      const { getDumateToken } = await import("../../gateway/dumate.js");
+      const { warmupDumateSession } = await import("../../gateway/dumate-warmup.js");
+      cookie = await warmupDumateSession(cookie);
+      await getDumateToken(cookie, { force: true });
+    } else {
+      const { ensureTokenTriple } = await import("../../gateway/kuku.js");
+      await ensureTokenTriple(cookie, { force: true });
+    }
+    forgetBaiduSession(sessionId);
+    const { importAccount } = await import("../services/accounts-service.js");
+    const account = await importAccount({
+      provider,
+      accessToken: cookie,
+      refreshToken: null,
+      expiresIn: 30 * 24 * 3600,
+      label: provider === "dumate" ? "DuMate" : "KukuAI",
+      meta: { loginVia: "baidu-sms" },
+    });
+    return { ok: true, data: { account } };
+  } catch (e) {
+    if (e?.code === "no_session") return err(404, "login_flow_expired", e.message);
+    if (e?.code === "need_verify_code") return err(400, "need_verify_code", e.message);
+    return err(400, "baidu_login_failed", e.message || "登录失败");
+  }
+}
+
+/** POST /api/accounts/baidu/login/accounts { sessionId } —— 400704 关联账号列表 */
+export async function baiduSecondCardListHandler(params, ctx, body) {
+  const sessionId = String(body?.sessionId || "").trim();
+  const provider = String(body?.provider || "dumate").trim();
+  if (!sessionId) return err(422, "validation_failed", "sessionId 必填");
+  if (!["dumate", "kuku"].includes(provider)) return err(422, "unsupported_provider", "provider 不合法");
+  try {
+    const { baiduSecondCardList } = await import("../../gateway/baidu-login.js");
+    const data = await baiduSecondCardList(sessionId, provider);
+    return { ok: true, data };
+  } catch (e) {
+    if (e?.code === "no_session") return err(404, "login_flow_expired", e.message);
+    return err(502, "baidu_secondcard_failed", e.message || "关联账号列表获取失败");
+  }
+}
+
+/** POST /api/accounts/baidu/login/choose { sessionId, seckey, provider } —— 选中关联账号完成登录 */
+export async function baiduSecondCardChooseHandler(params, ctx, body) {
+  const sessionId = String(body?.sessionId || "").trim();
+  const seckey = body?.seckey;
+  const provider = String(body?.provider || "dumate").trim();
+  if (!sessionId || seckey === undefined || seckey === null || seckey === "") {
+    return err(422, "validation_failed", "sessionId 与 seckey 必填");
+  }
+  if (!["dumate", "kuku"].includes(provider)) return err(422, "unsupported_provider", "provider 不合法");
+  try {
+    const { baiduSecondCardChoose, forgetBaiduSession } = await import("../../gateway/baidu-login.js");
+    let { cookie } = await baiduSecondCardChoose(sessionId, seckey, provider);
+    if (provider === "dumate") {
+      const { getDumateToken } = await import("../../gateway/dumate.js");
+      const { warmupDumateSession } = await import("../../gateway/dumate-warmup.js");
+      cookie = await warmupDumateSession(cookie);
+      await getDumateToken(cookie, { force: true });
+    } else {
+      const { ensureTokenTriple } = await import("../../gateway/kuku.js");
+      await ensureTokenTriple(cookie, { force: true });
+    }
+    forgetBaiduSession(sessionId);
+    const { importAccount } = await import("../services/accounts-service.js");
+    const account = await importAccount({
+      provider,
+      accessToken: cookie,
+      refreshToken: null,
+      expiresIn: 30 * 24 * 3600,
+      label: provider === "dumate" ? "DuMate" : "KukuAI",
+      meta: { loginVia: "baidu-sms-secondcard" },
+    });
+    return { ok: true, data: { account } };
+  } catch (e) {
+    if (e?.code === "no_session") return err(404, "login_flow_expired", e.message);
+    return err(400, "baidu_login_failed", e.message || "关联账号登录失败");
+  }
+}
+
+// ── 粘贴式 OAuth 登录（Accio / CodeArts，照 Trae 的做法） ─────────────────
+//
+// 这两家回调都指向 127.0.0.1，服务器部署下自动回调到不了网关。做法与 Trae
+// 一致：让浏览器跳到本机端口（页面打不开是正常的），用户把地址栏里的完整
+// 链接粘回面板，网关从中取 code/state 换凭证。
+
+/** POST /api/accounts/paste-oauth/start { provider } */
+export async function pasteOAuthStartHandler(params, ctx, body) {
+  const provider = String(body?.provider || "").trim();
+  if (!["accio", "accio-cn", "codearts", "antigravity"].includes(provider)) {
+    return err(422, "unsupported_provider", "该渠道不支持粘贴式 OAuth 登录");
+  }
+  try {
+    const mod = await import("../../gateway/paste-oauth.js");
+    const data = provider === "codearts"
+      ? await mod.startCodeartsPasteLogin()
+      : provider === "antigravity"
+        ? await mod.startAntigravityPasteLogin()
+        : await mod.startAccioPasteLogin(provider);
+    return { ok: true, data };
+  } catch (e) {
+    return err(502, "paste_oauth_failed", e.message || "无法发起登录");
+  }
+}
+
+/** POST /api/accounts/paste-oauth/complete { provider, flowId, callbackUrl } */
+export async function pasteOAuthCompleteHandler(params, ctx, body) {
+  const provider = String(body?.provider || "").trim();
+  const flowId = String(body?.flowId || "").trim();
+  const callbackUrl = String(body?.callbackUrl || "").trim();
+  if (!callbackUrl) return err(422, "validation_failed", "请粘贴回调链接");
+  try {
+    const mod = await import("../../gateway/paste-oauth.js");
+    const { importAccount } = await import("../services/accounts-service.js");
+
+    if (provider === "codearts") {
+      const result = await mod.completeCodeartsPasteLogin(flowId, callbackUrl);
+      const cred = result.credential;
+      const expiresMs = Date.parse(cred.expiresAt);
+      const expiresIn = Number.isFinite(expiresMs)
+        ? Math.max(60, Math.floor((expiresMs - Date.now()) / 1000))
+        : 24 * 3600;
+      const account = await importAccount({
+        provider: "codearts",
+        accessToken: JSON.stringify(cred),
+        refreshToken: cred.refreshToken || null,
+        expiresIn,
+        label: cred.userName || "CodeArts",
+        meta: {
+          loginVia: result.viaTicket ? "paste-oauth-ticket" : "paste-oauth",
+          codeartsCredential: cred,
+          // ticket 通道没有 refresh token，界面上要提示「约 1 小时后需重登」
+          ...(result.viaTicket ? { noRefresh: true } : {}),
+        },
+      });
+      return {
+        ok: true,
+        data: {
+          account,
+          warning: result.viaTicket
+            ? "本次经 ticket 通道登录，没有 refresh token，凭据约 1 小时后失效，需要重新登录。"
+            : "",
+        },
+      };
+    }
+
+    // Antigravity（Google OAuth）
+    if (provider === "antigravity") {
+      const result = await mod.completeAntigravityPasteLogin(flowId, callbackUrl);
+      const account = await importAccount({
+        provider: "antigravity",
+        accessToken: result.accessToken,
+        refreshToken: result.refreshToken,
+        expiresIn: result.expiresIn,
+        label: "Antigravity",
+        meta: { loginVia: "paste-oauth" },
+      });
+      return { ok: true, data: { account } };
+    }
+
+    // Accio
+    if (provider !== "accio" && provider !== "accio-cn") {
+      return err(422, "unsupported_provider", "provider 不合法");
+    }
+    const result = await mod.completeAccioPasteLogin(flowId, callbackUrl);
+    const account = await importAccount({
+      provider: result.providerId,
+      accessToken: result.accessToken,
+      refreshToken: result.refreshToken || null,
+      expiresIn: result.expiresIn,
+      label: "Accio",
+      meta: { loginVia: "paste-oauth" },
+    });
+    return { ok: true, data: { account } };
+  } catch (e) {
+    return err(400, "paste_oauth_failed", e.message || "登录失败");
+  }
+}
+
+// ── Cline 设备授权登录（WorkOS RFC 8628，纯 HTTP） ────────────────────────
+//
+// 标准设备码流程：服务端要设备码 → 用户在任意设备打开授权页输码 → 服务端轮询。
+// 不需要回调端口、不需要拦截域名、不需要自定义协议，服务器部署下完全可用。
+
+/** POST /api/accounts/cline/device/start */
+export async function clineDeviceStartHandler() {
+  try {
+    const { startClineDeviceLogin } = await import("../../gateway/cline-login.js");
+    return { ok: true, data: await startClineDeviceLogin() };
+  } catch (e) {
+    return err(502, "cline_device_failed", e.message || "无法发起 Cline 设备授权");
+  }
+}
+
+/** POST /api/accounts/cline/device/poll { flowId } */
+export async function clineDevicePollHandler(params, ctx, body) {
+  const flowId = String(body?.flowId || "").trim();
+  if (!flowId) return err(422, "validation_failed", "flowId 必填");
+  try {
+    const { pollClineDeviceLogin, forgetClineFlow } = await import("../../gateway/cline-login.js");
+    const result = await pollClineDeviceLogin(flowId);
+    if (result.status !== "success") return { ok: true, data: { status: "pending", message: result.message } };
+    forgetClineFlow(flowId);
+    const { importAccount } = await import("../services/accounts-service.js");
+    const account = await importAccount(result.account);
+    return { ok: true, data: { status: "success", account } };
+  } catch (e) {
+    if (e?.code === "no_flow") return err(404, "login_flow_expired", e.message);
+    if (e?.code === "expired" || e?.code === "denied") return err(400, "cline_device_failed", e.message);
+    return err(400, "cline_device_failed", e.message || "设备授权失败");
+  }
+}
+
+// ── AutoClaw 国际版 OAuth（Zai / Google） ────────────────────────────────
+//
+// 国际版的官方主登录方式就是这两个 OAuth（手机表单在海外构建里被移除）。
+// 第②步强制阿里云验证码，交给用户在浏览器里过；网关只做服务端的 ②③ 两跳。
+
+/** GET /api/accounts/autoclaw/oauth/config?provider= */
+export async function autoclawOauthConfigHandler(params, ctx, body, req, res, searchParams) {
+  const provider = String(searchParams?.get("provider") || "autoclaw-global").trim();
+  if (provider === "autoclaw-cn") {
+    return err(400, "oauth_not_supported", "国内版不走 OAuth：它的官方登录方式是手机验证码");
+  }
+  try {
+    const { autoclawOauthConfig } = await import("../../gateway/autoclaw.js");
+    return { ok: true, data: await autoclawOauthConfig(provider) };
+  } catch (e) {
+    return err(502, "autoclaw_oauth_failed", e.message || "无法读取 OAuth 配置");
+  }
+}
+
+/** POST /api/accounts/autoclaw/oauth/start { provider, vendor, captchaParam } */
+export async function autoclawOauthStartHandler(params, ctx, body) {
+  const provider = String(body?.provider || "autoclaw-global").trim();
+  const vendor = String(body?.vendor || "zai").trim();
+  const captchaParam = String(body?.captchaParam || "").trim();
+  if (!captchaParam) return err(422, "captcha_required", "请先完成阿里云验证码，并把拿到的参数填进来");
+  try {
+    const { startAutoclawOauth } = await import("../../gateway/autoclaw.js");
+    const data = await startAutoclawOauth(provider, vendor, captchaParam);
+    return { ok: true, data };
+  } catch (e) {
+    return err(502, "autoclaw_oauth_failed", e.message || "无法获取授权地址");
+  }
+}
+
+/** POST /api/accounts/autoclaw/oauth/complete { flowId, callbackUrl } */
+export async function autoclawOauthCompleteHandler(params, ctx, body) {
+  const flowId = String(body?.flowId || "").trim();
+  const callbackUrl = String(body?.callbackUrl || "").trim();
+  if (!flowId || !callbackUrl) return err(422, "validation_failed", "flowId 与回调链接必填");
+  try {
+    const { completeAutoclawOauth, forgetAutoclawOauth } = await import("../../gateway/autoclaw.js");
+    const accountInput = await completeAutoclawOauth(flowId, callbackUrl);
+    forgetAutoclawOauth(flowId);
+    const { importAccount } = await import("../services/accounts-service.js");
+    const account = await importAccount(accountInput);
+    return { ok: true, data: { account } };
+  } catch (e) {
+    return err(400, "autoclaw_oauth_failed", e.message || "AutoClaw 登录失败");
+  }
+}
+
+// ── CPA 六渠道登录（Codex / Claude / Grok / Kimi / Muse / Devin） ─────────
+//
+// 三种形态（accounts/cpa-login.js）：
+//   · 粘贴回调 URL：codex / claude（PKCE 授权链接指向 127.0.0.1，用户粘回地址栏）
+//   · 粘贴 code：devin（官方 headless 形态，登录页直接显示授权码）
+//   · 设备码轮询：grok / kimicode / muse（RFC 8628，前台手动触发 poll）
+
+const CPA_PASTE_PROVIDERS = ["codex", "claude", "devin"];
+const CPA_DEVICE_PROVIDERS = ["grok", "kimicode", "muse"];
+
+/** POST /api/accounts/cpa/start { provider, relayId? } —— relayId 绑定到本次登录流程（被墙的 OAuth 端点经中继出海） */
+export async function cpaStartHandler(params, ctx, body) {
+  const provider = String(body?.provider || "").trim();
+  const relayId = String(body?.relayId || "").trim();
+  if (![...CPA_PASTE_PROVIDERS, ...CPA_DEVICE_PROVIDERS].includes(provider)) {
+    return err(422, "unsupported_provider", "该渠道不支持 CPA 登录");
+  }
+  try {
+    const mod = await import("../../accounts/cpa-login.js");
+    const starters = {
+      codex: mod.startCodexPasteLogin,
+      claude: mod.startClaudePasteLogin,
+      devin: mod.startDevinLogin,
+      grok: mod.startGrokDeviceLogin,
+      kimicode: mod.startKimiDeviceLogin,
+      muse: mod.startMuseDeviceLogin,
+    };
+    const data = await starters[provider]({ relayId });
+    // 设备码渠道由**服务端**后台轮询（浏览器标签页休眠会停摆，服务器定时器不受限）；
+    // 前端只通过 GET /api/accounts/cpa/:flowId 读结果。
+    if (CPA_DEVICE_PROVIDERS.includes(provider)) {
+      const { startLoginPolling } = await import("../services/login-poller.js");
+      const polls = {
+        grok: mod.pollGrokDeviceLogin,
+        kimicode: mod.pollKimiDeviceLogin,
+        muse: mod.pollMuseDeviceLogin,
+      };
+      startLoginPolling({
+        flowId: data.flowId,
+        poll: () => polls[provider](data.flowId),
+        intervalMs: data.intervalMs || 5000,
+        label: `CPA ${provider}`,
+      });
+    }
+    return { ok: true, data: { ...data, provider } };
+  } catch (e) {
+    return err(502, "cpa_login_failed", e.message || "无法发起登录");
+  }
+}
+
+/** GET /api/accounts/cpa/:flowId —— 设备码渠道的服务端轮询结果 */
+export async function cpaPollResultHandler(params) {
+  const { getLoginPollingResult } = await import("../services/login-poller.js");
+  const result = getLoginPollingResult(params.flowId);
+  if (!result) return err(404, "login_flow_expired", "登录流程不存在或已过期，请重新发起");
+  if (result.status === "success") return { ok: true, data: { status: "success", account: result.account } };
+  if (result.status === "failed") return err(400, "cpa_login_failed", result.message || "设备授权失败");
+  return { ok: true, data: { status: "pending", message: result.message || "等待用户在授权页确认…" } };
+}
+
+/** POST /api/accounts/cpa/complete { provider, flowId, callbackUrl } —— 粘贴形态（codex/claude/devin） */
+export async function cpaCompleteHandler(params, ctx, body) {
+  const provider = String(body?.provider || "").trim();
+  const flowId = String(body?.flowId || "").trim();
+  const callbackUrl = String(body?.callbackUrl || "").trim();
+  if (!callbackUrl) return err(422, "validation_failed", "请粘贴回调链接或授权码");
+  if (!CPA_PASTE_PROVIDERS.includes(provider)) {
+    return err(422, "unsupported_provider", "该渠道不走粘贴式登录");
+  }
+  try {
+    const mod = await import("../../accounts/cpa-login.js");
+    const completers = {
+      codex: mod.completeCodexPasteLogin,
+      claude: mod.completeClaudePasteLogin,
+      devin: mod.completeDevinLogin,
+    };
+    const result = await completers[provider](flowId, callbackUrl);
+    const { importAccount } = await import("../services/accounts-service.js");
+    const account = await importAccount({
+      provider: result.providerId,
+      accessToken: result.accessToken,
+      refreshToken: result.refreshToken || null,
+      expiresIn: result.expiresIn || undefined,
+      relayId: result.relayId || null,
+      meta: { loginVia: "cpa-paste", ...(result.meta || {}) },
+    });
+    return { ok: true, data: { account } };
+  } catch (e) {
+    return err(400, "cpa_login_failed", e.message || "登录失败");
+  }
+}
+
+/** POST /api/accounts/cpa/poll { provider, flowId } —— 设备码形态（grok/kimi/muse），前台手动触发 */
+export async function cpaPollHandler(params, ctx, body) {
+  const provider = String(body?.provider || "").trim();
+  const flowId = String(body?.flowId || "").trim();
+  if (!CPA_DEVICE_PROVIDERS.includes(provider)) {
+    return err(422, "unsupported_provider", "该渠道不走设备码登录");
+  }
+  try {
+    const mod = await import("../../accounts/cpa-login.js");
+    const polls = { grok: mod.pollGrokDeviceLogin, kimicode: mod.pollKimiDeviceLogin, muse: mod.pollMuseDeviceLogin };
+    const result = await polls[provider](flowId);
+    if (result.status !== "success") {
+      return { ok: true, data: { status: "pending", message: result.message || "等待用户在授权页确认…" } };
+    }
+    mod.forgetCpaLogin(flowId);
+    const { importAccount } = await import("../services/accounts-service.js");
+    const account = await importAccount({
+      ...result.account,
+      meta: { loginVia: "cpa-device", ...(result.account.meta || {}) },
+    });
+    return { ok: true, data: { status: "success", account } };
+  } catch (e) {
+    return err(400, "cpa_login_failed", e.message || "设备授权失败");
+  }
+}
+
+/** GET /api/accounts/remote/capabilities */
+export async function capabilitiesHandler() {
+  return { ok: true, data: { readiness: remoteLoginReadiness(), providers: remoteCapableProviders() } };
+}
+
+// ── 百度通行证扫码登录（纯 HTTP，不起浏览器） ────────────────────────────
+//
+// DuMate 与 KukuAI 的登录态都是百度通行证 Cookie，而通行证有公开的扫码
+// HTTP 协议。这条链路完全不需要浏览器进程：既没有 Chromium 常驻，也没有
+// 截屏推送，用户只看到一张二维码图。
+
+/** POST /api/accounts/baidu/start { provider } */
+export async function baiduStartHandler(params, ctx, body) {
+  const provider = String(body?.provider || "").trim();
+  if (provider !== "dumate" && provider !== "kuku") {
+    return err(422, "unsupported_provider", "该渠道不支持百度扫码登录");
+  }
+  try {
+    const { startBaiduQrLogin } = await import("../../gateway/baidu-qr.js");
+    const proof = Object.fromEntries(["fuid", "screen", "userAgent", "sdkSession"].map((key) => [key, String(body?.[key] || "")]));
+    const data = await startBaiduQrLogin(provider, proof);
+    return { ok: true, data: { ...data, provider } };
+  } catch (e) {
+    return err(502, "baidu_qr_failed", e.message || "二维码获取失败");
+  }
+}
+
+/** GET /api/accounts/baidu/qr?flowId= —— 直接透传上游 PNG */
+export async function baiduQrHandler(params, ctx, body, req, res, searchParams) {
+  const flowId = String(searchParams?.get("flowId") || "").trim();
+  if (!flowId) {
+    res.writeHead(422, { "content-type": "application/json; charset=utf-8" });
+    res.end(JSON.stringify({ ok: false, error: { code: "validation_failed", message: "flowId 必填" } }));
+    return true;
+  }
+  try {
+    const { baiduQrImage } = await import("../../gateway/baidu-qr.js");
+    const png = await baiduQrImage(flowId);
+    res.writeHead(200, {
+      "content-type": "image/png",
+      "content-length": String(png.length),
+      // 二维码带一次性 sign，任何缓存都可能把过期图给用户
+      "cache-control": "no-store, no-cache, must-revalidate",
+      "x-content-type-options": "nosniff",
+    });
+    res.end(png);
+    return true;
+  } catch (e) {
+    const status = e?.code === "not_found" ? 404 : 502;
+    res.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+    res.end(JSON.stringify({ ok: false, error: { code: e?.code || "qr_failed", message: e.message || "二维码读取失败" } }));
+    return true;
+  }
+}
+
+/**
+ * POST /api/accounts/baidu/poll { flowId, provider }
+ * 轮询扫码结果；已确认时直接把账号导入池子。
+ */
+export async function baiduPollHandler(params, ctx, body) {
+  const flowId = String(body?.flowId || "").trim();
+  const provider = String(body?.provider || "").trim();
+  if (!flowId) return err(422, "validation_failed", "flowId 必填");
+  if (provider !== "dumate" && provider !== "kuku") {
+    return err(422, "unsupported_provider", "provider 不合法");
+  }
+  try {
+    const { pollBaiduQrLogin, forgetBaiduFlow } = await import("../../gateway/baidu-qr.js");
+    const result = await pollBaiduQrLogin(flowId, provider);
+    if (result.status !== "ready") return { ok: true, data: { status: "pending", message: result.message } };
+
+    let cookie = result.account?.cookie || "";
+    if (provider === "dumate") {
+      const { getDumateToken } = await import("../../gateway/dumate.js");
+      const { warmupDumateSession } = await import("../../gateway/dumate-warmup.js");
+      cookie = await warmupDumateSession(cookie);
+      await getDumateToken(cookie, { force: true });
+    } else {
+      const { ensureTokenTriple, effectiveKukuCookie } = await import("../../gateway/kuku.js");
+      await ensureTokenTriple(cookie, { force: true });
+      cookie = effectiveKukuCookie(cookie);
+    }
+    const { importAccount } = await import("../services/accounts-service.js");
+    const account = await importAccount({
+      provider,
+      accessToken: cookie,
+      refreshToken: null,
+      expiresIn: 30 * 24 * 3600,
+      label: provider === "dumate" ? "DuMate" : "KukuAI",
+      meta: { loginVia: "baidu-qr" },
+    });
+    forgetBaiduFlow(flowId);
+    return { ok: true, data: { status: "success", account } };
+  } catch (e) {
+    // 上游校验未过（例如 Kuku 需要 genflowpro 作用域的 STOKEN）
+    if (e?.code === "validation_failed") return err(400, "validation_failed", e.message);
+    return err(400, "baidu_login_failed", e.message || "扫码登录失败");
+  }
+}
+
+/**
+ * GET /api/accounts/remote/panel?flowId=
+ * 把登录页拆成原生控件（二维码 / 输入框 / 按钮 / 提示），供前端渲染表单。
+ */
+export async function panelHandler(params, ctx, body, req, res, searchParams) {
+  const flowId = String(searchParams?.get("flowId") || "").trim();
+  if (!flowId) return err(422, "validation_failed", "flowId 必填");
+  try {
+    const data = await remoteLoginPanel(flowId);
+    return { ok: true, data: data || { qr: [], fields: [], actions: [], notices: [] } };
+  } catch (e) {
+    if (e?.code === "not_found") return err(404, "login_flow_expired", e.message);
+    return err(502, "panel_scan_failed", e.message || "登录页解析失败");
+  }
+}
+
+/**
+ * GET /api/accounts/remote/qr?flowId=&index=
+ * 直接返回二维码 PNG。跨域图片 fetch 会被 CORS 挡掉，所以走元素截图。
+ */
+export async function qrHandler(params, ctx, body, req, res, searchParams) {
+  const flowId = String(searchParams?.get("flowId") || "").trim();
+  const index = Number(searchParams?.get("index") || 0);
+  if (!flowId) {
+    res.writeHead(422, { "content-type": "application/json; charset=utf-8" });
+    res.end(JSON.stringify({ ok: false, error: { code: "validation_failed", message: "flowId 必填" } }));
+    return true;
+  }
+  try {
+    const png = await remoteLoginQrImage(flowId, Number.isFinite(index) ? index : 0);
+    res.writeHead(200, {
+      "content-type": "image/png",
+      "content-length": String(png.length),
+      "cache-control": "no-store, no-cache, must-revalidate",
+      "x-content-type-options": "nosniff",
+    });
+    res.end(png);
+    return true;
+  } catch (e) {
+    const status = e?.code === "not_found" ? 404 : 502;
+    res.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+    res.end(JSON.stringify({ ok: false, error: { code: e?.code || "qr_failed", message: e.message || "二维码读取失败" } }));
+    return true;
+  }
+}
+
+/**
+ * POST /api/accounts/remote/act { flowId, action }
+ * 原生控件的操作（填输入框 / 点击按钮），写回真实 DOM。
+ */
+export async function actHandler(params, ctx, body) {
+  const flowId = String(body?.flowId || "").trim();
+  const action = body?.action;
+  if (!flowId || !action || typeof action !== "object") {
+    return err(422, "validation_failed", "flowId 与 action 必填");
+  }
+  if (!["fill", "click", "select"].includes(String(action.type || ""))) {
+    return err(422, "validation_failed", "action.type 只支持 fill / click / select");
+  }
+  try {
+    const data = await remoteLoginAct(flowId, action);
+    return { ok: true, data };
+  } catch (e) {
+    if (e?.code === "not_found") return err(404, "login_flow_expired", e.message);
+    return err(400, "remote_action_failed", e.message || "操作失败");
+  }
+}
+
+/**
+ * 处理上游 OAuth 302 回来的授权码（浏览器与网关同机，所以能落到这里）。
+ * 路径由各渠道的 redirect_uri 决定，必须在 /api 之外注册（授权页按原样回跳）。
+ */
+export async function oauthCallbackHandler(pathName, searchParams, res) {
+  try {
+    const state = await handleOAuthCallback({ pathName, query: searchParams });
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+    res.end(renderResultPage(true, state?.account?.label || "账号"));
+    return true;
+  } catch (e) {
+    logWarn("login", `OAuth 回调处理失败：${e?.message || e}`);
+    res.writeHead(400, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+    res.end(renderResultPage(false, e?.message || "授权回调处理失败"));
+    return true;
+  }
+}
+
+/** 浏览器里看到的落地页：纯文本 + 一句提示，不留任何凭据。 */
+function renderResultPage(ok, detail) {
+  const title = ok ? "授权完成" : "授权失败";
+  const body = ok
+    ? `账号「${escapeHtml(detail)}」已加入网关。可以关闭这个标签页，回到面板继续。`
+    : `上游回调处理失败：${escapeHtml(detail)}`;
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>${title}</title>
+<style>body{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;background:#0f1115;color:#e6e9ef;display:flex;align-items:center;justify-content:center;height:100vh;margin:0}main{text-align:center;max-width:32rem;padding:0 1.5rem}h1{font-size:1.25rem;margin:0 0 .75rem}p{color:#9aa4b2;line-height:1.7;margin:0}</style>
+</head><body><main><h1>${title}</h1><p>${body}</p></main></body></html>`;
+}
+
+function escapeHtml(text) {
+  return String(text).replace(/[&<>"']/g, (ch) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  }[ch]));
+}
+
+function err(status, code, message) {
+  return { status, body: { ok: false, error: { code, message } } };
+}

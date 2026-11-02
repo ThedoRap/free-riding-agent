@@ -1,0 +1,57 @@
+node_modules/
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
+coverage/
+.env
+.env.*
+.mimosa/
+.zcode/
+.idea/
+.vscode/
+*.tar.gz
+*.zip
+data/
+probe.mjs
+
+# 临时调试 / 探针脚本
+_*
+
+# 逆向分析产物
+analysis-*/
+.cache/
+_muse/
+
+# 测试
+tests/
+web-test/
+
+# 逆向 / 探针脚本（抓包、滑块研究等，不进仓库）
+captcha-189.mjs
+probe-*.mjs
+check-*.mjs
+
+# 部署 / 运维脚本
+ssh-*.mjs
+deploy-to-bt.mjs
+deploy-purge.mjs
+deploy-session.mjs
+verify-deploy.mjs
+probe-gateway-e2e.mjs
+create-prod-qr.mjs
+prod-qr-flow.json
+prod-baidu-qr.png
+dumate-captcha.png
+dumate-cap7.png
+# 这些脚本里写死了服务器明文密码（host + password），绝不能进仓库
+deploy-*.mjs
+verify-*.mjs
+*.live.mjs
+
+# ── 逆向分析产物（保留在本地，不进仓库）──────────────────
+protocol/kimi-desktop/evidence-bundle.json
+protocol/kimi-desktop/REVERSE.md
+protocol/kimi-desktop/proto-descriptors.txt
+protocol/kimi-desktop/accountv2-transport.excerpt.txt
+templates/qoder-baseprompt.json

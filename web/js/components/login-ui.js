@@ -1,0 +1,138 @@
+import { esc } from "../dom.js";
+import { icon } from "../icons.js";
+
+/**
+ * 登录区共享外壳与原子组件。
+ *
+ * ── 为什么需要这个模块 ──────────────────────────────────────
+ * 登录卡片此前是每个渠道各写一份：`auth-card` / `auth-head` / `auth-icon` /
+ * `auth-title` / `auth-desc` / `auth-body` / `auth-points` 这套类名到处复制，
+ * 图标各自挑（zap / lock / key / terminal / external…），状态行还分裂成两套类名
+ * （`oauth-status` 与 `baidu-qr-status`，字号、对齐、配色都不同）。结果是同一个
+ * 页面上并排的两张卡片，读者一眼就知道「不是一套东西」——用户的原话是
+ * 「每个类似账号样式都不一样」。
+ *
+ * 这里把「外壳 + 标题 + 状态行 + 登录方式选择」收敛成一套：
+ *   · 所有渠道都通过 `loginShell()` 生成卡片，图标与标题结构必然一致
+ *   · 所有状态行都用 `loginStatus()`，配色统一由 `.login-status` 管
+ *   · 一个渠道有多个登录方式时，一律用 `loginMethodTabs()` 顶部分段控件，
+ *     而不是有的用 tab、有的并列两张卡片
+ *
+ * 依赖方向：本模块只依赖 `icons.js`（纯函数表，无副作用、无反向依赖），
+ * 因此不存在循环引用。
+ */
+
+/**
+ * 登录方式的语义图标与默认文案。
+ *
+ * 图标按**登录方式**选（扫码 / 短信 / 密码 / 设备码 / 链接 / 凭据），而不是按渠道选。
+ * 这样「扫码登录」这个动作在任何渠道下都是同一个图标，用户扫一眼就知道该把手机
+ * 拿出来，不必先读标题。
+ */
+export const LOGIN_METHODS = {
+  qr: { icon: "zap", label: "扫码登录" },
+  sms: { icon: "phone", label: "短信验证码" },
+  password: { icon: "lock", label: "账号密码" },
+  device: { icon: "key", label: "设备码" },
+  link: { icon: "external", label: "授权链接" },
+  token: { icon: "key", label: "粘贴凭据" },
+  cookie: { icon: "lock", label: "粘贴 Cookie" },
+};
+
+/** 取登录方式元信息（未知方式退化到 token）。 */
+export function methodMeta(method) {
+  return LOGIN_METHODS[method] || LOGIN_METHODS.token;
+}
+
+/**
+ * 登录出网通道选择器（2026-10-27）：
+ * 所有渠道登录卡顶部统一出现，把 relayId 随 start/complete 请求带给网关；
+ * 网关侧用 AsyncLocalStorage 把整个登录流程的出网请求改走该中继。
+ * HTML 由 accounts 页注入（依赖渠道中继列表状态），本模块只负责渲染位置。
+ */
+let relaySelectHtml = "";
+export function setLoginRelayOptions(html) {
+  relaySelectHtml = html || "";
+}
+
+/**
+ * 统一的登录卡片外壳。
+ *
+ * @param {object} opts
+ * @param {string} opts.title     卡片标题（形如「KukuAI · 扫码登录」）
+ * @param {string} opts.desc      一句话说明（可含「百度文库」这类归属信息，但不进标题）
+ * @param {string} [opts.method]  登录方式，决定图标（qr/sms/password/device/link/token/cookie）
+ * @param {string} [opts.iconName] 显式指定图标，覆盖 method 推导
+ * @param {string} opts.body      卡片正文 HTML
+ * @param {string} [opts.attrs]   附加在卡片根节点的属性（如 data-baidu-provider="kuku"）
+ * @param {boolean} [opts.noRelay] 不渲染「登录出网通道」选择器（如粘贴 Cookie 卡）
+ */
+export function loginShell({ title, desc = "", method = "token", iconName = "", body = "", attrs = "", noRelay = false }) {
+  const glyph = iconName || methodMeta(method).icon;
+  const relayRow = !noRelay && relaySelectHtml
+    ? `<div class="form-row"><label>登录出网通道</label><select id="login-relay-select">${relaySelectHtml}</select></div>`
+    : "";
+  return `<div class="auth-card login-card" ${attrs}>
+    <div class="auth-head">
+      <span class="auth-icon">${icon(glyph, 18)}</span>
+      <div>
+        <div class="auth-title">${esc(title)}</div>
+        ${desc ? `<div class="auth-desc">${esc(desc)}</div>` : ""}
+      </div>
+    </div>
+    <div class="auth-body">${relayRow}${body}</div>
+  </div>`;
+}
+
+/**
+ * 统一的登录方式分段控件。
+ *
+ * 多方式渠道一律用这个，不再出现「有的渠道两个 tab、有的渠道两张并列卡片」。
+ * 只给一个方式时不渲染 —— 一个 tab 的分段控件没有意义，还白占一行。
+ *
+ * @param {Array<{id: string, label: string, method?: string}>} methods
+ * @param {string} active 当前选中的 id
+ * @param {string} attr   点击时携带的属性名（如 data-loomy-mode）
+ */
+export function loginMethodTabs(methods, active, attr) {
+  if (!Array.isArray(methods) || methods.length <= 1) return "";
+  return `<div class="login-methods" role="tablist">${methods.map((m) => {
+    const glyph = methodMeta(m.method || m.id).icon;
+    const on = m.id === active;
+    return `<button type="button" role="tab" aria-selected="${on}"
+      class="login-method ${on ? "active" : ""}" ${attr}="${esc(m.id)}">
+      ${icon(glyph, 14)}<span>${esc(m.label)}</span>
+    </button>`;
+  }).join("")}</div>`;
+}
+
+/**
+ * 统一的状态行。
+ *
+ * 取代此前并存的 `oauth-status`（flex + clock 图标 + 4 种状态类）与
+ * `baidu-qr-status`（居中 + 3 种状态类）。两者字号、对齐、配色都不同，
+ * 同页并排会明显看出不是一套。
+ *
+ * @param {string} text  状态文字；空则返回空串（不占位、不留空白）
+ * @param {string} tone  pending | success | failed | warn | ""（中性）
+ * @param {string} [attrs] 附加属性，用于运行时定位（如 hidden data-orca-status）
+ */
+export function loginStatus(text, tone = "", attrs = "") {
+  const cls = `login-status${tone ? ` is-${tone}` : ""}`;
+  // 有 attrs 时即使文字为空也要输出节点：运行时需要一个可写的容器。
+  // 这种节点默认 hidden，由 setStatus 负责显隐。
+  if (!text) {
+    if (!attrs) return "";
+    return `<p class="${cls}" ${attrs} hidden></p>`;
+  }
+  return `<p class="${cls}" ${attrs}>${esc(text)}</p>`;
+}
+
+/**
+ * 卡片底部的要点列表。
+ * @param {Array<string>} points 允许含少量 HTML（<code> / <strong>），调用方保证安全
+ */
+export function loginPoints(points) {
+  if (!Array.isArray(points) || points.length === 0) return "";
+  return `<ul class="auth-points">${points.map((p) => `<li>${p}</li>`).join("")}</ul>`;
+}

@@ -1,0 +1,199 @@
+import {
+  listAccounts,
+  importAccount,
+  updateAccount,
+  deleteAccount,
+  refreshAccount,
+  accountUsage,
+  startOAuthFlow,
+  getFlow,
+  runOAuthFlowPolling,
+  setReloginMark,
+  clearReloginMark,
+} from "../services/accounts-service.js";
+import { openSse } from "../sse.js";
+import { logWarn } from "../../gateway/logbuf.js";
+import { refreshExpiringAccounts } from "../services/account-maintenance.js";
+import { readAccounts } from "../../accounts/store.js";
+
+/** GET /api/accounts */
+export async function listHandler() {
+  return { ok: true, data: { accounts: await listAccounts() } };
+}
+
+/** POST /api/accounts/maintenance：刷新全部临期/过期账号的 token。 */
+export async function maintenanceHandler() {
+  // 不传 windowMs，用 account-maintenance 的默认值（24 小时）。
+  // 这里曾经硬编码 30 分钟，导致手动刷新时只有半小时内到期的账号会被续，
+  // 其余一律跳过 —— 与后台定时任务的窗口不一致，排查时会误以为
+  // 「自动续签根本没生效」。
+  return { ok: true, data: await refreshExpiringAccounts() };
+}
+
+/** POST /api/accounts（手动导入） */
+export async function createHandler(body) {
+  try {
+    // Baidu Cookie 渠道：按官方流程补会话，并通过真实业务接口后才允许入库。
+    if (["dumate", "kuku"].includes(body?.provider) && typeof body?.accessToken === "string") {
+      const { normalizeBaiduCookie } = await import("../../gateway/baidu-cookie.js");
+      const normalized = normalizeBaiduCookie(body.accessToken);
+      if (!/(?:^|;\s*)BDUSS=/i.test(normalized)) {
+        const error = new Error("Cookie 缺少 BDUSS：请复制目标站点 API 请求的完整 Cookie 请求头");
+        error.code = "validation_failed";
+        throw error;
+      }
+      if (body.provider === "dumate") {
+        const { warmupDumateSession } = await import("../../gateway/dumate-warmup.js");
+        const { getDumateToken } = await import("../../gateway/dumate.js");
+        const warmed = await warmupDumateSession(normalized);
+        await getDumateToken(warmed, { force: true });
+        body = { ...body, accessToken: warmed };
+      } else {
+        const { ensureTokenTriple, effectiveKukuCookie } = await import("../../gateway/kuku.js");
+        await ensureTokenTriple(normalized, { force: true });
+        body = { ...body, accessToken: effectiveKukuCookie(normalized) };
+      }
+    }
+    // MuseWeb（muse.ai 网页端）：Cookie 是长效凭据，但对话必须先在网关侧换出
+    // Noise 派生凭据（vmId / notaryToken）。导入时就跑一遍，既能校验 Cookie
+    // 有效性，也把让续期与 chat 直接可用的字段落进 meta。
+    if (body?.provider === "museweb" && typeof body?.accessToken === "string") {
+      const { provisionMuseWebCredentials } = await import("../../gateway/museweb.js");
+      const cookie = body.accessToken.trim();
+      if (!cookie) {
+        const error = new Error("Cookie 不能为空");
+        error.code = "validation_failed";
+        throw error;
+      }
+      const provisioned = await provisionMuseWebCredentials(cookie);
+      body = {
+        ...body,
+        accessToken: cookie,
+        refreshToken: cookie,
+        meta: {
+          ...(body.meta || {}),
+          cookie,
+          vmId: provisioned.vmId,
+          notaryToken: provisioned.notaryToken || "",
+        },
+      };
+    }
+    const record = await importAccount(body || {});
+    return { status: 201, body: { ok: true, data: record } };
+  } catch (e) {
+    if (e.code === "validation_failed") return err(400, "validation_failed", e.message);
+    return err(400, "import_failed", e?.message || "导入失败：Cookie 校验未通过，请确认已登录 dumate.baidu.com 后复制完整 Cookie");
+  }
+}
+
+/** PUT /api/accounts/:id（label / enabled / relayId / relayIp） */
+export async function updateHandler(params, body) {
+  try {
+    const record = await updateAccount(params.id, body || {});
+    return { ok: true, data: record };
+  } catch (err) {
+    if (err.code === "not_found") return err(404, "not_found", "账号不存在");
+    return err(400, "validation_failed", err.message);
+  }
+}
+
+/** DELETE /api/accounts/:id */
+export async function removeHandler(params) {
+  const ok = await deleteAccount(params.id);
+  if (!ok) return err(404, "not_found", "账号不存在");
+  return { status: 204, body: null };
+}
+
+/** POST /api/accounts/:id/refresh */
+export async function refreshHandler(params) {
+  try {
+    await refreshAccount(params.id);
+    return { status: 204, body: null };
+  } catch (err) {
+    if (err.code === "not_found") return err(404, "not_found", "账号不存在");
+    if (err.code === "not_refreshable") return err(422, "not_refreshable", err.message);
+    return err(409, "refresh_failed", err.message);
+  }
+}
+
+/** GET /api/accounts/:id/usage */
+export async function usageHandler(params, ctx) {
+  try {
+    const data = await accountUsage(params.id, { relay: ctx.relay || null });
+    return { ok: true, data };
+  } catch (err) {
+    if (err.code === "not_found") return err(404, "not_found", "账号不存在");
+    if (err.code === "credential_invalid") return err(409, "credential_invalid", err.message);
+    if (err.code === "usage_unsupported") return err(422, "usage_unsupported", err.message);
+    return err(502, "usage_upstream_error", err.message);
+  }
+}
+
+/** POST /api/accounts/oauth/start */
+export async function oauthStartHandler(body) {
+  const provider = body?.provider;
+  if (provider !== "codebuddy-cn" && provider !== "codebuddy-intl") {
+    return err(422, "validation_failed", "provider 必须是 codebuddy-cn 或 codebuddy-intl");
+  }
+  try {
+    const { flowId, authUrl } = await startOAuthFlow(provider);
+    return { status: 201, body: { ok: true, data: { flowId, authUrl } } };
+  } catch (e) {
+    return err(502, "oauth_upstream_error", "上游 state 请求失败");
+  }
+}
+
+/** GET /api/accounts/oauth/:flowId（SSE，先回放终态再实时轮询） */
+export async function oauthPollHandler(params, ctx, req, res) {
+  const flow = getFlow(params.flowId);
+  if (!flow) {
+    res.writeHead(404, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+    res.end(JSON.stringify({ ok: false, error: { code: "not_found", message: "flow 不存在或已过期" } }));
+    return true;
+  }
+  const sse = openSse(res);
+  // 回放终态（前端拿到 flowId 再建连不丢首事件）
+  if (flow.finalEvent) {
+    sse.send(flow.finalEvent.event, flow.finalEvent.data);
+    sse.close();
+    return true;
+  }
+  let closed = false;
+  req.on("close", () => {
+    closed = true;
+  });
+  try {
+    await runOAuthFlowPolling(params.flowId, {
+      onEvent: (evt) => {
+        if (!closed) sse.send(evt.event, evt.data);
+      },
+    });
+  } catch (e) {
+    logWarn("oauth", "OAuth 轮询异常（flow 终止）");
+    if (!closed) sse.send("failed", { message: "轮询异常终止" });
+  }
+  sse.close();
+  return true;
+}
+
+/** POST /api/accounts/:id/relogin —— 标记重登：下次该渠道登录完成时原地更新此账号凭据 */
+export async function reloginMarkHandler(params) {
+  const accounts = await readAccounts();
+  const account = accounts.find((a) => a.id === String(params?.id || ""));
+  if (!account) return err(404, "not_found", "账号不存在");
+  setReloginMark(account.provider, account.id);
+  return {
+    ok: true,
+    data: { provider: account.provider, accountId: account.id, label: account.label || "" },
+  };
+}
+
+/** POST /api/accounts/relogin/cancel { provider } —— 退出重登模式 */
+export async function reloginCancelHandler(body) {
+  clearReloginMark(String(body?.provider || ""));
+  return { ok: true, data: { cancelled: true } };
+}
+
+function err(status, code, message) {
+  return { status, body: { ok: false, error: { code, message } } };
+}
