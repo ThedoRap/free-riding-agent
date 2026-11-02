@@ -36,10 +36,11 @@ import {
 } from "../services/login-poller.js";
 import { logWarn } from "../../gateway/logbuf.js";
 
-/** POST /api/accounts/zcode/start { kind: "zcode-zai"|"zcode-bigmodel" } */
+/** POST /api/accounts/zcode/start { kind: "zcode-zai"|"zcode-bigmodel"|"zcode-start-plan"|"zcode-offpeak"|"zcode-highspeed" } */
 export async function zcodeStartHandler(body) {
-  const kind = body?.kind === "zcode-zai" || body?.kind === "zcode-bigmodel" ? body.kind : null;
-  if (!kind) return err(422, "validation_failed", "kind 必须是 zcode-zai 或 zcode-bigmodel");
+  const allowed = new Set(["zcode-zai", "zcode-bigmodel", "zcode-start-plan", "zcode-offpeak", "zcode-highspeed"]);
+  const kind = allowed.has(body?.kind) ? body.kind : null;
+  if (!kind) return err(422, "validation_failed", "kind 不是受支持的 ZCode 渠道");
   try {
     const data = await startZcodeLogin(kind);
     startLoginPolling({
@@ -700,7 +701,7 @@ function pollResultHandler(flowId, errorCode, fallbackMessage) {
     return err(404, "login_flow_expired", "登录流程不存在或已过期，请重新发起");
   }
   if (result.status === "success") {
-    return { ok: true, data: { status: "success", account: result.account } };
+    return { ok: true, data: { status: "success", account: result.account, accounts: result.accounts || [result.account], message: result.message } };
   }
   if (result.status === "failed") {
     return err(400, errorCode, result.message || fallbackMessage);

@@ -18,6 +18,9 @@ const SUPPORTED = new Set([
   "kimicode",
   "zcode-zai",
   "zcode-bigmodel",
+  "zcode-start-plan",
+  "zcode-offpeak",
+  "zcode-highspeed",
   "opencode-zen",
   "opencode-go",
   "xiaohuanxiong",
@@ -518,8 +521,10 @@ export async function refreshProviderModels(providerId, { forceRates = false } =
       // KimiCode：GET api.kimi.com/coding/v1/models（桌面端同款，见 gateway/kimi-coding.js）
       const { kimiCodingModels } = await import("../../gateway/kimi-coding.js");
       models = await kimiCodingModels(token, account.meta || {});
-    } else if (providerId === "zcode-zai" || providerId === "zcode-bigmodel") {
-      // ZCode 双渠道：GET {api.z.ai|open.bigmodel.cn}/api/paas/v4/models（2026-10-26 BigModel 实测）
+    } else if (["zcode-zai", "zcode-bigmodel", "zcode-start-plan", "zcode-offpeak", "zcode-highspeed"].includes(providerId)) {
+      // API Key 通道实拉平台目录；套餐平面没有独立目录接口，zcodeModels
+      // 内部会回落到该套餐的静态模型表。旧条件只含前两个，套餐刷新直接
+      // 落入「上游返回空模型列表」。
       const { zcodeModels } = await import("../../gateway/zcode-models.js");
       models = await zcodeModels(providerId, token);
     } else if (providerId === "minimax") {

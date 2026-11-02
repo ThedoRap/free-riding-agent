@@ -91,9 +91,9 @@ export async function updateHandler(params, body) {
   try {
     const record = await updateAccount(params.id, body || {});
     return { ok: true, data: record };
-  } catch (err) {
-    if (err.code === "not_found") return err(404, "not_found", "账号不存在");
-    return err(400, "validation_failed", err.message);
+  } catch (error) {
+    if (error.code === "not_found") return err(404, "not_found", "账号不存在");
+    return err(400, "validation_failed", error.message);
   }
 }
 
@@ -109,10 +109,10 @@ export async function refreshHandler(params) {
   try {
     await refreshAccount(params.id);
     return { status: 204, body: null };
-  } catch (err) {
-    if (err.code === "not_found") return err(404, "not_found", "账号不存在");
-    if (err.code === "not_refreshable") return err(422, "not_refreshable", err.message);
-    return err(409, "refresh_failed", err.message);
+  } catch (error) {
+    if (error.code === "not_found") return err(404, "not_found", "账号不存在");
+    if (error.code === "not_refreshable") return err(422, "not_refreshable", error.message);
+    return err(409, "refresh_failed", error.message);
   }
 }
 
@@ -121,11 +121,11 @@ export async function usageHandler(params, ctx) {
   try {
     const data = await accountUsage(params.id, { relay: ctx.relay || null });
     return { ok: true, data };
-  } catch (err) {
-    if (err.code === "not_found") return err(404, "not_found", "账号不存在");
-    if (err.code === "credential_invalid") return err(409, "credential_invalid", err.message);
-    if (err.code === "usage_unsupported") return err(422, "usage_unsupported", err.message);
-    return err(502, "usage_upstream_error", err.message);
+  } catch (error) {
+    if (error.code === "not_found") return err(404, "not_found", "账号不存在");
+    if (error.code === "credential_invalid") return err(409, "credential_invalid", error.message);
+    if (error.code === "usage_unsupported") return err(422, "usage_unsupported", error.message);
+    return err(502, "usage_upstream_error", error.message);
   }
 }
 

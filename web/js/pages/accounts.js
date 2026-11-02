@@ -73,6 +73,9 @@ const FAMILIES = {
     channels: [
       { provider: "zcode-bigmodel", label: "BigModel" },
       { provider: "zcode-zai", label: "Z.AI" },
+      { provider: "zcode-start-plan", label: "Start Plan" },
+      { provider: "zcode-offpeak", label: "Idle（闲时）" },
+      { provider: "zcode-highspeed", label: "Highspeed（加速卡）" },
     ],
     oauth: false,
     tokenLabel: "API Key",
@@ -663,6 +666,7 @@ function loginToneOf(status) {
 
 function loginCard(s, provider) {
   const family = s.activeFamily;
+  const cfg = activeFamilyConfig();
   const login = s.logins[provider] || {};
   const statusText = login.status === "pending"
     ? (login.message || "等待浏览器授权…")
@@ -682,20 +686,26 @@ function loginCard(s, provider) {
       <p class="form-hint">授权页已尝试在新标签自动打开。浏览器不允许网页强制指定无痕窗口；多账号隔离请复制链接到无痕窗口。</p>`
     : "";
   if (family === "zcode") {
+    const isPlan = ["zcode-start-plan", "zcode-offpeak", "zcode-highspeed"].includes(provider);
+    const channelLabel = cfg.channels.find((channel) => channel.provider === provider)?.label || provider;
     return loginShell({
-      title: "ZCode · 浏览器登录",
-      desc: "选择 Z.AI 或智谱 BigModel，完成后自动入池",
+      title: `ZCode · ${channelLabel}`,
+      desc: isPlan ? "使用 Z.AI 授权，保留 Coding Plan JWT 并写入对应套餐渠道" : "选择 Z.AI 或智谱 BigModel，完成后自动入池",
       method: "link",
       body: `${statusText ? loginStatus(statusText, loginToneOf(login.status)) : ""}
         <button type="button" class="btn btn-primary btn-block" data-login-provider="${esc(provider)}" ${login.status === "pending" ? "disabled" : ""}>
-          ${icon("external", 15)} ${login.status === "pending" ? "等待授权…" : `登录 ${provider === "zcode-bigmodel" ? "BigModel" : "Z.AI"}`}
+          ${icon("external", 15)} ${login.status === "pending" ? "等待授权…" : `登录 ${channelLabel}`}
         </button>
         ${urlBlock}
-        <div class="form-row"><label>API Key（可选）</label><input type="text" id="zcode-apikey" placeholder="${provider === "zcode-bigmodel" ? "智谱开放平台 Key，形如 {key}.{secret}" : "Z.AI Key，形如 {key}.{secret}"}"></div>
-        <button type="button" class="btn btn-block" data-zcode-apikey="${esc(provider)}">${icon("key", 14)} 导入 API Key</button>
-        ${loginPoints([
+        <div class="form-row"><label>${isPlan ? "Coding Plan JWT（可选）" : "API Key（可选）"}</label><input type="text" id="zcode-apikey" placeholder="${isPlan ? "粘贴三段式 Coding Plan JWT" : provider === "zcode-bigmodel" ? "智谱开放平台 Key，形如 {key}.{secret}" : "Z.AI Key，形如 {key}.{secret}"}"></div>
+        <button type="button" class="btn btn-block" data-zcode-apikey="${esc(provider)}">${icon("key", 14)} ${isPlan ? "导入套餐 JWT" : "导入 API Key"}</button>
+        ${loginPoints(isPlan ? [
+          "套餐推理与余额查询使用 Coding Plan JWT",
+          "也可在 Z.AI 标签一次授权，自动导入检测到的全部套餐",
+          "套餐渠道独立入池，可加入模型分组参与负载",
+        ] : [
           "官方 CLI 轮询登录，无需手动复制 code",
-          "登录成功自动写入账号池",
+          "Z.AI 登录成功自动写入 API Key 与检测到的套餐账号",
           "BigModel 的 OAuth token 只能查信息，推理须用平台 API Key",
         ])}`,
     });
@@ -1117,7 +1127,7 @@ function taskPanel(s) {
       <input type="checkbox" data-task-auto="${esc(def.key)}" ${auto[def.key] ? "checked" : ""}> ${esc(def.label)}
     </label>
     ${def.arrivalDriven || def.key === "workbuddyTravel"
-      ? `<span class="task-schedule-time">读取上游返回时间，到点自动领取并再派出；失败延后 10 分钟</span>`
+      ? `<span class="task-schedule-time">读取上游返回时间，到点自动领取并再派出；日上限或无 Buddy 当天停止，其余失败延后 10 分钟</span>`
       : `<label class="task-schedule-time">每天
         <input type="time" value="${esc(times[def.key] || def.defaultTime)}" data-task-time="${esc(def.key)}" aria-label="${esc(def.label)}执行时间">
       </label>`}
@@ -1926,22 +1936,22 @@ async function importQoderPat() {
 async function importZcodeApiKey(provider) {
   const target = provider || activeProvider();
   const apiKey = container.querySelector("#zcode-apikey")?.value.trim();
+  const isPlan = ["zcode-start-plan", "zcode-offpeak", "zcode-highspeed"].includes(target);
   if (!apiKey) {
-    toast.error("请粘贴 API Key");
+    toast.error(isPlan ? "请粘贴 Coding Plan JWT" : "请粘贴 API Key");
     return;
   }
   try {
-    setLogin(target, { status: "pending", message: "正在导入 API Key…" });
+    setLogin(target, { status: "pending", message: isPlan ? "正在导入套餐 JWT…" : "正在导入 API Key…" });
     await apiPost("/api/accounts", {
       provider: target,
       accessToken: apiKey,
-      label: target === "zcode-bigmodel" ? "BigModel API Key" : "Z.AI API Key",
-      // API Key 通道不走 OAuth 续期，也不需要 captcha；标记 authStyle 供上游按
-      // x-api-key 头鉴权，避免被当成 OAuth bearer token。
-      meta: { authStyle: "x-api-key", loginVia: "manual-apikey" },
+      label: `${target === "zcode-bigmodel" ? "BigModel" : target === "zcode-zai" ? "Z.AI" : target} ${isPlan ? "JWT" : "API Key"}`,
+      // 套餐平面必须使用 Bearer JWT；只有 API Key 通道标 x-api-key。
+      meta: { authStyle: isPlan ? "bearer" : "x-api-key", loginVia: isPlan ? "manual-plan-jwt" : "manual-apikey" },
     });
-    setLogin(target, { status: "success", message: "API Key 导入成功" });
-    toast.success("ZCode API Key 账号已添加");
+    setLogin(target, { status: "success", message: isPlan ? "套餐 JWT 导入成功" : "API Key 导入成功" });
+    toast.success(isPlan ? "ZCode 套餐账号已添加" : "ZCode API Key 账号已添加");
     await refresh();
   } catch (err) {
     setLogin(target, { status: "failed", message: errorMessage(err) });
@@ -1977,8 +1987,8 @@ function pollLogin(provider, flowId, web = false) {
       const data = await apiGet(path);
       if (data.status === "success") {
         loginTabs.delete(provider);
-        setLogin(provider, { status: "success", message: "登录成功，账号已保存" });
-        toast.success("登录成功");
+        setLogin(provider, { status: "success", message: data.message || "登录成功，账号已保存" });
+        toast.success(data.message || "登录成功");
         await refresh();
         return;
       }

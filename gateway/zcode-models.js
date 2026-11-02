@@ -1,4 +1,6 @@
 import { directFetch } from "../net/direct-fetch.js";
+import { zcodeStartPlanModels } from "../models/catalog/zcode-start-plan.js";
+import { zcodeQuotaPlanModels } from "../models/catalog/zcode-quota-plan.js";
 
 /**
  * ZCode 双渠道的**上游模型列表接口**（2026-10-26 实测）：
@@ -30,9 +32,23 @@ function normalizeCase(id, staticIds) {
   return hit || String(id);
 }
 
+/** 套餐平面渠道的静态模型表（这些渠道没有上游目录接口，见 zcodeModels 的说明）。 */
+function quotaPlanModelsFor(providerId) {
+  if (providerId === "zcode-start-plan") return zcodeStartPlanModels;
+  if (providerId === "zcode-offpeak" || providerId === "zcode-highspeed") return zcodeQuotaPlanModels;
+  return zcodeStartPlanModels;
+}
+
 export async function zcodeModels(providerId, token) {
   const url = ENDPOINTS[providerId];
-  if (!url || !token) throw new Error("ZCode 模型列表：渠道或凭据缺失");
+  if (!url) {
+    // 套餐平面（Start Plan / Idle / Highspeed）没有独立的模型目录接口：
+    // 上游的 /paas/v4/models 只认 API Key 通道。旧实现在这里抛「渠道或凭据缺失」，
+    // 刷新一次就把静态表冲成空列表（线上表现为「获取模型什么都没有」）。
+    // 套餐渠道直接回落静态表——它本来就是按 plan 实拉结果对齐过的。
+    return quotaPlanModelsFor(providerId).map((m) => ({ id: m.id, name: m.name, format: "anthropic" }));
+  }
+  if (!token) throw new Error("ZCode 模型列表：凭据缺失");
   const res = await directFetch(url, {
     headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
     signal: AbortSignal.timeout(15_000),

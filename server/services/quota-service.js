@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { zcodeModels } from "../../models/catalog/zcode.js";
 import { zcodeStartPlanModels } from "../../models/catalog/zcode-start-plan.js";
+import { zcodeQuotaPlanModels } from "../../models/catalog/zcode-quota-plan.js";
 import { readAccounts, writeAccounts, openOAuth, keyringKey, sealOAuth, applyRefreshResult, mergeAccountsMeta } from "../../accounts/store.js";
 import { providerMeta } from "../../accounts/providers.js";
 import { queryUsage } from "../../accounts/usage.js";
@@ -638,20 +639,71 @@ export async function zcodeQuota(account, token) {
   const balanceExpiries = Object.values(quotas).map((quota) => quota.resetAt).filter(Boolean).sort();
   const startedAt = zcodePlanTimestamp(currentData, ZCODE_PLAN_START_KEYS) || zcodePlanTimestamp(data, ZCODE_PLAN_START_KEYS);
   const expiresAt = zcodePlanTimestamp(currentData, ZCODE_PLAN_END_KEYS) || zcodePlanTimestamp(data, ZCODE_PLAN_END_KEYS) || balanceExpiries[0] || null;
-  const planName = data.plan_name || "Start Plan";
-  const isStartPlan = /^start plan$/i.test(planName);
-  const planDetails = [{
-    name: planName,
-    provider: account.provider,
-    channel: `${planName}（Bearer）`,
-    endpoint: "https://zcode.z.ai/api/v1/zcode-plan/anthropic/v1/messages",
-    models: (isStartPlan ? zcodeStartPlanModels : zcodeModels).map((model) => model.id),
-    startedAt,
-    expiresAt,
-    quotas,
-  }];
+
+  // ── 一个账号有几个套餐就报几条 ──────────────────────────────
+  // 旧实现只按 `data.plan_name` 造**一条** planDetails，且把 endpoint 写死成
+  // zcode-plan：同一账号同时持有 Start Plan 与 Idle（闲时）两个套餐时，第二个
+  // 套餐的端点/模型/时间窗全部丢失，面板上表现为「空的」或只有一条。
+  // 现在优先按上游给的套餐数组逐条展开；拿不到数组才回落到单条 plan_name。
+  const planList = [];
+  const pushPlan = (raw) => {
+    const name = String(raw?.plan_name || raw?.planName || raw?.name || raw?.product_name || raw?.productName || "").trim();
+    if (!name) return;
+    if (planList.some((plan) => plan.name === name)) return; // 去重：同名套餐不重复渲染
+    planList.push({
+      name,
+      startedAt: zcodePlanTimestamp(raw, ZCODE_PLAN_START_KEYS) || startedAt,
+      expiresAt: zcodePlanTimestamp(raw, ZCODE_PLAN_END_KEYS) || expiresAt,
+    });
+  };
+  for (const source of [data, currentData]) {
+    if (!source || typeof source !== "object") continue;
+    for (const key of ["plans", "subscriptions", "plan_list", "planList"]) {
+      const list = Array.isArray(source[key]) ? source[key] : [];
+      for (const entry of list) pushPlan(entry);
+    }
+    // balance 与 billing/current 都可能各自带一个 plan_name；两个都收，
+    // 不能只在没有 plans 数组时才看其中一个，否则第二个套餐仍会被丢掉。
+    pushPlan(source);
+  }
+  if (planList.length === 0) pushPlan({ plan_name: "Start Plan" });
+
+  /** 套餐名 → 该套餐真实走的端点与模型集（与 accounts/providers/ 的 channel 常量一致）。 */
+  const zcodePlanShape = (name) => {
+    const lower = name.toLowerCase();
+    // 闲时/夜间档：off-peak 端点，模型集是 GLM-5.3 与 GLM-5.3-Flash
+    if (/idle|off.?peak|闲时|夜间|night|global\s*build/.test(lower)) {
+      return { providerId: "zcode-offpeak", channel: "Idle（闲时）", endpoint: "https://zcode.z.ai/api/v1/off-peak/anthropic/v1/messages", models: zcodeQuotaPlanModels };
+    }
+    // 加速卡
+    if (/highspeed|加速/.test(lower)) {
+      return { providerId: "zcode-highspeed", channel: "Highspeed（加速卡）", endpoint: "https://zcode.z.ai/api/v1/highspeed/anthropic/v1/messages", models: zcodeQuotaPlanModels };
+    }
+    // Start Plan（免费套餐）
+    if (/^start plan$/.test(lower)) {
+      return { providerId: "zcode-start-plan", channel: "Start Plan（Bearer）", endpoint: "https://zcode.z.ai/api/v1/zcode-plan/anthropic/v1/messages", models: zcodeStartPlanModels };
+    }
+    // 其余活动/付费套餐走套餐平面主端点
+    return { providerId: "zcode-start-plan", channel: `${name}（Bearer）`, endpoint: "https://zcode.z.ai/api/v1/zcode-plan/anthropic/v1/messages", models: zcodeModels };
+  };
+
+  const planDetails = planList.map((plan) => {
+    const shape = zcodePlanShape(plan.name);
+    return {
+      name: plan.name,
+      provider: account.provider,
+      providerId: shape.providerId,
+      channel: shape.channel,
+      endpoint: shape.endpoint,
+      models: shape.models.map((model) => model.id),
+      startedAt: plan.startedAt,
+      expiresAt: plan.expiresAt,
+      quotas,
+    };
+  });
+
   return {
-    plan: planName,
+    plan: planList.map((plan) => plan.name).join(" / "),
     planDetails,
     credits,
     quotas,

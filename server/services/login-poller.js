@@ -57,12 +57,19 @@ export function startLoginPolling({
       state.attempts += 1;
       const result = await poll(flowId);
       if (result?.status === "success" || result?.status === "ready") {
-        const input = result.account || result;
-        const account = await importAccount(input);
+        // ZCode 一次授权会返回 API Key 主账号 + 实际持有的多个套餐账号。
+        // 必须顺序写：importAccount 是 read→append→write，并发会互相覆盖。
+        const inputs = Array.isArray(result.accounts) && result.accounts.length
+          ? result.accounts
+          : [result.account || result];
+        const imported = [];
+        for (const input of inputs) imported.push(await importAccount(input));
+        const account = imported[0];
         finish(flowId, state, {
           status: "success",
           account,
-          message: "登录成功，账号已保存",
+          accounts: imported,
+          message: imported.length > 1 ? `登录成功，已保存 ${imported.length} 个渠道账号` : "登录成功，账号已保存",
         });
         logInfo("oauth", `${label} 登录成功`);
         return;

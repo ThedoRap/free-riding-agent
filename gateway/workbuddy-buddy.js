@@ -35,6 +35,8 @@ function failure(call, action) {
     credit: 0,
     energy: 0,
     dailyLimitReached: /今日旅行次数已达上限|旅行次数已达上限|daily[_\s-]*limit/i.test(`${call.msg || ""} ${message}`),
+    // 没有已激活的 Buddy 时继续派永远都会 403；交给调度器当天停止，次日再试。
+    noActiveBuddy: /no\s+active\s+buddy/i.test(`${call.msg || ""} ${message}`),
   };
 }
 

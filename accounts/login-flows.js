@@ -60,6 +60,7 @@ async function formRequest(url, fields) {
 
 const ZCODE_ORIGIN = "https://zcode.z.ai";
 const ZAI_BUSINESS_LOGIN = "https://api.z.ai/api/auth/z/login";
+const ZCODE_PLAN_PROVIDERS = new Set(["zcode-start-plan", "zcode-offpeak", "zcode-highspeed"]);
 
 /**
  * 把上游下发的 authorize_url 的回调参数换成 zcode 自己的中转页。
@@ -99,7 +100,9 @@ export function rewriteZcodeAuthorizeUrl(authorizeUrl, provider) {
 
 export async function startZcodeLogin(kind) {
   cleanup();
-  const provider = kind === "zcode-zai" ? "zai" : "bigmodel";
+  // Start Plan / Idle / Highspeed 也都从 Z.AI 授权进入；只有 BigModel
+  // 走另一套智谱授权。旧代码把除 zcode-zai 外的渠道全送进 bigmodel。
+  const provider = kind === "zcode-bigmodel" ? "bigmodel" : "zai";
   const pollToken = randomBytes(32).toString("hex");
   const { res, body } = await jsonRequest(`${ZCODE_ORIGIN}/api/v1/oauth/cli/init`, {
     method: "POST",
@@ -228,6 +231,7 @@ export async function pollZcodeLogin(flowId) {
   let accessToken = flow.provider === "zai"
     ? data.zai?.access_token || data.zai?.accessToken
     : data.bigmodel?.access_token || data.bigmodel?.accessToken;
+  const rawAccessToken = accessToken;
   const refreshToken = flow.provider === "bigmodel"
     ? data.bigmodel?.refresh_token || data.bigmodel?.refreshToken || null
     : null;
@@ -253,7 +257,9 @@ export async function pollZcodeLogin(flowId) {
    */
   let authStyle = "bearer";
   let apiKeyFailure = null;
-  const needsZaiExchange = flow.provider === "zai";
+  // 只有 API Key 渠道需要兑换；套餐渠道必须保留 Coding Plan JWT，
+  // 换成平台 API Key 后 billing 与套餐推理端点都会拒绝。
+  const needsZaiExchange = flow.kind === "zcode-zai";
   if (needsZaiExchange) {
     // 兑换失败不阻断登录：保留 OAuth token 兜底，把原因写进 meta 供排障
     try {
@@ -265,30 +271,70 @@ export async function pollZcodeLogin(flowId) {
     }
   }
 
-  flows.delete(flowId);
-  return {
-    status: "ready",
-    account: {
-      provider: flow.kind,
-      accessToken,
-      refreshToken,
-      expiresIn: 86400,
-      label: user.name || user.email || (userId ? `ZCode ${userId}` : "ZCode"),
-      meta: {
-        loginVia: "zcode-cli",
-        userId,
-        authStyle,
-        ...(apiKeyFailure ? { apiKeyExchangeError: apiKeyFailure } : {}),
-        // BigModel 通道需要智谱平台 API Key 才能推理（OAuth token 只能查信息/列模型）
-        ...(needsZaiExchange
-          ? {}
-          : {
-              needsPlatformApiKey: true,
-              platformHint: "智谱 BigModel 通道需在 open.bigmodel.cn 开放平台申请 API Key 后导入",
-            }),
-      },
+  const label = user.name || user.email || (userId ? `ZCode ${userId}` : "ZCode");
+  const account = {
+    provider: flow.kind,
+    accessToken,
+    refreshToken,
+    expiresIn: 86400,
+    label,
+    meta: {
+      loginVia: "zcode-cli",
+      userId,
+      authStyle,
+      ...(apiKeyFailure ? { apiKeyExchangeError: apiKeyFailure } : {}),
+      // BigModel 通道需要智谱平台 API Key 才能推理（OAuth token 只能查信息/列模型）
+      ...(flow.provider === "bigmodel"
+        ? {
+            needsPlatformApiKey: true,
+            platformHint: "智谱 BigModel 通道需在 open.bigmodel.cn 开放平台申请 API Key 后导入",
+          }
+        : {}),
     },
   };
+  const accounts = [account];
+
+  // 一次 Z.AI 授权同时接入该账号实际持有的套餐渠道。此前登录只保存
+  // zcode-zai 的 API Key，原始 Coding Plan JWT 被丢弃，因此 Start Plan / Idle
+  // 永远不会成为账号，账号页、额度页与模型页（只显示有账号的渠道）全都看不到。
+  if (flow.kind === "zcode-zai" && String(rawAccessToken).split(".").length === 3) {
+    let discovered = [];
+    let planDiscoveryError = "";
+    try {
+      const { zcodeQuota } = await import("../server/services/quota-service.js");
+      const quota = await zcodeQuota({ provider: "zcode-start-plan", meta: { userId } }, rawAccessToken);
+      discovered = Array.isArray(quota?.planDetails) ? quota.planDetails : [];
+    } catch (error) {
+      planDiscoveryError = error?.message || String(error);
+    }
+    // Start Plan 是基础套餐；上游套餐查询暂时失败时也保留入口，并把失败原因
+    // 写进 meta，避免静默丢号。其它套餐只在真实响应中出现时才创建。
+    if (!discovered.some((detail) => detail?.providerId === "zcode-start-plan")) {
+      discovered.unshift({ providerId: "zcode-start-plan", name: "Start Plan" });
+    }
+    const seen = new Set();
+    for (const detail of discovered) {
+      const provider = String(detail?.providerId || "");
+      if (!ZCODE_PLAN_PROVIDERS.has(provider) || seen.has(provider)) continue;
+      seen.add(provider);
+      accounts.push({
+        ...account,
+        provider,
+        accessToken: rawAccessToken,
+        refreshToken: null,
+        label: `${label} · ${detail.name || provider}`,
+        meta: {
+          ...account.meta,
+          authStyle: "bearer",
+          planName: detail.name || provider,
+          ...(planDiscoveryError ? { planDiscoveryError } : {}),
+        },
+      });
+    }
+  }
+
+  flows.delete(flowId);
+  return { status: "ready", account, accounts };
 }
 
 // ── MiniMax ─────────────────────────────────────────────────────────────

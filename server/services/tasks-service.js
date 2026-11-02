@@ -539,12 +539,14 @@ export async function runWorkbuddyTravelAutoTick(now = new Date(), { run = runAl
       });
     } catch (err) {
       if (err.code === "task_busy") break;
+      const message = err.message || String(err);
+      const noActiveBuddy = /no\s+active\s+buddy/i.test(message);
       await updateWorkbuddyTravelAccount(account.id, {
-        nextAt: nowMs + TRAVEL_RETRY_MS,
-        stoppedDate: null,
-        lastError: err.message || String(err),
+        nextAt: noActiveBuddy ? null : nowMs + TRAVEL_RETRY_MS,
+        stoppedDate: noActiveBuddy ? today : null,
+        lastError: message,
       });
-      ran.push({ key: "workbuddyTravel", accountId: account.id, outcome: "failed", nextAt: nowMs + TRAVEL_RETRY_MS });
+      ran.push({ key: "workbuddyTravel", accountId: account.id, outcome: noActiveBuddy ? "no-active-buddy" : "failed", nextAt: noActiveBuddy ? null : nowMs + TRAVEL_RETRY_MS });
       continue;
     }
 
@@ -552,13 +554,16 @@ export async function runWorkbuddyTravelAutoTick(now = new Date(), { run = runAl
     const details = task?.details || {};
     const message = String(task?.message || results?.[0]?.error || "旅行任务未返回结果");
     const dailyLimit = details.dailyLimitReached === true || /今日旅行次数已达上限|旅行次数已达上限/.test(message);
+    const noActiveBuddy = details.noActiveBuddy === true || /no\s+active\s+buddy/i.test(message);
+    const stopToday = dailyLimit || noActiveBuddy;
     const arrivalSeconds = Number(details.arriveAt);
     const arriveAtMs = Number.isFinite(arrivalSeconds) && arrivalSeconds > 0 ? arrivalSeconds * 1000 : null;
     const failed = !task || task.status === "failed" || details.outcome === "failed";
-    const nextAt = dailyLimit ? null : (arriveAtMs || nowMs + TRAVEL_RETRY_MS);
+    // 日上限与 no active buddy 都停到明天；其它失败才十分钟后重试。
+    const nextAt = stopToday ? null : (arriveAtMs || nowMs + TRAVEL_RETRY_MS);
     await updateWorkbuddyTravelAccount(account.id, {
       nextAt,
-      stoppedDate: dailyLimit ? today : null,
+      stoppedDate: stopToday ? today : null,
       retryCount: failed ? Number(state.accounts[account.id]?.retryCount || 0) + 1 : 0,
       lastMessage: message,
       lastError: failed ? message : "",
@@ -566,7 +571,7 @@ export async function runWorkbuddyTravelAutoTick(now = new Date(), { run = runAl
     ran.push({
       key: "workbuddyTravel",
       accountId: account.id,
-      outcome: dailyLimit ? "daily-limit" : failed ? "failed" : task.status,
+      outcome: dailyLimit ? "daily-limit" : noActiveBuddy ? "no-active-buddy" : failed ? "failed" : task.status,
       nextAt,
     });
   }
