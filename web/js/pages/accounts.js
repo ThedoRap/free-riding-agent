@@ -1387,7 +1387,13 @@ function startOAuthFlow(providerId) {
           if (["success", "failed", "timeout"].includes(eventName) && currentFlow.state === eventName) return;
           const next = transition(currentFlow.state || "pending", eventName, evtData || {});
           const nextFlows = { ...store.get().flows };
-          nextFlows[providerId] = { ...currentFlow, ...next, authUrl: currentFlow.authUrl };
+          if (eventName === "success") {
+            // CodeBuddy 等 SSE 登录与 pollLogin 一样：成功即回到初始卡片，
+            // 不保留旧授权地址，下一账号可直接重新获取新地址。
+            delete nextFlows[providerId];
+          } else {
+            nextFlows[providerId] = { ...currentFlow, ...next, authUrl: currentFlow.authUrl };
+          }
           store.set({ flows: nextFlows });
           if (eventName === "success") {
             sub?.abort();
@@ -1610,22 +1616,24 @@ async function openAccountLogsModal(accountId) {
 function setLogin(provider, patch) {
   const logins = { ...store.get().logins };
   const next = { ...(logins[provider] || {}), ...patch };
-  // 登录成功即退出重登模式（凭据已原地更新，banner 不再常驻）
+  // 成功后立即回到可再次登录的初始卡片。原先依赖 2.5 秒定时器复位，
+  // 授权期间原页面处于后台时定时器会被浏览器节流，回来仍卡在旧授权链接。
+  // 成功反馈由 toast 承担，卡片本身不再保留 authUrl / flowId。
   if (patch.status === "success") {
-    next.reloginFor = null;
-    // 成功后自动重置登录卡（第二轮登录无需刷新页面）
     if (loginResetTimers.has(provider)) clearTimeout(loginResetTimers.get(provider));
-    loginResetTimers.set(
-      provider,
-      setTimeout(() => {
-        loginResetTimers.delete(provider);
-        const current = store.get().logins[provider];
-        // 期间用户若又发起了新一轮登录（pending），不要清掉
-        if (!current || current.status === "success") {
-          setLogin(provider, { status: "", message: "", authUrl: null });
-        }
-      }, LOGIN_SUCCESS_RESET_MS)
-    );
+    loginResetTimers.delete(provider);
+    logins[provider] = {
+      ...(next.mode ? { mode: next.mode } : {}),
+      status: "",
+      message: "",
+      authUrl: null,
+      flowId: null,
+      qrUrl: null,
+      userCode: null,
+      reloginFor: null,
+    };
+    store.set({ logins });
+    return;
   }
   logins[provider] = next;
   store.set({ logins });
