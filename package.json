@@ -13,7 +13,9 @@
   },
   "scripts": {
     "start": "node bin/cli.js serve",
-    "test": "node --test"
+    "test": "node --test",
+    "check:staged": "node scripts/check-staged.mjs",
+    "prepare": "node scripts/install-git-hooks.mjs"
   },
   "keywords": [
     "llm-gateway",

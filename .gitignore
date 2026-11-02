@@ -64,3 +64,51 @@ protocol/dumate-desktop/
 protocol/kimi-coding/
 protocol/kimi-desktop/
 protocol/xiaohuanxiong-desktop/
+
+# ── 永久排除：工程产物 / IDE / 缓存 ─────────────────────────
+# 只保留源码与部署所需清单，本机工程状态不进仓库。
+**/.idea/
+**/.vscode/
+**/.zcode/
+**/.mimosa/
+**/.cache/
+**/node_modules/
+**/dist/
+**/build/
+**/coverage/
+**/*.log
+**/*.tmp
+**/*.bak
+**/*.swp
+**/*.swo
+
+# ── 永久排除：测试文件与测试产物 ───────────────────────────
+# 测试仍在本地运行，但测试源码、截图、报告一律不提交。
+**/test/
+**/tests/
+**/__tests__/
+**/web-test/
+**/test-results/
+**/playwright-report/
+**/*.test.*
+**/*.spec.*
+
+# ── 永久排除：凭据、密钥、账号与运行数据 ───────────────────
+**/.env
+**/.env.*
+**/keyring
+**/accounts.json
+**/credentials.json
+**/secrets.json
+**/id_rsa
+**/id_ed25519
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+**/*.jsonl
+**/*.sqlite
+**/*.sqlite3
+
+# 提交守卫是仓库源码，不属于临时 check-*.mjs 探针。
+!scripts/check-staged.mjs
