@@ -3,6 +3,7 @@ import { openModal, closeModal } from "./modal.js";
 import { esc } from "../dom.js";
 import { icon } from "../icons.js";
 import { toast } from "../toast.js";
+import { currentLoginRelayId } from "./login-ui.js";
 
 /**
  * 原生登录面板。
@@ -88,7 +89,12 @@ export async function openRemoteLogin({ provider, label, mode = "form", onSucces
   wire(state);
 
   try {
-    const data = await apiPost("/api/accounts/remote/start", { provider });
+    const data = await apiPost("/api/accounts/remote/start", {
+      provider,
+      // 远程浏览器跑在服务器上，登录页本身常常在墙外（Google/华为云等），
+      // 因此这条链路也需要「登录出网通道」。此前未带 relayId，选择器是装饰。
+      relayId: currentLoginRelayId(),
+    });
     if (state.stopped) {
       apiPost("/api/accounts/remote/cancel", { flowId: data.flowId }).catch(() => {});
       return;

@@ -3,6 +3,7 @@ import { apiGet } from "../api.js";
 import { createStore } from "../store.js";
 import { icon } from "../icons.js";
 import { formatUptime, statCard, emptyState, loadingBlock } from "../ui.js";
+import { gatewayOpenAIBaseUrl } from "../endpoint-url.js";
 
 /**
  * 总览页（#/overview）：服务状态、账号/模型/中继统计、快捷入口、最近错误。
@@ -28,6 +29,8 @@ function view(s) {
   }
   const d = s.status;
   if (!d) return "";
+  // 端点地址跟随浏览器访问的 origin：反代走域名、直连走 IP，不写死 127.0.0.1
+  const openaiBase = gatewayOpenAIBaseUrl(d.service?.port);
   const relay = d.relay || {};
   const activeRelay = relay.activeRelay;
   const errors = d.recentErrors || [];
@@ -98,12 +101,12 @@ function view(s) {
 
     <section class="panel">
       <div class="panel-head">
-        <div><div class="panel-title">接入信息</div><div class="panel-desc">客户端使用 OpenAI 兼容协议连接本机网关</div></div>
-        <button type="button" class="btn btn-sm" data-copy-text="http://127.0.0.1:${esc(d.service.port)}/v1">${icon("copy", 13)} 复制端点</button>
+        <div><div class="panel-title">接入信息</div><div class="panel-desc">客户端使用 OpenAI 兼容协议连接本网关（地址按当前访问地址推导）</div></div>
+        <button type="button" class="btn btn-sm" data-copy-text="${esc(openaiBase)}">${icon("copy", 13)} 复制端点</button>
       </div>
       <div class="panel-body">
         <div class="kv-list">
-          <div class="kv-row"><span>OpenAI Base URL</span><span>http://127.0.0.1:${esc(d.service.port)}/v1</span></div>
+          <div class="kv-row"><span>OpenAI Base URL</span><span>${esc(openaiBase)}</span></div>
           <div class="kv-row"><span>OpenAI Chat</span><span>POST /v1/chat/completions</span></div>
           <div class="kv-row"><span>Anthropic Messages</span><span>POST /v1/messages</span></div>
           <div class="kv-row"><span>Models</span><span>GET /v1/models</span></div>

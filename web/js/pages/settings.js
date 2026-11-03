@@ -4,9 +4,10 @@ import { toast } from "../toast.js";
 import { icon } from "../icons.js";
 import { createStore } from "../store.js";
 import { formatUptime, emptyState, loadingBlock, errorMessage } from "../ui.js";
+import { gatewayOpenAIBaseUrl, isLoopbackBaseUrl } from "../endpoint-url.js";
 
 /**
- * 设置页（#/settings）：面板登录、Loomy 签名、默认中继、默认 provider、运行信息。
+ * 设置页（#/settings）：面板登录、默认中继、默认 provider、运行信息。
  * API Key 管理已拆到独立页（#/apikeys，2026-10-27）。
  */
 
@@ -41,26 +42,16 @@ function view(s) {
     .join("");
   const status = s.status;
   const port = status?.service?.port || 8787;
+  // 端点地址按浏览器实际访问的 origin 推导：反代下自动是外网域名，
+  // 直连服务器 IP 时就是那个 IP，不再写死 127.0.0.1。
+  const openaiBase = gatewayOpenAIBaseUrl(port);
+  const showLoopbackHint = isLoopbackBaseUrl(openaiBase) && port;
 
   return `<div class="settings-grid">
     <div class="page-stack">
       <section class="panel settings-card">
         <h3>安全模型</h3>
         <p>多 API Keys 保护 <code>/v1/*</code>（管理入口在左侧「Key 管理」）；启用面板登录后访问管理台还需要登录会话。服务端只保存哈希与尾号，完整 Key 只在创建时显示一次。</p>
-      </section>
-
-      <section class="panel settings-card">
-        <h3>Loomy 登录签名</h3>
-        <p>Loomy 登录已内置官方客户端的公开签名常量，通常无需填写。只有需要覆盖上游常量时才填写；自定义值只保存在本机加密文件，页面不会回显。</p>
-        <div class="setting-row">
-          <div><div class="setting-label">AK ID</div><div class="setting-hint">${st.loomyAkSet ? "已配置自定义常量。" : "使用内置客户端常量。"}</div></div>
-          <div class="setting-control"><input id="loomy-ak-id" type="text" placeholder="留空使用内置常量" autocomplete="off"></div>
-        </div>
-        <div class="setting-row">
-          <div><div class="setting-label">AK Secret</div><div class="setting-hint">与 AK ID 同时填写才会保存。</div></div>
-          <div class="setting-control"><input id="loomy-ak-secret" type="password" placeholder="留空使用内置常量" autocomplete="new-password"></div>
-        </div>
-        ${st.loomyAkSet ? `<div class="setting-row"><div><div class="setting-label">清除</div><div class="setting-hint">删除本机保存的 Loomy 签名常量。</div></div><div class="setting-control"><button type="button" class="btn btn-sm" data-act="loomy-ak-clear">清除 AK/SK</button></div></div>` : ""}
       </section>
 
       <section class="panel settings-card">
@@ -173,13 +164,13 @@ function view(s) {
 
       <section class="panel settings-card">
         <h3>API 端点</h3>
-        <p>OpenAI 兼容客户端连接地址。</p>
+        <p>OpenAI 兼容客户端连接地址。按你当前访问面板的地址推导（反向代理下自动跟随域名）。</p>
         <div class="kv-list" style="margin-top:14px">
-          <div class="kv-row"><span>Base URL</span><span>http://127.0.0.1:${esc(port)}/v1</span></div>
+          <div class="kv-row"><span>Base URL</span><span>${esc(openaiBase)}</span></div>
           <div class="kv-row"><span>Chat</span><span>POST /v1/chat/completions</span></div>
           <div class="kv-row"><span>Models</span><span>GET /v1/models</span></div>
         </div>
-        <button type="button" class="btn btn-secondary btn-block" style="margin-top:14px" data-copy-text="http://127.0.0.1:${esc(port)}/v1">
+        <button type="button" class="btn btn-secondary btn-block" style="margin-top:14px" data-copy-text="${esc(openaiBase)}">
           ${icon("copy", 14)} 复制 Base URL
         </button>
       </section>
@@ -216,8 +207,6 @@ async function save() {
   const panelUsername = container.querySelector("#panel-username")?.value.trim() || "admin";
   const panelPassword = container.querySelector("#panel-password")?.value || "";
   const panelEnabled = Boolean(container.querySelector("#panel-enabled")?.checked);
-  const loomyAkId = container.querySelector("#loomy-ak-id")?.value.trim() || "";
-  const loomyAkSecret = container.querySelector("#loomy-ak-secret")?.value.trim() || "";
   const body = {
     defaultRelayId,
     defaultProvider,
@@ -226,18 +215,10 @@ async function save() {
     panelAuth: { enabled: panelEnabled, username: panelUsername },
   };
   if (panelPassword) body.panelAuth.password = panelPassword;
-  if (loomyAkId || loomyAkSecret) {
-    body.loomyAkId = loomyAkId;
-    body.loomyAkSecret = loomyAkSecret;
-  }
   store.set({ saving: true });
   try {
     const settings = await apiPut("/api/settings", body);
     store.set({ settings, saving: false });
-    const loomyIdInput = container.querySelector("#loomy-ak-id");
-    const loomySecretInput = container.querySelector("#loomy-ak-secret");
-    if (loomyIdInput) loomyIdInput.value = "";
-    if (loomySecretInput) loomySecretInput.value = "";
     toast.success("设置已保存");
   } catch (err) {
     store.set({ saving: false });
@@ -248,15 +229,6 @@ async function save() {
 function bind() {
   on(container, "click", "[data-act='reload']", () => refresh());
   on(container, "click", "[data-act='save']", () => save());
-  on(container, "click", "[data-act='loomy-ak-clear']", async () => {
-    try {
-      const settings = await apiPut("/api/settings", { loomyAkClear: true });
-      store.set({ settings });
-      toast.success("已清除 Loomy AK/SK");
-    } catch (err) {
-      toast.error(errorMessage(err));
-    }
-  });
   on(container, "click", "[data-act='panel-logout']", async () => {
     try {
       await apiPost("/api/auth/logout", {});

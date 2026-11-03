@@ -1,19 +1,29 @@
 import { randomBytes } from "node:crypto";
 import { directFetch } from "../net/direct-fetch.js";
 import { logWarn } from "./logbuf.js";
+import { loginFetchByRelayId, runWithLoginFetch } from "../net/login-scope.js";
 
 /**
- * 粘贴式 OAuth 登录（Accio / CodeArts）—— 照 Trae 的做法。
+ * 粘贴式 OAuth 登录（Accio / CodeArts / Antigravity）—— 照 Trae 的做法。
  *
  * ── 为什么用「粘贴回调链接」而不是本机回调 ──────────────────
- * 这两家的回调地址都是 `http://127.0.0.1:<port>/...`：浏览器跳过去时，
+ * 这几家的回调地址都是 `http://127.0.0.1:<port>/...`：浏览器跳过去时，
  * 那个 127.0.0.1 是**用户自己的电脑**，不是网关所在的服务器。所以服务器部署
  * 下自动回调永远到不了 —— 上游实测 * 「需要本机回调的网页登录在 Docker/网页端不可用，请改用粘贴凭证」。
  *
  * Trae 在这套约束下用的办法是：让浏览器跳到 127.0.0.1（页面必然打不开，
  * 这是正常的），用户把**地址栏里那条完整链接**复制粘回面板，网关从中取
  * code + state 换凭证。这条路径不需要网关对公网可达，也不需要浏览器常驻。
- * 本模块把同一形态套到 Accio / CodeArts 上。
+ *
+ * ── 登录出网通道（relayId，2026-11-04 补齐）──────────────────
+ * 三家的「换取凭证」请求都打在墙外的端点：
+ *   · Accio       → www.accio-ai.com / phoenix-gw.alibaba.com
+ *   · CodeArts    → sts.cn-north-4.myhuaweicloud.com（华为云，国内可达）
+ *   · Antigravity → oauth2.googleapis.com（Google，国内不通）
+ * 因此 start 时记下用户选的 relayId，complete 时用 runWithLoginFetch 把整个
+ * 换取过程包进登录作用域 —— 作用域内所有 directFetch 自动走该中继。
+ * 此前这条路径完全不接 relayId：卡片上的选择器是装饰，服务器部署下
+ * Antigravity 必然卡在「换取凭证失败」。
  *
  * ── 安全 ────────────────────────────────────────────────────
  * 两条闸门都保留：
@@ -25,6 +35,20 @@ import { logWarn } from "./logbuf.js";
 const PENDING_TTL_MS = 10 * 60_000;
 /** 待完成登录表：state → 上下文。只在内存，进程重启即作废。 */
 const pending = new Map();
+
+/**
+ * 在本次登录流程绑定的出网通道内执行 fn。
+ *
+ * relayId 为空 → fetchFn 为 null → runWithLoginFetch(null, fn) 建立「登录作用域内
+ * 不覆盖通道」的状态。注意它**不能**把上层也清掉：`direct-fetch.js` 在登录
+ * 覆盖为空时还会继续检查 relay-scope 的上游作用域。当前 complete 链路里
+ * 不存在上游作用域，所以结果是直连；但若将来在某个上游作用域内调用本函数，
+ * 请求仍会走那个上游中继。
+ */
+async function withLoginRelay(relayId, fn) {
+  const fetchFn = await loginFetchByRelayId(relayId);
+  return runWithLoginFetch(fetchFn, fn, relayId || null);
+}
 
 function sweep() {
   const now = Date.now();
@@ -64,7 +88,7 @@ export function parseCallbackUrl(raw) {
  * `returnUrl` 是让浏览器跳回的地址。**故意指向用户本机的 127.0.0.1**——
  * 页面打不开是预期行为，用户要的就是地址栏里那条带 code 的链接。
  */
-export async function startAccioPasteLogin(providerId = "accio") {
+export async function startAccioPasteLogin(providerId = "accio", { relayId = "" } = {}) {
   sweep();
   const { startAccioLogin } = await import("./accio.js");
   // 用一个必然打不开的本机端口：用户看到「无法访问此网站」正好说明授权成功了
@@ -75,6 +99,7 @@ export async function startAccioPasteLogin(providerId = "accio") {
     providerId,
     state,
     returnUrl,
+    relayId: String(relayId || ""),
     createdAt: Date.now(),
   });
   return {
@@ -108,7 +133,8 @@ export async function completeAccioPasteLogin(flowId, callbackUrl) {
   if (item.kind !== "accio") throw new Error("这次登录不属于 Accio");
 
   const { exchangeAccioCode } = await import("./accio.js");
-  const result = await exchangeAccioCode(state, parsed.code);
+  // 换取凭证打在墙外端点，按 start 时选定的中继出网
+  const result = await withLoginRelay(item.relayId, () => exchangeAccioCode(state, parsed.code));
   pending.delete(state);
   logWarn("login", "Accio 粘贴式登录换取凭证成功");
   return {
@@ -131,7 +157,7 @@ export async function completeAccioPasteLogin(flowId, callbackUrl) {
  * 第二次才带 `code`。用户粘回来的一般是第二次那条（带 code）；
  * 若只拿到 secret，就走 ticket 通道（见 completeCodeartsPasteLogin）。
  */
-export async function startCodeartsPasteLogin() {
+export async function startCodeartsPasteLogin({ relayId = "" } = {}) {
   sweep();
   const { startCodeartsLogin } = await import("./codearts.js");
   const LOOPBACK_PORT = 18081;
@@ -140,6 +166,7 @@ export async function startCodeartsPasteLogin() {
     kind: "codearts",
     ticketId,
     returnUrl: `http://127.0.0.1:${LOOPBACK_PORT}/oauth/callback`,
+    relayId: String(relayId || ""),
     createdAt: Date.now(),
   });
   return {
@@ -199,7 +226,7 @@ export async function completeCodeartsPasteLogin(flowId, callbackUrl) {
     if (!item) throw new Error("这次登录已取消或已过期（超过 10 分钟），请重新发起");
     if (item.kind !== "codearts") throw new Error("这次登录不属于 CodeArts");
     const { exchangeCodeartsLogin } = await import("./codearts.js");
-    const result = await exchangeCodeartsLogin(ticketId, code, item.returnUrl);
+    const result = await withLoginRelay(item.relayId, () => exchangeCodeartsLogin(ticketId, code, item.returnUrl));
     pending.delete(ticketId);
     logWarn("login", "CodeArts 粘贴式登录换取凭证成功（含 refresh token）");
     return {
@@ -214,7 +241,7 @@ export async function completeCodeartsPasteLogin(flowId, callbackUrl) {
   const item = pending.get(ticketId);
   if (!item) throw new Error("这次登录已取消或已过期，请重新发起");
   const { pollCodeartsTicket } = await import("./codearts.js");
-  const credential = await pollCodeartsTicket(ticketId, secret);
+  const credential = await withLoginRelay(item.relayId, () => pollCodeartsTicket(ticketId, secret));
   pending.delete(ticketId);
   logWarn("login", "CodeArts 粘贴式登录经 ticket 通道换取成功（无 refresh token）");
   return { provider: "codearts", credential, viaTicket: true };
@@ -231,7 +258,7 @@ export async function completeCodeartsPasteLogin(flowId, callbackUrl) {
  */
 const ANTIGRAVITY_REDIRECT_URI = "http://localhost:18080/oauth-callback";
 
-export async function startAntigravityPasteLogin() {
+export async function startAntigravityPasteLogin({ relayId = "" } = {}) {
   sweep();
   const state = randomBytes(16).toString("hex");
   const { buildAntigravityAuthUrl } = await import("./antigravity.js");
@@ -239,12 +266,14 @@ export async function startAntigravityPasteLogin() {
   pending.set(state, {
     kind: "antigravity",
     redirectUri: ANTIGRAVITY_REDIRECT_URI,
+    relayId: String(relayId || ""),
     createdAt: Date.now(),
   });
   return {
     flowId: state,
     authUrl,
     returnUrl: ANTIGRAVITY_REDIRECT_URI,
+    relayId: String(relayId || ""),
     hint: "登录授权后浏览器会跳到 localhost（打不开是正常的），把地址栏里整条链接复制粘回来",
   };
 }
@@ -252,6 +281,10 @@ export async function startAntigravityPasteLogin() {
 /**
  * 用粘贴回来的回调完成 Antigravity 登录。
  * state 必须对应本进程发起过的一轮；redirect_uri 与授权时逐字一致才能换码。
+ *
+ * 换码请求打 oauth2.googleapis.com —— 国内服务器直连不通，必须按 start 时选定
+ * 的中继出网。注意这里**不**用 directFetchStrict：那是给「续期」用的（refresh
+ * 是长期主凭证）；这里换的是授权码，一次性、且必须经中继才通得过。
  */
 export async function completeAntigravityPasteLogin(flowId, callbackUrl) {
   sweep();
@@ -264,7 +297,7 @@ export async function completeAntigravityPasteLogin(flowId, callbackUrl) {
     throw new Error("这次登录已取消或已过期（超过 10 分钟），请重新发起");
   }
   const { exchangeAntigravityCode } = await import("./antigravity.js");
-  const result = await exchangeAntigravityCode(parsed.code, item.redirectUri);
+  const result = await withLoginRelay(item.relayId, () => exchangeAntigravityCode(parsed.code, item.redirectUri));
   pending.delete(state);
   if (!result?.refreshToken) {
     // Google 只在首次授权下发 refresh_token；只拿到 access 的情况照实报错，

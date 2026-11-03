@@ -55,6 +55,40 @@ export function setLoginRelayOptions(html) {
   relaySelectHtml = html || "";
 }
 
+/** 登录卡上「出网通道」选择器的 id（全页唯一，导入卡用另一个）。 */
+export const LOGIN_RELAY_SELECT_ID = "login-relay-select";
+
+/** 导入卡上「出网通道」选择器的 id。 */
+export const IMPORT_RELAY_SELECT_ID = "import-relay-select";
+
+/**
+ * 读取「登录出网通道」选择器的当前值。
+ *
+ * ── 为什么必须有这个导出（2026-11-04）──────────────────────────
+ * 网关侧的统一拦截器（server/http-server.js:593）只认**请求体里的 relayId**：
+ *   `if (isAccountsApi && Object.hasOwn(body, "relayId"))`
+ *   → 整个 handler 跑在 runWithLoginFetch 作用域里，所有 directFetch 走中继。
+ *
+ * 也就是说：选择器渲染出来 ≠ 生效。前端每个登录动作都必须显式把 relayId
+ * 塞进请求体。此前 accounts.js 的主登录路径都带了，但 8 个独立组件
+ * （cline / huawei / officeace / autoclaw / baidu-qr / baidu-sms /
+ * monkeycode / orcaterm）各自手写 apiPost 时全都没带 —— 那些卡片上的
+ * 「登录出网通道」是纯装饰，选了等于没选。统一从这里取值，避免再次分叉。
+ *
+ * ── 为什么需要 selectId 参数（2026-11-04 审计 P1）─────────────────
+ * 认证区会**并排渲染两张卡**：登录卡（loginShell）+ 导入卡（renderImportCard
+ * 也走 loginShell）。两者都用同一个 id 时页面上出现两个同 id 的 select，
+ * `querySelector` 只命中第一个 —— 用户在导入卡上改选择器会被静默忽略，
+ * 导入实际用的是登录卡的值。给导入卡一个独立 id，各读各的。
+ */
+export function currentLoginRelayId(selectId = LOGIN_RELAY_SELECT_ID) {
+  try {
+    return document.querySelector(`#${selectId}`)?.value || "";
+  } catch {
+    return "";
+  }
+}
+
 /**
  * 统一的登录卡片外壳。
  *
@@ -66,11 +100,13 @@ export function setLoginRelayOptions(html) {
  * @param {string} opts.body      卡片正文 HTML
  * @param {string} [opts.attrs]   附加在卡片根节点的属性（如 data-baidu-provider="kuku"）
  * @param {boolean} [opts.noRelay] 不渲染「登录出网通道」选择器（如粘贴 Cookie 卡）
+ * @param {string} [opts.relaySelectId] 选择器 id，默认 `login-relay-select`
  */
-export function loginShell({ title, desc = "", method = "token", iconName = "", body = "", attrs = "", noRelay = false }) {
+export function loginShell({ title, desc = "", method = "token", iconName = "", body = "", attrs = "", noRelay = false, relaySelectId = "" }) {
   const glyph = iconName || methodMeta(method).icon;
+  const selectId = relaySelectId || LOGIN_RELAY_SELECT_ID;
   const relayRow = !noRelay && relaySelectHtml
-    ? `<div class="form-row"><label>登录出网通道</label><select id="login-relay-select">${relaySelectHtml}</select></div>`
+    ? `<div class="form-row"><label>登录出网通道</label><select id="${esc(selectId)}">${relaySelectHtml}</select></div>`
     : "";
   return `<div class="auth-card login-card" ${attrs}>
     <div class="auth-head">

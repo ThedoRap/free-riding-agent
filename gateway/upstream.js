@@ -2008,7 +2008,7 @@ async function callGroupUpstream(opts, group) {
  * 全部失败时抛最后一个错误，并带上尝试过的密钥数。
  */
 async function callCustomUpstream(opts, { channel, modelId, fullId }) {
-  const { bodyBuffer } = opts;
+  const { bodyBuffer, relay: globalRelay } = opts;
   const isAnthropic = channel.protocol === "anthropic";
   let body;
   try {
@@ -2037,6 +2037,17 @@ async function callCustomUpstream(opts, { channel, modelId, fullId }) {
   // 没有配置密钥也要发一次（部分自建网关无需鉴权）
   const attempts = keyEntries.length > 0 ? keyEntries : [{ apiKey: null, label: "" }];
 
+  // 出网通道（2026-11-04）：自定义渠道的上游是任意第三方网关，国内常被墙。
+  // 优先级与内置渠道一致：渠道绑定的中继 → 全局默认中继 → 直连。
+  // 注意这里没有「账号」概念，relayId 存在渠道记录上。
+  const customRelay = await resolveChatRelay(
+    { relayId: channel.relayId || null, relayIp: null },
+    globalRelay || null,
+  );
+  const doFetch = customRelay
+    ? (u, init) => relayFetch(customRelay, u, init)
+    : (u, init) => directFetch(u, init);
+
   let lastError = null;
   for (let i = 0; i < attempts.length; i++) {
     const entry = attempts[i];
@@ -2052,10 +2063,31 @@ async function callCustomUpstream(opts, { channel, modelId, fullId }) {
 
     let res;
     try {
-      res = await directFetch(url, { method: "POST", headers, body: upstreamBody, signal: AbortSignal.timeout(300_000) });
+      res = await doFetch(url, { method: "POST", headers, body: upstreamBody, signal: AbortSignal.timeout(300_000) });
     } catch (err) {
       lastError = new UpstreamError(502, "custom_channel_error", err.message || "自定义渠道不可达");
       continue;
+    }
+
+    // 中继自己拒绝该目标（白名单是旧实例 / token 不对 / 出口 IP 不在池里）：
+    // 与内置渠道同语义，直接说清楚，而不是当成「密钥不可用」去换下一把。
+    //
+    // ── 必须放在 retryable 判断之前（2026-11-04 审计 P1）────────────
+    // 中继的三类拒绝都是 400/403：
+    //   · 400 invalid target   —— 白名单没放行这个域名
+    //   · 403 unauthorized     —— RELAY_TOKEN 不匹配
+    //   · 403 ip not allowed   —— 出口 IP 不在 RELAY_IPS 池里
+    // 而 retryable 恰好包含 401/403，所以原先写在 !retryable 内的这个分支，
+    // 对 403 永远不生效：请求会落进「鉴权失败 → 换下一把 key」循环，
+    // 把 8 把 key 全部轮空后报「自定义渠道鉴权失败」。用户去换 key 永远修不好。
+    // 400 因为不在 retryable 里反而能命中——同一个缺陷对两种状态码表现不同，
+    // 这类「部分生效」的分支最难排查，所以判断必须前置。
+    if (customRelay && isRelayRejection(res)) {
+      throw new UpstreamError(
+        502,
+        "relay_target_rejected",
+        relayRejectionHint(customRelay.name || customRelay.id || "该中继"),
+      );
     }
 
     const retryable = res.status === 401 || res.status === 403 || res.status === 429 || res.status === 402 || res.status >= 500;
@@ -2069,7 +2101,7 @@ async function callCustomUpstream(opts, { channel, modelId, fullId }) {
         account: null,
         modelInfo: { family: "custom", modelId, fullId, providerIds: ["custom"] },
         provider: { id: "custom", family: "custom", label: channel.name, chat: { format: channel.protocol } },
-        relay: null,
+        relay: customRelay || null,
       };
     }
 

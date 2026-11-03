@@ -1,5 +1,6 @@
 import { importAccount } from "./accounts-service.js";
 import { logInfo, logWarn } from "../../gateway/logbuf.js";
+import { currentLoginRelayId } from "../../net/login-scope.js";
 
 /**
  * 登录轮询放到服务端执行。
@@ -44,6 +45,14 @@ export function startLoginPolling({
     attempts: 0,
     startedAt: Date.now(),
     done: false,
+    // 把「登录时选的中继」固化进轮询状态（2026-11-04）。
+    //
+    // 为什么不用作用域自动继承：本函数由 handler 在作用域内调用，setTimeout 会
+    // 继承上下文（已由 tests/relay-scope-timer.test.js 验证），理论上够用。
+    // 但这条链路跨了「HTTP 请求 → 定时器 → 异步 importAccount」三段，任何一处
+    // 被改成 unref/跨请求调用都会静默丢掉 relayId，表现为「登录时选了中继，
+    // 账号却是直连」。显式记一份，落盘时优先用它，比依赖隐式继承稳。
+    relayId: currentLoginRelayId() ?? null,
   };
   jobs.set(flowId, state);
 
@@ -63,7 +72,14 @@ export function startLoginPolling({
           ? result.accounts
           : [result.account || result];
         const imported = [];
-        for (const input of inputs) imported.push(await importAccount(input));
+        for (const input of inputs) {
+          // 优先级：轮询结果自带 relayId（渠道显式指定）> start 时记下的选项。
+          // 不依赖作用域在定时器里的隐式继承——跨三段异步后任何一处改动都可能丢。
+          const merged = input?.relayId !== undefined
+            ? input
+            : { ...input, relayId: state.relayId ?? undefined };
+          imported.push(await importAccount(merged));
+        }
         const account = imported[0];
         finish(flowId, state, {
           status: "success",
@@ -116,7 +132,11 @@ export async function completeLoginPolling(flowId, accountInput) {
     err.code = "not_found";
     throw err;
   }
-  const account = await importAccount(accountInput);
+  // 同 startLoginPolling 的注释：显式带上登录时选的中继，不依赖作用域继承。
+  const merged = accountInput?.relayId !== undefined
+    ? accountInput
+    : { ...accountInput, relayId: state.relayId ?? undefined };
+  const account = await importAccount(merged);
   finish(flowId, state, {
     status: "success",
     account,

@@ -2,7 +2,7 @@ import { apiPost } from "../api.js";
 import { esc } from "../dom.js";
 import { icon } from "../icons.js";
 import { toast } from "../toast.js";
-import { loginShell, loginStatus, loginPoints } from "./login-ui.js";
+import { loginShell, loginStatus, loginPoints, currentLoginRelayId } from "./login-ui.js";
 
 let busy = false;
 let wechatBusy = false;
@@ -82,7 +82,7 @@ export async function submitMonkeycodeLogin(provider, onSuccess) {
   if (button) button.disabled = true;
   statusOf(card, "[data-mc-status]", "正在完成验证码并登录…");
   try {
-    const data = await apiPost("/api/accounts/monkeycode/login", { provider, email, password });
+    const data = await apiPost("/api/accounts/monkeycode/login", { provider, email, password, relayId: currentLoginRelayId() });
     statusOf(card, "[data-mc-status]", "登录成功，账号已入池", "success");
     toast.success("MonkeyCode 账号已加入账号池");
     onSuccess?.(data?.account);
@@ -102,7 +102,7 @@ export async function sendMonkeycodeSms() {
   if (button) button.disabled = true;
   statusOf(card, "[data-mc-sms-status]", "正在发送验证码…");
   try {
-    await apiPost("/api/accounts/monkeycode/phone/send", { phone });
+    await apiPost("/api/accounts/monkeycode/phone/send", { phone, relayId: currentLoginRelayId() });
     statusOf(card, "[data-mc-sms-status]", "验证码已发送，请查收短信", "success");
   } catch (err) {
     statusOf(card, "[data-mc-sms-status]", runToastError(err), "failed");
@@ -120,7 +120,7 @@ export async function submitMonkeycodeSmsLogin(onSuccess) {
   if (button) button.disabled = true;
   statusOf(card, "[data-mc-sms-status]", "正在验证并登录…");
   try {
-    const data = await apiPost("/api/accounts/monkeycode/phone/login", { phone, code });
+    const data = await apiPost("/api/accounts/monkeycode/phone/login", { phone, code, relayId: currentLoginRelayId() });
     statusOf(card, "[data-mc-sms-status]", "登录成功，账号已入池", "success");
     toast.success("MonkeyCode 账号已加入账号池");
     onSuccess?.(data?.account);
@@ -138,7 +138,8 @@ export async function startMonkeycodeWechat(onSuccess) {
   wechatBusy = true;
   statusOf(card, "[data-mc-wechat-status]", "正在获取二维码…");
   try {
-    const data = await apiPost("/api/accounts/monkeycode/wechat/start", {});
+    const relayId = currentLoginRelayId();
+    const data = await apiPost("/api/accounts/monkeycode/wechat/start", { relayId });
     const wrap = card.querySelector("[data-mc-qr-wrap]");
     const image = card.querySelector("[data-mc-qr]");
     if (image) image.src = data.qrDataUrl;
@@ -151,7 +152,7 @@ export async function startMonkeycodeWechat(onSuccess) {
       await new Promise((resolve) => setTimeout(resolve, 2000));
       let polled;
       try {
-        polled = await apiPost("/api/accounts/monkeycode/wechat/poll", { flowId });
+        polled = await apiPost("/api/accounts/monkeycode/wechat/poll", { flowId, relayId });
         networkErrors = 0;
       } catch (err) {
         networkErrors += 1;

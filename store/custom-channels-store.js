@@ -45,6 +45,10 @@ export function normalizeCustomChannel(raw) {
     apiKeyTail: keys[0]?.apiKeyTail || "",
     models: Array.isArray(raw.models) ? raw.models.map(String).filter(Boolean) : [],
     enabled: raw.enabled !== false,
+    // 出网通道（2026-11-04）：自定义渠道的上游是任意的第三方网关，国内常被墙。
+    // 与内置渠道不同，它没有「账号」这一层，因此中继绑在渠道自身。
+    // null 表示直连（也遵循设置页的全局默认中继）。
+    relayId: raw.relayId ? String(raw.relayId) : null,
     createdAt: raw.createdAt || null,
   };
 }
@@ -105,7 +109,7 @@ function sealKeyEntries(entries, existing = []) {
   return out;
 }
 
-export async function createCustomChannel({ name, baseUrl, protocol, auth, apiKey, apiKeys, models }) {
+export async function createCustomChannel({ name, baseUrl, protocol, auth, apiKey, apiKeys, models, relayId = null }) {
   const channels = await readCustomChannels();
   const sealed = sealKeyEntries(
     Array.isArray(apiKeys) ? apiKeys : apiKey ? [{ apiKey }] : []
@@ -121,6 +125,8 @@ export async function createCustomChannel({ name, baseUrl, protocol, auth, apiKe
     apiKeyTail: sealed[0]?.apiKeyTail || "",
     models,
     enabled: true,
+    // 出网通道：渠道级绑定，null = 跟随全局默认中继 / 直连
+    relayId: relayId ? String(relayId) : null,
     createdAt: new Date().toISOString(),
   };
   channels.push(channel);
@@ -169,6 +175,10 @@ export async function updateCustomChannel(id, patch) {
 
   if (Array.isArray(patch.models)) channel.models = patch.models.map(String).filter(Boolean);
   if (patch.enabled !== undefined) channel.enabled = Boolean(patch.enabled);
+  // 出网通道：显式传 null/"" 表示取消绑定（回落全局默认中继）
+  if (patch.relayId !== undefined) {
+    channel.relayId = patch.relayId ? String(patch.relayId) : null;
+  }
   await writeCustomChannels(channels);
   return channel;
 }
@@ -200,6 +210,8 @@ export function customChannelForApi(channel) {
     apiKeySet: keys.length > 0,
     models: channel.models,
     enabled: channel.enabled !== false,
+    // 出网通道：null 表示跟随全局默认中继 / 直连
+    relayId: channel.relayId || null,
     createdAt: channel.createdAt || null,
   };
 }

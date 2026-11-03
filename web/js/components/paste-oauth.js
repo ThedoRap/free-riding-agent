@@ -73,14 +73,29 @@ function setStatus(provider, message, tone = "") {
   el.className = `login-status${tone ? ` is-${tone}` : ""}`;
 }
 
+/**
+ * 读取本次登录要用的出网通道。
+ *
+ * 三家的换取凭证端点都在墙外（Google OAuth / 阿里 ICBU / 华为云），
+ * 服务器部署下必须经中继才能通。选择器由 loginShell 渲染在卡片顶部，
+ * 这里按它的当前值取值——与其它渠道（Trae / Codex / Grok …）一致。
+ */
+function selectedRelayId() {
+  return document.querySelector("#login-relay-select")?.value || "";
+}
+
 export async function startPasteOAuth(provider, onRerender) {
   setStatus(provider, "正在生成授权链接…");
   try {
-    const data = await apiPost("/api/accounts/paste-oauth/start", { provider });
+    const data = await apiPost("/api/accounts/paste-oauth/start", {
+      provider,
+      relayId: selectedRelayId(),
+    });
     state.set(provider, {
       flowId: data.flowId,
       authUrl: data.authUrl,
       returnUrl: data.returnUrl,
+      relayId: data.relayId || selectedRelayId(),
     });
     if (onRerender) onRerender();
     // 尝试自动打开；被拦截也没关系，链接就在卡片里可点
@@ -106,6 +121,8 @@ export async function completePasteOAuth(provider, onSuccess) {
       provider,
       flowId: current?.flowId || "",
       callbackUrl,
+      // 中继在 start 时已绑到 flowId 上；这里再带一次，兼容「生成链接后又改了选择器」
+      relayId: current?.relayId || selectedRelayId(),
     });
     if (data?.warning) {
       setStatus(provider, data.warning, "warn");

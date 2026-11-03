@@ -2,7 +2,7 @@ import { apiPost } from "../api.js";
 import { esc } from "../dom.js";
 import { icon } from "../icons.js";
 import { toast } from "../toast.js";
-import { loginShell, loginStatus, loginPoints, loginMethodTabs } from "./login-ui.js";
+import { loginShell, loginStatus, loginPoints, loginMethodTabs, currentLoginRelayId } from "./login-ui.js";
 
 /**
  * TeleAgent（天翼 AI）· 天翼账号登录卡。
@@ -101,7 +101,7 @@ function setStatus(provider, text, tone = "") {
  */
 export async function startTeleagent189Session(provider = "teleagent") {
   try {
-    const data = await apiPost("/api/accounts/teleagent/189/session", {});
+    const data = await apiPost("/api/accounts/teleagent/189/session", { relayId: currentLoginRelayId() });
     const s = state.get(provider) || {};
     s.sessionId = data?.sessionId || "";
     state.set(provider, s);
@@ -143,6 +143,7 @@ export async function sendTeleagent189Sms(provider = "teleagent") {
     const data = await apiPost("/api/accounts/teleagent/189/sms/send", {
       sessionId,
       phone,
+      relayId: currentLoginRelayId(),
     });
     s.sent = true;
     state.set(provider, s);
@@ -195,6 +196,7 @@ export async function submitTeleagent189Login(provider = "teleagent", onSuccess)
       mode: "sms",
       phone,
       code,
+      relayId: currentLoginRelayId(),
     });
     const s = state.get(provider) || {};
     s.phone = phone;
@@ -239,6 +241,7 @@ export async function submitTeleagent189Callback(provider = "teleagent", onSucce
     const data = await apiPost("/api/accounts/teleagent/189/complete", {
       callbackUrl,
       phone: s.phone || "",
+      relayId: currentLoginRelayId(),
     });
     setAuthStatus("登录成功，账号已入池", "success");
     toast.success("TeleAgent 账号已加入账号池");

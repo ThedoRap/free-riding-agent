@@ -2,7 +2,7 @@ import { apiPost } from "../api.js";
 import { esc } from "../dom.js";
 import { icon } from "../icons.js";
 import { toast } from "../toast.js";
-import { loginShell, loginStatus, loginPoints } from "./login-ui.js";
+import { loginShell, loginStatus, loginPoints, currentLoginRelayId } from "./login-ui.js";
 
 /**
  * Cline 设备授权登录卡片（WorkOS RFC 8628）。
@@ -88,8 +88,12 @@ export async function startClineDevice(provider, onRerender, onSuccess) {
   flows.set(provider, state);
   if (onRerender) onRerender();
   try {
-    const data = await apiPost("/api/accounts/cline/device/start", {});
+    // relayId 必须随请求体发出：网关靠 body.relayId 决定整条登录流程的出网通道
+    // （server/http-server.js:593）。设备码端点国内可达，但后续换 token 未必。
+    const relayId = currentLoginRelayId();
+    const data = await apiPost("/api/accounts/cline/device/start", { relayId });
     if (state.stopped) return;
+    state.relayId = relayId;
     state.flowId = data.flowId;
     state.userCode = data.userCode;
     state.verificationUri = data.verificationUri;
@@ -113,7 +117,10 @@ function poll(state, onSuccess) {
   const tick = async () => {
     if (state.stopped || !state.flowId) return;
     try {
-      const data = await apiPost("/api/accounts/cline/device/poll", { flowId: state.flowId });
+      const data = await apiPost("/api/accounts/cline/device/poll", {
+        flowId: state.flowId,
+        relayId: state.relayId || currentLoginRelayId(),
+      });
       if (state.stopped) return;
       if (data?.status === "success") {
         state.stopped = true;

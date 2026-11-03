@@ -672,26 +672,42 @@ export async function baiduSecondCardChooseHandler(params, ctx, body) {
 // 一致：让浏览器跳到本机端口（页面打不开是正常的），用户把地址栏里的完整
 // 链接粘回面板，网关从中取 code/state 换凭证。
 
-/** POST /api/accounts/paste-oauth/start { provider } */
+/**
+ * POST /api/accounts/paste-oauth/start { provider, relayId? }
+ *
+ * relayId 用于「登录出网通道」：Accio / CodeArts / Antigravity 的授权页都在
+ * 墙外（Google OAuth、阿里 ICBU、华为云），国内服务器直连不通，必须经中继。
+ * 这里把 relayId 绑到本次登录流程，由 gateway/paste-oauth.js 内部用
+ * runWithLoginFetch 包住整个换取凭证过程。
+ */
 export async function pasteOAuthStartHandler(params, ctx, body) {
   const provider = String(body?.provider || "").trim();
   if (!["accio", "accio-cn", "codearts", "antigravity"].includes(provider)) {
     return err(422, "unsupported_provider", "该渠道不支持粘贴式 OAuth 登录");
   }
+  const relayId = String(body?.relayId || "").trim();
   try {
     const mod = await import("../../gateway/paste-oauth.js");
     const data = provider === "codearts"
-      ? await mod.startCodeartsPasteLogin()
+      ? await mod.startCodeartsPasteLogin({ relayId })
       : provider === "antigravity"
-        ? await mod.startAntigravityPasteLogin()
-        : await mod.startAccioPasteLogin(provider);
+        ? await mod.startAntigravityPasteLogin({ relayId })
+        : await mod.startAccioPasteLogin(provider, { relayId });
     return { ok: true, data };
   } catch (e) {
     return err(502, "paste_oauth_failed", e.message || "无法发起登录");
   }
 }
 
-/** POST /api/accounts/paste-oauth/complete { provider, flowId, callbackUrl } */
+/**
+ * POST /api/accounts/paste-oauth/complete { provider, flowId, callbackUrl }
+ *
+ * 注意：这里**不接收** relayId。出网通道在 start 阶段已随 flowId 记入
+ * gateway/paste-oauth.js 的 pending 表，complete 从表里取——这样即使前端
+ * 中途改了选择器，也不会出现「授权链接是 A 通道生成、换码却走 B 通道」的
+ * 不一致（Antigravity 的 redirect_uri 与中继出口绑定，混用会换码失败）。
+ * 前端即便多传一个 relayId 也一律忽略。
+ */
 export async function pasteOAuthCompleteHandler(params, ctx, body) {
   const provider = String(body?.provider || "").trim();
   const flowId = String(body?.flowId || "").trim();

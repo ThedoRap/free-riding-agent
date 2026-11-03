@@ -467,7 +467,23 @@ export async function startOAuthFlow(providerId) {
   }
   const { state, authUrl } = await requestState(providerId);
   const id = flowId();
-  flows.set(id, { providerId, state, authUrl, createdAt: now, finalEvent: null, attempts: 0 });
+  // ── 中继必须随 flow 一起记下（2026-11-04）──────────────────────
+  // 这条链路是「POST start 建 flow → GET /oauth/:flowId 用 SSE 推进轮询」：
+  //   · start 的 POST 带请求体，命中网关拦截器 → 作用域里有 relayId；
+  //   · 但落盘发生在 SSE 那个 GET handler 里，而 **GET 没有请求体**，
+  //     拦截器不会命中 → currentLoginRelayId() 读到 undefined。
+  // 结果：CodeBuddy 这类走 SSE 轮询的渠道，选中继后账号依然落到 null，
+  // 用户还得去账号列表再配一遍。所以在这里把 relayId 固化进 flow，
+  // 落盘时显式传下去（importAccount 的 relayId 参数优先级高于作用域）。
+  flows.set(id, {
+    providerId,
+    state,
+    authUrl,
+    createdAt: now,
+    finalEvent: null,
+    attempts: 0,
+    relayId: currentLoginRelayId() ?? null,
+  });
   return { flowId: id, authUrl };
 }
 
@@ -507,11 +523,15 @@ export function runOAuthFlowPolling(idValue, { onEvent, sleepFn } = {}) {
     if (result.kind === "success") {
       // 落盘走 importAccount（而非直接 push）：与所有登录入口同一道路，
       // 「重登」标记与渠道级 meta 增强（codebuddy 的 uid 提取等）在这里同样生效。
+      //
+      // relayId 显式传 flow.relayId：SSE 那条 GET 没有请求体，作用域里读不到，
+      // 不显式传就会丢掉用户在登录卡上选的中继（见 startOAuthFlow 的注释）。
       const record = await importAccount({
         provider: flow.providerId,
         accessToken: result.tokens.accessToken,
         refreshToken: result.tokens.refreshToken,
         expiresIn: result.tokens.expiresIn,
+        relayId: flow.relayId ?? undefined,
       });
       flow.finalEvent = { event: "success", data: { accountId: record.id } };
       logInfo("oauth", "OAuth 登录成功");

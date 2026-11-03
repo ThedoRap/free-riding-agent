@@ -7,6 +7,28 @@ import {
 } from "../../store/custom-channels-store.js";
 import { checkOutboundUrl } from "../../net/safe-fetch.js";
 import { fetchRemoteModels, testCustomChannelKey } from "../../store/custom-channel-models.js";
+import { readConfig } from "../../config/settings-store.js";
+
+/**
+ * 取设置页配的全局默认中继 id。
+ *
+ * ── 为什么这两个 handler 必须显式读它（2026-11-04 审计 P1）──────────
+ * 聊天路径（gateway/upstream.js:2043）在渠道没绑中继时会回落到「全局默认中继」，
+ * 而拉模型 / 测 Key 原先只传渠道自己的 relayId、globalRelayId 恒为 null，
+ * 空值时直接直连。于是同一个渠道出现语义分裂：
+ *   · 聊天 → 经全局中继 → 通
+ *   · 拉模型 / 测 Key → 直连 → 超时/失败
+ * 而渠道表单上明确写着「留空则跟随设置页的全局默认中继」（accounts.js:1211），
+ * 这句话对这两条路径是假的。用户会看到「测试 Key 失败但聊天能用」。
+ */
+async function defaultRelayId() {
+  try {
+    const config = await readConfig();
+    return String(config?.defaultRelayId || "").trim() || null;
+  } catch {
+    return null;
+  }
+}
 
 function validate(body, { partial = false } = {}) {
   const out = {};
@@ -44,6 +66,13 @@ function validate(body, { partial = false } = {}) {
     const models = Array.isArray(body.models) ? body.models : String(body.models || "").split(",");
     out.models = models.map((m) => String(m).trim()).filter(Boolean);
     if (out.models.length === 0) return { error: "至少填写一个模型 id" };
+  }
+  // 出网通道：空串 / null 都表示「不单独绑定，跟随全局默认中继」。
+  // 不校验 relay 是否存在 —— 中继被删时该字段留空即可回落到直连，
+  // 让用户在渠道页看到「中继已失效」比在这里 422 更直观。
+  if (body.relayId !== undefined) {
+    const relayId = String(body.relayId || "").trim();
+    out.relayId = relayId || null;
   }
   return { value: out };
 }
@@ -96,6 +125,11 @@ export async function modelsHandler(body) {
     baseUrl: input.baseUrl !== undefined ? input.baseUrl : stored?.baseUrl,
     protocol: input.protocol !== undefined ? input.protocol : stored?.protocol,
     auth: input.auth !== undefined ? input.auth : stored?.auth,
+    // 出网通道：表单显式传的优先，其次已保存渠道上绑定的中继。
+    // 被墙的上游必须靠中继才拉得到目录，否则「填对地址也一直失败」。
+    relayId: input.relayId !== undefined ? input.relayId : (stored?.relayId || null),
+    // 渠道没绑时回落设置页的全局默认中继，与聊天路径同口径
+    globalRelayId: await defaultRelayId(),
   };
   // 显式传了 apiKey 且非空则用新的；否则回落到已保存的第一把可用密钥
   const typedKey = typeof input.apiKey === "string" ? input.apiKey.trim() : "";
@@ -150,6 +184,9 @@ export async function testKeyHandler(body) {
     protocol: input.protocol !== undefined ? input.protocol : stored?.protocol,
     auth: input.auth !== undefined ? input.auth : stored?.auth,
     apiKey,
+    // 与 modelsHandler 同口径：测试也要走聊天实际用的那条出网通道
+    relayId: input.relayId !== undefined ? input.relayId : (stored?.relayId || null),
+    globalRelayId: await defaultRelayId(),
   });
   // 测试失败是业务结果而非服务端错误：返回 200 + ok:false 让前端展示原因
   return { ok: true, data: result };

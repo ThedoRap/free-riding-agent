@@ -2,7 +2,7 @@ import { apiPost, apiGet } from "../api.js";
 import { esc } from "../dom.js";
 import { icon } from "../icons.js";
 import { toast } from "../toast.js";
-import { loginShell, loginStatus, loginPoints } from "./login-ui.js";
+import { loginShell, loginStatus, loginPoints, currentLoginRelayId } from "./login-ui.js";
 
 /**
  * OfficeAce 登录卡片（纯 HTTP OAuth，服务端轮询取码）。
@@ -69,8 +69,11 @@ export async function startOfficeAceFlow(onSuccess) {
   flow = { stopped: false, timer: null, authUrl: "", message: "正在发起…", flowId: null, onSuccess: null };
   repaint();
   try {
-    const data = await apiPost("/api/accounts/officeace/login/start", {});
+    // relayId 随请求体发出，否则卡片上的「登录出网通道」不生效
+    const relayId = currentLoginRelayId();
+    const data = await apiPost("/api/accounts/officeace/login/start", { relayId });
     if (flow.stopped) return;
+    flow.relayId = relayId;
     flow.flowId = data.flowId;
     flow.authUrl = data.authUrl || "";
     flow.onSuccess = onSuccess || null;
@@ -90,7 +93,10 @@ function poll(state, onSuccess) {
   const tick = async () => {
     if (state.stopped || !state.flowId) return;
     try {
-      const data = await apiPost("/api/accounts/officeace/login/poll", { flowId: state.flowId });
+      const data = await apiPost("/api/accounts/officeace/login/poll", {
+        flowId: state.flowId,
+        relayId: state.relayId || currentLoginRelayId(),
+      });
       if (state.stopped) return;
       if (data?.status === "success") {
         state.stopped = true;
@@ -171,6 +177,7 @@ export async function completeOfficeAceWithCallback() {
     const data = await apiPost("/api/accounts/officeace/login/complete", {
       flowId: flow.flowId,
       callbackUrl,
+      relayId: flow.relayId || currentLoginRelayId(),
     });
     if (data?.status === "success") {
       setStatus("登录成功，账号已入池", "success");

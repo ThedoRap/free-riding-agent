@@ -53,12 +53,38 @@ function extractModelIds(json) {
 }
 
 /**
+ * 解析该自定义渠道应使用的出网通道 fetcher。
+ *
+ * 与聊天链路同口径（gateway/upstream.js 的 resolveChatRelay）：渠道绑定的
+ * 中继优先，其次全局默认中继，最后直连。中继未启用 / 不可读 / 是演示数据
+ * 时一律回落到直连，错误在请求层显形。
+ *
+ * @param {string|null} relayId 渠道绑定的中继
+ * @param {string|null} globalRelayId 设置页的全局默认中继（可选）
+ */
+async function resolveCustomFetch(relayId, globalRelayId = null) {
+  const id = String(relayId || globalRelayId || "").trim();
+  if (!id) return (u, init) => directFetch(u, init);
+  try {
+    const { getRelay } = await import("./relays-store.js");
+    const { relayFetch } = await import("../relays/client.js");
+    const relay = await getRelay(id);
+    if (relay && relay.enabled !== false && relay.mock !== true) {
+      return (u, init) => relayFetch(relay, u, init);
+    }
+  } catch {
+    // 中继存储不可读：回落直连
+  }
+  return (u, init) => directFetch(u, init);
+}
+
+/**
  * 拉取模型列表。
  * 出站守卫由 directFetch 内部的 safe-fetch 负责（仅 http/https、拒绝本地/私有/保留地址；
  * NODE_ENV=test 时对本地 mock 放行）。这里只做一次前置格式校验，便于给出明确报错。
  * @returns {Promise<{ ok: true, models: string[] } | { ok: false, error: string }>}
  */
-export async function fetchRemoteModels({ baseUrl, protocol = "openai", auth = "bearer", apiKey = null } = {}) {
+export async function fetchRemoteModels({ baseUrl, protocol = "openai", auth = "bearer", apiKey = null, relayId = null, globalRelayId = null } = {}) {
   const base = normalizeModelBase(baseUrl);
   if (!base) return { ok: false, error: "缺少 baseUrl" };
 
@@ -66,9 +92,10 @@ export async function fetchRemoteModels({ baseUrl, protocol = "openai", auth = "
   if (!check.ok) return { ok: false, error: check.reason || "baseUrl 不合法" };
 
   const url = `${base}/models`;
+  const doFetch = await resolveCustomFetch(relayId, globalRelayId);
   let res;
   try {
-    res = await directFetch(url, {
+    res = await doFetch(url, {
       method: "GET",
       headers: authHeaders(protocol === "anthropic" ? "anthropic" : "openai", apiKey, auth),
       signal: AbortSignal.timeout(TIMEOUT_MS),
@@ -116,7 +143,7 @@ export async function fetchRemoteModels({ baseUrl, protocol = "openai", auth = "
  *
  * @returns {Promise<{ok:true, models:number} | {ok:false, error:string}>}
  */
-export async function testCustomChannelKey({ baseUrl, protocol = "openai", auth = "bearer", apiKey } = {}) {
+export async function testCustomChannelKey({ baseUrl, protocol = "openai", auth = "bearer", apiKey, relayId = null, globalRelayId = null } = {}) {
   const key = String(apiKey || "").trim();
   if (!key) return { ok: false, error: "这把 key 是空的" };
   const base = normalizeModelBase(baseUrl);
@@ -125,9 +152,12 @@ export async function testCustomChannelKey({ baseUrl, protocol = "openai", auth 
   const check = checkOutboundUrl(base, { allowPrivateBypass: process.env.NODE_ENV === "test" });
   if (!check.ok) return { ok: false, error: check.reason || "baseUrl 不合法" };
 
+  // 测试也要走与聊天相同的出网通道：否则「测试通过但聊天连不上」的分裂会出现
+  // （被墙的上游直连测不通，但配了中继后其实可用；反之亦然）。
+  const doFetch = await resolveCustomFetch(relayId, globalRelayId);
   let res;
   try {
-    res = await directFetch(`${base}/models`, {
+    res = await doFetch(`${base}/models`, {
       method: "GET",
       headers: authHeaders(protocol === "anthropic" ? "anthropic" : "openai", key, auth),
       signal: AbortSignal.timeout(TIMEOUT_MS),

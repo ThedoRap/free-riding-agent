@@ -1,11 +1,6 @@
 import { readConfig, writeConfig, hashApiKey } from "../../config/settings-store.js";
 import { tokenTail } from "../../util/token.js";
 import { readRelays } from "../../store/relays-store.js";
-import {
-  readLoomyCredentials,
-  writeLoomyCredentials,
-  clearLoomyCredentials,
-} from "../../store/loomy-auth-store.js";
 import { applyPanelAuthPatch } from "./panel-auth-service.js";
 import { TASK_KEYS, defaultTaskTimes, normalizeTaskTime, isLegacyDefaultTime } from "./task-definitions.js";
 import { normalizeCavemanLevel } from "../../rtk/cavemanPrompts.js";
@@ -83,7 +78,10 @@ export async function getSettings() {
     purgeSuppressedModels: normalizeLabPatch({
       purgeSuppressedModels: config.purgeSuppressedModels,
     }).purgeSuppressedModels || [],
-    loomyAkSet: Boolean(await readLoomyCredentials().catch(() => null)),
+    // Loomy 签名常量已内置（accounts/loomy-constants.js），不再对外暴露
+    // 「是否已配置」——那个字段只服务于已删除的设置页输入框，也没有写入口了。
+    // 旧版本遗留的加密文件仍会被 loomySigningKey / loomyCredentials 读到（兼容
+    // 既有部署），要清掉手动删 ~/.codebuddy-gateway/loomy-auth.json 即可。
     // 由 TASK_KEYS 派生：新增任务不必再改这里（见 normalizeAutoTasks 的说明）
     autoTasks: normalizeAutoTasks(autoTasks),
     autoTaskTimes,
@@ -185,19 +183,11 @@ export async function saveSettings(patch) {
     purgeSuppressedModels: patch.purgeSuppressedModels,
   }));
 
-  if (patch.loomyAkClear === true) {
-    await clearLoomyCredentials();
-  } else if (patch.loomyAkId !== undefined || patch.loomyAkSecret !== undefined) {
-    const akId = String(patch.loomyAkId || "").trim();
-    const akSecret = String(patch.loomyAkSecret || "").trim();
-    if (akId && akSecret) {
-      await writeLoomyCredentials(akId, akSecret);
-    } else if (akId || akSecret) {
-      const err = new Error("Loomy AK ID 与 AK Secret 需要同时填写");
-      err.code = "validation_failed";
-      throw err;
-    }
-  }
+  // Loomy 签名常量的写入通道已随设置页入口一并移除（2026-11-04）：
+  // 常量内置在 accounts/loomy-constants.js，不再允许从面板覆盖。
+  // 旧版本遗留的加密文件仍可被 loomySigningKey 读到（兼容既有部署），
+  // 但那只是历史数据，不是配置项 —— 因此这里既不写也不清。
+  // 若确实要清掉旧文件，手动删 ~/.codebuddy-gateway/loomy-auth.json 即可。
 
   if (patch.autoTasks !== undefined && patch.autoTasks !== null) {
     if (typeof patch.autoTasks !== "object") {

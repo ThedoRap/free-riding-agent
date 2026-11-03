@@ -2,7 +2,7 @@ import { apiPost, apiBlob } from "../api.js";
 import { esc } from "../dom.js";
 import { icon } from "../icons.js";
 import { toast } from "../toast.js";
-import { loginShell, loginStatus, loginPoints } from "./login-ui.js";
+import { loginShell, loginStatus, loginPoints, currentLoginRelayId } from "./login-ui.js";
 
 /**
  * 百度通行证短信验证码登录卡片（DuMate / KukuAI）。
@@ -267,8 +267,10 @@ async function ensureSession(provider, fuid = "", screen = "", userAgent = "", s
   if (state && !state.stopped && state.sessionId) return state;
   state = { provider, sessionId: null, stopped: false, sent: false, phone: "", message: "" };
   sessions.set(provider, state);
-  const data = await apiPost("/api/accounts/baidu/login/start", { provider, fuid, screen, userAgent, sdkSession });
+  const relayId = currentLoginRelayId();
+  const data = await apiPost("/api/accounts/baidu/login/start", { provider, fuid, screen, userAgent, sdkSession, relayId });
   if (state.stopped) return null;
+  state.relayId = relayId;
   state.sessionId = data.sessionId;
   return state;
 }
@@ -311,6 +313,7 @@ export async function sendBaiduSms(provider) {
       phone,
       ...proof,
       ...(verifyCode ? { verifyCode } : {}),
+      relayId: state.relayId || currentLoginRelayId(),
     });
     if (data?.needVerifyCode) {
       // 上游要求图形码：展示图片，让用户填完再点一次发送
@@ -355,6 +358,7 @@ export async function verifyBaiduSms(provider, onSuccess) {
       code,
       provider,
       ...(verifyCode ? { verifyCode } : {}),
+      relayId: state.relayId || currentLoginRelayId(),
     });
     // err_no=400704：手机号关联多个百度账号 —— 就地渲染账号选择
     if (data?.needAccountSelect) {
@@ -407,6 +411,7 @@ export async function chooseBaiduSecondCard(provider, seckey) {
       sessionId: state.sessionId,
       seckey,
       provider,
+      relayId: state.relayId || currentLoginRelayId(),
     });
     setStatus(provider, "登录成功，账号已入池", "success");
     toast.success(`${provider === "dumate" ? "DuMate" : "KukuAI"} 账号已加入账号池`);

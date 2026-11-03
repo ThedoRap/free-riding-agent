@@ -1,6 +1,6 @@
 import { esc } from "../dom.js";
 import { icon } from "../icons.js";
-import { loginShell, loginStatus, loginPoints } from "./login-ui.js";
+import { loginShell, loginStatus, loginPoints, IMPORT_RELAY_SELECT_ID } from "./login-ui.js";
 
 /**
  * OAuth 状态机：pending → success / timeout / failed（四态全处理）。
@@ -73,6 +73,10 @@ export function renderImportCard(providerId, providerLabel, options = {}) {
       : "已有 token 时可直接粘贴导入，凭据加密保存在本机",
     method: "token",
     attrs: `data-provider="${esc(providerId)}"`,
+    // 导入卡用自己的选择器 id：认证区会并排渲染「登录卡 + 导入卡」两张卡，
+    // 若共用 login-relay-select 会出现两个同 id 的 select，querySelector 只命中
+    // 第一个 —— 用户在导入卡上的改动会被静默忽略（2026-11-04 审计 P1）。
+    relaySelectId: IMPORT_RELAY_SELECT_ID,
     body: `
         <div class="form-row">
           <label>${esc(tokenLabel)}</label>

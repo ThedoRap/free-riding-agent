@@ -2,7 +2,7 @@ import { apiPost, apiGet } from "../api.js";
 import { esc } from "../dom.js";
 import { icon } from "../icons.js";
 import { toast } from "../toast.js";
-import { loginShell, loginStatus, loginPoints } from "./login-ui.js";
+import { loginShell, loginStatus, loginPoints, currentLoginRelayId } from "./login-ui.js";
 
 /**
  * AutoClaw 国际版 OAuth 卡片（Zai / Google）。
@@ -92,11 +92,14 @@ export async function startAutoclawOauth(onRerender) {
   }
   setStatus("正在向 AutoClaw 申请授权地址…");
   try {
+    const relayId = currentLoginRelayId();
     const data = await apiPost("/api/accounts/autoclaw/oauth/start", {
       provider: "autoclaw-global",
       vendor,
       captchaParam,
+      relayId,
     });
+    state.relayId = relayId;
     state.flowId = data.flowId;
     state.authUrl = data.authUrl;
     state.vendor = vendor;
@@ -121,6 +124,7 @@ export async function completeAutoclawOauth(onSuccess) {
     const data = await apiPost("/api/accounts/autoclaw/oauth/complete", {
       flowId: state.flowId,
       callbackUrl,
+      relayId: state.relayId || currentLoginRelayId(),
     });
     setStatus("登录成功，账号已入池", "success");
     toast.success("AutoClaw 国际版账号已加入账号池");

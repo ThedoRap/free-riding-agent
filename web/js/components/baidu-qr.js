@@ -2,7 +2,7 @@ import { apiPost, apiBlob } from "../api.js";
 import { esc } from "../dom.js";
 import { icon } from "../icons.js";
 import { toast } from "../toast.js";
-import { loginShell, loginStatus, loginPoints } from "./login-ui.js";
+import { loginShell, loginStatus, loginPoints, currentLoginRelayId } from "./login-ui.js";
 import { loadBaiduLoginProof } from "./baidu-sms.js";
 
 /**
@@ -122,8 +122,10 @@ export async function startBaiduQr(provider, onSuccess) {
 
   try {
     const proof = await loadBaiduLoginProof(provider);
-    const data = await apiPost("/api/accounts/baidu/start", { provider, ...proof });
+    const relayId = currentLoginRelayId();
+    const data = await apiPost("/api/accounts/baidu/start", { provider, ...proof, relayId });
     if (current.stopped) return;
+    current.relayId = relayId;
     current.flowId = data.flowId;
     await loadImage(current);
     if (current.stopped) return;
@@ -160,6 +162,7 @@ function poll(current) {
       const data = await apiPost("/api/accounts/baidu/poll", {
         flowId: current.flowId,
         provider: current.provider,
+        relayId: current.relayId || currentLoginRelayId(),
       });
       if (current.stopped) return;
       if (data?.status === "success") {

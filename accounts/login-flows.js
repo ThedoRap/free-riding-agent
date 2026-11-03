@@ -1,7 +1,7 @@
 import { createHash, createHmac, createPublicKey, randomBytes, publicEncrypt, constants as cryptoConstants } from "node:crypto";
 import { directFetch } from "../net/direct-fetch.js";
 import { readLoomyCredentials } from "../store/loomy-auth-store.js";
-import { LOOMY_AK_MISSING_HINT } from "./loomy-constants.js";
+import { LOOMY_AK_MISSING_HINT, DEFAULT_LOOMY_AK_ID, DEFAULT_LOOMY_AK_SECRET } from "./loomy-constants.js";
 import { encryptField, decryptField, keyringKey } from "./store.js";
 
 /**
@@ -839,17 +839,29 @@ export async function importQoderPatFlow(pat, realm = "cn") {
 
 // ── Loomy：短信 / 微信扫码（全自动入池） ─────────────────────────────────
 //
-// 账号服务的 HMAC AK/SK 是官方客户端内置常量，但按本项目的凭据纪律只从
-// LOOMY_AK_ID / LOOMY_AK_SECRET 读取，不写死在源码里。
+// 账号服务的 HMAC AK/SK 是官方客户端内置常量，已固化在
+// accounts/loomy-constants.js（2026-11-04：按要求内置，开箱可用）。
+//
+// ⚠️ 这里必须与 accounts/loomy-signing.js 的 loomySigningKey() 保持同一取值顺序。
+// 此前本函数只读 env + 旧加密文件，漏了内置常量那一档 —— 而同一时期
+// 设置页的输入框已被删除，于是「全新部署 + 没配 env」时 Loomy 登录直接抛
+// 「签名常量未配置」，用户没有任何 UI 可以自救。签到链路走的是
+// loomySigningKey（有内置值），症状还会分裂成「签到能跑、登录不能」。
+// 两条链路共用一个来源，才不会再次分叉。
 
 async function loomyCredentials() {
-  const envId = process.env.LOOMY_AK_ID || "";
-  const envSecret = process.env.LOOMY_AK_SECRET || "";
+  const envId = String(process.env.LOOMY_AK_ID || "").trim();
+  const envSecret = String(process.env.LOOMY_AK_SECRET || "").trim();
   if (envId && envSecret) return { akId: envId, akSecret: envSecret };
+
+  const builtinId = String(DEFAULT_LOOMY_AK_ID || "").trim();
+  const builtinSecret = String(DEFAULT_LOOMY_AK_SECRET || "").trim();
+  if (builtinId && builtinSecret) return { akId: builtinId, akSecret: builtinSecret };
+
+  // 兼容历史：旧版本面板填过的值（加密落盘），仍可解密使用
   const stored = await readLoomyCredentials();
   if (stored) return stored;
-  // 源码里不留密钥字面量：环境变量与用户填过的值都取不到时，如实报缺配置，
-  // 而不是悄悄用一份可能已过期的内置常量签出一个上游会拒的请求。
+
   throw new Error(LOOMY_AK_MISSING_HINT);
 }
 

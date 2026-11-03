@@ -13,7 +13,7 @@ import { renderOrcatermLoginCard, sendOrcatermSms, verifyOrcatermSms, switchOrca
 import { renderTeleagent189Card, sendTeleagent189Sms, submitTeleagent189Login, openTeleagentAuthorize, submitTeleagent189Callback } from "../components/teleagent-login.js";
 import { startHuaweiQr, stopHuaweiQr } from "../components/huawei-qr.js";
 import { renderBaiduSmsCard, sendBaiduSms, verifyBaiduSms, chooseBaiduSecondCard, stopBaiduSms, baiduSmsBody, baiduSmsPoints } from "../components/baidu-sms.js";
-import { loginShell, loginMethodTabs, loginStatus, loginPoints, setLoginRelayOptions } from "../components/login-ui.js";
+import { loginShell, loginMethodTabs, loginStatus, loginPoints, setLoginRelayOptions, currentLoginRelayId, IMPORT_RELAY_SELECT_ID } from "../components/login-ui.js";
 import {
   renderOfficeAceCard,
   startOfficeAceFlow,
@@ -1207,6 +1207,9 @@ function customChannelPanel(s) {
             <option value="bearer" ${(editing?.auth || "bearer") === "bearer" ? "selected" : ""}>Authorization: Bearer</option>
             <option value="x-api-key" ${editing?.auth === "x-api-key" ? "selected" : ""}>x-api-key</option>
           </select></div>
+          <div class="form-row"><label>出网通道</label><select id="ch-relay">${relayOptions(editing?.relayId || null)}</select>
+            <p class="form-hint">第三方网关在墙外时选中继；留空则跟随设置页的全局默认中继。</p>
+          </div>
         </div>
         <div class="form-row" style="margin-top:10px">
           <label>API Keys（一个渠道可配置多把，按顺序尝试，失败自动换下一把）</label>
@@ -1890,7 +1893,9 @@ async function completeTraeLoginFlow() {
 
 /** 登录卡片上的「登录出网通道」选择器当前值（CPA 六渠道用）。 */
 function cpaLoginRelayId() {
-  return container.querySelector("#login-relay-select")?.value || "";
+  // 统一走 login-ui 的取值函数：直接在页面里查选择器 id 会在
+  // 导入卡换用独立 id 后失配（2026-11-04 审计 P1）
+  return currentLoginRelayId();
 }
 
 /** CPA 粘贴式登录完成（codex 粘回调链接 / claude 粘回调链接 / devin 粘授权码）。 */
@@ -1931,6 +1936,7 @@ async function importQoderPat() {
     await apiPost("/api/accounts/qoder/pat", {
       pat,
       realm: provider === "qoder-intl" ? "intl" : "cn",
+      relayId: cpaLoginRelayId(),
     });
     setLogin(provider, { status: "success", message: "PAT 导入成功" });
     toast.success("Qoder 账号已添加");
@@ -2108,6 +2114,7 @@ async function sendLoomyBindCode() {
     const data = await apiPost("/api/accounts/loomy/wechat/bind/send", {
       flowId: login.flowId,
       phone,
+      relayId: cpaLoginRelayId() || login.relayId || "",
     });
     setLogin("loomy", { ...login, phone, msgid: data.msgid, message: "绑定验证码已发送" });
     toast.success("验证码已发送");
@@ -2130,6 +2137,7 @@ async function submitLoomyBind() {
       flowId: login.flowId,
       phone,
       code,
+      relayId: cpaLoginRelayId() || login.relayId || "",
     });
     setLogin("loomy", { status: "success", message: "登录成功，账号已保存" });
     toast.success("Loomy 登录成功");
@@ -2330,7 +2338,7 @@ async function sendMusewebOtp() {
   if (!email) { toast.error("请填写邮箱"); return; }
   setLogin("museweb", { email, status: "pending", message: "正在发送验证码…", flowId: null });
   try {
-    await apiPost("/api/accounts/museweb/otp/send", { email });
+    await apiPost("/api/accounts/museweb/otp/send", { email, relayId: cpaLoginRelayId() });
     setLogin("museweb", {
       email,
       status: "pending",
@@ -2353,7 +2361,7 @@ async function verifyMusewebOtp() {
   if (!code) { toast.error("请填写验证码"); return; }
   setLogin("museweb", { ...state, email, status: "pending", message: "正在校验验证码…" });
   try {
-    const data = await apiPost("/api/accounts/museweb/otp/verify", { email, code });
+    const data = await apiPost("/api/accounts/museweb/otp/verify", { email, code, relayId: cpaLoginRelayId() });
     const vm = data?.vmId;
     const warn = data?.provisionError;
     setLogin("museweb", {
@@ -2671,6 +2679,13 @@ function bind() {
         accessToken,
         refreshToken: refreshToken || undefined,
         label: label || undefined,
+        // 出网通道：优先读导入卡自己的选择器；用户没动过就回落到登录卡的值
+        // （两张卡并排显示，同一渠道的登录与导入理应共用同一条通道）。
+        //
+        // 导入不只是写本地文件 —— dumate / kuku / museweb 三个渠道会在导入时
+        // 实际发网校验 Cookie（warmup / token 三元组 / Noise 凭据），被墙时
+        // 必须经中继，否则报错看起来像「Cookie 无效」。
+        relayId: currentLoginRelayId(IMPORT_RELAY_SELECT_ID) || cpaLoginRelayId(),
         ...((deviceId || apiKeyOnly) ? {
           meta: {
             ...(deviceId ? { deviceId } : {}),
@@ -2803,6 +2818,8 @@ function bind() {
         baseUrl,
         protocol: draft.protocol || "openai",
         auth,
+        // 与该渠道聊天用同一条出网通道，否则「测试通过但聊天连不上」
+        relayId: container.querySelector("#ch-relay")?.value || "",
         // 已保存的 key 用尾号精确定位；新输入的传明文
         ...(keepTail ? { apiKeyTail: keepTail } : { apiKey: typed }),
       });
@@ -2841,6 +2858,8 @@ function bind() {
         baseUrl,
         protocol: draft.protocol || "openai",
         auth,
+        // 与聊天同一条出网通道：被墙的网关只有经中继才能拉到目录
+        relayId: container.querySelector("#ch-relay")?.value || "",
         ...(apiKey ? { apiKey } : {}),
       });
       if (data.ok && Array.isArray(data.models)) {
@@ -2874,10 +2893,12 @@ function bind() {
     }
     el.disabled = true;
     try {
+      // 出网通道：空值表示不单独绑定（跟随全局默认中继 / 直连）
+      const relayId = container.querySelector("#ch-relay")?.value || "";
       if (draft?.id) {
         // 编辑：整组密钥一起提交；保留的行用 keep 标记（前端没有明文）
         await apiPut(`/api/custom-channels/${draft.id}`, {
-          name, baseUrl, auth, protocol: draft.protocol, models, apiKeys,
+          name, baseUrl, auth, protocol: draft.protocol, models, apiKeys, relayId,
         });
         toast.success("自定义渠道已更新");
       } else {
@@ -2885,6 +2906,7 @@ function bind() {
         await apiPost("/api/custom-channels", {
           name, baseUrl, protocol, auth, models,
           apiKeys: apiKeys.filter((k) => k.apiKey),
+          relayId,
         });
         toast.success("自定义渠道已添加");
       }

@@ -586,11 +586,19 @@ export function createHttpServer({ port, host }) {
 
     const ctx = await apiCtx(ctxInfo);
 
-    // 登录流程出网通道（2026-10-27）：/api/accounts/* 请求体带 relayId 时，
-    // 整个 handler（含它内部启动的轮询、动态 import 的 gateway 模块）的所有
-    // directFetch 都改走该中继 —— 全渠道登录中继一处生效，见 net/login-scope.js。
+    // 登录/导入流程出网通道（2026-10-27，2026-11-04 扩到 POST /api/accounts）：
+    // 请求体带 relayId 时，整个 handler（含它内部启动的轮询、动态 import 的
+    // gateway 模块）的所有 directFetch 都改走该中继 —— 一处生效，见 net/login-scope.js。
+    //
+    // ── 为什么要把 "/api/accounts"（无尾斜杠）也算进来 ──────────────
+    // 手动导入 API Key / Cookie 走的就是 `POST /api/accounts`。它不只是写本地
+    // 文件：dumate、kuku、museweb 三个渠道在导入时会**实际发网**校验 Cookie
+    // （warmupDumateSession / ensureTokenTriple / provisionMuseWebCredentials）。
+    // 此前只匹配 "/api/accounts/" 前缀，这条路径落在作用域之外，于是
+    // 「导入被墙渠道的 Cookie」必然失败，且报错看起来像 Cookie 无效。
+    const isAccountsApi = pathname === "/api/accounts" || pathname.startsWith("/api/accounts/");
     let result;
-    if (pathname.startsWith("/api/accounts/") && body && typeof body === "object" && Object.hasOwn(body, "relayId")) {
+    if (isAccountsApi && body && typeof body === "object" && Object.hasOwn(body, "relayId")) {
       const loginFetch = await loginFetchByRelayId(body.relayId);
       result = await runWithLoginFetch(
         loginFetch,

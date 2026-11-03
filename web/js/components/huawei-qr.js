@@ -3,7 +3,7 @@ import { esc } from "../dom.js";
 import { icon } from "../icons.js";
 import { toast } from "../toast.js";
 import { renderQr } from "../qr.js";
-import { loginShell, loginStatus, loginPoints } from "./login-ui.js";
+import { loginShell, loginStatus, loginPoints, currentLoginRelayId } from "./login-ui.js";
 
 /**
  * 华为云扫码登录卡片（CodeArts / OfficeAce）。
@@ -86,8 +86,12 @@ export async function startHuaweiQr(provider, onDone) {
   repaint(provider);
 
   try {
-    const data = await apiPost("/api/accounts/huawei/qr/start", { provider });
+    // relayId 必须随请求体发出，否则卡片上的「登录出网通道」是装饰
+    // （网关只认 body.relayId，见 server/http-server.js:593）
+    const relayId = currentLoginRelayId();
+    const data = await apiPost("/api/accounts/huawei/qr/start", { provider, relayId });
     if (state.stopped) return;
+    state.relayId = relayId;
     state.flowId = data.flowId;
     state.qrContent = data.qrContent || "";
     repaint(provider);
@@ -122,6 +126,7 @@ function poll(state) {
       const data = await apiPost("/api/accounts/huawei/qr/poll", {
         flowId: state.flowId,
         provider: state.provider,
+        relayId: state.relayId || currentLoginRelayId(),
       });
       if (state.stopped) return;
       if (data?.status === "portal-ready") {
