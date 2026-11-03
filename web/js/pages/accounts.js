@@ -484,7 +484,7 @@ function relayIpSelect(account, relays, { forModal = false } = {}) {
   if (!relay || pool.length === 0) {
     return `<input type="text" ${textAttrs} value="${esc(current)}" placeholder="留空 = 默认">`;
   }
-  // 池里存的是 CIDR（10.255.254.160/32），展示时去掉 /32
+  // 池里存的是 CIDR（203.0.113.10/32），展示时去掉 /32
   const options = pool.map((cidr) => String(cidr).replace(/\/32$/, ""));
   const inPool = options.includes(current);
   return `<select ${attrs}>

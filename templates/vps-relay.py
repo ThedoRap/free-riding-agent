@@ -115,7 +115,7 @@ BIND = os.environ.get("RELAY_BIND", "0.0.0.0")
 # 出口 IP 白名单：支持裸 IP 与 CIDR 两种写法。
 #
 # 早期版本用精确字符串比对（`source in ALLOWED_IPS`），而部署侧写入的是
-# `10.255.254.160/32` 这种 CIDR —— 裸 IP 永远匹配不上，表现是「IP 明明加了
+# `203.0.113.10/32` 这种 CIDR —— 裸 IP 永远匹配不上，表现是「IP 明明加了
 # 但中继仍报 ip not allowed」。这里改为先按 ipaddress 模块规范化再比对。
 ALLOWED_IPS_RAW = [ip.strip() for ip in os.environ.get("RELAY_IPS", "").split(",") if ip.strip()]
 ALLOWED_NETWORKS = []
