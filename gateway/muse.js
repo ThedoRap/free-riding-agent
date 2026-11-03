@@ -63,18 +63,10 @@ export async function callMuseChat({ token, meta = {}, bodyBuffer, modelId, acco
   const responsesBody = openAIToResponsesBody(chatBody);
   const base = String(meta.baseUrl || MUSE_DEFAULT_BASE).replace(/\/+$/, "");
 
-  // 账号绑了中继（api.meta.ai 国内直连不通）就经中继出海，否则直连
-  let doFetch = directFetch;
-  if (account?.relayId) {
-    try {
-      const { getRelay } = await import("../store/relays-store.js");
-      const relay = await getRelay(account.relayId);
-      if (relay && relay.enabled !== false) doFetch = (url, init) => relayFetch(relay, url, init);
-    } catch {
-      // 中继不可用：回落直连（错误在请求层显形）
-    }
-  }
-  const res = await doFetch(`${base}/responses`, {
+  // 出网通道由上游作用域决定（callSpecialWithRelay 建立），directFetch 自己查作用域。
+  // 删除原先的 relay 自解析：它与 resolveAccountRelay 的 mock 过滤/优先级/relayIp
+  // 覆盖三处语义分叉（2026-11-04 审计 P1）。api.meta.ai 已在白名单内。
+  const res = await directFetch(`${base}/responses`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",

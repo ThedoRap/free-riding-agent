@@ -20,15 +20,45 @@
 
 export const MAX_BODY_BYTES = 25 * 1024 * 1024;
 
+// 白名单唯一来源：行为版直接引用，源码版在下方内联同一份数组。
+import { ALLOWED_TARGET_HOSTS, TARGET_PATH_PREFIXES, validateTargetPath } from "./target-policy.js";
+
 // ---------------------------------------------------------------------------
 // 源码文本版（部署产物内嵌）——行为版必须与它逐条同构（T5 双覆盖）
 // ---------------------------------------------------------------------------
 
+/**
+ * 白名单内联进 CORE_SOURCE。
+ *
+ * 此前这里是一份**手抄副本**，与 target-policy.js 各自维护；扩白名单时
+ * 只要有一处漏改，部署出去的中继就会把该渠道的聊天一律 400 —— 而且这个
+ * 失败模式发生在「代码看起来改完了」之后，极难排查。
+ * 改为由 ALLOWED_TARGET_HOSTS 生成后，两者结构上不可能再分叉。
+ *
+ * 用 JSON.stringify 而不是 join(",")：域名全为 ASCII，但走 JSON 序列化能
+ * 顺带把引号/转义处理干净，也不会因为域名里出现意外字符而破坏源码字符串。
+ */
+const ALLOWED_TARGET_HOSTS_LITERAL = JSON.stringify(ALLOWED_TARGET_HOSTS);
+const TARGET_PATH_PREFIXES_LITERAL = JSON.stringify(TARGET_PATH_PREFIXES);
+
 export const CORE_SOURCE = String.raw`
 "use strict";
-var ALLOWED_TARGET_HOSTS = ["copilot.tencent.com", "www.codebuddy.ai", "www.codebuddy.cn", "auth.x.ai", "api.x.ai", "auth.meta.com", "api.meta.ai", "auth.openai.com", "platform.claude.com", "auth.kimi.com", "api.devin.ai"];
+var ALLOWED_TARGET_HOSTS = ${ALLOWED_TARGET_HOSTS_LITERAL};
+// 高危域的 path 前缀约束（见 target-policy.js 的 TARGET_PATH_PREFIXES 注释）
+var TARGET_PATH_PREFIXES = ${TARGET_PATH_PREFIXES_LITERAL};
 var IPV4_RE = /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
 var MAX_BODY_BYTES = ${MAX_BODY_BYTES};
+
+// 高危域只放行指定 path 前缀；未配置约束的域放行任意绝对路径。
+function pathAllowed(hostname, relayPath) {
+  var prefixes = TARGET_PATH_PREFIXES[hostname];
+  if (!prefixes) return true;
+  for (var i = 0; i < prefixes.length; i++) {
+    var p = prefixes[i];
+    if (relayPath === p || relayPath.indexOf(p + "/") === 0 || relayPath.indexOf(p + "?") === 0) return true;
+  }
+  return false;
+}
 
 // RELAY_TOKEN 时序安全比较：对两边各做 SHA-256，再常量时间逐字节异或累加
 // （Web Crypto 没有 timingSafeEqual，三平台均支持 crypto.subtle.digest）。
@@ -86,14 +116,24 @@ function resolveVerifiedTarget(target, relayPath) {
   if (hostname.indexOf(":") !== -1 && isReservedIPv6(hostname)) return null; // IPv6 保留段
   if (ALLOWED_TARGET_HOSTS.indexOf(hostname) === -1) return null;            // 白名单硬闸
   if (typeof relayPath !== "string" || relayPath.charAt(0) !== "/") return null;
-  if (relayPath.indexOf("//") === 0 || relayPath.indexOf("\\\\") === 0) return null;
+  // 反斜杠 path 拒绝。注意本段位于 String.raw 模板内：源码里写的转义会**原样**
+  // 输出到生成的中继源码，所以这里必须按「生成后的样子」来写。
+  //
+  // 2026-11-04 修正：此前这里写成四个反斜杠，String.raw 原样输出后变成源码里的
+  // 两个反斜杠，导致生成的中继只拒绝「双反斜杠开头」，单反斜杠 path 被放行——
+  // 与另外两份实现（行为版 startsWith、vps-relay.py 的 startswith）分歧。
+  if (relayPath.indexOf("//") === 0 || relayPath.indexOf("\\") === 0) return null;
+  if (!pathAllowed(hostname, relayPath)) return null;   // 高危域 path 前缀约束
   return url.origin + relayPath; // 已验证的可请求目标（origin + 校验过的 path）
 }
 
+// 错误响应统一带 x-relay-error 头，便于调用方区分「中继拒绝」与「上游业务错误」。
+// 没有这个头时，中继的 400 invalid target 与上游的 400 参数错误无法区分，
+// 使用者会把「中继白名单是旧实例」误判成「模型参数不对」。
 function jsonError(status, message) {
   return new Response(JSON.stringify({ error: message }), {
     status: status,
-    headers: { "content-type": "application/json" },
+    headers: { "content-type": "application/json", "x-relay-error": message },
   });
 }
 
@@ -176,7 +216,6 @@ export function denoEntrySource(relayToken) {
 // ---------------------------------------------------------------------------
 
 import { createHash } from "node:crypto";
-import { ALLOWED_TARGET_HOSTS } from "./target-policy.js";
 
 export function makeRelayCore() {
   const constantTimeEqual = (a, b) => {
@@ -235,6 +274,7 @@ export function makeRelayCore() {
     if (!ALLOWED_TARGET_HOSTS.includes(hostname)) return null;
     if (typeof relayPath !== "string" || !relayPath.startsWith("/")) return null;
     if (relayPath.startsWith("//") || relayPath.startsWith("\\")) return null;
+    if (!validateTargetPath(hostname, relayPath)) return null;  // 高危域 path 前缀约束
     return url.origin + relayPath;
   };
 
@@ -249,7 +289,8 @@ export function makeRelayCore() {
     const jsonError = (status, message) =>
       new Response(JSON.stringify({ error: message }), {
         status,
-        headers: { "content-type": "application/json" },
+        // 与源码版同构：带 x-relay-error，供调用方区分中继拒绝与上游错误
+        headers: { "content-type": "application/json", "x-relay-error": message },
       });
 
     if (!target) return jsonError(400, "invalid target");

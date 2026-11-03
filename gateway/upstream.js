@@ -8,6 +8,8 @@ import { refreshExpiredQuotas } from "../server/services/quota-service.js";
 import { refreshToken, canAutoRefresh, usesReloginRenewal, TOKEN_ONLY_REFRESH_PROVIDERS, refreshMeta } from "../accounts/refresh.js";
 import { getProvider, headersFor, providerMeta } from "../accounts/providers.js";
 import { getRelay } from "../store/relays-store.js";
+import { runWithRelayFetch } from "../net/relay-scope.js";
+import { isRelayRejection, relayRejectionHint, isLikelyOldRelayRejection } from "../relays/client.js";
 import { findGroup } from "../store/groups-store.js";
 import { resolveCustomModel, readCustomChannels } from "../store/custom-channels-store.js";
 import {
@@ -486,6 +488,73 @@ export class UpstreamError extends Error {
 }
 
 /**
+ * 哪些渠道**不能**把聊天整体压进中继作用域，即使账号绑了中继。
+ *
+ * ── MonkeyCode（monkeycode / monkeycode-intl）────────────────────
+ * 它的对话是「HTTP 建任务 + WebSocket 挂任务流」两段式：
+ *   ① POST /api/v1/users/tasks        （HTTP，可经中继）
+ *   ② WS   /api/v1/users/tasks/stream （WebSocket，中继转发不了）
+ * `ws` 客户端不受 fetch 作用域管辖，所以任务流**必定直连**。
+ * 若只把 ① 压进中继，上游会看到同一任务的两个连接来自两个出口 IP——
+ * 这是典型的风控特征，轻则任务流被拒，重则整个账号被标记。
+ * 因此该渠道强制直连，中继绑定对它不生效（配置项保留，不改用户数据）。
+ *
+ * ── MuseWeb（museweb）────────────────────────────────────────────
+ * 走 Noise_XX 长连接 + 自建 WS，出网由 callMuseWebChat 内部按
+ * account.relayId 解析 SOCKS（gateway/museweb-chat.js:305）。它要的是
+ * **SOCKS 隧道**而不是 HTTP 中继：HTTP 中继只能转发一次性请求，撑不起
+ * 长连接。这里不再套一层 HTTP 作用域，否则会把它内部的 socks 选择覆盖成
+ * 一个必定失败的 HTTP 通道。
+ *
+ * ── Qoder（qoder-cn / qoder-intl）——凭据会随聊天外泄────────────
+ * `callQoderChat` 把 **refresh_token 明文**放进 identity，再整体 AES 加密
+ * 后塞进每次聊天请求的 `cosy-user` / `authorization` 头
+ * （gateway/qoder.js:127-141、:334）。这是上游自身的协议形态，改不了。
+ * 也就是说：**Qoder 的每一条聊天请求都携带长期 refresh_token**。
+ * 一旦压进中继，中继机器（或任何一个能读到中继日志的人）拿到它就能自行
+ * 换取新 token 接管账号——这与「refresh_token 绝不经过中继」是同一级别的
+ * 风险，只是泄露载体从续期请求变成了聊天请求。
+ * 而 Qoder 的网关（gateway.qoder.com.cn / api1-3.qoder.sh）国内本就可达，
+ * 走中继的收益远小于凭据外泄的代价，故强制直连。
+ */
+const RELAY_UNSUPPORTED_PROVIDERS = new Set([
+  "monkeycode",
+  "monkeycode-intl",
+  "museweb",
+  "qoder-cn",
+  "qoder-intl",
+]);
+
+/**
+ * 在「账号中继作用域」内执行一次专用通道调用，并回传实际使用的中继。
+ *
+ * 所有专用通道（chat: null 的 26 个适配器）都应经此调用，否则面板上
+ * 绑定的中继对它们无效——那正是本次扩展要修的问题。
+ *
+ * 返回值：{ response, relay }。relay 为 null 表示本次直连。
+ */
+async function callSpecialWithRelay(args, globalRelay) {
+  const providerId = args.provider?.id || "";
+  if (RELAY_UNSUPPORTED_PROVIDERS.has(providerId)) {
+    // 不支持中继的渠道：建立「显式直连」作用域，保证内部 directFetch 不被
+    // 外层任何残留作用域影响，同时把「为什么没走中继」记进日志。
+    const response = await runWithRelayFetch(null, () => callSpecialProvider(args), {
+      relayId: null,
+      provider: providerId,
+    });
+    return { response, relay: null };
+  }
+  const relay = await resolveChatRelay(args.account, globalRelay);
+  const fetchFn = relay ? (url, init) => relayFetch(relay, url, init) : null;
+  const response = await runWithRelayFetch(
+    fetchFn,
+    () => callSpecialProvider(args),
+    { relayId: relay?.id || null, provider: providerId },
+  );
+  return { response, relay };
+}
+
+/**
  * 需要专用上游形态的 provider（非通用 OpenAI/Anthropic 转发）。
  * 返回 Response 或 null（走通用链路）。
  */
@@ -798,16 +867,25 @@ export async function callChatUpstream(opts) {
         });
       }
       try {
-        const upstreamResponse = await callCatpawChat({
-          token,
-          uid: account.meta?.uid,
-          bodyBuffer: outboundBuffer,
-          modelId: modelInfo.modelId,
-          signal: catpawAbort.signal,
-        });
-        return { upstreamResponse, account, modelInfo, provider, relay: null };
+        // catpaw 同样是专用通道（chat: null），出站也要吃账号中继作用域，
+        // 否则面板上给它绑的中继不生效。
+        const catpawRelay = await resolveChatRelay(account, relay);
+        const catpawFetch = catpawRelay
+          ? (url, init) => relayFetch(catpawRelay, url, init)
+          : null;
+        const upstreamResponse = await runWithRelayFetch(
+          catpawFetch,
+          () => callCatpawChat({
+            token,
+            uid: account.meta?.uid,
+            bodyBuffer: outboundBuffer,
+            modelId: modelInfo.modelId,
+            signal: catpawAbort.signal,
+          }),
+          { relayId: catpawRelay?.id || null, provider: "catpaw" },
+        );
+        return { upstreamResponse, account, modelInfo, provider, relay: catpawRelay };
       } catch (err) {
-        // 客户端主动断开：不是上游故障，不冷却账号，直接结束本轮
         if (catpawAbort.signal.aborted) {
           lastError = new UpstreamError(499, "client_closed_request", "客户端已断开");
           break;
@@ -823,8 +901,9 @@ export async function callChatUpstream(opts) {
       // return —— 这里不再有「返回错误 Response」的路径需要单独判 ok。
     }
     let special;
+    let specialRelay = null;
     try {
-      special = await callSpecialProvider({
+      const outcome = await callSpecialWithRelay({
         provider,
         token,
         refreshToken: rt,
@@ -835,7 +914,9 @@ export async function callChatUpstream(opts) {
         persistAccount: opts.persistAccountPatch
           ? (patch) => opts.persistAccountPatch(account.id, patch)
           : null,
-      });
+      }, relay);
+      special = outcome.response;
+      specialRelay = outcome.relay;
     } catch (err) {
       setCooldown(account.id, 30_000);
       lastError = new UpstreamError(502, "upstream_error", err.message || "上游不可达");
@@ -864,7 +945,7 @@ export async function callChatUpstream(opts) {
         token = forced.accessToken;
         logInfo("gateway", `上游 401，已强制续期并重试：${account.id.slice(0, 12)}`);
         try {
-          special = await callSpecialProvider({
+          const retried = await callSpecialWithRelay({
             provider,
             token,
             refreshToken: rt,
@@ -875,7 +956,9 @@ export async function callChatUpstream(opts) {
             persistAccount: opts.persistAccountPatch
               ? (patch) => opts.persistAccountPatch(account.id, patch)
               : null,
-          });
+          }, relay);
+          special = retried.response;
+          specialRelay = retried.relay;
         } catch (err) {
           setCooldown(account.id, 30_000);
           lastError = new UpstreamError(502, "upstream_error", err.message || "上游不可达");
@@ -890,12 +973,28 @@ export async function callChatUpstream(opts) {
         const upstreamResponse = provider.id === "kimiwork"
           ? normalizeAnthropicUpstream(special, modelInfo.modelId)
           : special;
-        return { upstreamResponse, account, modelInfo, provider, relay: null };
+        return { upstreamResponse, account, modelInfo, provider, relay: specialRelay };
       }
       // 上游任何报错都换号/换渠道：先读错误文案，已知账号级失败按冷却语义处理，
       // 其余（含 400/404 等请求级失败，以及用 400 承载「积分不足」的渠道）按文案分流。
       const message = await upstreamErrorMessage(special, `上游错误（HTTP ${special.status}）`);
       evictBinding();
+      // 中继自己拒绝目标（白名单是旧实例）——这不是账号问题，不该冷却账号，
+      // 也不该换号重试：换号后仍然走同一个中继、仍然会被拒，只会白跑
+      // MAX_ATTEMPTS 次中继往返，最后把错误覆盖成某个中间账号的其它错误。
+      // 因此这里直接抛出，让调用方立刻看到「重新部署中继」的提示。
+      if (specialRelay && isRelayRejection(special)) {
+        logWarn("relay", `中继拒绝目标：${specialRelay.id || specialRelay.url}`);
+        throw new UpstreamError(
+          502,
+          "relay_target_rejected",
+          relayRejectionHint(specialRelay.name || specialRelay.id || "该中继"),
+        );
+      }
+      // 软提示：旧版中继没有 x-relay-error 头，只能靠文案猜。仅记日志，不影响分流。
+      if (specialRelay && isLikelyOldRelayRejection(specialRelay, special.status, message)) {
+        logWarn("relay", `响应疑似来自旧版中继（无 x-relay-error 头）：${specialRelay.id || specialRelay.url}，如报 invalid target 请重新部署该中继`);
+      }
       if (special.status === 401) {
         lastError = await handleUnrecoverable401(account, hasCredential, opts, {
           evict: evictBinding,
@@ -960,7 +1059,9 @@ export async function callChatUpstream(opts) {
       }
     }
 
-    const effectiveRelay = await resolveAccountRelay(account, relay);
+    // 与专用通道路径共用 resolveChatRelay：两条路径必须对「mock 中继」同口径，
+    // 否则同一份演示数据会在通用渠道生效、在专用渠道被跳过。
+    const effectiveRelay = await resolveChatRelay(account, relay);
     const doFetch = effectiveRelay
       ? (url, init) => relayFetch(effectiveRelay, url, init)
       : (url, init) => directFetch(url, init);
@@ -1456,13 +1557,22 @@ async function callGroupUpstream(opts, group) {
         });
       }
       try {
-        const upstreamResponse = await callCatpawChat({
-          token,
-          uid: account.meta?.uid,
-          bodyBuffer: outboundBuffer,
-          modelId: member.model,
-          signal: catpawAbort.signal,
-        });
+        // 分组路径同非分组路径：catpaw 也要吃账号中继作用域。
+        const catpawRelay = await resolveChatRelay(account, relay);
+        const catpawFetch = catpawRelay
+          ? (url, init) => relayFetch(catpawRelay, url, init)
+          : null;
+        const upstreamResponse = await runWithRelayFetch(
+          catpawFetch,
+          () => callCatpawChat({
+            token,
+            uid: account.meta?.uid,
+            bodyBuffer: outboundBuffer,
+            modelId: member.model,
+            signal: catpawAbort.signal,
+          }),
+          { relayId: catpawRelay?.id || null, provider: "catpaw" },
+        );
         return {
           upstreamResponse,
           account,
@@ -1475,7 +1585,7 @@ async function callGroupUpstream(opts, group) {
             providerIds: [account.provider],
           },
           provider,
-          relay: null,
+          relay: catpawRelay,
         };
       } catch (err) {
         // 客户端主动断开：不冷却成员，直接结束整组尝试
@@ -1514,8 +1624,9 @@ async function callGroupUpstream(opts, group) {
       }
     }
     let special;
+    let specialRelay = null;
     try {
-      special = await callSpecialProvider({
+      const outcome = await callSpecialWithRelay({
         provider,
         token,
         refreshToken: rt,
@@ -1526,7 +1637,9 @@ async function callGroupUpstream(opts, group) {
         persistAccount: opts.persistAccountPatch
           ? (patch) => opts.persistAccountPatch(account.id, patch)
           : null,
-      });
+      }, relay);
+      special = outcome.response;
+      specialRelay = outcome.relay;
     } catch (err) {
       evictBinding(account);
       setCooldown(account.id, 30_000);
@@ -1551,7 +1664,7 @@ async function callGroupUpstream(opts, group) {
         token = forced.accessToken;
         logInfo("gateway", `上游 401，已强制续期并重试：${account.id.slice(0, 12)}`);
         try {
-          special = await callSpecialProvider({
+          const retried = await callSpecialWithRelay({
             provider,
             token,
             refreshToken: rt,
@@ -1562,7 +1675,9 @@ async function callGroupUpstream(opts, group) {
             persistAccount: opts.persistAccountPatch
               ? (patch) => opts.persistAccountPatch(account.id, patch)
               : null,
-          });
+          }, relay);
+          special = retried.response;
+          specialRelay = retried.relay;
         } catch (err) {
           evictBinding(account);
           setCooldown(account.id, 30_000);
@@ -1589,13 +1704,27 @@ async function callGroupUpstream(opts, group) {
             providerIds: [account.provider],
           },
           provider,
-          relay: null,
+          relay: specialRelay,
         };
       }
       // 上游任何报错都切下一个成员：错误文案先读出来，已知账号级失败按冷却语义处理，
       // 其余（含用 400 承载「积分不足」的渠道）按文案分流，请求级失败不冷却。
       const message = await upstreamErrorMessage(special, `上游错误（HTTP ${special.status}）`);
       evictBinding(account);
+      // 中继拒绝目标：非账号问题，不冷却、不切成员（切了走同一中继照样被拒）。
+      // 与主路径同语义：直接抛出，避免白跑 MAX_ATTEMPTS 次中继往返。
+      if (specialRelay && isRelayRejection(special)) {
+        logWarn("relay", `中继拒绝目标：${specialRelay.id || specialRelay.url}`);
+        throw new UpstreamError(
+          502,
+          "relay_target_rejected",
+          relayRejectionHint(specialRelay.name || specialRelay.id || "该中继"),
+        );
+      }
+      // 软提示：旧版中继无 x-relay-error 头，仅按文案猜，不影响分流。
+      if (specialRelay && isLikelyOldRelayRejection(specialRelay, special.status, message)) {
+        logWarn("relay", `响应疑似来自旧版中继（无 x-relay-error 头）：${specialRelay.id || specialRelay.url}，如报 invalid target 请重新部署该中继`);
+      }
       if (special.status === 401) {
         lastError = await handleUnrecoverable401(account, hasCredential, opts, {
           evict: () => evictBinding(account),
@@ -1662,7 +1791,9 @@ async function callGroupUpstream(opts, group) {
       }
     }
 
-    const effectiveRelay = await resolveAccountRelay(account, relay);
+    // 与专用通道路径共用 resolveChatRelay：两条路径必须对「mock 中继」同口径，
+    // 否则同一份演示数据会在通用渠道生效、在专用渠道被跳过。
+    const effectiveRelay = await resolveChatRelay(account, relay);
     const doFetch = effectiveRelay
       ? (url, init) => relayFetch(effectiveRelay, url, init)
       : (url, init) => directFetch(url, init);
@@ -1958,7 +2089,35 @@ async function callCustomUpstream(opts, { channel, modelId, fullId }) {
   throw lastError || new UpstreamError(502, "custom_channel_error", "自定义渠道不可达");
 }
 
-/** 账号级中继优先；其次全局中继；账号可再覆盖出口 IP。 */
+/**
+ * 解析账号级中继并包成 relayFetch 通道。
+ *
+ * ── 为什么在这里做，而不是在每个适配器里 ──────────────────────────
+ * 26 个专用通道适配器（chat: null 的那批）内部直接调 directFetch，
+ * 没有接收中继的形参。逐个改会造成「绑定生效但某个子请求仍直连」的
+ * 隐性漏洞（适配器内部往往有 2~10 个调用点，分布在私有函数里）。
+ *
+ * 这里返回的 fetcher 交给 runWithRelayFetch 建立作用域后，作用域内
+ * 任何 directFetch（含动态 import 的子模块）自动改走中继。
+ *
+ * 返回 null 表示本次不用中继（未绑定 / 中继停用 / 中继存储不可读），
+ * 调用方据此建立「显式直连」作用域，仍保证 OAuth 续期走严格直连。
+ */
+async function resolveChatRelay(account, globalRelay) {
+  return resolveAccountRelay(account, globalRelay);
+}
+
+/**
+ * 解析账号级中继：账号绑定优先，其次全局中继，最后套上出口 IP 覆盖。
+ *
+ * ── mock 检查放在这里（2026-11-04，审计 P1）─────────────────────
+ * 原先只有 resolveChatRelay 过滤 mock 中继，resolveAccountRelay 不过滤，
+ * 导致「设了全局 mock 中继」时：专用通道走直连、通用通道（codebuddy/zcode
+ * 等）却会把真实凭据 POST 到演示 URL。同一份配置两种行为，且危险的那个
+ * 是静默的。现在把判定下沉到唯一的解析入口，所有渠道同口径。
+ *
+ * 返回 null 表示本次不用中继。
+ */
 async function resolveAccountRelay(account, globalRelay) {
   let relay = globalRelay || null;
   if (account.relayId) {
@@ -1969,7 +2128,13 @@ async function resolveAccountRelay(account, globalRelay) {
       // 中继存储不可读时退回全局中继
     }
   }
-  if (relay && account.relayIp) return { ...relay, ip: account.relayIp };
+  if (!relay) return null;
+  if (relay.mock === true) {
+    // MOCK_DEMO 演示数据不能用于真实转发（与 relays/registry.js 同一口径）
+    logWarn("relay", `中继 ${relay.id || relay.url} 是演示数据，本次直连`);
+    return null;
+  }
+  if (account.relayIp) return { ...relay, ip: account.relayIp };
   return relay;
 }
 

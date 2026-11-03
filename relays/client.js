@@ -17,6 +17,62 @@ export function isSocksRelay(relay) {
 }
 
 /**
+ * 判断响应是否来自**中继自身**的拒绝（而非上游的业务错误）。
+ *
+ * 为什么要区分（2026-11-04 全渠道扩白名单时踩到）：
+ * 中继白名单是**部署期固化**的——已部署的 CF/Vercel/Deno/VPS 实例不会因为
+ * 这里改了 target-policy.js 就自动放行新域名。旧实例遇到新渠道的聊天请求
+ * 会回 `400 {"error":"invalid target"}`，而这与上游的「请求被拒」在状态码
+ * 上完全撞车，会被误判成「模型参数不对 / 账号被风控」，排查方向全错。
+ *
+ * 判定依据是中继错误响应上的 `x-relay-error` 头（本次新增，见
+ * templates/relay-worker-core.js 的 jsonError 与 vps-relay.py 的 json_response）。
+ * 旧实例没有这个头，因此对旧实例只能靠 body 文案做**软提示**（不影响控制流）——
+ * 见 isLikelyOldRelayRejection() 与 gateway/upstream.js 的日志分支。
+ */
+export function isRelayRejection(response) {
+  if (!response) return false;
+  if (![400, 403].includes(response.status)) return false;
+  return Boolean(response.headers.get("x-relay-error"));
+}
+
+/**
+ * 把中继拒绝翻译成人话，附上「大概率是旧实例没重新部署」的提示。
+ * @param {string} relayName 中继名称，仅用于提示文案。
+ */
+export function relayRejectionHint(relayName = "该中继") {
+  return `中继「${relayName}」拒绝了目标域名（invalid target）。`
+    + "通常是因为已部署的中继实例白名单是旧的——白名单在部署时固化，"
+    + "新增渠道需要到「中继」页重新部署该中继，旧实例不会自动更新。";
+}
+
+/**
+ * 旧版中继（无 x-relay-error 头）的错误文案特征。
+ *
+ * 仅供 **排障日志** 使用，不参与控制流：旧实例的 400 与上游 400 无法可靠区分
+ * （上游也可能返回同样字样的 json），拿它做分支会误判。真正的判定走
+ * isRelayRejection()（看头）。
+ */
+export const RELAY_ERROR_MESSAGES = ["invalid target", "invalid path", "ip not allowed", "forbidden", "unauthorized"];
+
+/**
+ * 软提示：本次经中继发出、上游回了 400/403、且响应体文案像中继的自有错误，
+ * 但**没有** x-relay-error 头 —— 大概率是旧实例（白名单固化在部署期）。
+ *
+ * 只用于在日志里补一句「疑似旧中继，建议重新部署」，返回值不改变任何分流。
+ *
+ * @param {object|null} relay 本次使用的中继记录（null 表示直连，直接返回 false）
+ * @param {number} status 上游状态码
+ * @param {string} message 已读出的错误文案
+ */
+export function isLikelyOldRelayRejection(relay, status, message) {
+  if (!relay) return false;
+  if (status !== 400 && status !== 403) return false;
+  const text = String(message || "").toLowerCase();
+  return RELAY_ERROR_MESSAGES.some((needle) => text.includes(needle));
+}
+
+/**
  * 构造中继请求头：
  * - x-relay-target: 上游 origin（无尾部斜杠）
  * - x-relay-path: 出站请求的 pathname + search（保证以 / 开头）

@@ -1,4 +1,6 @@
 import { currentLoginFetch } from "../net/login-scope.js";
+import { currentUpstreamFetch } from "../net/relay-scope.js";
+import { directFetch } from "../net/direct-fetch.js";
 
 /**
  * MuseWeb（muse.ai 网页端）登录与凭据。
@@ -33,7 +35,15 @@ const MUSE_WEB_SUBSCRIPTION_ACTION = "409b972cbb33d3e372f4ca9d3c8332677217064f62
  * auth.muse.ai 直接 400），只有经中继出海才是完整可用的浏览器链路。
  */
 function pickFetch(fetchFn = null) {
-  return fetchFn || currentLoginFetch() || fetch;
+  // 通道优先级：显式传入 → 登录作用域 → 上游作用域 → directFetch 直连。
+  //
+  // 最后一档**不能是裸 fetch**：出站通道封闭性（硬约束 9）要求所有出网经
+  // net/safe-fetch.js 校验。此前这里回落 `fetch`，而 museweb 又被列入
+  // RELAY_UNSUPPORTED_PROVIDERS（上游作用域内 fetchFn 恒为 null），
+  // 于是未绑中继时这条链路会完全绕过 safe-fetch：既不校验目标，
+  // 也不受 DNS 私网解析拦截。改为 directFetch 后语义不变（仍是直连），
+  // 但恢复了出站校验。
+  return fetchFn || currentLoginFetch() || currentUpstreamFetch() || directFetch;
 }
 
 

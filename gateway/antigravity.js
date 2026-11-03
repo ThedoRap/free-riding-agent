@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { directFetch } from "../net/direct-fetch.js";
+import { directFetch, directFetchStrict } from "../net/direct-fetch.js";
 
 /**
  * Antigravity（Google AI IDE）适配器。
@@ -97,7 +97,10 @@ async function refreshHubVersion() {
   if (now - hubVersion.at < HUB_UA_TTL_MS) return;
   hubVersion.at = now;
   try {
-    const res = await fetch(HUB_MANIFEST_URL, {
+    // 走 directFetch 而不是裸 fetch：出站通道封闭性（硬约束 9）要求所有
+    // 出网都经 safe-fetch 校验；裸 fetch 既不校验目标也不受中继作用域影响。
+    // 该请求失败只影响 UA 版本号（回退 FALLBACK_HUB_VERSION），不阻断聊天。
+    const res = await directFetch(HUB_MANIFEST_URL, {
       headers: { "User-Agent": "electron-builder", "Cache-Control": "no-cache" },
       signal: AbortSignal.timeout(15_000),
     });
@@ -206,7 +209,9 @@ export async function refreshAntigravity(refreshTokenValue) {
     refresh_token: refreshTokenValue,
     grant_type: "refresh_token",
   });
-  const res = await directFetch(OAUTH_TOKEN_URL, {
+  // OAuth token 端点严格直连：refresh_token 是长期主凭证（Google 只下发一次），
+  // 绝不能经中继——中继机器看得到请求体就等于拿到账号。见 net/direct-fetch.js。
+  const res = await directFetchStrict(OAUTH_TOKEN_URL, {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
     body: body.toString(),
@@ -236,7 +241,8 @@ export async function exchangeAntigravityCode(code, redirectUri) {
     redirect_uri: redirectUri,
     grant_type: "authorization_code",
   });
-  const res = await directFetch(OAUTH_TOKEN_URL, {
+  // 授权码换 token：同 refresh，严格直连（授权码一次性，但 client_secret 在体里）。
+  const res = await directFetchStrict(OAUTH_TOKEN_URL, {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
     body: body.toString(),

@@ -1,4 +1,4 @@
-import { directFetch } from "../net/direct-fetch.js";
+import { directFetch, directFetchStrict } from "../net/direct-fetch.js";
 import { getProvider } from "./providers.js";
 import { migrateProviderId } from "./store.js";
 
@@ -6,6 +6,16 @@ import { migrateProviderId } from "./store.js";
  * X-Refresh-Token 头式刷新（
  * **refresh 永远 directFetch**（硬约束 5）。失败返回 null 不抛异常（调用侧降级用旧 token）。
  * 并发去重：同 refreshToken 的 in-flight promise 共享。
+ *
+ * ── 2026-11-04：改用 directFetchStrict ────────────────────────────
+ * 聊天/用量现在可以跑在 net/relay-scope.js 的作用域里（账号绑了中继的渠道
+ * 走中继出网）。续期若继续用普通 directFetch，会命中该作用域并把
+ * refresh_token 发到中继机器——那是长期主凭证（Google 只下发一次），泄露即
+ * 等于账号被接管。因此续期一律 directFetchStrict，绕开所有作用域。
+ *
+ * 例外：minimax 的 token 端点国内直连不通时，用户会在面板把中继绑到账号上，
+ * 那条路径由下方 `meta.relayId` 显式接管（effFetchFn），仍受「登录出网通道」
+ * 的白名单约束，属于用户显式授权的中继出网，不改这里的默认语义。
  */
 
 const inFlight = new Map();
@@ -146,7 +156,7 @@ export function canAutoRefresh(providerId, meta = null, provider = null) {
   return Boolean(resolved?.oauth);
 }
 
-export async function refreshToken(providerId, refreshTokenValue, fetchFn = directFetch, meta = null) {
+export async function refreshToken(providerId, refreshTokenValue, fetchFn = directFetchStrict, meta = null) {
   // 没有 refresh_token 时是否还能刷：密码重登型（loomy）与 token-only 型（orcaterm）都可以，
   // 其余渠道没有 refresh_token 就无从刷新。
   const tokenOnly = TOKEN_ONLY_REFRESH_PROVIDERS.has(providerId);
@@ -174,24 +184,66 @@ export async function refreshToken(providerId, refreshTokenValue, fetchFn = dire
   return promise;
 }
 
+const REFRESH_VIA_RELAY_HOSTS = new Set([
+  "auth.x.ai",          // Grok：国内直连不通
+  "auth.meta.com",      // Muse：同上
+  "auth.kimi.com",      // Kimi 设备码
+  "auth.openai.com",    // Codex SIWC
+]);
+
+/**
+ * 判断某个续期端点是否允许经中继。
+ * 只有显式列入 REFRESH_VIA_RELAY_HOSTS 的 host 才返回 true。
+ */
+function mayRelayRefresh(rawUrl) {
+  try {
+    return REFRESH_VIA_RELAY_HOSTS.has(new URL(rawUrl).hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 构造「按目标域过滤」的中继 fetcher：命中白名单才走中继，否则仍严格直连。
+ *
+ * 为什么不能整个 fetcher 换掉：一次 doRefresh 里可能既有允许经中继的端点
+ * （auth.x.ai），也有必须直连的端点（同一渠道的其它域）。按 URL 逐个判定
+ * 才能既解决被墙问题，又不多送一份凭据出去。
+ *
+ * 中继不可读 / 已停用 → 返回原 fetcher（严格直连），错误在请求层显形。
+ */
+async function relayRefreshFetcher(relayId, fallback) {
+  try {
+    const { getRelay } = await import("../store/relays-store.js");
+    const { relayFetch } = await import("../relays/client.js");
+    const relay = await getRelay(relayId);
+    if (!relay || relay.enabled === false) return fallback;
+    return (url, init) => (mayRelayRefresh(url) ? relayFetch(relay, url, init) : fallback(url, init));
+  } catch {
+    return fallback;
+  }
+}
+
 async function doRefresh(providerId, refreshTokenValue, fetchFn, meta = null) {
   const provider = getProvider(providerId);
   if (!provider) return null;
 
-  // 账号绑了中继（登录时选定）且调用方没有显式传 fetcher 时，OAuth 端点经中继出海
-  // —— auth.x.ai / auth.meta.com 等从国内服务器直连不通。muse 的 mint 在其分支内部处理。
+  // 账号绑了中继且调用方没指定通道时，**仅**对国内直连不通的 OAuth 端点经中继出海。
+  //
+  // ── 为什么要按域白名单收窄（2026-11-04，审计 P0）────────────────
+  // 上一版这里写成 `if (fetchFn === directFetchStrict && meta?.relayId)`，
+  // 效果是「账号绑了中继 → 所有续期都走中继」。而 refreshMeta() 会把
+  // account.relayId 塞进每一次续期调用，于是 minimax / codex / claude /
+  // grok / kimicode / codebuddy 通用 oauth / muse mint / museweb provision
+  // 的**续期凭证全部发给中继机器**——与本文件开头「refresh 永远严格直连」
+  // 的注释直接矛盾，属于注释撒谎且真的泄露凭据。
+  //
+  // 现在的规则：只有落在 REFRESH_VIA_RELAY_HOSTS 里的端点才允许经中继，
+  // 其余一律严格直连。名单只收「国内确实打不开、且中继是唯一可用通道」的
+  // 那几家，并且必须由用户显式给该账号绑中继才会启用。
   let effFetchFn = fetchFn;
-  if (fetchFn === directFetch && meta?.relayId) {
-    try {
-      const { getRelay } = await import("../store/relays-store.js");
-      const { relayFetch } = await import("../relays/client.js");
-      const relay = await getRelay(meta.relayId);
-      if (relay && relay.enabled !== false) {
-        effFetchFn = (url, init) => relayFetch(relay, url, init);
-      }
-    } catch {
-      // 中继不可用：回落直连（错误在请求层显形）
-    }
+  if (fetchFn === directFetchStrict && meta?.relayId) {
+    effFetchFn = await relayRefreshFetcher(meta.relayId, fetchFn);
   }
   const D = effFetchFn;
 
@@ -203,7 +255,7 @@ async function doRefresh(providerId, refreshTokenValue, fetchFn, meta = null) {
       form.set("client_id", "mcode-public");
       form.set("scope", "agent.default");
       form.set("audience", "agent-backend");
-      const res = await fetchFn("https://account.minimax.cn/oauth2/token", {
+      const res = await D("https://account.minimax.cn/oauth2/token", {
         method: "POST",
         headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
         body: form.toString(),
@@ -445,7 +497,7 @@ async function doRefresh(providerId, refreshTokenValue, fetchFn, meta = null) {
 
   if (!provider.oauth) return null;
   try {
-    const res = await fetchFn(provider.oauth.refreshUrl, {
+    const res = await D(provider.oauth.refreshUrl, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",

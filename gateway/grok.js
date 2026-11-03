@@ -1,5 +1,4 @@
 import { directFetch } from "../net/direct-fetch.js";
-import { relayFetch } from "../relays/client.js";
 import { openAIToResponsesBody, responsesSseToOpenAI } from "./responses-bridge.js";
 
 /**
@@ -39,18 +38,16 @@ export async function callGrokChat({ token, bodyBuffer, modelId, account = null 
   chatBody.model = String(modelId || chatBody.model || "");
   const responsesBody = openAIToResponsesBody(chatBody);
 
-  // 账号绑了中继（api.x.ai 国内直连不通）就经中继出海，否则直连
-  let doFetch = directFetch;
-  if (account?.relayId) {
-    try {
-      const { getRelay } = await import("../store/relays-store.js");
-      const relay = await getRelay(account.relayId);
-      if (relay && relay.enabled !== false) doFetch = (url, init) => relayFetch(relay, url, init);
-    } catch {
-      // 中继不可用：回落直连（错误在请求层显形）
-    }
-  }
-  const res = await doFetch(`${GROK_API_BASE}/responses`, {
+  // 出网通道由上游作用域决定（gateway/upstream.js 的 callSpecialWithRelay 建立），
+  // directFetch 会自己查作用域：绑了中继就走中继，否则直连。
+  //
+  // ── 为什么删掉这里原来的 relay 解析（2026-11-04，审计 P1）────────
+  // 原先这里按 account.relayId 自行 getRelay + relayFetch，形成第三套中继语义：
+  // · 它绕过了 resolveAccountRelay 的 mock 过滤，演示数据中继对 grok 仍然生效；
+  // · 它不受「账号级 vs 全局」优先级与 relayIp 覆盖的统一处理；
+  // · 与作用域机制并存时，同一渠道有两处解析入口，后续改动极易分叉。
+  // grok 的 host（api.x.ai）已在白名单内，作用域足以覆盖它的全部需要。
+  const res = await directFetch(`${GROK_API_BASE}/responses`, {
     method: "POST",
     headers: grokHeaders(token),
     body: JSON.stringify(responsesBody),

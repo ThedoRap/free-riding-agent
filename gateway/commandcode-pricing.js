@@ -11,6 +11,7 @@
  */
 
 import { COMMANDCODE_RATE_ROWS } from "../models/commandcode-rates.js";
+import { directFetch } from "../net/direct-fetch.js";
 
 const MODELS_PAGE_URL = "https://commandcode.ai/models";
 const RATES_TTL_MS = 30 * 60_000;
@@ -135,7 +136,9 @@ export function computeCommandCodeRates(rows) {
 }
 
 async function fetchPricingRows() {
-  const res = await fetch(MODELS_PAGE_URL, { signal: AbortSignal.timeout(20_000) });
+  // 走 directFetch 而非裸 fetch：出站通道封闭性（硬约束 9）。抓不到只影响
+  // 倍率刷新，调用方会回落到内置 COMMANDCODE_RATE_ROWS，不阻断聊天。
+  const res = await directFetch(MODELS_PAGE_URL, { signal: AbortSignal.timeout(20_000) });
   if (!res.ok) throw new Error(`Command Code 定价页 HTTP ${res.status}`);
   const html = await res.text();
   const rows = parseCommandCodePricingHtml(html);

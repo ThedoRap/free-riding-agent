@@ -19,12 +19,83 @@ import urllib.parse
 from http.client import HTTPConnection, HTTPSConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+# 目标白名单。
+#
+# ⚠️ 这份列表必须与 templates/target-policy.js 的 ALLOWED_TARGET_HOSTS 完全一致
+# （VPS 中继是独立 Python 进程，无法 import 那个模块；由部署侧生成时对齐）。
+# 改一处必须同步另一处，否则「云端中继能转、VPS 中继 400」这种按平台分叉的
+# 故障会极难定位。覆盖范围：42 个渠道的聊天 / 用量 / OAuth 续期端点。
 ALLOWED_HOSTS = {
+    # ── CodeBuddy（腾讯）────────────────────────────────────────
     "copilot.tencent.com", "www.codebuddy.ai", "www.codebuddy.cn",
-    # CPA 登录出海域（2026-10-27 登录可选中继）：固定 HTTPS 域，无通配
+
+    # ── CPA 登录/续期出海域（2026-10-27 登录可选中继）────────────
     "auth.x.ai", "api.x.ai", "auth.meta.com", "api.meta.ai",
     "auth.openai.com", "platform.claude.com", "auth.kimi.com", "api.devin.ai",
+
+    # ── 聊天与用量：OpenAI / Anthropic 协议族 ───────────────────
+    "api.anthropic.com", "chatgpt.com", "api.kimi.com", "agent-gw.kimi.com",
+    "api.cline.bot", "opencode.ai", "ollama.com", "open.bigmodel.cn",
+    "api.z.ai", "zcode.z.ai", "agent.minimaxi.com", "account.minimax.cn",
+
+    # ── 聊天与用量：各渠道自有协议 ──────────────────────────────
+    "kuku.baidu.com", "dumate-svc.baidu.com", "dumate.baidu.com", "www.dumate.cn",
+    "agent.teleai.com.cn", "www.teleai.com.cn", "loomyad.xunfei.cn",
+    "xiaohuanxiong.com", "www.xiaohuanxiong.com",
+    "autoglm-acceleration-api.zhipuai.cn", "autoglm-api.autoglm.ai",
+    "phoenix-gw.alibaba.com", "www.accio.com", "www.accio-ai.com",
+    "api.commandcode.ai", "commandcode.ai",
+    "gateway.qoder.com.cn", "api1.qoder.sh", "api2.qoder.sh", "api3.qoder.sh",
+    "openapi.qoder.com.cn", "openapi.qoder.sh",
+    "trae-api-cn.mchost.guru", "api5-normal.mchost.guru",
+    "core-normal.trae.ai", "grow-normal.trae.ai", "icube-normal.trae.ai",
+    "api.trae.cn", "api.trae.com.cn", "www.trae.cn", "www.trae.ai",
+    "monkeycode-ai.com", "monkeycode-ai.net", "server.codeium.com",
+    "ai.catpaw.meituan.com", "muse.ai",
+
+    # ── 华为云（CodeArts / OfficeAce）────────────────────────────
+    "snap-access.cn-north-4.myhuaweicloud.com", "sts.cn-north-4.myhuaweicloud.com",
+    "opengw.developer.huaweicloud.com", "codearts.huaweicloud.com",
+
+    # ── 腾讯云（OrcaTerm）────────────────────────────────────────
+    "api.orcaterm.cloud.tencent.com", "orcaterm.cloud.tencent.com",
+    "lightai.cloud.tencent.com",
+
+    # ── Antigravity（Google Cloud Code Assist）──────────────────
+    "daily-cloudcode-pa.googleapis.com", "cloudcode-pa.googleapis.com",
+    "oauth2.googleapis.com",
+    "antigravity-hub-auto-updater-974169037036.us-central1.run.app",
 }
+# 高危域的 path 前缀约束。
+#
+# ⚠️ 必须与 templates/target-policy.js 的 TARGET_PATH_PREFIXES 完全一致。
+# 仅校验 host 时，持有 relay token 的人可以把中继当作这些域上任意路径的代理：
+# · oauth2.googleapis.com 是 Google 全局 token 端点 → 可借你的出口 IP 做
+#   token 交换/爆破，把中继 IP 拖进 Google 风控，反噬你自己的账号；
+# · chatgpt.com / muse.ai / trae 控制台还挂着 web 会话与账号 API。
+# 未列出的域维持整站放行（它们本身就是专用 API）。
+TARGET_PATH_PREFIXES = {
+    "oauth2.googleapis.com": ["/token"],
+    "chatgpt.com": ["/backend-api/codex"],
+    "muse.ai": ["/api/hatch", "/api/session"],
+    "www.trae.cn": ["/authorization"],
+    # Trae：聊天代理 + 用量/套餐 + OAuth 续期三类路径
+    "api.trae.cn": ["/api/agent", "/trae/api", "/api/v1/oauth2"],
+    "api.trae.com.cn": ["/api/agent", "/trae/api", "/api/v1/oauth2"],
+}
+
+
+def path_allowed(hostname, relay_path):
+    """高危域只放行指定 path 前缀；未配置约束的域放行任意绝对路径。"""
+    prefixes = TARGET_PATH_PREFIXES.get(hostname)
+    if not prefixes:
+        return True
+    for prefix in prefixes:
+        if relay_path == prefix or relay_path.startswith(prefix + "/") or relay_path.startswith(prefix + "?"):
+            return True
+    return False
+
+
 TOKEN = os.environ.get("RELAY_TOKEN", "")
 PORT = int(os.environ.get("RELAY_PORT", "8788"))
 BIND = os.environ.get("RELAY_BIND", "0.0.0.0")
@@ -60,6 +131,10 @@ def json_response(handler, status, payload):
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     handler.send_response(status)
     handler.send_header("content-type", "application/json; charset=utf-8")
+    # 与 templates/relay-worker-core.js 的 jsonError 同构：带 x-relay-error，
+    # 供网关区分「中继拒绝目标」与「上游业务错误」——两者都是 400/403，
+    # 混在一起会把「中继白名单是旧实例」误诊成「模型参数不对」。
+    handler.send_header("x-relay-error", str(payload.get("error", "")))
     handler.send_header("content-length", str(len(body)))
     handler.send_header("connection", "close")
     handler.end_headers()
@@ -102,6 +177,8 @@ class RelayHandler(BaseHTTPRequestHandler):
         if parsed.scheme not in ("http", "https") or parsed.hostname not in ALLOWED_HOSTS:
             return json_response(self, 400, {"error": "invalid target"})
         if not path.startswith("/") or path.startswith("//") or path.startswith("\\"):
+            return json_response(self, 400, {"error": "invalid path"})
+        if not path_allowed(parsed.hostname, path):
             return json_response(self, 400, {"error": "invalid path"})
         if source and not ip_allowed(source):
             return json_response(self, 403, {"error": "ip not allowed"})
