@@ -4,8 +4,9 @@ import { zcodeStartPlanModels } from "../../models/catalog/zcode-start-plan.js";
 import { zcodeQuotaPlanModels } from "../../models/catalog/zcode-quota-plan.js";
 import { readAccounts, writeAccounts, openOAuth, keyringKey, sealOAuth, applyRefreshResult, mergeAccountsMeta } from "../../accounts/store.js";
 import { providerMeta } from "../../accounts/providers.js";
-import { queryUsage } from "../../accounts/usage.js";
+import { queryUsage, queryCreditSummary } from "../../accounts/usage.js";
 import { directFetch } from "../../net/direct-fetch.js";
+import { logWarn } from "../../gateway/logbuf.js";
 import { cumulativeSpent } from "./usage-ledger.js";
 
 /**
@@ -309,13 +310,71 @@ async function withTimeout(fn) {
 }
 
 async function codebuddyQuota(account, token) {
+  // ── 先取聚合视图（2026-11-04）──────────────────────────────────
+  // `get-user-resource` 是逐笔额度包（单账号 15+ 条，各带独立到期），
+  // 折成一行后总数几乎不动 —— 用户每天签到 +100 却"看不到积分"。
+  // summary 端点给的是客户端顶部那个口径：Packages 聚合 + CreditGroups
+  // 按来源分组（benefit 组 = 签到/任务奖励）。失败则回退旧口径。
+  let summary = null;
+  try {
+    const { loginFetchByRelayId } = await import("../../net/login-scope.js");
+    // 与文件里其它用量查询同一套中继解析（账号 relayId → relayFetch）
+    const fetchFn = await loginFetchByRelayId(account.relayId);
+    summary = await queryCreditSummary(account.provider, token, { fetchFn });
+    // 失败要留痕：这个端点是新加的，旧中继实例的白名单可能没放行
+    // www.codebuddy.cn / www.codebuddy.ai，表现为 400 invalid target。
+    // 不打日志的话用户只会看到「积分数字没变」，无从判断是新实例问题。
+    if (!summary?.ok) {
+      logWarn("quota", `积分汇总不可用（${account.provider}）：${summary?.reason || "unknown"} ${summary?.message || ""}`.trim());
+    }
+  } catch (err) {
+    // 走到这里是编程错误（模块加载失败等），不是上游网络问题
+    logWarn("quota", `积分汇总查询异常（${account.provider}）：${err?.message || err}`);
+    summary = null;
+  }
+
   const result = await queryUsage(account.provider, token);
-  if (!result.ok) throw new Error(result.message || "用量查询失败");
-  const total = result.quotas?.["Total Points"] || null;
+  if (!result.ok) {
+    // 用量端点失败但积分拿到了：仍然返回积分，别让整体失败
+    if (summary?.ok) {
+      return {
+        plan: summary.plan,
+        credits: summary.credits,
+        quotas: { "Total Points": { used: 0, total: summary.credits, resetAt: null, credits: true } },
+        creditGroups: summary.groups,
+        creditPackages: summary.packages,
+      };
+    }
+    throw new Error(result.message || "用量查询失败");
+  }
+
+  const quotas = { ...(result.quotas || {}) };
+  // 用量端点里的 Total Points 是逐包折行，口径与 summary 不同；
+  // 有 summary 时用 summary，避免两个数字互相矛盾。
+  if (summary?.ok) {
+    // ── used 必须为 0（2026-11-04 审计 P0）──────────────────────
+    // summary.credits = 上游顶层 `TotalCredits`，它是**剩余**合计
+    // （实测 3813.19 = 两个包的 CycleRemainCapacity 之和），不是总额度。
+    // 而 summarizeQuota 会算 `remaining = total - used`：
+    //   · 这里若填各包 used 的最大值（2740.81），剩余会被算成 1072.38
+    //   · 填求和（2740.81，单包时相同）也一样错
+    // 所以这个聚合行走「余额语义」：total 即剩余，used 恒 0。
+    // 真实已用量在 creditPackages / creditGroups 各自带 used，不受影响。
+    quotas["Total Points"] = {
+      used: 0,
+      total: summary.credits,
+      resetAt: null,
+      // 标记：这是聚合口径，前端据此显示「剩余 X」而不是进度条
+      credits: true,
+    };
+  }
+  const total = quotas["Total Points"] || null;
   return {
-    plan: result.plan || "CodeBuddy",
-    credits: total?.total ?? null,
-    quotas: result.quotas || {},
+    plan: summary?.ok ? summary.plan : (result.plan || "CodeBuddy"),
+    credits: summary?.ok ? summary.credits : (total?.total ?? null),
+    quotas,
+    // CreditGroups 让用户看到「今天签到那 100 分进了平台奖励组」
+    ...(summary?.ok ? { creditGroups: summary.groups, creditPackages: summary.packages, isPaid: summary.isPaid } : {}),
   };
 }
 

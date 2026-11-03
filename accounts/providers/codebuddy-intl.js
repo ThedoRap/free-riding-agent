@@ -20,6 +20,10 @@ export const codebuddyIntl = {
       pollInterval: 5000,
     },
     usage: { url: "https://www.codebuddy.ai/v2/billing/meter/get-user-resource" },
+    // 积分汇总（2026-11-04）：同 CN，聚合视图在**不带 /v2** 的路径上。
+    // `get-user-resource` 是逐笔额度包，汇总观感差；这个端点给的是
+    // Packages + CreditGroups + TotalCredits。
+    creditSummary: { url: "https://www.codebuddy.ai/billing/meter/get-user-resource-summary" },
     chat: { baseUrl: "https://www.codebuddy.ai/v2/chat/completions", forceStream: true, format: "openai" },
     headers: {
       "User-Agent": "IDE/2.108.1 CodeBuddy/2.108.1",

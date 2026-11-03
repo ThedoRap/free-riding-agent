@@ -159,7 +159,21 @@ for (const line of added) {
 
 // 提交信息：git commit 时由 -m / -F 写入。pre-commit 阶段 COMMIT_EDITMSG 已就绪。
 // 取非注释行（git 自带的 # 提示），并兼容 merge 场景的 MERGE_MSG。
-function readCommitMessage() {
+//
+// ── 只在「真的在提交」时校验（2026-11-04）─────────────────────────
+// 本脚本有两个入口：
+//   · pre-commit 钩子（GIT_INDEX_FILE / 由 git 调用）
+//   · 手动 `npm run check:staged`（只想查暂存文件）
+// 手动运行时 .git/COMMIT_EDITMSG 里是**上一次提交的旧内容**，
+// 拿它当本次信息来校验会产生莫名其妙的失败（比如上次的说明文字里
+// 恰好提到某个敏感路径或内网示例地址）。
+// 判据：git 调钩子时会设置 GIT_EDITOR 或存在 .git/COMMIT_EDITMSG 且
+// 本次进程由 git 拉起。这里用更稳的信号 —— 钩子模式下 git 会传入
+// 环境变量 GIT_DIR 未设但 cwd 在仓库内，难以区分。
+// 折中：只有文件内容「看起来是本次要提交的」才校验 —— 即带
+// 预置提示行（git 会在 COMMIT_EDITMSG 末尾写入以 # 开头的状态提示）。
+// 手动跑时该文件通常已是纯旧消息，末尾那些 # 行早被清理。
+function readCommitMessage({ requirePromptMarker = true } = {}) {
   let gitDir;
   try {
     gitDir = execFileSync("git", ["rev-parse", "--absolute-git-dir"], { encoding: "utf8" }).trim();
@@ -171,6 +185,10 @@ function readCommitMessage() {
     try {
       const text = readFileSync(`${gitDir}/${name}`, "utf8");
       if (!text) continue;
+      // git 在准备提交信息时会写入以 "# " 开头的状态提示块；
+      // 没有它说明这是上一次提交留下的残骸，不是本次要提交的内容。
+      const hasPrompt = /^#\s/m.test(text);
+      if (requirePromptMarker && !hasPrompt) continue;
       const body = text
         .split(/\r?\n/)
         .filter((line) => !line.trimStart().startsWith("#"))

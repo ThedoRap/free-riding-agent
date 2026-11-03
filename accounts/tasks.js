@@ -59,33 +59,154 @@ function isAlready(message) {
   return typeof message === "string" && /已签到|签到过|重复签到|already|repeat/i.test(message);
 }
 
-/** CN 每日签到。 */
+/**
+ * 上游业务码是否表示成功（对齐客户端口径：0 / 200，兼容字符串）。
+ */
+function isApiCodeOk(code) {
+  return code === 0 || code === 200 || code === "0" || code === "200";
+}
+
+/**
+ * 企业版账号：上游不支持签到与个人成长任务。
+ * 返回 true 时调用方应报「跳过」而不是「失败」——否则企业账号每天报错。
+ *
+ * ── 为什么不能只凭 403 判定（2026-11-04）─────────────────────────
+ * 403 的成因有很多：凭据失效、IP 风控、账号被封、企业版限制。
+ * 只看状态码就判「企业版」会把前三种静默吞成「跳过」，
+ * 用户以为账号正常、实际已经登不上了 —— 比报错更难发现。
+ * 因此要求**响应体里确实有企业版措辞**，单纯 403 一律按失败处理。
+ */
+function isEnterpriseDenial(status, payload) {
+  const text = `${payload?.msg || ""} ${payload?.message || ""} ${payload?.error || ""}`.toLowerCase();
+  // 企业版措辞：中英文都要认。只在有明确措辞时才判「跳过」。
+  if (/enterprise|企业版|企业帐号|企业账号|organization\s+account/.test(text)) return true;
+  // 上游「不支持该功能」的通用措辞，且状态码是 403/400 —— 多半也是企业版限制
+  if ((status === 403 || status === 400) && /not\s+support|不支持|仅.{0,6}个人|个人版/.test(text)) return true;
+  return false;
+}
+
+/**
+ * CN 每日签到。
+ *
+ * ── 判定口径（2026-11-04 重写）────────────────────────────────
+ * 旧实现只看 HTTP 2xx 就返回「签到成功 +X 积分」，其中 X 来自响应里
+ * 任意位置的数字 —— 空 200、业务失败、没给 credit 都会被当成成功，
+ * 面板显示成功但积分没到账，且无从察觉。
+ *
+ * 新口径对齐官方客户端行为（参考 workbuddy-daily 的实测结论）：
+ *   1. 先查活动状态：`active === false` → 活动未开启（不是失败）；
+ *      `today_checked_in === true` → 今日已签；
+ *   2. 企业版账号 → 跳过（上游本就不支持）；
+ *   3. POST 签到后，必须 `code` 合法 **且** `data.credit` 存在才算成功；
+ *   4. `code === 10001`（今天已签）时**回读状态确认**，不盲信业务码。
+ *
+ * 唯一放宽：`data.credit` 缺失但 `code` 合法且回读显示已签 —— 判「已签」
+ * 而不是「失败」，因为积分可能是异步到账的。
+ */
 export async function checkinCn(token) {
+  // ── 1. 活动状态 ───────────────────────────────────────────────
+  let statusData = null;
   try {
     const statusRes = await postJson(CN_STATUS_URL, cnHeaders(token));
-    const data = statusRes.json?.data || {};
-    if (statusRes.status === 200 && (data.today_checked_in === true || data.checked_in === true)) {
-      return { status: "already", message: "今日已签到" };
+    if (isEnterpriseDenial(statusRes.status, statusRes.json)) {
+      return { status: "skipped", message: "企业版账号：上游不支持签到与个人成长任务" };
+    }
+    if (statusRes.status >= 200 && statusRes.status < 300 && isApiCodeOk(statusRes.json?.code)) {
+      statusData = statusRes.json?.data || {};
     }
   } catch {
-    // 状态查询失败时继续直接签到
+    // 状态查询失败不阻断：直接尝试签到，由签到结果判定
   }
-  try {
-    const res = await postJson(CN_CHECKIN_URL, cnHeaders(token));
-    if (res.status >= 200 && res.status < 300) {
-      const points = extractTaskPoints(res.json);
+
+  if (statusData) {
+    if (statusData.active === false) {
+      const name = String(statusData.activity_name || "").trim();
+      return { status: "inactive", message: `签到活动未开启${name ? `（${name}）` : ""}` };
+    }
+    if (statusData.today_checked_in === true) {
       return {
-        status: "checked-in",
-        message: points != null ? `签到成功 +${points} 积分` : "签到成功",
-        ...(points != null ? { points } : {}),
+        status: "already",
+        message: `今日已签到${statusData.streak_days ? `（连签 ${statusData.streak_days} 天）` : ""}`,
       };
     }
-    if (res.status === 400 && (res.json?.code === 10001 || isAlready(res.json?.msg))) {
-      return { status: "already", message: "今日已签到" };
-    }
-    return { status: "failed", message: res.json?.msg || `HTTP ${res.status}` };
+  }
+
+  // ── 2. 签到 ───────────────────────────────────────────────────
+  let res;
+  try {
+    res = await postJson(CN_CHECKIN_URL, cnHeaders(token));
   } catch (err) {
     return { status: "failed", message: err.message || "签到请求失败" };
+  }
+
+  if (isEnterpriseDenial(res.status, res.json)) {
+    return { status: "skipped", message: "企业版账号：上游不支持签到与个人成长任务" };
+  }
+
+  const payload = res.json || {};
+  const code = payload.code;
+  const data = payload.data || {};
+  const message = String(payload.msg || "").trim();
+
+  if (!(res.status >= 200 && res.status < 300)) {
+    if (res.status === 400 && (code === 10001 || isAlready(message))) {
+      // 10001 = 今天已签；回读确认，不盲信业务码
+      const fresh = await readCheckinStatus(token);
+      if (fresh?.today_checked_in === true) {
+        return {
+          status: "already",
+          message: `今日已签到${fresh.streak_days ? `（连签 ${fresh.streak_days} 天）` : ""}`,
+        };
+      }
+      return { status: "already", message: message || "今日已签到" };
+    }
+    return { status: "failed", message: message || `HTTP ${res.status}` };
+  }
+
+  // HTTP 2xx 之后仍要看业务码与 credit
+  if (isApiCodeOk(code) && data.credit != null) {
+    const credit = Number(data.credit) || 0;
+    const fresh = await readCheckinStatus(token);
+    const streak = fresh?.streak_days;
+    return {
+      status: "checked-in",
+      message: `签到成功 +${credit} 积分${streak ? `（连签 ${streak} 天）` : ""}`,
+      points: credit,
+    };
+  }
+
+  if (isApiCodeOk(code) && /已签|已领|already/i.test(message)) {
+    return { status: "already", message: message || "今日已签到" };
+  }
+
+  // code 合法但没给 credit：可能是异步到账，回读一次再定
+  if (isApiCodeOk(code)) {
+    const fresh = await readCheckinStatus(token);
+    if (fresh?.today_checked_in === true) {
+      return {
+        status: "checked-in",
+        message: `签到已记录${fresh.today_credit ? `（今日 +${fresh.today_credit} 积分）` : "（积分异步到账）"}`,
+        ...(fresh.today_credit ? { points: Number(fresh.today_credit) } : {}),
+      };
+    }
+    return { status: "unconfirmed", message: `签到未确认：${message || "响应缺少 credit 字段"}` };
+  }
+
+  return { status: "failed", message: message || `签到失败（code ${code}）` };
+}
+
+/**
+ * 只读签到状态（供签到判定回读）。
+ * 失败返回 null，调用方按「无法确认」处理。
+ */
+async function readCheckinStatus(token) {
+  try {
+    const res = await postJson(CN_STATUS_URL, cnHeaders(token));
+    if (!(res.status >= 200 && res.status < 300)) return null;
+    if (!isApiCodeOk(res.json?.code)) return null;
+    return res.json?.data || null;
+  } catch {
+    return null;
   }
 }
 
