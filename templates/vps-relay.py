@@ -61,6 +61,18 @@ ALLOWED_HOSTS = {
     "api.orcaterm.cloud.tencent.com", "orcaterm.cloud.tencent.com",
     "lightai.cloud.tencent.com",
 
+    # ── 任务 / 签到 / 用量链路的额外域名 ──────────────────────────
+    # 这条链路走登录作用域（tasks-service.js:94 → loginFetchByRelayId），
+    # 与聊天不是同一套机制，必须单独列，否则绑了中继点签到会 400。
+    "www.workbuddy.cn", "static.workbuddy.cn",
+    "acc-1258344699.cos.accelerate.myqcloud.com",
+    "agent.minimax.cn", "api.workos.com",
+    "passport.baidu.com", "bce.baidu.com",
+    "cloud.tencent.com",
+    "qoder.com", "qoder.com.cn",
+    "www.kimi.com", "www.kimi.ai",
+    "catx.nocode.cn",
+
     # ── Antigravity（Google Cloud Code Assist）──────────────────
     "daily-cloudcode-pa.googleapis.com", "cloudcode-pa.googleapis.com",
     "oauth2.googleapis.com",

@@ -29,7 +29,19 @@ export function currentLoginRelayId() {
   return als.getStore()?.relayId;
 }
 
-/** 按 relayId 解析登录通道 fetcher；relayId 空 / 中继不可用返回 null（= 直连）。 */
+/**
+ * 按 relayId 解析登录通道 fetcher；relayId 空 / 中继不可用返回 null（= 直连）。
+ *
+ * ── 为什么要过滤 mock（2026-11-04 补齐）──────────────────────────
+ * 本函数是「任务 / 签到 / 用量查询 / 模型刷新 / museweb 聊天」这几条链路的
+ * 唯一出网入口（tasks-service:94、quota-service:1242/1286、
+ * model-refresh-service:536、museweb-chat:305）。
+ * 这些链路**不经过** gateway/upstream.js 的 resolveAccountRelay，因此它那里的
+ * mock 过滤管不到这里。此前若用户把演示数据（mock: true）绑到账号上：
+ *   · 聊天：已过滤 → 直连（正确）
+ *   · 任务/签到/用量：未过滤 → 真实凭据被 POST 到演示 URL（错误）
+ * 同一份配置两种行为，且漏的那个会外发凭据。这里补齐，与 resolveAccountRelay 同口径。
+ */
 export async function loginFetchByRelayId(relayId) {
   const id = String(relayId || "").trim();
   if (!id) return null;
@@ -37,7 +49,7 @@ export async function loginFetchByRelayId(relayId) {
     const { getRelay } = await import("../store/relays-store.js");
     const { relayFetch } = await import("../relays/client.js");
     const relay = await getRelay(id);
-    if (relay && relay.enabled !== false) {
+    if (relay && relay.enabled !== false && relay.mock !== true) {
       return (url, init) => relayFetch(relay, url, init);
     }
   } catch {

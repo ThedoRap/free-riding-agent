@@ -100,6 +100,35 @@ export const ALLOWED_TARGET_HOSTS = [
   "orcaterm.cloud.tencent.com",
   "lightai.cloud.tencent.com",
 
+  // ── 任务 / 签到 / 用量链路的额外域名 ──────────────────────────
+  //
+  // 这条链路走的是**登录作用域**（server/services/tasks-service.js:94 →
+  // net/login-scope.js 的 loginFetchByRelayId），与聊天不是同一套机制。
+  // 因此聊天白名单覆盖到它们并不会自动生效——必须在这里显式列出，
+  // 否则「账号绑了中继后点签到/查用量」会 400 invalid target。
+  //
+  //   workbuddy：签到（/v2/report）、专家市场 JSON、playbook 静态清单
+  "www.workbuddy.cn",
+  "static.workbuddy.cn",
+  "acc-1258344699.cos.accelerate.myqcloud.com",
+  //   minimax：网页登录页（MINIMAX_WEB_URL 的默认值）
+  "agent.minimax.cn",
+  //   cline：WorkOS 设备码端点
+  "api.workos.com",
+  //   dumate / kuku：百度通行证与 BCE 控制面（扫码登录、预热）
+  "passport.baidu.com",
+  "bce.baidu.com",
+  //   tencent-tst：腾讯云控制台（TST 票据）
+  "cloud.tencent.com",
+  //   qoder：官网/控制台（用量与套餐查询）
+  "qoder.com",
+  "qoder.com.cn",
+  //   kimiwork：网页域名（REST 续期打的是 www.kimi.com，见 kimiwork.js:386 注释）
+  "www.kimi.com",
+  "www.kimi.ai",
+  //   catx.nocode.cn：用量/额度查询的第三方网关
+  "catx.nocode.cn",
+
   // ── Antigravity（Google Cloud Code Assist）──────────────────
   // 推理走 v1internal（daily 环境），project 发现走 prod；授权页 accounts.google.com
   // 由用户在浏览器里手动完成，不经过网关出网，故不入表。
