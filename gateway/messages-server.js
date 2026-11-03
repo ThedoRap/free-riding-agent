@@ -18,6 +18,7 @@ import { saverSettingsFor } from "../rtk/saverSettings.js";
 import { labSettings } from "../rtk/labSettings.js";
 import { shouldApplyPurge, applyPurgeToBody } from "../rtk/purge.js";
 import { probe } from "./purge-probe.js";
+import { isClientDisconnect, closeWithoutResponse } from "../server/client-disconnect.js";
 
 /**
  * Anthropic Messages 入站端点与 /v1/models。
@@ -149,6 +150,11 @@ export async function handleCountTokens(req, res, deps) {
   try {
     bodyBuffer = await readBody(req);
   } catch (err) {
+    if (isClientDisconnect(err, req, res)) {
+      logWarn("inbound", `客户端在 token 计数请求上传阶段断开：${err?.message || err}`);
+      closeWithoutResponse(res);
+      return;
+    }
     sendJson(res, err.code === "payload_too_large" ? 413 : 400, anthropicError(400, err.message));
     return;
   }
@@ -189,6 +195,22 @@ export async function handleMessages(req, res, deps) {
   try {
     bodyBuffer = await readBody(req);
   } catch (err) {
+    if (isClientDisconnect(err, req, res)) {
+      await appendRequest({
+        protocol: "anthropic",
+        clientIp: String(req.socket?.remoteAddress || ""),
+        userAgent: String(req.headers["user-agent"] || ""),
+        requestedModel: String(req.headers["x-requested-model"] || "") || null,
+        apiKeyId: auth.id || null,
+        apiKeyName: auth.name || null,
+        status: 499,
+        latencyMs: 0,
+        error: "client_aborted",
+      });
+      logWarn("inbound", `客户端在 Anthropic 请求上传阶段断开：${err?.message || err}`);
+      closeWithoutResponse(res);
+      return;
+    }
     // 超限请求此前不落日志，用户只看到 500/413 无从排查；补一条
     await appendRequest({
       protocol: "anthropic",
@@ -342,6 +364,12 @@ export async function handleMessages(req, res, deps) {
       sendJson(res, err.status, anthropicError(err.status, err.message));
       return;
     }
+    if (isClientDisconnect(err, req, res)) {
+      await appendRequest({ ...logBase, status: 499, latencyMs: Date.now() - startedAt, error: "client_aborted" });
+      logWarn("inbound", `客户端在等待 Anthropic 上游时断开：${err?.message || err}`);
+      closeWithoutResponse(res);
+      return;
+    }
     logError("gateway", "Anthropic 入站处理异常（兜底）");
     await appendRequest({ ...logBase, status: 500, latencyMs: Date.now() - startedAt, error: "internal" });
     sendJson(res, 500, anthropicError(500, "内部错误"));
@@ -385,7 +413,31 @@ export async function handleMessages(req, res, deps) {
   }
 
   if (!wantsStream) {
-    const aggregated = await aggregateSseToNonStream(upstream, result.modelInfo.modelId);
+    let aggregated;
+    try {
+      aggregated = await aggregateSseToNonStream(upstream, result.modelInfo.modelId);
+    } catch (err) {
+      if (isClientDisconnect(err, req, res)) {
+        await appendRequest({
+          ...logFields,
+          status: 499,
+          latencyMs: Date.now() - startedAt,
+          error: "client_aborted",
+        });
+        logWarn("inbound", `客户端在等待 Anthropic 聚合响应时断开：${err?.message || err}`);
+        closeWithoutResponse(res);
+        return;
+      }
+      await appendRequest({
+        ...logFields,
+        status: 502,
+        latencyMs: Date.now() - startedAt,
+        error: err?.message || "upstream_stream_error",
+      });
+      logError("inbound", `Anthropic 上游流读取失败：${err?.message || err}`);
+      sendJson(res, 502, anthropicError(502, "上游流读取失败"));
+      return;
+    }
     if (aggregated?.error) {
       await appendRequest({
         ...logFields,

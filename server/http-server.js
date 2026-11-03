@@ -34,6 +34,7 @@ import { statusHandler } from "./api/status.js";
 import { openSse } from "./sse.js";
 import * as remoteLoginApi from "./api/remote-login.js";
 import { logError, logInfo, logWarn } from "../gateway/logbuf.js";
+import { isClientDisconnect, closeWithoutResponse } from "./client-disconnect.js";
 
 /**
  * 管理台 HTTP 服务（console-frontend-design §2）。
@@ -491,6 +492,14 @@ export function createHttpServer({ port, host }) {
       res.writeHead(405, { "content-type": "text/plain; charset=utf-8" });
       res.end("405 Method Not Allowed");
     } catch (err) {
+      if (isClientDisconnect(err, req, res)) {
+        logWarn(
+          "api",
+          `客户端提前断开：${req.method} ${pathname} :: ${err?.name || "Error"}: ${err?.message || err}`
+        );
+        closeWithoutResponse(res);
+        return;
+      }
       // 必须把错误本体记下来：只记路径时线上出现「请求处理异常：/v1/chat/completions」
       // 根本无法定位（用户实际反馈过只能看到这一句）。
       // 带上 name/message/stack 首帧 + 请求上下文，才能判断是上游、鉴权还是代码缺陷。

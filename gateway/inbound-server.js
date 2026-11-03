@@ -11,6 +11,7 @@ import { saverSettingsFor } from "../rtk/saverSettings.js";
 import { labSettings } from "../rtk/labSettings.js";
 import { shouldApplyPurge, applyPurgeToBody } from "../rtk/purge.js";
 import { probe } from "./purge-probe.js";
+import { isClientDisconnect, closeWithoutResponse } from "../server/client-disconnect.js";
 
 /** RTK 开关：config.rtkEnabled（默认开）+ 请求头 x-token-saver: off 按次关闭。 */
 async function rtkEnabledFor(req, deps) {
@@ -132,22 +133,42 @@ export async function handleChatCompletions(req, res, deps) {
   // 3. body 缓冲一次（401 换号重放必需）；超限补日志便于排查
   const chunks = [];
   let size = 0;
-  for await (const chunk of req) {
-    size += chunk.length;
-    if (maxBodyBytes() > 0 && size > maxBodyBytes()) {
+  try {
+    for await (const chunk of req) {
+      size += chunk.length;
+      if (maxBodyBytes() > 0 && size > maxBodyBytes()) {
+        await appendRequest({
+          protocol: "openai",
+          clientIp: String(req.socket?.remoteAddress || ""),
+          userAgent: String(req.headers["user-agent"] || ""),
+          requestedModel: String(req.headers["x-requested-model"] || "") || null,
+          status: 413,
+          latencyMs: 0,
+          error: MSG_PAYLOAD,
+        });
+        logError("inbound", `请求拒绝 413 ${CODE_PAYLOAD}: 请求体超限`);
+        return sendJson(res, 413, errorBody(CODE_PAYLOAD, MSG_PAYLOAD));
+      }
+      chunks.push(chunk);
+    }
+  } catch (err) {
+    if (isClientDisconnect(err, req, res)) {
       await appendRequest({
         protocol: "openai",
         clientIp: String(req.socket?.remoteAddress || ""),
         userAgent: String(req.headers["user-agent"] || ""),
         requestedModel: String(req.headers["x-requested-model"] || "") || null,
-        status: 413,
+        apiKeyId: auth.record?.id || null,
+        apiKeyName: auth.record?.name || null,
+        status: 499,
         latencyMs: 0,
-        error: MSG_PAYLOAD,
+        error: "client_aborted",
       });
-      logError("inbound", `请求拒绝 413 ${CODE_PAYLOAD}: 请求体超限`);
-      return sendJson(res, 413, errorBody(CODE_PAYLOAD, MSG_PAYLOAD));
+      logWarn("inbound", `客户端在请求体上传阶段断开：${err?.message || err}`);
+      closeWithoutResponse(res);
+      return;
     }
-    chunks.push(chunk);
+    throw err;
   }
   // RTK 压缩命中时会重建该 buffer（见下方 rtkStats 分支），故用 let。
   let bodyBuffer = Buffer.concat(chunks);
@@ -271,6 +292,12 @@ export async function handleChatCompletions(req, res, deps) {
       logError("inbound", `请求失败 ${err.status} ${err.code}: ${err.message}`);
       return sendJson(res, err.status, errorBody(err.code, err.message));
     }
+    if (isClientDisconnect(err, req, res)) {
+      await appendRequest({ ...logBase, status: 499, latencyMs: Date.now() - startedAt, error: "client_aborted" });
+      logWarn("inbound", `客户端在等待上游时断开：${err?.message || err}`);
+      closeWithoutResponse(res);
+      return;
+    }
     logError("gateway", "入站处理异常（兜底）");
     await appendRequest({ ...logBase, status: 500, latencyMs: Date.now() - startedAt, error: "internal" });
     return sendJson(res, 500, errorBody(CODE_INTERNAL, MSG_INTERNAL));
@@ -369,7 +396,30 @@ export async function handleChatCompletions(req, res, deps) {
   }
 
   // 非流式入站：聚合 SSE 为标准响应
-  const aggregated = await aggregateSseToNonStream(upstreamResponse, result.modelInfo.modelId);
+  let aggregated;
+  try {
+    aggregated = await aggregateSseToNonStream(upstreamResponse, result.modelInfo.modelId);
+  } catch (err) {
+    if (isClientDisconnect(err, req, res)) {
+      logWarn("inbound", `客户端在等待聚合响应时断开：${err?.message || err}`);
+      await appendRequest({
+        ...logFields,
+        status: 499,
+        latencyMs: Date.now() - startedAt,
+        error: "client_aborted",
+      });
+      closeWithoutResponse(res);
+      return;
+    }
+    logError("inbound", `上游流读取失败：${err?.message || err}`);
+    await appendRequest({
+      ...logFields,
+      status: 502,
+      latencyMs: Date.now() - startedAt,
+      error: err?.message || "upstream_stream_error",
+    });
+    return sendJson(res, 502, errorBody("upstream_stream_error", "上游流读取失败"));
+  }
   const dsmlScrub = scrubDsmlFromContent(aggregated?.choices?.[0]?.message?.content);
   if (dsmlScrub.leaked) {
     aggregated.choices[0].message.content = "";
