@@ -36,11 +36,18 @@ import {
 } from "../services/login-poller.js";
 import { logWarn } from "../../gateway/logbuf.js";
 
-/** POST /api/accounts/zcode/start { kind: "zcode-zai"|"zcode-bigmodel"|"zcode-start-plan"|"zcode-offpeak"|"zcode-highspeed" } */
+/**
+ * POST /api/accounts/zcode/start { kind: "zcode-zai" | "zcode-bigmodel" }
+ *
+ * 只接受两个**平台**入口（2026-11-04）。套餐渠道（start-plan / offpeak /
+ * highspeed）不再是登录目标——它们是同一账号可能持有的套餐，由登录后的
+ * 套餐发现自动展开（accounts/login-flows.js + server/services/login-poller.js）。
+ * 此前白名单留了 5 个，直连 API 传套餐 kind 会多建一条冗余账号。
+ */
 export async function zcodeStartHandler(body) {
-  const allowed = new Set(["zcode-zai", "zcode-bigmodel", "zcode-start-plan", "zcode-offpeak", "zcode-highspeed"]);
+  const allowed = new Set(["zcode-zai", "zcode-bigmodel"]);
   const kind = allowed.has(body?.kind) ? body.kind : null;
-  if (!kind) return err(422, "validation_failed", "kind 不是受支持的 ZCode 渠道");
+  if (!kind) return err(422, "validation_failed", "kind 必须是 zcode-zai 或 zcode-bigmodel（套餐由登录后自动识别）");
   try {
     const data = await startZcodeLogin(kind);
     startLoginPolling({

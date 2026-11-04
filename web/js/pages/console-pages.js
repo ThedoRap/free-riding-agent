@@ -52,7 +52,9 @@ function createStoreFor() {
 function statusGroup(status) {
   const value = String(status || "").toLowerCase();
   if (["failed", "error"].includes(value)) return "failed";
-  if (["skipped", "no_account", "deferred"].includes(value)) return "skipped";
+  // quota-exhausted（今日名额用完）是正常排队，不是失败；
+  // inactive（活动未开启）同理。归入 skipped 用中性色，别标成「配置异常」。
+  if (["skipped", "no_account", "deferred", "quota-exhausted", "inactive", "unconfirmed"].includes(value)) return "skipped";
   if (["checked-in", "already", "ok", "success", "claimed", "scheduled"].includes(value)) return "success";
   return "other";
 }

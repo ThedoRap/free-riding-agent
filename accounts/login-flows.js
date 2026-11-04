@@ -257,6 +257,7 @@ export async function pollZcodeLogin(flowId) {
    */
   let authStyle = "bearer";
   let apiKeyFailure = null;
+  let exchangedApiKey = null;
   // 只有 API Key 渠道需要兑换；套餐渠道必须保留 Coding Plan JWT，
   // 换成平台 API Key 后 billing 与套餐推理端点都会拒绝。
   const needsZaiExchange = flow.kind === "zcode-zai";
@@ -264,7 +265,7 @@ export async function pollZcodeLogin(flowId) {
     // 兑换失败不阻断登录：保留 OAuth token 兜底，把原因写进 meta 供排障
     try {
       const exchanged = await exchangeZaiApiKey(accessToken);
-      accessToken = exchanged.apiKey;
+      exchangedApiKey = exchanged.apiKey;
       authStyle = "x-api-key";
     } catch (err) {
       apiKeyFailure = err.message || String(err);
@@ -272,16 +273,19 @@ export async function pollZcodeLogin(flowId) {
   }
 
   const label = user.name || user.email || (userId ? `ZCode ${userId}` : "ZCode");
+  // ── 主账号：走 zcode-zai 平台通道 ──────────────────────────────
+  // 兑换成功时 accessToken 是**平台 API Key**（api.z.ai 的推理端点认它）；
+  // 兑换失败或 BigModel 时仍是 OAuth token。
   const account = {
     provider: flow.kind,
-    accessToken,
+    accessToken: exchangedApiKey || accessToken,
     refreshToken,
     expiresIn: 86400,
     label,
     meta: {
       loginVia: "zcode-cli",
       userId,
-      authStyle,
+      authStyle: exchangedApiKey ? "x-api-key" : authStyle,
       ...(apiKeyFailure ? { apiKeyExchangeError: apiKeyFailure } : {}),
       // BigModel 通道需要智谱平台 API Key 才能推理（OAuth token 只能查信息/列模型）
       ...(flow.provider === "bigmodel"
@@ -294,25 +298,79 @@ export async function pollZcodeLogin(flowId) {
   };
   const accounts = [account];
 
-  // 一次 Z.AI 授权同时接入该账号实际持有的套餐渠道。此前登录只保存
-  // zcode-zai 的 API Key，原始 Coding Plan JWT 被丢弃，因此 Start Plan / Idle
-  // 永远不会成为账号，账号页、额度页与模型页（只显示有账号的渠道）全都看不到。
-  if (flow.kind === "zcode-zai" && String(rawAccessToken).split(".").length === 3) {
+  // ── JWT 作为「套餐凭据」存进 meta，不单独入池（2026-11-04 审计修正）──
+  //
+  // 参考实现（dengyie/zcode2api）确实在 OAuth 后建两条账号：JWT 走套餐通道、
+  // API Key 走推理。但那套模型有个前提——它的 JWT 通道有**自己的推理端点**
+  // （zcode.z.ai 的 plan 通道），两条账号各自服务一类请求。
+  //
+  // 我们的 zcode-zai 只有 `api.z.ai/api/anthropic/v1/messages` 一个推理端点，
+  // 且它认 `x-api-key`（见 accounts/providers/zcode-zai.js）。把 JWT 也建成
+  // 一条 zcode-zai 账号会造成两个问题：
+  //   1. 选号时两条同 provider 账号一起轮转 → 同一个真实账号被消耗两次
+  //   2. 轮到 JWT 那条时会发 `Authorization: Bearer <JWT>` 打 api.z.ai → 401
+  //
+  // 所以正确做法：JWT **不建账号**，只存进主账号 meta 的 `planToken` 字段，
+  // 供套餐查询与领取使用（那两条链路本来就要求 JWT）。这样：
+  //   · 推理仍然只有一条通道（API Key），不重复消耗
+  //   · 套餐/领取拿得到 JWT，不再空转
+  //   · accounts.json 不会多出同号账号
+  //
+  // 若将来要真正的「JWT 额度耗尽 → 切 API Key」回退，那是**上游 429 处理层**
+  // 的运行时路由（参考项目在 gateway 里用 force_fallback 实现），
+  // 不是靠 provider 轮转能做到的。
+  const rawIsJwt = String(rawAccessToken).split(".").length === 3;
+  if (rawIsJwt) {
+    account.meta.planToken = rawAccessToken;
+  }
+
+  // ── 登录后自动发现该账号持有的全部套餐（2026-11-04 重做）────────────
+  //
+  // 设计变更原因：
+  //   此前前端把 5 个套餐列成 5 个登录入口，用户得按套餐分别登录。
+  //   但 Start Plan / Idle / Highspeed 不是独立平台，而是**同一账号可能持有
+  //   的套餐**——一次授权就能查到全部。按套餐分登录的后果是一个账号被拆成
+  //   最多 5 条记录，且用户根本不知道该选哪个。
+  //
+  // 现在的规则：
+  //   1. 只要拿到的是 **Coding Plan JWT**（3 段点分），就去查该账号的套餐列表；
+  //      不再限定 flow.kind === "zcode-zai" —— BigModel 的 OAuth 也可能拿到 JWT。
+  //   2. 查到的每个套餐展开成一条账号记录，共用同一份 JWT。
+  //   3. 查询失败不阻断登录：保留基础入口，把原因写进 meta 供排障。
+  //
+  // 关于「领鸡蛋」：zcodeClaimTask（免费套餐领取）在**登录轮询成功之后**
+  // 由 server/services/login-poller.js 的 claimAndExpandZcodePlans 调用，
+  // 在那里先领、再把新领到的套餐补成账号记录。本函数只负责「登录当场
+  // 能查到的套餐」展开，两处不重复：本函数展开的是授权响应里已有的套餐，
+  // 补建循环处理的是领取之后才出现的套餐。
+  // 复用上面已算好的 rawIsJwt，避免同一判定写两遍（审计 P2）
+  if (rawIsJwt) {
     let discovered = [];
     let planDiscoveryError = "";
     try {
       const { zcodeQuota } = await import("../server/services/quota-service.js");
-      const quota = await zcodeQuota({ provider: "zcode-start-plan", meta: { userId } }, rawAccessToken);
+      // 用 zcode-start-plan 作为查询载体：zcodeQuota 只关心 token 是不是 JWT，
+      // provider 只影响 bigmodel 分流（那里是另一套平台，不走本逻辑）。
+      const quota = await zcodeQuota(
+        { provider: "zcode-start-plan", meta: { userId, ...(account.meta || {}) } },
+        rawAccessToken,
+      );
       discovered = Array.isArray(quota?.planDetails) ? quota.planDetails : [];
     } catch (error) {
       planDiscoveryError = error?.message || String(error);
     }
-    // Start Plan 是基础套餐；上游套餐查询暂时失败时也保留入口，并把失败原因
-    // 写进 meta，避免静默丢号。其它套餐只在真实响应中出现时才创建。
+
+    // Start Plan 是基础套餐；上游套餐查询暂时失败时也保留入口，避免静默丢号。
+    // 其它套餐只在真实响应中出现时才创建。
     if (!discovered.some((detail) => detail?.providerId === "zcode-start-plan")) {
       discovered.unshift({ providerId: "zcode-start-plan", name: "Start Plan" });
     }
-    const seen = new Set();
+
+    // 注意：**不**在这里补 zcode-bigmodel。
+    // BigModel 是独立平台（open.bigmodel.cn），凭据形态也不同于套餐端点，
+    // 且 flow.kind === "zcode-bigmodel" 时主账号本身已经是它了 —— 再补一条
+    // 只会重复。展开循环只处理 ZCODE_PLAN_PROVIDERS 里的三个套餐渠道。
+    const seen = new Set([account.provider]);
     for (const detail of discovered) {
       const provider = String(detail?.providerId || "");
       if (!ZCODE_PLAN_PROVIDERS.has(provider) || seen.has(provider)) continue;
@@ -320,6 +378,7 @@ export async function pollZcodeLogin(flowId) {
       accounts.push({
         ...account,
         provider,
+        // 套餐端点用 Coding Plan JWT（Bearer），不是 API Key
         accessToken: rawAccessToken,
         refreshToken: null,
         label: `${label} · ${detail.name || provider}`,
@@ -327,6 +386,7 @@ export async function pollZcodeLogin(flowId) {
           ...account.meta,
           authStyle: "bearer",
           planName: detail.name || provider,
+          planEndpoint: detail.endpoint || null,
           ...(planDiscoveryError ? { planDiscoveryError } : {}),
         },
       });

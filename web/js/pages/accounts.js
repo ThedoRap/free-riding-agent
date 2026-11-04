@@ -70,16 +70,21 @@ const FAMILIES = {
   },
   zcode: {
     label: "ZCode",
+    // ── 只保留 BigModel / Z.AI 两个登录入口（2026-11-04）─────────────
+    // 原来 5 个渠道各登录一次（BigModel / Z.AI / Start Plan / Idle / Highspeed），
+    // 但后三个是**同一个账号可能持有的套餐**，不是独立平台：
+    //   · 一次 Z.AI 授权拿到的 Coding Plan JWT 就能查该账号全部套餐
+    //   · 按套餐分别登录会得到一个账号被拆成 5 条记录，且用户根本不知道该选哪个
+    // 现在：选平台登录 → 自动发现该账号持有的所有套餐 → 各生成一个账号记录
+    // （由 accounts/login-flows.js 的展开逻辑完成）。
     channels: [
-      { provider: "zcode-bigmodel", label: "BigModel" },
+      { provider: "zcode-bigmodel", label: "智谱 BigModel" },
       { provider: "zcode-zai", label: "Z.AI" },
-      { provider: "zcode-start-plan", label: "Start Plan" },
-      { provider: "zcode-offpeak", label: "Idle（闲时）" },
-      { provider: "zcode-highspeed", label: "Highspeed（加速卡）" },
     ],
     oauth: false,
-    tokenLabel: "API Key",
-    placeholder: "粘贴 Z.AI 或 BigModel API Key",
+    tokenLabel: "API Key / OAuth token",
+    placeholder: "粘贴 Z.AI 或 BigModel API Key，或点下方按钮走 OAuth 登录",
+    note: "登录后自动识别该账号持有的全部套餐（Start Plan / Idle / Highspeed 等），无需按套餐分别登录。登录成功时会立即尝试领取一次免费套餐；每日自动领取需在「任务计划」里勾选 zcodeClaim。",
   },
   loomy: {
     label: "Loomy",
@@ -686,26 +691,44 @@ function loginCard(s, provider) {
       <p class="form-hint">授权页已尝试在新标签自动打开。浏览器不允许网页强制指定无痕窗口；多账号隔离请复制链接到无痕窗口。</p>`
     : "";
   if (family === "zcode") {
-    const isPlan = ["zcode-start-plan", "zcode-offpeak", "zcode-highspeed"].includes(provider);
-    const channelLabel = cfg.channels.find((channel) => channel.provider === provider)?.label || provider;
+    // ── 导入目标渠道（2026-11-04 审计 P1 修复）──────────────────────
+    // 登录标签只剩 BigModel / Z.AI 两个平台入口，"套餐渠道"不再作为独立 tab。
+    // 但手动导入套餐 JWT 仍然是有效需求（比如从别处已有 JWT、不想重新授权），
+    // 所以给导入区一个**目标渠道下拉**，而不是靠 provider 反推 isPlan
+    // （那样 isPlan 恒 false，套餐导入入口就成死代码了）。
+    const providerChannel = cfg.channels.find((channel) => channel.provider === provider)?.label || provider;
+    const importTargets = [
+      { value: provider, label: `${providerChannel}（平台）`, plan: false },
+      { value: "zcode-start-plan", label: "Start Plan（免费套餐）", plan: true },
+      { value: "zcode-offpeak", label: "Idle（闲时套餐）", plan: true },
+      { value: "zcode-highspeed", label: "Highspeed（加速卡）", plan: true },
+    ];
+    const importOptions = importTargets
+      .map((t) => `<option value="${esc(t.value)}"${t.value === provider ? " selected" : ""}>${esc(t.label)}</option>`)
+      .join("");
     return loginShell({
-      title: `ZCode · ${channelLabel}`,
-      desc: isPlan ? "使用 Z.AI 授权，保留 Coding Plan JWT 并写入对应套餐渠道" : "选择 Z.AI 或智谱 BigModel，完成后自动入池",
+      title: `ZCode · ${providerChannel}`,
+      desc: "先授权登录（完成后自动识别并导入该账号持有的全部套餐），也可直接粘贴凭据导入",
       method: "link",
       body: `${statusText ? loginStatus(statusText, loginToneOf(login.status)) : ""}
         <button type="button" class="btn btn-primary btn-block" data-login-provider="${esc(provider)}" ${login.status === "pending" ? "disabled" : ""}>
-          ${icon("external", 15)} ${login.status === "pending" ? "等待授权…" : `登录 ${channelLabel}`}
+          ${icon("external", 15)} ${login.status === "pending" ? "等待授权…" : `登录 ${providerChannel}`}
         </button>
         ${urlBlock}
-        <div class="form-row"><label>${isPlan ? "Coding Plan JWT（可选）" : "API Key（可选）"}</label><input type="text" id="zcode-apikey" placeholder="${isPlan ? "粘贴三段式 Coding Plan JWT" : provider === "zcode-bigmodel" ? "智谱开放平台 Key，形如 {key}.{secret}" : "Z.AI Key，形如 {key}.{secret}"}"></div>
-        <button type="button" class="btn btn-block" data-zcode-apikey="${esc(provider)}">${icon("key", 14)} ${isPlan ? "导入套餐 JWT" : "导入 API Key"}</button>
-        ${loginPoints(isPlan ? [
-          "套餐推理与余额查询使用 Coding Plan JWT",
-          "也可在 Z.AI 标签一次授权，自动导入检测到的全部套餐",
-          "套餐渠道独立入池，可加入模型分组参与负载",
-        ] : [
+        <div class="form-row" style="margin-top:12px">
+          <label>导入目标渠道</label>
+          <select id="zcode-import-target">${importOptions}</select>
+          <p class="form-hint">平台入口用 API Key；三个套餐渠道用 Coding Plan JWT（三段点分）。</p>
+        </div>
+        <div class="form-row">
+          <label>凭据</label>
+          <input type="text" id="zcode-apikey" placeholder="${provider === "zcode-bigmodel" ? "平台 API Key 形如 {key}.{secret}；套餐则粘贴三段式 JWT" : "Z.AI Key 形如 {key}.{secret}；套餐则粘贴三段式 JWT"}">
+        </div>
+        <button type="button" class="btn btn-block" data-zcode-apikey="${esc(provider)}">${icon("key", 14)} 导入</button>
+        ${loginPoints([
           "官方 CLI 轮询登录，无需手动复制 code",
-          "Z.AI 登录成功自动写入 API Key 与检测到的套餐账号",
+          "登录成功后自动识别全部套餐并分别入池",
+          "套餐推理与余额查询使用 Coding Plan JWT",
           "BigModel 的 OAuth token 只能查信息，推理须用平台 API Key",
         ])}`,
     });
@@ -1948,11 +1971,24 @@ async function importQoderPat() {
 }
 
 async function importZcodeApiKey(provider) {
-  const target = provider || activeProvider();
+  // 目标渠道从下拉框读（2026-11-04）：登录 tab 只剩平台入口，
+  // 套餐渠道不再有独立 tab，但手动导入套餐 JWT 仍是有效需求。
+  const fallback = provider || activeProvider();
+  const target = container.querySelector("#zcode-import-target")?.value || fallback;
   const apiKey = container.querySelector("#zcode-apikey")?.value.trim();
   const isPlan = ["zcode-start-plan", "zcode-offpeak", "zcode-highspeed"].includes(target);
   if (!apiKey) {
     toast.error(isPlan ? "请粘贴 Coding Plan JWT" : "请粘贴 API Key");
+    return;
+  }
+  // 凭据形态与目标渠道必须匹配，否则会存进一条永远 401 的账号
+  const isJwt = String(apiKey).split(".").length === 3;
+  if (isPlan && !isJwt) {
+    toast.error("套餐渠道需要 Coding Plan JWT（三段点分），当前粘贴的不像 JWT");
+    return;
+  }
+  if (!isPlan && isJwt) {
+    toast.error("平台入口需要 API Key（形如 {key}.{secret}），套餐 JWT 请把目标渠道切到套餐");
     return;
   }
   try {
@@ -1960,6 +1996,7 @@ async function importZcodeApiKey(provider) {
     await apiPost("/api/accounts", {
       provider: target,
       accessToken: apiKey,
+      relayId: cpaLoginRelayId(),
       label: `${target === "zcode-bigmodel" ? "BigModel" : target === "zcode-zai" ? "Z.AI" : target} ${isPlan ? "JWT" : "API Key"}`,
       // 套餐平面必须使用 Bearer JWT；只有 API Key 通道标 x-api-key。
       meta: { authStyle: isPlan ? "bearer" : "x-api-key", loginVia: isPlan ? "manual-plan-jwt" : "manual-apikey" },

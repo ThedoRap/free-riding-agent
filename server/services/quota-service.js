@@ -625,6 +625,67 @@ function zcodePlanTimestamp(data, keys) {
 const ZCODE_PLAN_START_KEYS = ["start_at", "startTime", "start_time", "valid_from", "current_period_start", "currentPeriodStart", "purchase_time", "purchaseTime", "created_at", "createdAt"];
 const ZCODE_PLAN_END_KEYS = ["expire_at", "expires_at", "end_at", "endTime", "end_time", "valid_until", "current_period_end", "currentPeriodEnd", "next_renew_time", "nextRenewTime"];
 
+/**
+ * 拉取 marketing/touch 活动投放通道下发的套餐（2026-11-04 借鉴 zcode2api）。
+ *
+ * 参考实现（dengyie/zcode2api 的 claim.py:fetch_marketing_touch_plans）：
+ *   GET {base}/api/v1/marketing/touch?seq=0
+ *   → data.deliveries[] → 里面嵌着 zcode_plan 对象或 claim_zcode_plan 按钮动作
+ *
+ * 它注释说「活动套餐由活动投放下发」，而 /billing/preview 只给常规预览。
+ * 我们此前完全没有这个通道，所以「活动赠送的套餐」在我们这里根本不存在。
+ *
+ * 返回归一后的 `{ plan_name, plan_id }` 数组，供 zcodeQuota 的 pushPlan 消费。
+ * 任何异常都返回空数组：这是**附加发现**，不该让整次配额查询失败。
+ */
+async function fetchZcodeMarketingPlans(token, baseHeaders) {
+  const res = await directFetch("https://zcode.z.ai/api/v1/marketing/touch?seq=0", {
+    headers: { ...baseHeaders, Accept: "application/json" },
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (!res.ok) return [];
+  const body = await res.json().catch(() => null);
+  if (!body || Number(body.code) !== 0) return [];
+  const deliveries = Array.isArray(body?.data?.deliveries) ? body.data.deliveries : [];
+
+  const out = [];
+  const seen = new Set();
+  // 递归扫描：套餐可能挂在 deliveries[].args.zcode_plan，
+  // 也可能只以 claim_zcode_plan 按钮的形式出现（只有 plan_id，没有名字）。
+  const scan = (obj) => {
+    if (Array.isArray(obj)) {
+      for (const item of obj) scan(item);
+      return;
+    }
+    if (!obj || typeof obj !== "object") return;
+
+    const zp = obj.zcode_plan || obj.zcodePlan;
+    if (zp && typeof zp === "object") {
+      const name = String(zp.plan_name || zp.planName || zp.name || "").trim();
+      const id = String(zp.plan_id || zp.planId || "").trim();
+      const key = id || name;
+      if ((name || id) && !seen.has(key)) {
+        seen.add(key);
+        out.push({ plan_name: name || id, plan_id: id || null, marketing: true, raw: zp });
+      }
+    }
+
+    const action = obj.action;
+    if (action && typeof action === "object" && action.type === "claim_zcode_plan") {
+      const args = action.args || {};
+      const id = String(args.plan_id || args.planId || "").trim();
+      if (id && !seen.has(id)) {
+        seen.add(id);
+        out.push({ plan_name: id, plan_id: id, marketing: true });
+      }
+    }
+
+    for (const value of Object.values(obj)) scan(value);
+  };
+  scan(deliveries);
+  return out;
+}
+
 export async function zcodeQuota(account, token) {
   // 只有 Coding Plan JWT 能打 billing 家族；API Key / BigModel 通道上游没有
   // 套餐余额接口，直接返回说明，避免把 401 当成页面错误。
@@ -699,6 +760,23 @@ export async function zcodeQuota(account, token) {
   const startedAt = zcodePlanTimestamp(currentData, ZCODE_PLAN_START_KEYS) || zcodePlanTimestamp(data, ZCODE_PLAN_START_KEYS);
   const expiresAt = zcodePlanTimestamp(currentData, ZCODE_PLAN_END_KEYS) || zcodePlanTimestamp(data, ZCODE_PLAN_END_KEYS) || balanceExpiries[0] || null;
 
+  // ── 套餐来源之二：marketing/touch 活动投放（2026-11-04 借鉴 zcode2api）──
+  //
+  // 参考实现（dengyie/zcode2api 的 claim.py:preview_plans）会**合并两个通道**：
+  //   1. /billing/preview          常规预览端点
+  //   2. /api/v1/marketing/touch   活动投放端点（注释称「活动套餐由此下发」）
+  // 我们此前只看 billing/balance 与 billing/current，**活动赠送的套餐完全看不到** ——
+  // 这可能正是「领不到鸡蛋」的一部分原因。
+  //
+  // 这里只做「发现」：把 marketing 下发的套餐也加进 planList，让账号页能看到、
+  // 让 claiming 有目标。失败静默（活动接口本来就可能不存在），不阻断主流程。
+  let marketingPlans = [];
+  try {
+    marketingPlans = await fetchZcodeMarketingPlans(token, headers);
+  } catch {
+    marketingPlans = [];
+  }
+
   // ── 一个账号有几个套餐就报几条 ──────────────────────────────
   // 旧实现只按 `data.plan_name` 造**一条** planDetails，且把 endpoint 写死成
   // zcode-plan：同一账号同时持有 Start Plan 与 Idle（闲时）两个套餐时，第二个
@@ -708,9 +786,16 @@ export async function zcodeQuota(account, token) {
   const pushPlan = (raw) => {
     const name = String(raw?.plan_name || raw?.planName || raw?.name || raw?.product_name || raw?.productName || "").trim();
     if (!name) return;
-    if (planList.some((plan) => plan.name === name)) return; // 去重：同名套餐不重复渲染
+    // plan_id 必须透传：活动投放通道只给 id、不给名字时，领取要靠它打 claim。
+    // 此前只存 name，导致「发现了活动套餐却领不到」（2026-11-04 审计 P1）。
+    const planId = String(raw?.plan_id || raw?.planId || "").trim() || null;
+    // 去重键：有 id 用 id（同名不同 id 是不同活动），没 id 回落到名字
+    const key = planId || name;
+    if (planList.some((plan) => (plan.planId || plan.name) === key)) return;
     planList.push({
       name,
+      planId,
+      marketing: raw?.marketing === true,
       startedAt: zcodePlanTimestamp(raw, ZCODE_PLAN_START_KEYS) || startedAt,
       expiresAt: zcodePlanTimestamp(raw, ZCODE_PLAN_END_KEYS) || expiresAt,
     });
@@ -725,6 +810,8 @@ export async function zcodeQuota(account, token) {
     // 不能只在没有 plans 数组时才看其中一个，否则第二个套餐仍会被丢掉。
     pushPlan(source);
   }
+  // 活动投放通道发现的套餐（去重交给 pushPlan）
+  for (const entry of marketingPlans) pushPlan(entry);
   if (planList.length === 0) pushPlan({ plan_name: "Start Plan" });
 
   /** 套餐名 → 该套餐真实走的端点与模型集（与 accounts/providers/ 的 channel 常量一致）。 */
@@ -750,6 +837,9 @@ export async function zcodeQuota(account, token) {
     const shape = zcodePlanShape(plan.name);
     return {
       name: plan.name,
+      // 领取流程靠它打 billing/claim；活动套餐尤其重要（只有 id 没有名字）
+      planId: plan.planId || null,
+      marketing: plan.marketing === true,
       provider: account.provider,
       providerId: shape.providerId,
       channel: shape.channel,

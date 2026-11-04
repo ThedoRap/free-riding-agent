@@ -577,6 +577,9 @@ export async function zcodeClaimTask(token, meta = {}) {
     const claimed = [];
     const needManual = [];
     const failed = [];
+    // 1005「今日名额用完」单独归集：这是正常排队而非失败，
+    // 且带 next_at（名额恢复时间），调用方可据此退避（见上方的分支注释）
+    const quotaExhausted = [];
     for (const plan of plans) {
       const planId = String(plan?.plan_id || plan?.planId || "");
       if (!planId) continue;
@@ -592,6 +595,26 @@ export async function zcodeClaimTask(token, meta = {}) {
         claimed.push(name);
       } else if (bizCode === 1003) {
         claimed.push(`${name}（已领取）`);
+      } else if (bizCode === 1005) {
+        // ── 1005 不是失败，是「今日名额用完」（2026-11-04 借鉴 zcode2api）──
+        // 上游在 data.plan.ends_at 给出名额恢复时间（秒）。
+        // 我们此前把它归进 failed，用户看到「领取失败」实际是正常排队。
+        //
+        // 注意：nextAt 目前**只用于展示**（写进任务日志文案）。
+        // 参考项目用它做「等待期内跳过、不耗验证码」的退避，我们没有对应实现——
+        // zcodeClaim 是按「今日已跑」调度的（task-scheduler-store 的 markTaskRun），
+        // 一天只跑一次，1005 不会造成请求风暴。若将来改成周期轮次，再把 nextAt
+        // 接进调度（workbuddyTravel 已有 nextAt 消费的先例可参照）。
+        // 恢复时间：主路径是 data.plan.ends_at（snake_case），
+        // 兜底也按同一风格写（此前写成 data.endsAt，上游若用 data.ends_at 两个键都取不到）
+        const endsRaw = body?.data?.plan?.ends_at ?? body?.data?.ends_at ?? body?.data?.endsAt;
+        const endsSec = Number(endsRaw);
+        const nextAt = Number.isFinite(endsSec) && endsSec > 0 ? endsSec * 1000 : null;
+        quotaExhausted.push({
+          name,
+          nextAt,
+          note: nextAt ? `名额用完，${new Date(nextAt).toISOString().slice(0, 16).replace("T", " ")} 后恢复` : "今日名额用完",
+        });
       } else if (bizCode === 3007 || bizCode === 3001) {
         needManual.push(name);
       } else {
@@ -599,7 +622,22 @@ export async function zcodeClaimTask(token, meta = {}) {
       }
     }
     if (claimed.length) {
-      return { status: "claimed", message: `已领取：${claimed.join("、")}`, needManual, failed };
+      return {
+        status: "claimed",
+        message: `已领取：${claimed.join("、")}`,
+        needManual,
+        failed,
+        ...(quotaExhausted.length ? { quotaExhausted } : {}),
+      };
+    }
+    // 全部因名额用完：这是「正常排队」，不是失败
+    if (quotaExhausted.length && !failed.length) {
+      return {
+        status: "quota-exhausted",
+        message: `今日名额已用完：${quotaExhausted.map((q) => q.note).join("；")}`,
+        quotaExhausted,
+        needManual,
+      };
     }
     if (needManual.length) {
       return {
@@ -608,7 +646,12 @@ export async function zcodeClaimTask(token, meta = {}) {
         needManual,
       };
     }
-    return { status: "failed", message: failed[0] || "领取失败", failed };
+    return {
+      status: "failed",
+      message: failed[0] || "领取失败",
+      failed,
+      ...(quotaExhausted.length ? { quotaExhausted } : {}),
+    };
   } catch (err) {
     return { status: "failed", message: err.message || "ZCode 领取失败" };
   }

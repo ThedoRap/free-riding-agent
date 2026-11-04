@@ -26,7 +26,7 @@ import {
 import { sanitizeToolPairing } from "./tool-pairing.js";
 import { sanitizeDshBuffer } from "./dsh-sanitize.js";
 import { fetchCodeBuddyWithChannelFallback } from "./codebuddy-compat.js";
-import { getVerifyParam, CAPTCHA_HEADER } from "./captcha.js";
+import { getVerifyParam, CAPTCHA_HEADER, captchaEgressProxy, invalidateCaptchaPool } from "./captcha.js";
 import { logError, logInfo, logWarn } from "./logbuf.js";
 import { callCatpawChat } from "./catpaw.js";
 import { callXiaohuanxiongChat } from "./xiaohuanxiong.js";
@@ -1083,12 +1083,27 @@ export async function callChatUpstream(opts) {
       // Z.AI Coding Plan（JWT）通道要求阿里云无痕验证参数，否则上游按风控拒绝。
       // 用凭据形态判断：JWT 是 3 段点分；API Key 形态（apiKey.secret 或裸 key）不需要验证码。
       // 取参数走预解池，稳态下是内存命中。
+      //
+      // ── 出口必须对齐（2026-11-04 借鉴 zcode2api）──────────────────
+      // 验证码 token 与**求解时的出口 IP** 绑定。若请求走中继、求解走本机，
+      // 上游看到「token 是 A IP 解的、请求从 B IP 来」会判 unusual activity（3012）。
+      // 所以把本次请求的出网通道翻译成 Chromium 代理传给求解器；
+      // HTTP 中继（x-relay 协议）Chromium 用不了 → 返回 null → 宁可不带验证码，
+      // 也不要带一枚出口必错的 token（那反而主动触发风控）。
       let captchaHeaders = {};
+      // 记下本次验证码的出口，供 3012 时清桶（作用域要覆盖到响应处理）
+      let captchaEgress = "";
       const tokenStr = String(tokenValue || "");
       const isJwt = tokenStr.split(".").length === 3 && !tokenStr.includes(" ");
       if (account.provider === "zcode-zai" && isJwt) {
-        const verify = await getVerifyParam();
-        if (verify) captchaHeaders = { [CAPTCHA_HEADER]: verify };
+        const egressProxy = captchaEgressProxy(effectiveRelay);
+        if (egressProxy === null) {
+          logWarn("captcha", "本次请求走 HTTP 中继，Chromium 无法使用该通道，跳过验证码");
+        } else {
+          captchaEgress = egressProxy;
+          const verify = await getVerifyParam(egressProxy);
+          if (verify) captchaHeaders = { [CAPTCHA_HEADER]: verify };
+        }
       }
         // ZCode 系渠道（bigmodel/zai）：服务端会把开放平台端点改写到
         // zcode.z.ai/api/v1/ultra（并改用 X-Zcode-Authorization）。打旧端点照样
@@ -1131,6 +1146,22 @@ export async function callChatUpstream(opts) {
     };
 
     let res = await performFetch(token);
+
+    // ── 3012 风控 / 验证码失效 → 清该出口的桶（2026-11-04）──────────
+    // 上游判「unusual activity」时，池里剩下的 token 也已不可信。
+    // 不清的话会继续把旧 token 打出去，持续 3012 直到 TTL（90s×2 枚）自然过期。
+    // 参考项目在 gateway 里做 captcha_manager.invalidate()，这里对应实现。
+    if (captchaEgress && (res.status === 403 || res.status === 400)) {
+      try {
+        const peek = await res.clone().text();
+        if (/3012|unusual\s+activity/i.test(peek)) {
+          invalidateCaptchaPool(captchaEgress);
+          logWarn("captcha", `上游判 unusual activity（3012），已清 ${captchaEgress} 出口的验证码池`);
+        }
+      } catch {
+        // 读不到 body 就算了，不影响主流程
+      }
+    }
 
     /**
      * 401 → 强制续期 → 重试一次（同账号）。
@@ -1808,12 +1839,22 @@ async function callGroupUpstream(opts, group) {
         });
       }
       // Z.AI Coding Plan（JWT）通道要求阿里云无痕验证参数，否则上游按风控拒绝。
+      // 出口必须与本次请求一致，否则 token 绑的 IP 与请求 IP 不符 → 3012
+      // （详见调用点上方 1083 行附近的说明）。
       let captchaHeaders = {};
+      // 记下本次验证码的出口，供 3012 时清桶（作用域要覆盖到响应处理）
+      let captchaEgress = "";
       const tokenStr = String(tokenValue || "");
       const isJwt = tokenStr.split(".").length === 3 && !tokenStr.includes(" ");
       if (account.provider === "zcode-zai" && isJwt) {
-        const verify = await getVerifyParam();
-        if (verify) captchaHeaders = { [CAPTCHA_HEADER]: verify };
+        const egressProxy = captchaEgressProxy(effectiveRelay);
+        if (egressProxy === null) {
+          logWarn("captcha", "本次请求走 HTTP 中继，Chromium 无法使用该通道，跳过验证码");
+        } else {
+          captchaEgress = egressProxy;
+          const verify = await getVerifyParam(egressProxy);
+          if (verify) captchaHeaders = { [CAPTCHA_HEADER]: verify };
+        }
       }
         // ZCode 系渠道（bigmodel/zai）：服务端会把开放平台端点改写到
         // zcode.z.ai/api/v1/ultra（并改用 X-Zcode-Authorization）。打旧端点照样
@@ -1856,6 +1897,22 @@ async function callGroupUpstream(opts, group) {
     };
 
     let res = await performFetch(token);
+
+    // ── 3012 风控 / 验证码失效 → 清该出口的桶（2026-11-04）──────────
+    // 上游判「unusual activity」时，池里剩下的 token 也已不可信。
+    // 不清的话会继续把旧 token 打出去，持续 3012 直到 TTL（90s×2 枚）自然过期。
+    // 参考项目在 gateway 里做 captcha_manager.invalidate()，这里对应实现。
+    if (captchaEgress && (res.status === 403 || res.status === 400)) {
+      try {
+        const peek = await res.clone().text();
+        if (/3012|unusual\s+activity/i.test(peek)) {
+          invalidateCaptchaPool(captchaEgress);
+          logWarn("captcha", `上游判 unusual activity（3012），已清 ${captchaEgress} 出口的验证码池`);
+        }
+      } catch {
+        // 读不到 body 就算了，不影响主流程
+      }
+    }
     if (!res) continue;
 
     // 401 → 强制续期 → 重试一次（与非分组路径同语义，理由见那边的注释）。
