@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { directFetch } from "../net/direct-fetch.js";
+import { markQuotaExhausted } from "./quota-marker.js";
 
 /**
  * Accio（阿里 WorkBuddy 系 / phoenix 网关）上游适配器。
@@ -912,7 +913,13 @@ export async function callAccioChat({ providerId, token, bodyBuffer, modelId }) 
     const text = await res.text().catch(() => "");
     const detail = text.slice(0, 300);
     const kind = classifyUpstreamError(res.status, detail);
-    return errorResponse(errorStatus(kind), `上游返回 ${res.status}${detail ? `: ${detail}` : ""}`);
+    const out = errorResponse(errorStatus(kind), `上游返回 ${res.status}${detail ? `: ${detail}` : ""}`);
+    // ── 额度耗尽要显式标注（2026-11-04）────────────────────────────
+    // errorStatus 把 quota 映射成 429，但编排层只看到 429 分不清是
+    // 「限流」还是「额度用完」——前者冷 60 秒就好，后者冷 60 秒必然再失败。
+    // 我们这里已经知道是 quota（classifyUpstreamError 的判定），
+    // 就把语义带上，别让编排层去猜。
+    return kind === "quota" ? markQuotaExhausted(out) : out;
   }
   const translator = createTranslator(`chatcmpl-${randomUUID().replace(/-/g, "").slice(0, 24)}`, String(modelId));
   const head = await prefetchStreamHead(res, translator);

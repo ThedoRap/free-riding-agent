@@ -42,6 +42,7 @@ import { callKukuChat, kukuSseToOpenAI } from "./kuku.js";
 import { callMonkeycodeChat } from "./monkeycode.js";
 import { callCommandcodeChat, commandcodeNdjsonToOpenAI } from "./commandcode.js";
 import { callAccioChat } from "./accio.js";
+import { isQuotaExhausted } from "./quota-marker.js";
 import { callCodeartsChat } from "./codearts.js";
 import { callAntigravityChat } from "./antigravity.js";
 import { callOfficeAceChat } from "./officeace.js";
@@ -386,9 +387,16 @@ function retryAfterMs(res, fallback = 60_000) {
   return Number.isFinite(date) ? Math.max(1000, Math.min(date - Date.now(), 10 * 60_000)) : fallback;
 }
 
-/** 文案指向账号额度耗尽（部分渠道用 400/404 等承载「积分/余额不足」）时按 402 语义处理。 */
+/**
+ * 文案指向账号额度耗尽（部分渠道用 400/404 等承载「积分/余额不足」）时按 402 语义处理。
+ *
+ * 只收「明确表示已用尽」的措辞，**刻意不收** rate limit 类：
+ * 实测 rate limit exceeded / too many requests / you have exceeded your
+ * request limit 都不会命中本正则，避免把短时限流误判成锁到次日。
+ * 新增分支前请先确认它不会匹配限流文案（tests/ 里有对应守卫）。
+ */
 const QUOTA_TEXT_RE =
-  /积分.{0,8}不足|余额.{0,8}不足|额度.{0,8}不足|insufficient\s+(quota|balance|credit|points?)|quota\s+(exceeded|exhausted)|out\s+of\s+(credits?|quota|points?)/i;
+  /积分.{0,8}(不足|用完|耗尽)|余额.{0,8}(不足|用完|耗尽)|额度.{0,10}(不足|用完|耗尽|上限)|insufficient\s+(quota|balance|credit|points?)|quota\s+(exceeded|exhausted)|out\s+of\s+(credits?|quota|points?)/i;
 
 /**
  * 哪些渠道的 429 表示「额度用完」而不是「短时限流」。
@@ -403,8 +411,22 @@ const QUOTA_TEXT_RE =
  */
 const QUOTA_429_PROVIDERS = /^codebuddy/i;
 
-/** 该账号的 429 是否应按「额度用完」处理（而不是短时限流）。 */
-function isQuotaExhaustion429(account) {
+/**
+ * 该账号的 429 是否应按「额度用完」处理（而不是短时限流）。
+ *
+ * 判据优先级：
+ *   1. 适配器显式标记（QUOTA_EXHAUSTED_HEADER 响应头 / err.quotaExhausted）
+ *      —— 它比编排层更清楚上游那句话的含义，见 gateway/quota-marker.js
+ *   2. 渠道白名单（QUOTA_429_PROVIDERS）：目前只有 CodeBuddy 的 429 是
+ *      额度用完，其它渠道多为真·限流，按 retry-after 处理才对。
+ *      不做全局文案猜测，避免把短时限流误判成「锁到明天」而白白降低利用率。
+ *
+ * @param {object} account
+ * @param {Response} [res] 上游响应
+ * @param {Error} [err] 抛错路径下的错误对象
+ */
+function isQuotaExhaustion429(account, res = null, err = null) {
+  if (isQuotaExhausted(res, err)) return true;
   return QUOTA_429_PROVIDERS.test(String(account?.provider || ""));
 }
 
@@ -1002,9 +1024,8 @@ export async function callChatUpstream(opts) {
         });
       } else if (special.status === 429) {
         // 429 分两种：CodeBuddy 是额度用完 → 冷却到该号自己的重置时刻；
-      // 其余渠道按 retry-after。
-        // 详见 isQuotaExhaustion429() 的注释。
-        if (isQuotaExhaustion429(account)) {
+        // 其余渠道按 retry-after。详见 isQuotaExhaustion429() 的注释。
+        if (isQuotaExhaustion429(account, special)) {
           setCooldown(account.id, quotaExhaustedCooldownMs(account));
           lastError = new UpstreamError(429, "upstream_quota", message);
           logInfo("gateway", `上游 429 额度用完：${account.id.slice(0, 12)}（冷却至该号额度重置时刻）`);
@@ -1228,19 +1249,32 @@ export async function callChatUpstream(opts) {
       // CodeBuddy 的 429 是**额度用完**（日/周/月包 + 各 Bonus Pack 都烧光），
       // 冷却几十秒再试必然还是失败。用户实测其它渠道不是这样 —— 它们的 429
       // 多为真·限流，几十秒后就恢复，按 retry-after 处理才对。
-      // 所以按**渠道白名单**分（isQuotaExhaustion429），不做全局文案猜测。
+      //
+      // 判据三层（按可信度递减）：
+      //   1. 适配器显式标注（配额耗尽标记头）—— 它最懂上游那句话（accio 已接）
+      //   2. 渠道白名单（isQuotaExhaustion429）—— 目前只有 CodeBuddy
+      //   3. 响应文案命中额度关键词 —— 兜底「没打标记、HTTP 层真返回 429、
+      //      且 body 含额度措辞」的渠道。这里只看**额度**关键词
+      //      （QUOTA_TEXT_RE），不看 rate limit 类，不会把限流误判成锁到明天。
+      //
+      // 已知盲区：错误只出现在**流内**（HTTP 200 + SSE 帧）的渠道，四层判据
+      // 统统看不到。典型是 commandcode —— 它的 /alpha/generate HTTP 层只承载
+      // 参数级失败，认证/限流/余额都在 NDJSON 流内（见 gateway/commandcode.js
+      // 的 failMessage）。要覆盖它得在适配器把流内 error 帧上抛或打标，
+      // 属独立改动，目前未做。
       //
       // 冷却时长也不写死「次日 04:00」：CodeBuddy 每个号、每个包的重置时刻
       // 都不同（实测 Monthly 到 11-30、Bonus Pack 1 到次日 08:54、
       // Bonus Pack 2 到后天 09:58…），用 quotaExhaustedCooldownMs 取该号
       // 最近的将来重置点。
       const limitedText = await res.text().catch(() => "");
-      if (isQuotaExhaustion429(account)) {
+      const textSaysQuota = QUOTA_TEXT_RE.test(limitedText);
+      if (isQuotaExhaustion429(account, res) || textSaysQuota) {
         setCooldown(account.id, quotaExhaustedCooldownMs(account));
         lastError = new UpstreamError(429, "upstream_quota", "上游日额度已用完（冷却至次日）");
         logInfo(
           "gateway",
-          `上游 429 额度用完：${account.id.slice(0, 12)}（冷却至该号额度重置时刻）`
+          `上游 429 额度用完：${account.id.slice(0, 12)}（${textSaysQuota ? "按响应文案判定，" : ""}冷却至该号额度重置时刻）`
         );
       } else {
         setCooldown(account.id, retryAfterMs(res));
@@ -1635,8 +1669,10 @@ async function callGroupUpstream(opts, group) {
           setCooldown(account.id, status === 401 ? 60_000 : 5 * 60_000);
           lastError = new UpstreamError(status, "upstream_auth", message);
         } else if (status === 429) {
-          // 429 分两种：CodeBuddy 是额度用完 → 冷却到该号自己的重置时刻；其余按 60 秒。
-          if (isQuotaExhaustion429(account)) {
+          // 429 分两种：额度用完 → 冷却到该号自己的重置时刻；真·限流 → 60 秒。
+          // 适配器抛错时可以用 err.quotaExhausted = true 显式标注（见
+          // isQuotaExhaustion429 的注释），这里一并认。
+          if (err?.quotaExhausted === true || isQuotaExhaustion429(account)) {
             setCooldown(account.id, quotaExhaustedCooldownMs(account));
             lastError = new UpstreamError(429, "upstream_quota", message);
             logInfo("gateway", `上游 429 额度用完：${account.id.slice(0, 12)}（冷却至该号额度重置时刻）`);
@@ -1673,8 +1709,33 @@ async function callGroupUpstream(opts, group) {
       specialRelay = outcome.relay;
     } catch (err) {
       evictBinding(account);
+      // ── 适配器抛错也可能是限流/额度耗尽（2026-11-04 审计 P1）──────────
+      // 专用通道的适配器（monkeycode 等）没有 Response 可返回，只能抛 Error，
+      // 状态码挂在 err.status / err.statusCode 上。原来这里一律折叠成
+      // 502 + 30 秒，把 429 的语义（尤其是「额度用完」）全丢了。
+      // 现在按抛错里的状态码分流，与 Response 路径同一套判据。
+      const errStatus = Number(err?.status ?? err?.statusCode) || 0;
+      const errMessage = err?.message || err?.msg || "上游不可达";
+      if (errStatus === 429) {
+        const textSaysQuota = QUOTA_TEXT_RE.test(errMessage);
+        if (isQuotaExhaustion429(account, null, err) || textSaysQuota) {
+          setCooldown(account.id, quotaExhaustedCooldownMs(account));
+          lastError = new UpstreamError(429, "upstream_quota", errMessage);
+          logInfo("gateway", `上游 429 额度用完（抛错路径）：${account.id.slice(0, 12)}（冷却至该号额度重置时刻）`);
+        } else {
+          setCooldown(account.id, 60_000);
+          lastError = new UpstreamError(429, "upstream_rate_limited", errMessage);
+        }
+        continue;
+      }
+      if (errStatus === 402) {
+        await recordGroupQuotaExhaustion(account, group);
+        setCooldown(account.id, dailyQuotaCooldownMs(account, nextDayFourAm()));
+        lastError = new UpstreamError(402, "upstream_quota", errMessage);
+        continue;
+      }
       setCooldown(account.id, 30_000);
-      lastError = new UpstreamError(502, "upstream_error", err.message || "上游不可达");
+      lastError = new UpstreamError(502, "upstream_error", errMessage);
       continue;
     }
     // 专用通道成员的 401 → 强制续期 → 重试一次（与非分组路径同语义）。
@@ -1763,9 +1824,8 @@ async function callGroupUpstream(opts, group) {
         });
       } else if (special.status === 429) {
         // 429 分两种：CodeBuddy 是额度用完 → 冷却到该号自己的重置时刻；
-      // 其余渠道按 retry-after。
-        // 详见 isQuotaExhaustion429() 的注释。
-        if (isQuotaExhaustion429(account)) {
+        // 其余渠道按 retry-after。详见 isQuotaExhaustion429() 的注释。
+        if (isQuotaExhaustion429(account, special)) {
           setCooldown(account.id, quotaExhaustedCooldownMs(account));
           lastError = new UpstreamError(429, "upstream_quota", message);
           logInfo("gateway", `上游 429 额度用完：${account.id.slice(0, 12)}（冷却至该号额度重置时刻）`);
@@ -1963,14 +2023,14 @@ async function callGroupUpstream(opts, group) {
     }
     if (res.status === 429) {
       evictBinding(account);
-      // 429 分两种：CodeBuddy 是额度用完 → 冷却到该号自己的重置时刻；
-      // 其余渠道按 retry-after。
-      // 必须读响应体才知道是哪一种（上游不给专门错误码）。
+      // 429 分两种：额度用完 → 冷却到该号自己的重置时刻；真·限流 → retry-after。
+      // 判据三层见非分组路径同名分支的注释（适配器标记 > 渠道白名单 > 响应文案）。
       const limitedText = await res.text().catch(() => "");
-      if (isQuotaExhaustion429(account)) {
+      const textSaysQuota = QUOTA_TEXT_RE.test(limitedText);
+      if (isQuotaExhaustion429(account, res) || textSaysQuota) {
         setCooldown(account.id, quotaExhaustedCooldownMs(account));
         lastError = new UpstreamError(429, "upstream_quota", "上游日额度已用完（冷却至次日）");
-        logInfo("gateway", `上游 429 额度用完：${account.id.slice(0, 12)}（冷却至该号额度重置时刻）`);
+        logInfo("gateway", `上游 429 额度用完：${account.id.slice(0, 12)}（${textSaysQuota ? "按响应文案判定，" : ""}冷却至该号额度重置时刻）`);
       } else {
         setCooldown(account.id, retryAfterMs(res));
         lastError = new UpstreamError(429, "upstream_rate_limited", "上游限流");
