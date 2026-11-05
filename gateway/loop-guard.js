@@ -95,9 +95,11 @@ export function createLoopGuard({ enabled = true, options = {} } = {}) {
   let lastChecked = 0;
   let tripped = null;
   let buffer = "";
+  let beforeLastPush = 0;
 
   return {
     push(text) {
+      beforeLastPush = content.length;
       if (!enabled || tripped) return { tripped: Boolean(tripped), detail: tripped };
       buffer += typeof text === "string" ? text : "";
       let idx;
@@ -124,6 +126,10 @@ export function createLoopGuard({ enabled = true, options = {} } = {}) {
     },
     content() {
       return content;
+    },
+    /** 本次 push 之前的正文长度：用来判断客户端是否已经收到过内容。 */
+    contentBeforePush() {
+      return beforeLastPush;
     },
     get tripped() {
       return Boolean(tripped);

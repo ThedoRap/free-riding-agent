@@ -388,6 +388,14 @@ export async function handleChatCompletions(req, res, deps) {
           if (loopState.tripped) {
             // 命中复读：不再转发本帧，补一帧 finish_reason=length 让客户端正常收尾
             loopTruncated = true;
+            // 若这一整段（含正常前缀）是同一个 chunk 送达（中继缓冲/上游批量发送），
+            // 直接丢弃会让客户端只看到空回答；此时先把截断后的前缀补发一帧。
+            if (loopGuard.contentBeforePush() === 0) {
+              const prefix = truncateLoopContent(loopGuard.content()).content;
+              if (prefix) {
+                res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: prefix } }] })}\n\n`);
+              }
+            }
             res.write(openAiLoopStopFrame());
             try { await reader.cancel(); } catch { /* ignore */ }
             break;

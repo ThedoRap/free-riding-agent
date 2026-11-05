@@ -545,8 +545,16 @@ export async function handleMessages(req, res, deps) {
       if (ttfbMs == null) ttfbMs = Date.now() - startedAt;
       const asText = dsmlDecoder.decode(value, { stream: true });
       const guarded = dsmlGuard.push(asText);
+      const contentBefore = loopGuard.content().length;
       if (loopGuard.push(guarded).tripped) {
         loopTruncated = true;
+        // 整段（含正常前缀）同 chunk 送达时先补前缀，避免客户端拿到空回答
+        if (contentBefore === 0) {
+          const prefix = truncateLoopContent(loopGuard.content()).content;
+          if (prefix) {
+            res.write(translator.push(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: prefix } }] })}\n\n`));
+          }
+        }
         res.write(translator.push(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "length" }] })}\n\n`));
         try { await reader.cancel(); } catch { /* ignore */ }
         break;
