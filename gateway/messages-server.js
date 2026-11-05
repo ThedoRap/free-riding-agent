@@ -457,6 +457,28 @@ export async function handleMessages(req, res, deps) {
     let attemptAnthropic = rawAnthropicBuffer;
     let retried = 0;
     let loopTruncated = false;
+    // 重试前的复读结果：重试失败（抛错或返回错误响应）时回落到它再截断
+    let lastAggregated = null;
+
+    /** 截断到复读起点；命中返回 true。 */
+    const applyTruncation = (agg, source) => {
+      const content = agg?.choices?.[0]?.message?.content;
+      if (typeof content !== "string" || !content) return false;
+      const result = truncateLoopContent(content);
+      if (!result.tripped) return false;
+      agg.choices[0].message.content = result.content;
+      // 有 tool_calls 时保留 stop_reason（Anthropic 侧应为 tool_use），否则 agent 不执行工具
+      const hasToolCalls = Array.isArray(agg.choices[0].message.tool_calls)
+        && agg.choices[0].message.tool_calls.length > 0;
+      if (!hasToolCalls) agg.choices[0].finish_reason = "length";
+      loopTruncated = true;
+      logWarn(
+        "gateway",
+        `[LOOP] 已截断复读输出（Anthropic 非流式${source ? `，${source}` : ""}，${logFields.provider || "?"}/${currentResult.modelInfo.modelId}，重复单元 ${result.detail.unit} 字符 × ${result.detail.repeats} 次）`
+      );
+      return true;
+    };
+
     while (true) {
       try {
         aggregated = await aggregateSseToNonStream(currentResponse, currentResult.modelInfo.modelId);
@@ -482,6 +504,13 @@ export async function handleMessages(req, res, deps) {
         sendJson(res, 502, anthropicError(502, "上游流读取失败"));
         return;
       }
+      // 重试返回可解析的错误响应：回落到上一次的复读结果并截断，避免整个请求变 502
+      if (aggregated?.error && lastAggregated) {
+        logWarn("gateway", `[LOOP] 重试返回错误响应（${aggregated.error.message || "unknown"}），回落到截断`);
+        aggregated = lastAggregated;
+        applyTruncation(aggregated, "重试失败回落");
+        break;
+      }
       if (aggregated?.error) {
         await appendRequest({
           ...logFields,
@@ -506,9 +535,10 @@ export async function handleMessages(req, res, deps) {
       if (!loopResult?.tripped) break;
 
       if (retried < retryLimit) {
+        lastAggregated = aggregated;
         retried += 1;
-        attemptOpenai = buildLoopRetryBody(attemptOpenai);
-        attemptAnthropic = buildLoopRetryBody(attemptAnthropic);
+        attemptOpenai = buildLoopRetryBody(attemptOpenai, retried);
+        attemptAnthropic = buildLoopRetryBody(attemptAnthropic, retried);
         logWarn(
           "gateway",
           `[LOOP] 命中复读，第 ${retried}/${retryLimit} 次重试（Anthropic，${logFields.provider || "?"}/${currentResult.modelInfo.modelId}）`
@@ -530,26 +560,41 @@ export async function handleMessages(req, res, deps) {
           currentResponse = currentResult.upstreamResponse;
           continue;
         } catch (err) {
+          if (isClientDisconnect(err, req, res)) {
+            logWarn("inbound", `客户端在重试期间断开：${err?.message || err}`);
+            await appendRequest({
+              ...logFields,
+              status: 499,
+              latencyMs: Date.now() - startedAt,
+              error: "client_aborted",
+            });
+            closeWithoutResponse(res);
+            return;
+          }
           logWarn("gateway", `[LOOP] 重试请求失败：${err?.message || err}`);
           break;
         }
       }
 
-      aggregated.choices[0].message.content = loopResult.content;
-      // 有 tool_calls 时保留 stop_reason（Anthropic 侧应为 tool_use），否则 agent 不执行工具
-      const hasToolCalls = Array.isArray(aggregated.choices[0].message.tool_calls)
-        && aggregated.choices[0].message.tool_calls.length > 0;
-      if (!hasToolCalls) aggregated.choices[0].finish_reason = "length";
-      loopTruncated = true;
-      logWarn(
-        "gateway",
-        `[LOOP] 已截断复读输出（Anthropic 非流式，${logFields.provider || "?"}/${currentResult.modelInfo.modelId}，重复单元 ${loopResult.detail.unit} 字符 × ${loopResult.detail.repeats} 次）`
-      );
+      applyTruncation(aggregated);
       break;
     }
     const aggregatedCache = readCacheTokens(aggregated?.usage);
-    await appendRequest({
+    // 重试可能换了账号/渠道，记录以最终那次为准（与 OpenAI 入站同口径）
+    const finalFields = {
       ...logFields,
+      family: currentResult.modelInfo.family ?? logFields.family,
+      provider: currentResult.account?.provider || currentResult.provider?.id || logFields.provider,
+      channelName: currentResult.provider?.family === "custom" ? (currentResult.provider?.label || null) : null,
+      model: currentResult.modelInfo.modelId || logFields.model,
+      accountId: currentResult.account?.id || null,
+      accountLabel: currentResult.account?.label || null,
+      groupName: currentResult.modelInfo.groupName || null,
+      relayId: currentResult.relay?.id || null,
+      relayIp: currentResult.account?.relayIp || null,
+    };
+    await appendRequest({
+      ...finalFields,
       status: 200,
       latencyMs: Date.now() - startedAt,
       ttfbMs: null,

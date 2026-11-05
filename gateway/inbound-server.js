@@ -452,7 +452,6 @@ export async function handleChatCompletions(req, res, deps) {
     return undefined;
   }
 
-  // 非流式入站：聚合 SSE 为标准响应
   // 非流式入站：聚合 SSE 为标准响应。
   // 复读重试（opt-in，设置页 loopRetryCount）：命中复读且还有次数时，扰动参数重发
   // 一次再聚合；流式路径不重试（客户端已收到内容，重发会拼成两段回答）。
@@ -464,6 +463,29 @@ export async function handleChatCompletions(req, res, deps) {
   let attemptBody = bodyBuffer;
   let retried = 0;
   let loopTruncated = false;
+  // 重试前的复读结果：重试失败（抛错或返回错误响应）时回落到它再截断，
+  // 否则「重试失败」会把原本可截断的答案变成整个请求 502。
+  let lastAggregated = null;
+
+  /** 截断到复读起点；命中返回 true。 */
+  const applyTruncation = (agg, source) => {
+    const content = agg?.choices?.[0]?.message?.content;
+    if (typeof content !== "string" || !content) return false;
+    const result = truncateLoopContent(content);
+    if (!result.tripped) return false;
+    agg.choices[0].message.content = result.content;
+    // 有 tool_calls 时不能覆写 finish_reason：agent 客户端按它分支决定是否执行工具
+    const hasToolCalls = Array.isArray(agg.choices[0].message.tool_calls)
+      && agg.choices[0].message.tool_calls.length > 0;
+    if (!hasToolCalls) agg.choices[0].finish_reason = "length";
+    loopTruncated = true;
+    logWarn(
+      "gateway",
+      `[LOOP] 已截断复读输出（非流式${source ? `，${source}` : ""}，${logFields.provider || "?"}/${logFields.model || logFields.requestedModel || "?"}，重复单元 ${result.detail.unit} 字符 × ${result.detail.repeats} 次）`
+    );
+    return true;
+  };
+
   while (true) {
     try {
       aggregated = await aggregateSseToNonStream(currentResponse, currentResult.modelInfo.modelId);
@@ -488,6 +510,16 @@ export async function handleChatCompletions(req, res, deps) {
       });
       return sendJson(res, 502, errorBody("upstream_stream_error", "上游流读取失败"));
     }
+
+    // 重试返回「可解析的错误响应」（不是抛错，如限流/换号后 key 失效）：
+    // 回落到上一次的复读结果并截断，避免把整个请求变成 502。
+    if (aggregated?.error && lastAggregated) {
+      logWarn("gateway", `[LOOP] 重试返回错误响应（${aggregated.error.message || "unknown"}），回落到截断`);
+      aggregated = lastAggregated;
+      applyTruncation(aggregated, "重试失败回落");
+      break;
+    }
+
     const dsmlScrub = scrubDsmlFromContent(aggregated?.choices?.[0]?.message?.content);
     if (dsmlScrub.leaked) {
       aggregated.choices[0].message.content = "";
@@ -502,8 +534,9 @@ export async function handleChatCompletions(req, res, deps) {
     if (!loopResult?.tripped) break;
 
     if (retried < retryLimit) {
+      lastAggregated = aggregated;
       retried += 1;
-      attemptBody = buildLoopRetryBody(attemptBody);
+      attemptBody = buildLoopRetryBody(attemptBody, retried);
       logWarn(
         "gateway",
         `[LOOP] 命中复读，第 ${retried}/${retryLimit} 次重试（${logFields.provider || "?"}/${logFields.model || logFields.requestedModel || "?"}）`
@@ -524,6 +557,17 @@ export async function handleChatCompletions(req, res, deps) {
         currentResponse = currentResult.upstreamResponse;
         continue;
       } catch (err) {
+        if (isClientDisconnect(err, req, res)) {
+          logWarn("inbound", `客户端在重试期间断开：${err?.message || err}`);
+          await appendRequest({
+            ...logFields,
+            status: 499,
+            latencyMs: Date.now() - startedAt,
+            error: "client_aborted",
+          });
+          closeWithoutResponse(res);
+          return;
+        }
         // 重试请求本身失败：用上一次的聚合结果走截断，不让整个请求失败
         logWarn("gateway", `[LOOP] 重试请求失败：${err?.message || err}`);
         break;
@@ -531,16 +575,7 @@ export async function handleChatCompletions(req, res, deps) {
     }
 
     // 重试用尽（或未配置重试）：截断到复读起点
-    aggregated.choices[0].message.content = loopResult.content;
-    // 有 tool_calls 时不能覆写 finish_reason：agent 客户端按它分支决定是否执行工具
-    const hasToolCalls = Array.isArray(aggregated.choices[0].message.tool_calls)
-      && aggregated.choices[0].message.tool_calls.length > 0;
-    if (!hasToolCalls) aggregated.choices[0].finish_reason = "length";
-    loopTruncated = true;
-    logWarn(
-      "gateway",
-      `[LOOP] 已截断复读输出（非流式，${logFields.provider || "?"}/${logFields.model || logFields.requestedModel || "?"}，重复单元 ${loopResult.detail.unit} 字符 × ${loopResult.detail.repeats} 次）`
-    );
+    applyTruncation(aggregated);
     break;
   }
   const status = aggregated && aggregated.error ? 502 : 200;
@@ -556,6 +591,7 @@ export async function handleChatCompletions(req, res, deps) {
     accountLabel: currentResult.account?.label || null,
     groupName: currentResult.modelInfo.groupName || null,
     relayId: currentResult.relay?.id || null,
+    relayIp: currentResult.account?.relayIp || null,
   };
   await appendRequest({
     ...finalFields,

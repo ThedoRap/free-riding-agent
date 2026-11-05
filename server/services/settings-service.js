@@ -184,12 +184,13 @@ export async function saveSettings(patch) {
   }
   if (patch.loopRetryCount !== undefined) {
     const n = Number(patch.loopRetryCount);
-    if (!Number.isFinite(n) || n < 0 || n > MAX_LOOP_RETRY_COUNT) {
+    // 必须是整数：0.5 这种会被 floor 成 0 落盘，与报错文案「整数」不符
+    if (!Number.isFinite(n) || !Number.isInteger(n) || n < 0 || n > MAX_LOOP_RETRY_COUNT) {
       const err = new Error(`loopRetryCount 必须是 0–${MAX_LOOP_RETRY_COUNT} 之间的整数`);
       err.code = "validation_failed";
       throw err;
     }
-    next.loopRetryCount = Math.floor(n);
+    next.loopRetryCount = n;
   }
 
   // 输出侧节省器（提示词注入）：caveman 压缩输出文字，ponytail 压制过度建码。

@@ -12,12 +12,21 @@
 
 export const LOOP_RETRY_MAX = 2;
 
-/** 重试前给请求体加扰动：temperature +0.3（上限 1.0），缺失时给 0.9。 */
-export function buildLoopRetryBody(bodyBuffer) {
+/**
+ * 重试前给请求体加扰动。
+ *
+ * attempt=1：temperature +0.3（上限 1.0）；缺失时给 0.9。
+ * attempt≥2：若已顶到 1.0，第一次重试与第二次就会完全同参（同参重发大概率复现复读），
+ * 所以第二次改为向下微调（0.95），保证两次重试的报文不同。
+ */
+export function buildLoopRetryBody(bodyBuffer, attempt = 1) {
   try {
     const obj = JSON.parse(bodyBuffer.toString("utf8"));
     const current = Number(obj.temperature);
-    obj.temperature = Number.isFinite(current) ? Math.min(1, Math.round((current + 0.3) * 100) / 100) : 0.9;
+    const base = Number.isFinite(current) ? current : 0.6;
+    let next = Math.min(1, Math.round((base + 0.3) * 100) / 100);
+    if (attempt >= 2 && next >= 1) next = 0.95;
+    obj.temperature = next;
     return Buffer.from(JSON.stringify(obj), "utf8");
   } catch {
     return bodyBuffer;
