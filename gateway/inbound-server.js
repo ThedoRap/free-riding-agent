@@ -400,7 +400,7 @@ export async function handleChatCompletions(req, res, deps) {
         }
       }
       const flushed = dsmlGuard.flush();
-      if (flushed) {
+      if (flushed && !loopTruncated) {
         const chunk = dsmlEncoder.encode(flushed);
         usageSniffer.push(chunk);
         res.write(chunk);

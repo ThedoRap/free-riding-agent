@@ -555,7 +555,8 @@ export async function handleMessages(req, res, deps) {
       if (out) res.write(out);
     }
     const flushed = dsmlGuard.flush();
-    if (flushed) res.write(translator.push(flushed));
+    // 命中复读时结束帧已经发过，残留文本不能再补在后面
+    if (flushed && !loopTruncated) res.write(translator.push(flushed));
     res.write(translator.end());
   } catch {
     // 客户端断开
