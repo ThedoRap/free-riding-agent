@@ -30,7 +30,8 @@ export const LOOP_GUARD_DEFAULTS = Object.freeze({
 
 /** 判断一个重复单元是否具备「模型复读」特征（而非排版/数据周期）。 */
 function isLoopLikeUnit(segment, { minDistinctChars, requireSentenceBoundary }) {
-  if (new Set(segment).size < minDistinctChars) return false;
+  // 按 code point 计数：emoji 等代理对在 UTF-16 下会算成 2 个字符，抬高多样性
+  if (new Set([...segment]).size < minDistinctChars) return false;
   if (requireSentenceBoundary && !/[。！？]|\.[ \n]|[!?][ \n]|…/.test(segment)) return false;
   return true;
 }
