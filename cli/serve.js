@@ -45,6 +45,8 @@ export async function runServe(args, { stdout, stderr }) {
   stdout(`网关已启动：http://${host}:${port}`);
   stdout(`管理台：http://${host}:${port}/`);
   stdout(`入站端点：http://${host}:${port}/v1/chat/completions`);
+  // 生图 / 搜索复用自定义渠道（kind=image / search），启动时一并列出便于发现
+  stdout(`           http://${host}:${port}/v1/images/generations · /v1/search`);
   stdout(`中继模式：${flags.relay ? `relay ${flags.relay}` : "direct（可用 --relay 或 CODEBUDDY_RELAY 切换）"}`);
 
   // 优雅退出（SIGINT/SIGTERM）
