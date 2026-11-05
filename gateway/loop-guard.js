@@ -5,8 +5,10 @@
  * 一路烧到 max_tokens 才停）。网关只是转发，复读本身来自上游模型，但它能把
  * 一次请求从几百 token 放大到 8k+，既慢又费额度，客户端表现就是「卡住/死循环」。
  *
- * 这里在**出站到客户端之前**做尾部周期性检测：只认「结尾处同一段 ≥60 字符
- * 连续重复 ≥8 次」这种病态形态，正常内容（哪怕是有规律的列表/代码块）几乎不会命中。
+ * 这里在**出站到客户端之前**做尾部周期性检测：只认「结尾处同一段 ≥60 字符、
+ * 连续重复 ≥10 次、且该段像句子（含 。！？ 或 ". "）且字符多样」这种病态形态。
+ * 长分隔线（---）、表格行、hexdump 零区、重复日志行都不满足句子/多样性条件，
+ * 不会被误判；正常散文几乎不可能出现 10 次同段重复。
  * 命中后：流式立刻停发并补一帧 finish_reason=length；非流式直接截断到复读起点。
  *
  * 关闭方式：请求头 `x-loop-guard: off`，或配置 `loopGuardEnabled: false`。
@@ -18,8 +20,20 @@ export const LOOP_GUARD_DEFAULTS = Object.freeze({
   // 重复单元上限：再长的重复交给上游自己收敛，避免误判长段落复用
   maxUnit: 240,
   // 连续重复次数下限
-  minRepeats: 8,
+  minRepeats: 10,
+  // 单元内不同字符数下限：拦掉 "-"、"0000"、"| --- " 这类单字符/低熵周期串
+  minDistinctChars: 8,
+  // 单元必须像「句子」：含句子终止符（。！？ 或 ". " / "! " / "? "）。
+  // hexdump 的 "..." 零区、表格行、URL 日志行都不含该形态，不会误判。
+  requireSentenceBoundary: true,
 });
+
+/** 判断一个重复单元是否具备「模型复读」特征（而非排版/数据周期）。 */
+function isLoopLikeUnit(segment, { minDistinctChars, requireSentenceBoundary }) {
+  if (new Set(segment).size < minDistinctChars) return false;
+  if (requireSentenceBoundary && !/[。！？]|\.[ \n]|[!?][ \n]|…/.test(segment)) return false;
+  return true;
+}
 
 function withDefaults(options = {}) {
   return { ...LOOP_GUARD_DEFAULTS, ...options };
@@ -44,7 +58,8 @@ function countOccurrences(haystack, needle) {
  * 其结尾 minUnit 片段在窗口内必然出现 ≥ minRepeats 次，闸门不过就无需逐周期扫描。
  */
 export function findTailLoop(text, options = {}) {
-  const { minUnit, maxUnit, minRepeats } = withDefaults(options);
+  const opts = withDefaults(options);
+  const { minUnit, maxUnit, minRepeats } = opts;
   const raw = typeof text === "string" ? text : "";
   const n = raw.length;
   if (n < minUnit * minRepeats) return null;
@@ -58,11 +73,20 @@ export function findTailLoop(text, options = {}) {
   for (let unit = minUnit; unit <= maxTry; unit++) {
     const segment = window.slice(-unit);
     let repeats = 1;
+    let matched = false;
     for (let end = window.length - unit; end >= unit; end -= unit) {
       if (window.slice(end - unit, end) !== segment) break;
       repeats += 1;
-      if (repeats >= minRepeats) return { unit, repeats };
+      if (repeats >= minRepeats) {
+        matched = true;
+        break;
+      }
     }
+    if (!matched) continue;
+    // 该周期虽满足长度/次数，但可能是排版周期（分隔线、表格、hexdump、日志行），
+    // 换更大周期再试；都不符合特征就按「不是复读」返回。
+    if (!isLoopLikeUnit(segment, opts)) continue;
+    return { unit, repeats };
   }
   return null;
 }

@@ -375,7 +375,7 @@ curl "http://127.0.0.1:8787/v1/search?q=anthropic&count=5" \
 
 上游模型（实测 Loomy 的 `DeepSeek-V4.1-Flash`）偶发进入复读：同一段文字连续重复几十次，一路烧到 `max_tokens` 才停，客户端表现为「卡住/死循环」。网关在出站前做尾部周期性检测：
 
-- 判据保守：结尾处同一段 **≥60 字符**连续重复 **≥8 次**才判定（短句重复、表格分隔、代码块不会被误伤）。
+- 判据保守：结尾处同一段 **≥60 字符**连续重复 **≥10 次**，且该段像句子（含 `。！？` 或 `. `）并具备字符多样性（≥8 种字符）才判定。长分隔线（`---`）、表格行、hexdump 零区、重复日志行都不会被误伤。
 - 流式命中：立即停止转发，补一帧 `finish_reason=length` 正常收尾；非流式命中：截断到复读起点并标 `length`。
 - 调用记录里该请求带 `error=repetition_loop_truncated`，网关日志有 `[LOOP] 已截断复读输出`。
 - 关闭方式：请求头 `x-loop-guard: off` 按次关闭，或设置项 `loopGuardEnabled: false` 全局关闭（配置 `~/.freeload-agent/config.json`）。

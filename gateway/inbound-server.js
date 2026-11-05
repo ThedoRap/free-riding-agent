@@ -428,7 +428,7 @@ export async function handleChatCompletions(req, res, deps) {
         const hit = loopGuard.detail();
         logWarn(
           "gateway",
-          `[LOOP] 已截断复读输出（${logFields.provider || "?"}/${logFields.model || logFields.requestedModel || "?"}，重复单元 ${hit?.unit ?? "?"} 字符 × ${hit?.repeats ?? "?"} 次）`
+          `[LOOP] 已截断复读输出（${logFields.provider || "?"}/${logFields.model || logFields.requestedModel || "?"}，重复单元 ${hit?.unit ?? "?"} 字符 × ${hit?.repeats ?? "?"} 次，已产出 ${loopGuard.content().length} 字符）`
         );
       }
       usageSniffer.flush();
@@ -445,7 +445,7 @@ export async function handleChatCompletions(req, res, deps) {
         error: loopTruncated ? "repetition_loop_truncated" : null,
       });
       if (upstreamResponse.status >= 400) {
-        logError("inbound", `上游返回 ${upstreamResponse.status}（流式，模型 ${logFields.requestedModel || "-"}`);
+        logError("inbound", `上游返回 ${upstreamResponse.status}（流式，模型 ${logFields.requestedModel || "-"}）`);
       }
     }
     return undefined;
@@ -489,7 +489,10 @@ export async function handleChatCompletions(req, res, deps) {
       const loopResult = truncateLoopContent(content);
       if (loopResult.tripped) {
         aggregated.choices[0].message.content = loopResult.content;
-        aggregated.choices[0].finish_reason = "length";
+        // 有 tool_calls 时不能覆写 finish_reason：agent 客户端按它分支决定是否执行工具
+        const hasToolCalls = Array.isArray(aggregated.choices[0].message.tool_calls)
+          && aggregated.choices[0].message.tool_calls.length > 0;
+        if (!hasToolCalls) aggregated.choices[0].finish_reason = "length";
         loopTruncated = true;
         logWarn(
           "gateway",

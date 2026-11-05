@@ -495,7 +495,10 @@ export async function handleMessages(req, res, deps) {
         const loopResult = truncateLoopContent(content);
         if (loopResult.tripped) {
           aggregated.choices[0].message.content = loopResult.content;
-          aggregated.choices[0].finish_reason = "length";
+          // 有 tool_calls 时保留 stop_reason（Anthropic 侧应为 tool_use），否则 agent 不执行工具
+          const hasToolCalls = Array.isArray(aggregated.choices[0].message.tool_calls)
+            && aggregated.choices[0].message.tool_calls.length > 0;
+          if (!hasToolCalls) aggregated.choices[0].finish_reason = "length";
           loopTruncated = true;
           logWarn(
             "gateway",
@@ -574,7 +577,7 @@ export async function handleMessages(req, res, deps) {
       const hit = loopGuard.detail();
       logWarn(
         "gateway",
-        `[LOOP] 已截断复读输出（Anthropic 流式，${logFields.provider || "?"}/${result.modelInfo.modelId}，重复单元 ${hit?.unit ?? "?"} 字符 × ${hit?.repeats ?? "?"} 次）`
+        `[LOOP] 已截断复读输出（Anthropic 流式，${logFields.provider || "?"}/${result.modelInfo.modelId}，重复单元 ${hit?.unit ?? "?"} 字符 × ${hit?.repeats ?? "?"} 次，已产出 ${loopGuard.content().length} 字符）`
       );
     }
     const dsml = dsmlGuard.summary();
