@@ -132,6 +132,28 @@ function view(s) {
         </div>
         <div class="setting-row">
           <div>
+            <div class="setting-label">输出复读守卫</div>
+            <div class="setting-hint">上游模型偶发复读（同一段文字连续重复）时提前截断，避免客户端卡死/空转。判据保守，长分隔线、表格行、日志行不会误伤。</div>
+          </div>
+          <div class="setting-control">
+            <label style="display:flex;align-items:center;gap:8px;font-size:12px">
+              <input type="checkbox" id="setting-loop-guard" ${st.loopGuardEnabled !== false ? "checked" : ""}> 启用守卫
+            </label>
+          </div>
+        </div>
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">复读重试次数</div>
+            <div class="setting-hint">命中复读后先按扰动参数重发一次再截断；仅对非流式请求生效（流式已向客户端发出内容，重发会拼成两段回答）。每次重试都是一次真实上游消耗，默认 0（只截断）。</div>
+          </div>
+          <div class="setting-control">
+            <select id="setting-loop-retry">
+              ${[0, 1, 2].map((n) => `<option value="${n}" ${Number(st.loopRetryCount || 0) === n ? "selected" : ""}>${n}${n === 0 ? " · 只截断" : ` · 重试 ${n} 次`}</option>`).join("")}
+            </select>
+          </div>
+        </div>
+        <div class="setting-row">
+          <div>
             <div class="setting-label">仅暴露手动配置的模型</div>
             <div class="setting-hint">开启后公开 API 只显示/允许调用手动模型分组，隐藏内置模型目录与自定义渠道。管理台建组不受影响。</div>
           </div>
@@ -201,6 +223,8 @@ async function save() {
   const defaultRelayId = container.querySelector("#setting-default-relay").value || null;
   const defaultProvider = container.querySelector("#setting-default-provider").value;
   const groupOnly = Boolean(container.querySelector("#setting-group-only")?.checked);
+  const loopGuardEnabled = Boolean(container.querySelector("#setting-loop-guard")?.checked);
+  const loopRetryCount = Number(container.querySelector("#setting-loop-retry")?.value || 0);
   const systemLogRetentionRaw = container.querySelector("#setting-system-log-retention")?.value ?? "24";
   // Token 节省器（RTK / Caveman / Ponytail）已迁到「实验室」页，此处不再提交，
   // 避免用 undefined 覆盖掉用户在实验室里保存的配置。
@@ -211,6 +235,8 @@ async function save() {
     defaultRelayId,
     defaultProvider,
     groupOnly,
+    loopGuardEnabled,
+    loopRetryCount,
     systemLogRetentionHours: systemLogRetentionRaw === "" ? 24 : Number(systemLogRetentionRaw),
     panelAuth: { enabled: panelEnabled, username: panelUsername },
   };

@@ -695,6 +695,8 @@ export function createHttpServer({ port, host }) {
       rtkEnabled: config.rtkEnabled !== false,
       // 输出复读守卫（默认开）：上游模型偶发复读时提前截断，见 gateway/loop-guard.js
       loopGuardEnabled: config.loopGuardEnabled !== false,
+      // 复读重试次数（0 = 只截断，1–2 = 先扰动重发再截断；仅非流式生效）
+      loopRetryCount: Number(config.loopRetryCount) || 0,
       // 输出侧节省器（提示词注入）；未配置时保持关闭
       cavemanEnabled: config.cavemanEnabled === true,
       cavemanLevel: config.cavemanLevel,

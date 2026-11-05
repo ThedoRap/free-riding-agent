@@ -10,6 +10,14 @@ import { MAX_PURGE_INJECT_CHARS } from "../../rtk/purge.js";
 import { setSystemLogRetentionHours } from "../../gateway/logbuf.js";
 
 const DEFAULT_SYSTEM_LOG_RETENTION_HOURS = 24;
+/** 复读重试上限：再多也不划算（每次重试都是一次真实上游消耗）。 */
+export const MAX_LOOP_RETRY_COUNT = 2;
+
+function normalizeLoopRetryCount(raw) {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) return 0;
+  return Math.min(MAX_LOOP_RETRY_COUNT, Math.floor(n));
+}
 
 /**
  * settings-service（console-frontend-design §2）：config.json 读写（原子写，同后端 store 纪律）。
@@ -60,6 +68,10 @@ export async function getSettings() {
       ? Number(config.systemLogRetentionHours)
       : DEFAULT_SYSTEM_LOG_RETENTION_HOURS,
     rtkEnabled: config.rtkEnabled !== false,
+    // 输出复读守卫（默认开）与命中后的重试次数（默认 0 = 只截断不重试）
+    loopGuardEnabled: config.loopGuardEnabled !== false,
+    loopRetryCount: normalizeLoopRetryCount(config.loopRetryCount),
+    loopRetryMax: MAX_LOOP_RETRY_COUNT,
     cavemanEnabled: config.cavemanEnabled === true,
     cavemanLevel: normalizeCavemanLevel(config.cavemanLevel),
     ponytailEnabled: config.ponytailEnabled === true,
@@ -164,6 +176,20 @@ export async function saveSettings(patch) {
   // RTK Token 节省器开关（
   if (patch.rtkEnabled !== undefined) {
     next.rtkEnabled = patch.rtkEnabled === true;
+  }
+
+  // 输出复读守卫：开关 + 命中后的重试次数（0 = 只截断，1~2 = 截断前先重试）
+  if (patch.loopGuardEnabled !== undefined) {
+    next.loopGuardEnabled = patch.loopGuardEnabled === true;
+  }
+  if (patch.loopRetryCount !== undefined) {
+    const n = Number(patch.loopRetryCount);
+    if (!Number.isFinite(n) || n < 0 || n > MAX_LOOP_RETRY_COUNT) {
+      const err = new Error(`loopRetryCount 必须是 0–${MAX_LOOP_RETRY_COUNT} 之间的整数`);
+      err.code = "validation_failed";
+      throw err;
+    }
+    next.loopRetryCount = Math.floor(n);
   }
 
   // 输出侧节省器（提示词注入）：caveman 压缩输出文字，ponytail 压制过度建码。

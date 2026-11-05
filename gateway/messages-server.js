@@ -20,6 +20,7 @@ import { shouldApplyPurge, applyPurgeToBody } from "../rtk/purge.js";
 import { probe } from "./purge-probe.js";
 import { isClientDisconnect, closeWithoutResponse } from "../server/client-disconnect.js";
 import { createLoopGuard, truncateLoopContent } from "./loop-guard.js";
+import { buildLoopRetryBody, loopRetryLimit } from "./loop-retry.js";
 import { readConfig } from "../config/settings-store.js";
 
 /**
@@ -445,68 +446,108 @@ export async function handleMessages(req, res, deps) {
   }
 
   if (!wantsStream) {
+    // 复读重试（opt-in，设置页 loopRetryCount）：与 OpenAI 入站同口径，
+    // 只对非流式生效——流式命中时客户端已收到内容，重发会拼成两段回答。
+    const retryLimit = await loopRetryLimit(deps);
+    const guardOn = await loopGuardEnabledFor(req, deps);
     let aggregated;
-    try {
-      aggregated = await aggregateSseToNonStream(upstream, result.modelInfo.modelId);
-    } catch (err) {
-      if (isClientDisconnect(err, req, res)) {
+    let currentResult = result;
+    let currentResponse = upstream;
+    let attemptOpenai = openaiBuffer;
+    let attemptAnthropic = rawAnthropicBuffer;
+    let retried = 0;
+    let loopTruncated = false;
+    while (true) {
+      try {
+        aggregated = await aggregateSseToNonStream(currentResponse, currentResult.modelInfo.modelId);
+      } catch (err) {
+        if (isClientDisconnect(err, req, res)) {
+          await appendRequest({
+            ...logFields,
+            status: 499,
+            latencyMs: Date.now() - startedAt,
+            error: "client_aborted",
+          });
+          logWarn("inbound", `客户端在等待 Anthropic 聚合响应时断开：${err?.message || err}`);
+          closeWithoutResponse(res);
+          return;
+        }
         await appendRequest({
           ...logFields,
-          status: 499,
+          status: 502,
           latencyMs: Date.now() - startedAt,
-          error: "client_aborted",
+          error: err?.message || "upstream_stream_error",
         });
-        logWarn("inbound", `客户端在等待 Anthropic 聚合响应时断开：${err?.message || err}`);
-        closeWithoutResponse(res);
+        logError("inbound", `Anthropic 上游流读取失败：${err?.message || err}`);
+        sendJson(res, 502, anthropicError(502, "上游流读取失败"));
         return;
       }
-      await appendRequest({
-        ...logFields,
-        status: 502,
-        latencyMs: Date.now() - startedAt,
-        error: err?.message || "upstream_stream_error",
-      });
-      logError("inbound", `Anthropic 上游流读取失败：${err?.message || err}`);
-      sendJson(res, 502, anthropicError(502, "上游流读取失败"));
-      return;
-    }
-    if (aggregated?.error) {
-      await appendRequest({
-        ...logFields,
-        status: 502,
-        latencyMs: Date.now() - startedAt,
-        error: aggregated.error.message || "上游响应无法解析",
-      });
-      sendJson(res, 502, anthropicError(502, aggregated.error.message || "上游响应无法解析"));
-      return;
-    }
-    // DSML 出站守卫（非流式）：上游把内部工具标记当正文吐出时整体吞掉
-    const dsmlScrub = scrubDsmlFromContent(aggregated?.choices?.[0]?.message?.content);
-    if (dsmlScrub.leaked) {
-      aggregated.choices[0].message.content = "";
-      logWarn("gateway", `[DSML] 已拦截上游泄漏的工具标记（Anthropic 非流式，${logFields.provider || "?"}/${result.modelInfo.modelId}）`);
-    }
-    const aggregatedCache = readCacheTokens(aggregated?.usage);
-    // 复读守卫（非流式）：与 OpenAI 入站同口径，截断后 finish_reason=length
-    let loopTruncated = false;
-    if (await loopGuardEnabledFor(req, deps)) {
-      const content = aggregated?.choices?.[0]?.message?.content;
-      if (typeof content === "string" && content) {
-        const loopResult = truncateLoopContent(content);
-        if (loopResult.tripped) {
-          aggregated.choices[0].message.content = loopResult.content;
-          // 有 tool_calls 时保留 stop_reason（Anthropic 侧应为 tool_use），否则 agent 不执行工具
-          const hasToolCalls = Array.isArray(aggregated.choices[0].message.tool_calls)
-            && aggregated.choices[0].message.tool_calls.length > 0;
-          if (!hasToolCalls) aggregated.choices[0].finish_reason = "length";
-          loopTruncated = true;
-          logWarn(
-            "gateway",
-            `[LOOP] 已截断复读输出（Anthropic 非流式，${logFields.provider || "?"}/${result.modelInfo.modelId}，重复单元 ${loopResult.detail.unit} 字符 × ${loopResult.detail.repeats} 次）`
-          );
+      if (aggregated?.error) {
+        await appendRequest({
+          ...logFields,
+          status: 502,
+          latencyMs: Date.now() - startedAt,
+          error: aggregated.error.message || "上游响应无法解析",
+        });
+        sendJson(res, 502, anthropicError(502, aggregated.error.message || "上游响应无法解析"));
+        return;
+      }
+      // DSML 出站守卫（非流式）：上游把内部工具标记当正文吐出时整体吞掉
+      const dsmlScrub = scrubDsmlFromContent(aggregated?.choices?.[0]?.message?.content);
+      if (dsmlScrub.leaked) {
+        aggregated.choices[0].message.content = "";
+        logWarn("gateway", `[DSML] 已拦截上游泄漏的工具标记（Anthropic 非流式，${logFields.provider || "?"}/${currentResult.modelInfo.modelId}）`);
+      }
+      let loopResult = null;
+      if (guardOn) {
+        const content = aggregated?.choices?.[0]?.message?.content;
+        if (typeof content === "string" && content) loopResult = truncateLoopContent(content);
+      }
+      if (!loopResult?.tripped) break;
+
+      if (retried < retryLimit) {
+        retried += 1;
+        attemptOpenai = buildLoopRetryBody(attemptOpenai);
+        attemptAnthropic = buildLoopRetryBody(attemptAnthropic);
+        logWarn(
+          "gateway",
+          `[LOOP] 命中复读，第 ${retried}/${retryLimit} 次重试（Anthropic，${logFields.provider || "?"}/${currentResult.modelInfo.modelId}）`
+        );
+        try {
+          currentResult = await callChatUpstream({
+            bodyBuffer: attemptOpenai,
+            rawAnthropicBuffer: attemptAnthropic,
+            clientSessionId: readClientSessionId(req.headers),
+            inboundModel: parsed.model,
+            defaultProvider: deps.defaultProvider,
+            groupOnly: deps.groupOnly === true,
+            accounts: deps.accounts,
+            keyringKey: deps.keyringKey,
+            relay: deps.relay,
+            persistAccountPatch: deps.persistAccountPatch,
+            requestAborted: req,
+          });
+          currentResponse = currentResult.upstreamResponse;
+          continue;
+        } catch (err) {
+          logWarn("gateway", `[LOOP] 重试请求失败：${err?.message || err}`);
+          break;
         }
       }
+
+      aggregated.choices[0].message.content = loopResult.content;
+      // 有 tool_calls 时保留 stop_reason（Anthropic 侧应为 tool_use），否则 agent 不执行工具
+      const hasToolCalls = Array.isArray(aggregated.choices[0].message.tool_calls)
+        && aggregated.choices[0].message.tool_calls.length > 0;
+      if (!hasToolCalls) aggregated.choices[0].finish_reason = "length";
+      loopTruncated = true;
+      logWarn(
+        "gateway",
+        `[LOOP] 已截断复读输出（Anthropic 非流式，${logFields.provider || "?"}/${currentResult.modelInfo.modelId}，重复单元 ${loopResult.detail.unit} 字符 × ${loopResult.detail.repeats} 次）`
+      );
+      break;
     }
+    const aggregatedCache = readCacheTokens(aggregated?.usage);
     await appendRequest({
       ...logFields,
       status: 200,
@@ -516,9 +557,9 @@ export async function handleMessages(req, res, deps) {
       completionTokens: aggregated?.usage?.completion_tokens ?? null,
       cachedTokens: aggregatedCache.cachedTokens,
       cacheCreationTokens: aggregatedCache.cacheCreationTokens,
-      error: loopTruncated ? "repetition_loop_truncated" : null,
+      error: loopTruncated ? "repetition_loop_truncated" : retried > 0 ? "repetition_loop_retried" : null,
     });
-    sendJson(res, 200, openAIToAnthropicResponse(aggregated, result.modelInfo.modelId));
+    sendJson(res, 200, openAIToAnthropicResponse(aggregated, currentResult.modelInfo.modelId));
     return;
   }
 

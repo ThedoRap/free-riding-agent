@@ -13,6 +13,7 @@ import { shouldApplyPurge, applyPurgeToBody } from "../rtk/purge.js";
 import { probe } from "./purge-probe.js";
 import { isClientDisconnect, closeWithoutResponse } from "../server/client-disconnect.js";
 import { createLoopGuard, truncateLoopContent, openAiLoopStopFrame } from "./loop-guard.js";
+import { buildLoopRetryBody, loopRetryLimit } from "./loop-retry.js";
 
 /** RTK 开关：config.rtkEnabled（默认开）+ 请求头 x-token-saver: off 按次关闭。 */
 async function rtkEnabledFor(req, deps) {
@@ -452,59 +453,112 @@ export async function handleChatCompletions(req, res, deps) {
   }
 
   // 非流式入站：聚合 SSE 为标准响应
+  // 非流式入站：聚合 SSE 为标准响应。
+  // 复读重试（opt-in，设置页 loopRetryCount）：命中复读且还有次数时，扰动参数重发
+  // 一次再聚合；流式路径不重试（客户端已收到内容，重发会拼成两段回答）。
+  const retryLimit = await loopRetryLimit(deps);
+  const guardOn = await loopGuardEnabledFor(req, deps);
   let aggregated;
-  try {
-    aggregated = await aggregateSseToNonStream(upstreamResponse, result.modelInfo.modelId);
-  } catch (err) {
-    if (isClientDisconnect(err, req, res)) {
-      logWarn("inbound", `客户端在等待聚合响应时断开：${err?.message || err}`);
+  let currentResult = result;
+  let currentResponse = upstreamResponse;
+  let attemptBody = bodyBuffer;
+  let retried = 0;
+  let loopTruncated = false;
+  while (true) {
+    try {
+      aggregated = await aggregateSseToNonStream(currentResponse, currentResult.modelInfo.modelId);
+    } catch (err) {
+      if (isClientDisconnect(err, req, res)) {
+        logWarn("inbound", `客户端在等待聚合响应时断开：${err?.message || err}`);
+        await appendRequest({
+          ...logFields,
+          status: 499,
+          latencyMs: Date.now() - startedAt,
+          error: "client_aborted",
+        });
+        closeWithoutResponse(res);
+        return;
+      }
+      logError("inbound", `上游流读取失败：${err?.message || err}`);
       await appendRequest({
         ...logFields,
-        status: 499,
+        status: 502,
         latencyMs: Date.now() - startedAt,
-        error: "client_aborted",
+        error: err?.message || "upstream_stream_error",
       });
-      closeWithoutResponse(res);
-      return;
+      return sendJson(res, 502, errorBody("upstream_stream_error", "上游流读取失败"));
     }
-    logError("inbound", `上游流读取失败：${err?.message || err}`);
-    await appendRequest({
-      ...logFields,
-      status: 502,
-      latencyMs: Date.now() - startedAt,
-      error: err?.message || "upstream_stream_error",
-    });
-    return sendJson(res, 502, errorBody("upstream_stream_error", "上游流读取失败"));
-  }
-  const dsmlScrub = scrubDsmlFromContent(aggregated?.choices?.[0]?.message?.content);
-  if (dsmlScrub.leaked) {
-    aggregated.choices[0].message.content = "";
-    logWarn("gateway", `[DSML] 已拦截上游泄漏的工具标记（非流式，${logFields.provider || "?"}/${logFields.model || logFields.requestedModel || "?"}）`);
-  }
-  // 复读守卫（非流式）：聚合后内容若已进入复读，截断到复读起点并标 finish_reason=length
-  let loopTruncated = false;
-  if (await loopGuardEnabledFor(req, deps)) {
-    const content = aggregated?.choices?.[0]?.message?.content;
-    if (typeof content === "string" && content) {
-      const loopResult = truncateLoopContent(content);
-      if (loopResult.tripped) {
-        aggregated.choices[0].message.content = loopResult.content;
-        // 有 tool_calls 时不能覆写 finish_reason：agent 客户端按它分支决定是否执行工具
-        const hasToolCalls = Array.isArray(aggregated.choices[0].message.tool_calls)
-          && aggregated.choices[0].message.tool_calls.length > 0;
-        if (!hasToolCalls) aggregated.choices[0].finish_reason = "length";
-        loopTruncated = true;
-        logWarn(
-          "gateway",
-          `[LOOP] 已截断复读输出（非流式，${logFields.provider || "?"}/${logFields.model || logFields.requestedModel || "?"}，重复单元 ${loopResult.detail.unit} 字符 × ${loopResult.detail.repeats} 次）`
-        );
+    const dsmlScrub = scrubDsmlFromContent(aggregated?.choices?.[0]?.message?.content);
+    if (dsmlScrub.leaked) {
+      aggregated.choices[0].message.content = "";
+      logWarn("gateway", `[DSML] 已拦截上游泄漏的工具标记（非流式，${logFields.provider || "?"}/${logFields.model || logFields.requestedModel || "?"}）`);
+    }
+    // 复读守卫（非流式）：聚合后内容若已进入复读，先重试（若配置了次数），否则截断
+    let loopResult = null;
+    if (guardOn) {
+      const content = aggregated?.choices?.[0]?.message?.content;
+      if (typeof content === "string" && content) loopResult = truncateLoopContent(content);
+    }
+    if (!loopResult?.tripped) break;
+
+    if (retried < retryLimit) {
+      retried += 1;
+      attemptBody = buildLoopRetryBody(attemptBody);
+      logWarn(
+        "gateway",
+        `[LOOP] 命中复读，第 ${retried}/${retryLimit} 次重试（${logFields.provider || "?"}/${logFields.model || logFields.requestedModel || "?"}）`
+      );
+      try {
+        currentResult = await callChatUpstream({
+          bodyBuffer: attemptBody,
+          clientSessionId: readClientSessionId(req.headers),
+          inboundModel: parsed.model,
+          defaultProvider: deps.defaultProvider,
+          groupOnly: deps.groupOnly === true,
+          accounts: deps.accounts,
+          keyringKey: deps.keyringKey,
+          relay: deps.relay,
+          persistAccountPatch: deps.persistAccountPatch,
+          requestAborted: req,
+        });
+        currentResponse = currentResult.upstreamResponse;
+        continue;
+      } catch (err) {
+        // 重试请求本身失败：用上一次的聚合结果走截断，不让整个请求失败
+        logWarn("gateway", `[LOOP] 重试请求失败：${err?.message || err}`);
+        break;
       }
     }
+
+    // 重试用尽（或未配置重试）：截断到复读起点
+    aggregated.choices[0].message.content = loopResult.content;
+    // 有 tool_calls 时不能覆写 finish_reason：agent 客户端按它分支决定是否执行工具
+    const hasToolCalls = Array.isArray(aggregated.choices[0].message.tool_calls)
+      && aggregated.choices[0].message.tool_calls.length > 0;
+    if (!hasToolCalls) aggregated.choices[0].finish_reason = "length";
+    loopTruncated = true;
+    logWarn(
+      "gateway",
+      `[LOOP] 已截断复读输出（非流式，${logFields.provider || "?"}/${logFields.model || logFields.requestedModel || "?"}，重复单元 ${loopResult.detail.unit} 字符 × ${loopResult.detail.repeats} 次）`
+    );
+    break;
   }
   const status = aggregated && aggregated.error ? 502 : 200;
   const aggregatedCache = readCacheTokens(aggregated?.usage);
-  await appendRequest({
+  // 重试可能换了账号/渠道，记录要以最终那次为准
+  const finalFields = {
     ...logFields,
+    family: currentResult.modelInfo.family ?? logFields.family,
+    provider: currentResult.account?.provider || currentResult.provider?.id || logFields.provider,
+    channelName: currentResult.provider?.family === "custom" ? (currentResult.provider?.label || null) : null,
+    model: currentResult.modelInfo.modelId || logFields.model,
+    accountId: currentResult.account?.id || null,
+    accountLabel: currentResult.account?.label || null,
+    groupName: currentResult.modelInfo.groupName || null,
+    relayId: currentResult.relay?.id || null,
+  };
+  await appendRequest({
+    ...finalFields,
     status,
     latencyMs: Date.now() - startedAt,
     ttfbMs: null,
@@ -512,7 +566,8 @@ export async function handleChatCompletions(req, res, deps) {
     completionTokens: aggregated?.usage?.completion_tokens ?? null,
     cachedTokens: aggregatedCache.cachedTokens,
     cacheCreationTokens: aggregatedCache.cacheCreationTokens,
-    error: aggregated?.error?.message || (loopTruncated ? "repetition_loop_truncated" : null),
+    error: aggregated?.error?.message
+      || (loopTruncated ? "repetition_loop_truncated" : retried > 0 ? "repetition_loop_retried" : null),
   });
   if (status >= 400) {
     logError("inbound", `上游返回 ${status}（非流式，模型 ${logFields.requestedModel || "-"}${aggregated?.error?.message ? `: ${aggregated.error.message}` : ""}）`);
