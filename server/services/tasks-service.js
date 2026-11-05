@@ -117,18 +117,130 @@ async function runTasksForAccountScoped(account, { tasks = null, trigger = "manu
       points,
     });
 
+  /**
+   * 任务失败时判断「是不是登录态失效」，是就自动续期并重试一次。
+   *
+   * ── 为什么要这样（2026-11-05）────────────────────────────────
+   * 用户反馈「AutoClaw 又不自动续签，每次都需要手动刷新」。
+   *
+   * 实测数据：3 个 autoclaw 账号签到全部返回 `AutoClaw Invalid token`，
+   * 但用各自的 refresh_token 调续期接口**三个全部成功**。也就是说续期能力
+   * 一直是好的，只是**从没被触发**。
+   *
+   * 根因：任务链路的 runTask 只把失败原样记进日志，完全没有
+   * `credential_invalid` 分支。续期只在两条路径上发生：
+   *   1. 选号时判断 token 临期（isTokenExpired）——但账号本地 expiresAt
+   *      记的是 28 天后，上游却提前作废了，本地判断「还很有效」
+   *   2. 用户手动点刷新
+   * 所以「每天自动签到」在 token 被上游提前作废后必然一直失败，
+   * 直到用户手动刷一次。这不是「没做自动续期」，是「没接上」。
+   *
+   * 判据用三种形态，覆盖各渠道的不同表达：
+   *   · 返回值 status === "credential_invalid"（任务自己判定）
+   *   · 抛出的错误 code === "credential_invalid"（AutoclawAuthError 等）
+   *   · 文案含登录态失效关键词（上游只给一句话、没给结构化码时兜底）
+   */
+  const looksLikeAuthLost = (value, err) => {
+    if (err?.code === "credential_invalid") return true;
+    if (value?.status === "credential_invalid") return true;
+    const text = String(value?.message || err?.message || "");
+    // 注意 (?!时间)：上游也会说「token 过期时间还有 3 天」这种正常文案，
+    // 不能当成失效。失效的措辞通常是「token 已过期 / token 过期了 / ...失效」。
+    return /invalid token|登录态已失效|登录已失效|登录已过期|token\s*(已)?过期(?!时间)|unauthorized|请重新登录/i.test(text);
+  };
+
+  /**
+   * 本次任务执行内是否已经续期过。
+   *
+   * 一个账号可能挂多个任务（如 codebuddy 的 checkin + compensation）。
+   * 若每个任务失败都各续一次：①重复打上游 ②部分渠道会**轮换 refresh_token**
+   * （旧值作废），第二次拿快照里的旧 rt 去刷必然失败。
+   * 所以按账号维度记住已续期的结果，后续任务直接复用。
+   */
+  let renewedCredential = null; // { accessToken } | null
+
+  /** 用账号自己的 refresh_token 续期，成功则写回库并返回新 accessToken。 */
+  const renewAccountToken = async (target) => {
+    if (!target) return null;
+    // 本账号本轮已续过期：直接复用，不重复打上游
+    if (renewedCredential?.accessToken) return renewedCredential.accessToken;
+    try {
+      const oauth = openOAuth(keyringKey(), target.oauth) || {};
+      // refreshMeta 会把明文 accessToken 带进续期材料（部分渠道靠它换新）
+      const meta = { ...refreshMeta(target, oauth.accessToken), ...(target.meta || {}) };
+      const next = await refreshToken(
+        target.provider,
+        oauth.refreshToken || null,
+        undefined,
+        meta,
+      );
+      if (!next?.accessToken) return null;
+      // 写回账号库：与「手动刷新」走同一条落盘路径，避免两套语义
+      const accounts = await readAccounts();
+      const live = accounts.find((a) => a.id === target.id);
+      if (live) {
+        applyRefreshResult(live, next);
+        await writeAccounts(accounts);
+        // 同步本地快照：后续任务再续期时用的是新的 refresh_token，
+        // 否则会拿已被轮换作废的旧值去刷。
+        target.oauth = live.oauth;
+        if (live.meta) target.meta = live.meta;
+      }
+      renewedCredential = { accessToken: next.accessToken };
+      logInfo("tasks", `任务前自动续期成功：${target.provider}/${target.label || target.id.slice(0, 8)}`);
+      return next.accessToken;
+    } catch (err) {
+      logWarn("tasks", `任务前自动续期失败（${target.provider}）：${err?.message || err}`);
+      return null;
+    }
+  };
+
   const runTask = async (task, fn) => {
     const startedAt = Date.now();
-    try {
-      const value = await fn();
+    /** 记一次结果并返回（成功/失败共用）。 */
+    const settle = async (value) => {
       const status = value?.status || (value?.ok === false ? "failed" : "ok");
       const normalized = normalizeTaskResult(value);
       await logTask(task, status, normalized.message, Date.now() - startedAt, "", normalized.points);
       return value;
-    } catch (err) {
-      const message = err.message || String(err);
+    };
+    const failWith = async (message) => {
       await logTask(task, "failed", message, Date.now() - startedAt, message);
       return { status: "failed", message };
+    };
+
+    /**
+     * 跑一次；若判定为登录态失效，自动续期后**再用新 token 重跑一次**。
+     *
+     * 重跑不需要改各任务的签名：任务函数通过闭包引用外层的 `token`，
+     * 续期成功后我们把 `token` 重新赋值，它们自然拿到新的。
+     * 每任务最多重跑一次（续期后仍失效就如实报错，避免打转）。
+     */
+    const runOnce = async () => {
+      let value;
+      try {
+        value = await fn();
+      } catch (err) {
+        if (!looksLikeAuthLost(null, err)) throw err;
+        // 抛错形态的登录态失效（AutoclawAuthError 等）
+        const fresh = await renewAccountToken(target);
+        if (!fresh) throw err;
+        token = fresh;
+        value = await fn();
+        return { value, renewed: true };
+      }
+      if (!looksLikeAuthLost(value, null)) return { value, renewed: false };
+      const fresh = await renewAccountToken(target);
+      if (!fresh) return { value, renewed: false };
+      token = fresh;
+      return { value: await fn(), renewed: true };
+    };
+
+    try {
+      const { value } = await runOnce();
+      return await settle(value);
+    } catch (err) {
+      return await failWith(err?.message || String(err));
     }
   };
 
@@ -159,7 +271,9 @@ async function runTasksForAccountScoped(account, { tasks = null, trigger = "manu
     await logTask("error", "failed", result.tasks.error.message, 0);
     return result;
   }
-  const token = await ensureToken(target, accounts);
+  // 用 let：登录态失效时会自动续期并把新 token 写回这里，
+  // 后续任务通过闭包拿到的是最新值（见 runTask 的 autoRenewAndRetry）。
+  let token = await ensureToken(target, accounts);
   if (!token) {
     result.tasks.error = { status: "failed", message: "凭据不可用" };
     await logTask("error", "failed", result.tasks.error.message, 0);

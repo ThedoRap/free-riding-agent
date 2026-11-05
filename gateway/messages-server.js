@@ -350,17 +350,32 @@ export async function handleMessages(req, res, deps) {
     });
   } catch (err) {
     if (err instanceof UpstreamError) {
+      // ── 把失败的账号/渠道写进记录（2026-11-05）─────────────────────
+      // 此前这里硬编码 family/provider/accountId = null，导致排查
+      // 「这个 429 是哪个渠道报的」只能靠猜。错误对象现在自带
+      // diagnostic（由 upstream.js 抛错时填充），这里如实落盘。
+      // 没有 diagnostic 的错误（如「无可用账号」这类派生错误）保持 null，
+      // 但会在 error 字段里说明，不再是无声的空值。
+      const diag = err.diagnostic || null;
       await appendRequest({
         ...logBase,
-        family: null,
-        provider: null,
-        model: parsed.model,
-        accountId: null,
+        family: diag?.family ?? null,
+        provider: diag?.provider ?? null,
+        channelName: diag?.channelName ?? null,
+        model: diag?.model || parsed.model,
+        accountId: diag?.accountId ?? null,
+        accountLabel: diag?.accountLabel ?? null,
+        groupName: diag?.groupName ?? null,
+        relayId: diag?.relayId ?? null,
         status: err.status,
         latencyMs: Date.now() - startedAt,
         error: err.message,
       });
-      logError("inbound", `Anthropic 请求失败 ${err.status}: ${err.message}`);
+      // 日志里也带上渠道/账号，否则只能在记录文件里翻
+      const where = diag?.provider
+        ? ` [${diag.provider}${diag.accountLabel ? `/${diag.accountLabel}` : ""}${diag.groupName ? ` @${diag.groupName}` : ""}]`
+        : "";
+      logError("inbound", `Anthropic 请求失败 ${err.status}${where}: ${err.message}`);
       sendJson(res, err.status, anthropicError(err.status, err.message));
       return;
     }

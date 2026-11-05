@@ -74,6 +74,9 @@ export function errorBody(code, message) {
   return { error: { code, message } };
 }
 
+/** 生图 / 搜索端点复用同一套鉴权与响应助手（2026-11-05）。 */
+export { authenticate, sendJson, maxBodyBytes };
+
 function extractBearer(headerValue) {
   const value = String(headerValue || "").trim();
   const lower = value.toLowerCase();
@@ -279,17 +282,27 @@ export async function handleChatCompletions(req, res, deps) {
     });
   } catch (err) {
     if (err instanceof UpstreamError) {
+      // 与 messages-server 同修（2026-11-05）：把失败账号/渠道写进记录，
+      // 否则 OpenRouter 侧失败同样只剩 provider: null，无从排查。
+      const diag = err.diagnostic || null;
       await appendRequest({
         ...logBase,
-        family: null,
-        provider: null,
-        model: parsed.model,
-        accountId: null,
+        family: diag?.family ?? null,
+        provider: diag?.provider ?? null,
+        channelName: diag?.channelName ?? null,
+        model: diag?.model || parsed.model,
+        accountId: diag?.accountId ?? null,
+        accountLabel: diag?.accountLabel ?? null,
+        groupName: diag?.groupName ?? null,
+        relayId: diag?.relayId ?? null,
         status: err.status,
         latencyMs: Date.now() - startedAt,
         error: err.message,
       });
-      logError("inbound", `请求失败 ${err.status} ${err.code}: ${err.message}`);
+      const where = diag?.provider
+        ? ` [${diag.provider}${diag.accountLabel ? `/${diag.accountLabel}` : ""}${diag.groupName ? ` @${diag.groupName}` : ""}]`
+        : "";
+      logError("inbound", `请求失败 ${err.status} ${err.code}${where}: ${err.message}`);
       return sendJson(res, err.status, errorBody(err.code, err.message));
     }
     if (isClientDisconnect(err, req, res)) {

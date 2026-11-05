@@ -501,12 +501,53 @@ async function upstreamErrorMessage(res, fallback) {
   }
 }
 
+/**
+ * 上游错误。除了 status/code/message，还可以带**诊断上下文**。
+ *
+ * ── 为什么要带上下文（2026-11-05）────────────────────────────
+ * 调用记录（request-log.jsonl）此前对失败请求只写 `provider: null`、
+ * `accountId: null`、`family: null` —— 因为错误抛到 messages-server 时，
+ * 那里根本不知道是哪个账号/渠道失败的。结果排查「某个 429 是哪个渠道
+ * 报的」只能靠猜。
+ *
+ * 现在让错误自带这些字段：抛错的地方（upstream.js 的各分支）知道账号，
+ * 记日志的地方（messages-server / inbound-server）把它们写进记录。
+ * 这是纯诊断用途，不影响错误处理逻辑。
+ */
 export class UpstreamError extends Error {
   constructor(status, code, message) {
     super(message);
     this.status = status;
     this.code = code;
+    // 诊断上下文：由抛错处按需填充（见 withUpstreamContext）
+    this.diagnostic = null;
   }
+}
+
+/**
+ * 给错误补上「是哪个账号/渠道/分组失败的」。
+ *
+ * 语义：**传了值就覆盖，没传保留旧值**（`context.x ?? err.diagnostic?.x`）。
+ *
+ * 为什么是这个语义而不是「只填第一次」：错误在循环里被反复赋值
+ * （`lastError = ...`），**最后一次**才是真正抛出给客户端的那次，
+ * 也就是用户看到的那条。所以谁最后失败就记谁。
+ * 反过来，同一对象若被重复补充（比如先记账号、再补分组），
+ * 没传的字段会保留，不会因为补一次就丢一半信息。
+ */
+export function withUpstreamContext(err, context) {
+  if (!(err instanceof UpstreamError)) return err;
+  err.diagnostic = {
+    family: context.family ?? err.diagnostic?.family ?? null,
+    provider: context.provider ?? err.diagnostic?.provider ?? null,
+    channelName: context.channelName ?? err.diagnostic?.channelName ?? null,
+    accountId: context.accountId ?? err.diagnostic?.accountId ?? null,
+    accountLabel: context.accountLabel ?? err.diagnostic?.accountLabel ?? null,
+    groupName: context.groupName ?? err.diagnostic?.groupName ?? null,
+    relayId: context.relayId ?? err.diagnostic?.relayId ?? null,
+    model: context.model ?? err.diagnostic?.model ?? null,
+  };
+  return err;
 }
 
 /**
@@ -816,6 +857,35 @@ export async function callChatUpstream(opts) {
       throw new UpstreamError(503, "no_available_account", "该模型暂无可用账号");
     }
     const { account, accessToken, refreshToken: rt, needsRefresh } = picked;
+
+    /**
+     * 记录一次失败，并把「是哪个账号/渠道」写进错误对象（2026-11-05）。
+     *
+     * ── 为什么需要 ──────────────────────────────────────────
+     * 调用记录此前对失败请求只写 provider/accountId = null，因为错误抛到
+     * messages-server 时那里不知道是谁失败的。排查「这个 429 是哪个渠道报的」
+     * 只能靠猜。这里在抛错的第一现场把上下文记下来，日志直接可查。
+     */
+    const fail = (status, code, message) => withUpstreamContext(
+      new UpstreamError(status, code, message),
+      {
+        // provider 在本循环稍后才声明（第 866 行附近），fail 只在调用时求值，
+        // 那时已赋值；用可选链避免 TDZ 之外的意外。
+        family: provider?.family || account.provider,
+        provider: account.provider,
+        accountId: account.id,
+        accountLabel: account.label || null,
+        // group 只存在于分组路径，非分组路径用 typeof 判断避免 ReferenceError
+        groupName: typeof group !== "undefined" ? (group?.name || null) : null,
+        // relayId 这里**不能**写 effectiveRelay：它在第 1148 行才声明，
+        // 而本闭包在这之前的失败路径（专用通道 429/402/403 等）就会被调用，
+        // 访问未初始化的 const 会抛 ReferenceError，把错误处理本身炸掉
+        // （表现为客户端拿到 500、记录里是 ReferenceError 而不是真错误）。
+        // 1148 行之后的失败确实有 relay 信息，但当时还没解析出来，记 null 是诚实的。
+        relayId: null,
+        model: modelInfo?.modelId || null,
+      },
+    );
     // 该账号本次失败：粘性会话不再指回它，下轮 attempt 换号后重绑新账号。
     // 必须在 catpaw/special 分支之前定义（那边失败路径也要 evict）。
     const evictBinding = () => {
@@ -826,7 +896,7 @@ export async function callChatUpstream(opts) {
     };
     const provider = getProvider(account.provider);
     if (!provider) {
-      lastError = new UpstreamError(500, "provider_missing", `未知 provider：${account.provider}`);
+      lastError = fail(500, "provider_missing", `未知 provider：${account.provider}`);
       // 失效绑定不再保留：该账号连 provider 都缺失，粘住只会重复失败
       evictBinding();
       continue;
@@ -852,7 +922,7 @@ export async function callChatUpstream(opts) {
           if (sessionKey && sessions.get(sessionKey)?.accountId === account.id) sessions.delete(sessionKey);
           await markAccountInvalid(account, opts.persistAccountPatch, err.message);
           setCooldown(account.id, 300_000);
-          lastError = new UpstreamError(401, "upstream_auth", err.message);
+          lastError = fail(401, "upstream_auth", err.message);
           continue;
         }
         logWarn("oauth", `临期续期失败，继续使用现有凭据：${account.provider}（${err?.message || err}）`);
@@ -909,14 +979,14 @@ export async function callChatUpstream(opts) {
         return { upstreamResponse, account, modelInfo, provider, relay: catpawRelay };
       } catch (err) {
         if (catpawAbort.signal.aborted) {
-          lastError = new UpstreamError(499, "client_closed_request", "客户端已断开");
+          lastError = fail(499, "client_closed_request", "客户端已断开");
           break;
         }
         // 与分组路径同语义：冷却本账号、记错误、换下一个账号，而不是直接中止整个循环。
         // 直接 throw 会跳过其它 provider 的账号（同名模型可能同时挂在 codebuddy 等渠道上）。
         evictBinding();
         setCooldown(account.id, 30_000);
-        lastError = new UpstreamError(502, "catpaw_error", err.message || "CatPaw 上游失败");
+        lastError = fail(502, "catpaw_error", err.message || "CatPaw 上游失败");
         continue;
       }
       // callCatpawChat 失败一律抛错（上方 catch 已按账号粒度切号），成功则同步
@@ -941,7 +1011,7 @@ export async function callChatUpstream(opts) {
       specialRelay = outcome.relay;
     } catch (err) {
       setCooldown(account.id, 30_000);
-      lastError = new UpstreamError(502, "upstream_error", err.message || "上游不可达");
+      lastError = fail(502, "upstream_error", err.message || "上游不可达");
       continue;
     }
     // 专用通道（catpaw / minimax / trae / qoder / cline / autoclaw / accio /
@@ -960,7 +1030,7 @@ export async function callChatUpstream(opts) {
         evictBinding();
         await markAccountInvalid(account, opts.persistAccountPatch, forced.message);
         setCooldown(account.id, 300_000);
-        lastError = new UpstreamError(401, "upstream_auth", forced.message);
+        lastError = fail(401, "upstream_auth", forced.message);
         continue;
       }
       if (forced?.accessToken) {
@@ -983,7 +1053,7 @@ export async function callChatUpstream(opts) {
           specialRelay = retried.relay;
         } catch (err) {
           setCooldown(account.id, 30_000);
-          lastError = new UpstreamError(502, "upstream_error", err.message || "上游不可达");
+          lastError = fail(502, "upstream_error", err.message || "上游不可达");
           continue;
         }
       }
@@ -1027,25 +1097,25 @@ export async function callChatUpstream(opts) {
         // 其余渠道按 retry-after。详见 isQuotaExhaustion429() 的注释。
         if (isQuotaExhaustion429(account, special)) {
           setCooldown(account.id, quotaExhaustedCooldownMs(account));
-          lastError = new UpstreamError(429, "upstream_quota", message);
+          lastError = fail(429, "upstream_quota", message);
           logInfo("gateway", `上游 429 额度用完：${account.id.slice(0, 12)}（冷却至该号额度重置时刻）`);
         } else {
           setCooldown(account.id, retryAfterMs(special));
-          lastError = new UpstreamError(429, "upstream_rate_limited", message);
+          lastError = fail(429, "upstream_rate_limited", message);
         }
       } else if (special.status === 402 || QUOTA_TEXT_RE.test(message)) {
         setCooldown(account.id, dailyQuotaCooldownMs(account, nextDayFourAm()));
-        lastError = new UpstreamError(402, "upstream_quota", message);
+        lastError = fail(402, "upstream_quota", message);
       } else if (special.status === 403) {
         setCooldown(account.id, 5 * 60_000);
-        lastError = new UpstreamError(403, "upstream_forbidden", message);
+        lastError = fail(403, "upstream_forbidden", message);
       } else if (special.status >= 500) {
         setCooldown(account.id, 60_000);
-        lastError = new UpstreamError(special.status, "upstream_unavailable", message);
+        lastError = fail(special.status, "upstream_unavailable", message);
       } else {
         // 请求级失败（400/404/409…）：同渠道重放无意义，不冷却，换号/换渠道重试
         tried400.add(account.id);
-        lastError = new UpstreamError(special.status, "upstream_rejected", message);
+        lastError = fail(special.status, "upstream_rejected", message);
         logInfo("gateway", `上游 ${special.status}：${account.id.slice(0, 12)}（换号/换渠道重试）`, { message });
       }
       continue;
@@ -1093,7 +1163,24 @@ export async function callChatUpstream(opts) {
      * 抽成函数是为了支持「401 → 强制续期 → 原样重试一次」：重试必须复用完全相同的
      * 请求体与头，只换 token，否则重试出来的结果不可比。
      */
+    // ── 出口必须对齐（2026-11-04 借鉴 zcode2api）──────────────────
+    // 验证码 token 与**求解时的出口 IP** 绑定。若请求走中继、求解走本机，
+    // 上游看到「token 是 A IP 解的、请求从 B IP 来」会判 unusual activity（3012）。
+    // 所以把本次请求的出网通道翻译成 Chromium 代理传给求解器；
+    // HTTP 中继（x-relay 协议）Chromium 用不了 → 返回 null → 宁可不带验证码，
+    // 也不要带一枚出口必错的 token（那反而主动触发风控）。
+    // 声明在 performFetch 外层：3012 清桶在响应处理里读 captchaEgress，
+    // 声明进函数内部会让响应处理拿到 ReferenceError（2026-11-05 事故根因）。
+    // 声明在 performFetch 外层：3012 清桶在响应处理里读 captchaEgress，
+    // 声明进函数内部会让响应处理拿到 ReferenceError（2026-11-05 事故根因）。
+    //
+    // 注意：captchaHeaders 也提到了外层（同样是为了让响应处理能读到），
+    // 所以**必须在每次 performFetch 开头重置**，否则 401 续期重试时会复用
+    // 上一次的旧验证码头（旧行为是每次调用重新取）。
+    let captchaHeaders = {};
+    let captchaEgress = "";
     const performFetch = async (tokenValue, bodyOverride = null) => {
+      captchaHeaders = {};
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), FIRST_BYTE_TIMEOUT_MS);
       if (opts.requestAborted) {
@@ -1104,16 +1191,6 @@ export async function callChatUpstream(opts) {
       // Z.AI Coding Plan（JWT）通道要求阿里云无痕验证参数，否则上游按风控拒绝。
       // 用凭据形态判断：JWT 是 3 段点分；API Key 形态（apiKey.secret 或裸 key）不需要验证码。
       // 取参数走预解池，稳态下是内存命中。
-      //
-      // ── 出口必须对齐（2026-11-04 借鉴 zcode2api）──────────────────
-      // 验证码 token 与**求解时的出口 IP** 绑定。若请求走中继、求解走本机，
-      // 上游看到「token 是 A IP 解的、请求从 B IP 来」会判 unusual activity（3012）。
-      // 所以把本次请求的出网通道翻译成 Chromium 代理传给求解器；
-      // HTTP 中继（x-relay 协议）Chromium 用不了 → 返回 null → 宁可不带验证码，
-      // 也不要带一枚出口必错的 token（那反而主动触发风控）。
-      let captchaHeaders = {};
-      // 记下本次验证码的出口，供 3012 时清桶（作用域要覆盖到响应处理）
-      let captchaEgress = "";
       const tokenStr = String(tokenValue || "");
       const isJwt = tokenStr.split(".").length === 3 && !tokenStr.includes(" ");
       if (account.provider === "zcode-zai" && isJwt) {
@@ -1207,7 +1284,7 @@ export async function callChatUpstream(opts) {
         evictBinding();
         await markAccountInvalid(account, opts.persistAccountPatch, forced.message);
         setCooldown(account.id, 300_000);
-        lastError = new UpstreamError(401, "upstream_auth", forced.message);
+        lastError = fail(401, "upstream_auth", forced.message);
         continue;
       }
       if (forced?.accessToken) {
@@ -1271,14 +1348,14 @@ export async function callChatUpstream(opts) {
       const textSaysQuota = QUOTA_TEXT_RE.test(limitedText);
       if (isQuotaExhaustion429(account, res) || textSaysQuota) {
         setCooldown(account.id, quotaExhaustedCooldownMs(account));
-        lastError = new UpstreamError(429, "upstream_quota", "上游日额度已用完（冷却至次日）");
+        lastError = fail(429, "upstream_quota", "上游日额度已用完（冷却至次日）");
         logInfo(
           "gateway",
           `上游 429 额度用完：${account.id.slice(0, 12)}（${textSaysQuota ? "按响应文案判定，" : ""}冷却至该号额度重置时刻）`
         );
       } else {
         setCooldown(account.id, retryAfterMs(res));
-        lastError = new UpstreamError(429, "upstream_rate_limited", "上游限流");
+        lastError = fail(429, "upstream_rate_limited", "上游限流");
         logInfo("gateway", `上游 429：${account.id.slice(0, 12)}（冷却后换号）`);
       }
       continue;
@@ -1286,13 +1363,13 @@ export async function callChatUpstream(opts) {
     if (res.status === 402) {
       evictBinding();
       setCooldown(account.id, dailyQuotaCooldownMs(account, nextDayFourAm()));
-      lastError = new UpstreamError(402, "upstream_quota", "上游额度不足");
+      lastError = fail(402, "upstream_quota", "上游额度不足");
       continue;
     }
     if (res.status === 403) {
       evictBinding();
       setCooldown(account.id, 5 * 60_000);
-      lastError = new UpstreamError(403, "upstream_forbidden", "上游拒绝访问");
+      lastError = fail(403, "upstream_forbidden", "上游拒绝访问");
       continue;
     }
     if (res.status === 400) {
@@ -1304,11 +1381,11 @@ export async function callChatUpstream(opts) {
       if (QUOTA_TEXT_RE.test(message)) {
         const retryMs = retryAfterMs(res, 0);
         setCooldown(account.id, retryMs > 0 ? retryMs : dailyQuotaCooldownMs(account, nextDayFourAm()));
-        lastError = new UpstreamError(402, "upstream_quota", message);
+        lastError = fail(402, "upstream_quota", message);
       } else {
         const retryMs = pairing ? 0 : retryAfterMs(res, 0);
         if (retryMs > 0) setCooldown(account.id, retryMs);
-        lastError = new UpstreamError(400, "upstream_rejected", message);
+        lastError = fail(400, "upstream_rejected", message);
         logInfo("gateway", `上游 400：${account.id.slice(0, 12)}（换号/换渠道重试）`, { message });
       }
       continue;
@@ -1316,7 +1393,7 @@ export async function callChatUpstream(opts) {
     if (res.status >= 500) {
       evictBinding();
       setCooldown(account.id, 60_000);
-      lastError = new UpstreamError(res.status, "upstream_unavailable", "上游临时不可用");
+      lastError = fail(res.status, "upstream_unavailable", "上游临时不可用");
       continue;
     }
     if (res.status >= 300) {
@@ -1327,9 +1404,9 @@ export async function callChatUpstream(opts) {
       if (QUOTA_TEXT_RE.test(message)) {
         const retryMs = retryAfterMs(res, 0);
         setCooldown(account.id, retryMs > 0 ? retryMs : dailyQuotaCooldownMs(account, nextDayFourAm()));
-        lastError = new UpstreamError(402, "upstream_quota", message);
+        lastError = fail(402, "upstream_quota", message);
       } else {
-        lastError = new UpstreamError(res.status, "upstream_rejected", message);
+        lastError = fail(res.status, "upstream_rejected", message);
         logInfo("gateway", `上游 ${res.status}：${account.id.slice(0, 12)}（换号/换渠道重试）`, { message });
       }
       continue;
@@ -1513,6 +1590,29 @@ async function callGroupUpstream(opts, group) {
     if (attempts >= MAX_ATTEMPTS) break;
     attempts += 1;
     const { account, accessToken, refreshToken: rt, needsRefresh, member, index, customChannel } = candidate;
+
+    /**
+     * 记录一次失败，并带上「哪个分组的哪个成员/账号」（2026-11-05）。
+     * 与非分组路径的 fail() 同义：让调用记录能直接看出失败来源，
+     * 而不是只留一个 provider: null。
+     */
+    const fail = (status, code, message) => withUpstreamContext(
+      new UpstreamError(status, code, message),
+      {
+        // 自定义渠道成员的 family 必须统一成 "custom"（2026-11-05 审计 P2）：
+        // 前端按 `row.family === "custom"` 筛自定义渠道记录，若这里给的是
+        // 渠道 id（ch-xxx），那条失败记录在筛选视图里就查不到 —— 与下面
+        // catch 兜底分支（family: "custom"）口径不一致。
+        family: customChannel ? "custom" : (member?.provider || account?.provider || null),
+        provider: customChannel ? `custom/${customChannel.id}` : (account?.provider || member?.provider || null),
+        channelName: customChannel?.name || null,
+        accountId: account?.id || null,
+        accountLabel: account?.label || null,
+        groupName: group?.name || null,
+        relayId: null,
+        model: member?.model || null,
+      },
+    );
     if (customChannel) {
       // 自定义渠道成员：走渠道自身凭据与协议，不参与账号刷新/冷却语义
       try {
@@ -1531,9 +1631,9 @@ async function callGroupUpstream(opts, group) {
           evictBinding(account);
           if (QUOTA_TEXT_RE.test(message)) {
             setCooldown(account.id, dailyQuotaCooldownMs(account, nextDayFourAm()));
-            lastError = new UpstreamError(402, "upstream_quota", message);
+            lastError = fail(402, "upstream_quota", message);
           } else {
-            lastError = new UpstreamError(custom.upstreamResponse.status, "upstream_rejected", message);
+            lastError = fail(custom.upstreamResponse.status, "upstream_rejected", message);
             logInfo("gateway", `分组 ${group.name} 自定义渠道 ${customChannel.name} HTTP ${custom.upstreamResponse.status}（切下个成员）`, { message });
           }
           continue;
@@ -1557,10 +1657,18 @@ async function callGroupUpstream(opts, group) {
         };
       } catch (err) {
         evictBinding(account);
-        // 4xx 鉴权/请求错误不重试同一个渠道，但仍切下一个成员
+        // 4xx 鉴权/请求错误不重试同一个渠道，但仍切下一个成员。
+        // 两条分支都要带上诊断 —— 否则自定义渠道失败在记录里又是 provider: null。
         lastError = err instanceof UpstreamError
-          ? err
-          : new UpstreamError(502, "custom_channel_error", err.message || "自定义渠道不可达");
+          ? withUpstreamContext(err, {
+              family: "custom",
+              provider: `custom/${customChannel?.id || "unknown"}`,
+              channelName: customChannel?.name || null,
+              accountLabel: null,
+              groupName: group?.name || null,
+              model: member?.model || null,
+            })
+          : fail(502, "custom_channel_error", err.message || "自定义渠道不可达");
         continue;
       }
     }
@@ -1583,12 +1691,12 @@ async function callGroupUpstream(opts, group) {
           evictBinding(account);
           await markAccountInvalid(account, opts.persistAccountPatch, err.message);
           setCooldown(account.id, 300_000);
-          lastError = new UpstreamError(401, "upstream_auth", err.message);
+          lastError = fail(401, "upstream_auth", err.message);
           continue;
         }
         evictBinding(account);
         setCooldown(account.id, 30_000);
-        lastError = new UpstreamError(502, "upstream_error", err.message || "令牌刷新失败");
+        lastError = fail(502, "upstream_error", err.message || "令牌刷新失败");
         continue;
       }
       if (refreshed) {
@@ -1655,7 +1763,7 @@ async function callGroupUpstream(opts, group) {
       } catch (err) {
         // 客户端主动断开：不冷却成员，直接结束整组尝试
         if (catpawAbort.signal.aborted) {
-          lastError = new UpstreamError(499, "client_closed_request", "客户端已断开");
+          lastError = fail(499, "client_closed_request", "客户端已断开");
           break;
         }
         const status = Number(err?.status || err?.statusCode) || 502;
@@ -1664,28 +1772,28 @@ async function callGroupUpstream(opts, group) {
         if (status === 402 || QUOTA_TEXT_RE.test(message)) {
           await recordGroupQuotaExhaustion(account, group);
           setCooldown(account.id, dailyQuotaCooldownMs(account, nextDayFourAm()));
-              lastError = new UpstreamError(402, "upstream_quota", message);
+              lastError = fail(402, "upstream_quota", message);
         } else if (status === 401 || status === 403) {
           setCooldown(account.id, status === 401 ? 60_000 : 5 * 60_000);
-          lastError = new UpstreamError(status, "upstream_auth", message);
+          lastError = fail(status, "upstream_auth", message);
         } else if (status === 429) {
           // 429 分两种：额度用完 → 冷却到该号自己的重置时刻；真·限流 → 60 秒。
           // 适配器抛错时可以用 err.quotaExhausted = true 显式标注（见
           // isQuotaExhaustion429 的注释），这里一并认。
           if (err?.quotaExhausted === true || isQuotaExhaustion429(account)) {
             setCooldown(account.id, quotaExhaustedCooldownMs(account));
-            lastError = new UpstreamError(429, "upstream_quota", message);
+            lastError = fail(429, "upstream_quota", message);
             logInfo("gateway", `上游 429 额度用完：${account.id.slice(0, 12)}（冷却至该号额度重置时刻）`);
           } else {
             setCooldown(account.id, 60_000);
-            lastError = new UpstreamError(429, "upstream_rate_limited", message);
+            lastError = fail(429, "upstream_rate_limited", message);
           }
         } else if (status >= 500) {
           setCooldown(account.id, 60_000);
-          lastError = new UpstreamError(status, "upstream_unavailable", message);
+          lastError = fail(status, "upstream_unavailable", message);
         } else {
           setCooldown(account.id, 30_000);
-          lastError = new UpstreamError(status, "catpaw_error", message);
+          lastError = fail(status, "catpaw_error", message);
         }
         continue;
       }
@@ -1720,22 +1828,22 @@ async function callGroupUpstream(opts, group) {
         const textSaysQuota = QUOTA_TEXT_RE.test(errMessage);
         if (isQuotaExhaustion429(account, null, err) || textSaysQuota) {
           setCooldown(account.id, quotaExhaustedCooldownMs(account));
-          lastError = new UpstreamError(429, "upstream_quota", errMessage);
+          lastError = fail(429, "upstream_quota", errMessage);
           logInfo("gateway", `上游 429 额度用完（抛错路径）：${account.id.slice(0, 12)}（冷却至该号额度重置时刻）`);
         } else {
           setCooldown(account.id, 60_000);
-          lastError = new UpstreamError(429, "upstream_rate_limited", errMessage);
+          lastError = fail(429, "upstream_rate_limited", errMessage);
         }
         continue;
       }
       if (errStatus === 402) {
         await recordGroupQuotaExhaustion(account, group);
         setCooldown(account.id, dailyQuotaCooldownMs(account, nextDayFourAm()));
-        lastError = new UpstreamError(402, "upstream_quota", errMessage);
+        lastError = fail(402, "upstream_quota", errMessage);
         continue;
       }
       setCooldown(account.id, 30_000);
-      lastError = new UpstreamError(502, "upstream_error", errMessage);
+      lastError = fail(502, "upstream_error", errMessage);
       continue;
     }
     // 专用通道成员的 401 → 强制续期 → 重试一次（与非分组路径同语义）。
@@ -1749,7 +1857,7 @@ async function callGroupUpstream(opts, group) {
         evictBinding(account);
         await markAccountInvalid(account, opts.persistAccountPatch, forced.message);
         setCooldown(account.id, 300_000);
-        lastError = new UpstreamError(401, "upstream_auth", forced.message);
+        lastError = fail(401, "upstream_auth", forced.message);
         continue;
       }
       if (forced?.accessToken) {
@@ -1773,7 +1881,7 @@ async function callGroupUpstream(opts, group) {
         } catch (err) {
           evictBinding(account);
           setCooldown(account.id, 30_000);
-          lastError = new UpstreamError(502, "upstream_error", err.message || "上游不可达");
+          lastError = fail(502, "upstream_error", err.message || "上游不可达");
           continue;
         }
       }
@@ -1827,24 +1935,24 @@ async function callGroupUpstream(opts, group) {
         // 其余渠道按 retry-after。详见 isQuotaExhaustion429() 的注释。
         if (isQuotaExhaustion429(account, special)) {
           setCooldown(account.id, quotaExhaustedCooldownMs(account));
-          lastError = new UpstreamError(429, "upstream_quota", message);
+          lastError = fail(429, "upstream_quota", message);
           logInfo("gateway", `上游 429 额度用完：${account.id.slice(0, 12)}（冷却至该号额度重置时刻）`);
         } else {
           setCooldown(account.id, retryAfterMs(special));
-          lastError = new UpstreamError(429, "upstream_rate_limited", message);
+          lastError = fail(429, "upstream_rate_limited", message);
         }
       } else if (special.status === 402 || QUOTA_TEXT_RE.test(message)) {
         await recordGroupQuotaExhaustion(account, group);
         setCooldown(account.id, dailyQuotaCooldownMs(account, nextDayFourAm()));
-          lastError = new UpstreamError(402, "upstream_quota", message);
+          lastError = fail(402, "upstream_quota", message);
       } else if (special.status === 403) {
         setCooldown(account.id, 5 * 60_000);
-        lastError = new UpstreamError(403, "upstream_forbidden", message);
+        lastError = fail(403, "upstream_forbidden", message);
       } else if (special.status >= 500) {
         setCooldown(account.id, 60_000);
-        lastError = new UpstreamError(special.status, "upstream_unavailable", message);
+        lastError = fail(special.status, "upstream_unavailable", message);
       } else {
-        lastError = new UpstreamError(special.status, "upstream_rejected", message);
+        lastError = fail(special.status, "upstream_rejected", message);
         logInfo("gateway", `分组 ${group.name} 上游 ${special.status}：${account.id.slice(0, 12)}（切下个成员）`, { message });
       }
       continue;
@@ -1889,8 +1997,18 @@ async function callGroupUpstream(opts, group) {
       ? (url, init) => relayFetch(effectiveRelay, url, init)
       : (url, init) => directFetch(url, init);
 
+    // 声明在 performFetch 外层：3012 清桶在响应处理里读 captchaEgress，
+    // 声明进函数内部会让响应处理拿到 ReferenceError（2026-11-05 事故根因）。
+    // 出口必须与本次请求一致，否则 token 绑的 IP 与请求 IP 不符 → 3012
+    // （详见非分组路径同名位置的说明）。
+    //
+    // 同非分组路径：captchaHeaders 提到外层后必须在每次调用开头重置，
+    // 否则 401 续期重试会复用上一次的旧验证码头。
+    let captchaHeaders = {};
+    let captchaEgress = "";
     // 与非分组路径同一套：发一次请求（可换 token 重发），支持 401 后续期重试
     const performFetch = async (tokenValue, bodyOverride = null) => {
+      captchaHeaders = {};
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), FIRST_BYTE_TIMEOUT_MS);
       if (opts.requestAborted) {
@@ -1899,11 +2017,6 @@ async function callGroupUpstream(opts, group) {
         });
       }
       // Z.AI Coding Plan（JWT）通道要求阿里云无痕验证参数，否则上游按风控拒绝。
-      // 出口必须与本次请求一致，否则 token 绑的 IP 与请求 IP 不符 → 3012
-      // （详见调用点上方 1083 行附近的说明）。
-      let captchaHeaders = {};
-      // 记下本次验证码的出口，供 3012 时清桶（作用域要覆盖到响应处理）
-      let captchaEgress = "";
       const tokenStr = String(tokenValue || "");
       const isJwt = tokenStr.split(".").length === 3 && !tokenStr.includes(" ");
       if (account.provider === "zcode-zai" && isJwt) {
@@ -1951,7 +2064,7 @@ async function callGroupUpstream(opts, group) {
         clearTimeout(timeout);
         evictBinding(account);
         setCooldown(account.id, 30_000);
-        lastError = new UpstreamError(502, "upstream_error", "上游不可达");
+        lastError = fail(502, "upstream_error", "上游不可达");
         return null;
       }
     };
@@ -1984,7 +2097,7 @@ async function callGroupUpstream(opts, group) {
         evictBinding(account);
         await markAccountInvalid(account, opts.persistAccountPatch, forced.message);
         setCooldown(account.id, 300_000);
-        lastError = new UpstreamError(401, "upstream_auth", forced.message);
+        lastError = fail(401, "upstream_auth", forced.message);
         continue;
       }
       if (forced?.accessToken) {
@@ -2029,11 +2142,11 @@ async function callGroupUpstream(opts, group) {
       const textSaysQuota = QUOTA_TEXT_RE.test(limitedText);
       if (isQuotaExhaustion429(account, res) || textSaysQuota) {
         setCooldown(account.id, quotaExhaustedCooldownMs(account));
-        lastError = new UpstreamError(429, "upstream_quota", "上游日额度已用完（冷却至次日）");
+        lastError = fail(429, "upstream_quota", "上游日额度已用完（冷却至次日）");
         logInfo("gateway", `上游 429 额度用完：${account.id.slice(0, 12)}（${textSaysQuota ? "按响应文案判定，" : ""}冷却至该号额度重置时刻）`);
       } else {
         setCooldown(account.id, retryAfterMs(res));
-        lastError = new UpstreamError(429, "upstream_rate_limited", "上游限流");
+        lastError = fail(429, "upstream_rate_limited", "上游限流");
       }
       continue;
     }
@@ -2041,13 +2154,13 @@ async function callGroupUpstream(opts, group) {
       evictBinding(account);
       await recordGroupQuotaExhaustion(account, group);
       setCooldown(account.id, dailyQuotaCooldownMs(account, nextDayFourAm()));
-      lastError = new UpstreamError(402, "upstream_quota", "上游额度不足");
+      lastError = fail(402, "upstream_quota", "上游额度不足");
       continue;
     }
     if (res.status === 403) {
       evictBinding(account);
       setCooldown(account.id, 5 * 60_000);
-      lastError = new UpstreamError(403, "upstream_forbidden", "上游拒绝访问");
+      lastError = fail(403, "upstream_forbidden", "上游拒绝访问");
       continue;
     }
     if (res.status === 400) {
@@ -2058,11 +2171,11 @@ async function callGroupUpstream(opts, group) {
         await recordGroupQuotaExhaustion(account, group);
         const retryMs = retryAfterMs(res, 0);
         setCooldown(account.id, retryMs > 0 ? retryMs : dailyQuotaCooldownMs(account, nextDayFourAm()));
-          lastError = new UpstreamError(402, "upstream_quota", message);
+          lastError = fail(402, "upstream_quota", message);
       } else {
         const retryMs = pairing ? 0 : retryAfterMs(res, 0);
         if (retryMs > 0) setCooldown(account.id, retryMs);
-        lastError = new UpstreamError(400, "upstream_rejected", message);
+        lastError = fail(400, "upstream_rejected", message);
         logInfo("gateway", `分组 ${group.name} 上游 400：${account.id.slice(0, 12)}（切下个成员）`, { message });
       }
       continue;
@@ -2070,7 +2183,7 @@ async function callGroupUpstream(opts, group) {
     if (res.status >= 500) {
       evictBinding(account);
       setCooldown(account.id, 60_000);
-      lastError = new UpstreamError(res.status, "upstream_unavailable", "上游临时不可用");
+      lastError = fail(res.status, "upstream_unavailable", "上游临时不可用");
       continue;
     }
     if (res.status >= 300) {
@@ -2081,9 +2194,9 @@ async function callGroupUpstream(opts, group) {
         await recordGroupQuotaExhaustion(account, group);
         const retryMs = retryAfterMs(res, 0);
         setCooldown(account.id, retryMs > 0 ? retryMs : dailyQuotaCooldownMs(account, nextDayFourAm()));
-          lastError = new UpstreamError(402, "upstream_quota", message);
+          lastError = fail(402, "upstream_quota", message);
       } else {
-        lastError = new UpstreamError(res.status, "upstream_rejected", message);
+        lastError = fail(res.status, "upstream_rejected", message);
         logInfo("gateway", `分组 ${group.name} 上游 ${res.status}：${account.id.slice(0, 12)}（切下个成员）`, { message });
       }
       continue;
@@ -2182,7 +2295,20 @@ async function callCustomUpstream(opts, { channel, modelId, fullId }) {
     try {
       res = await doFetch(url, { method: "POST", headers, body: upstreamBody, signal: AbortSignal.timeout(300_000) });
     } catch (err) {
-      lastError = new UpstreamError(502, "custom_channel_error", err.message || "自定义渠道不可达");
+      // 自定义渠道也要带诊断（同下面的状态码分支）
+      lastError = withUpstreamContext(
+        new UpstreamError(502, "custom_channel_error", err.message || "自定义渠道不可达"),
+        {
+          family: "custom",
+          provider: `custom/${channel.id}`,
+          channelName: channel.name || null,
+          accountId: null,
+          accountLabel: `密钥 ${i + 1}`,
+          groupName: null,
+          relayId: null,
+          model: modelId,
+        },
+      );
       continue;
     }
 
@@ -2225,10 +2351,23 @@ async function callCustomUpstream(opts, { channel, modelId, fullId }) {
     const why = res.status === 401 || res.status === 403
       ? "鉴权失败"
       : res.status === 429 ? "限流" : res.status === 402 ? "额度不足" : "上游不可用";
-    lastError = new UpstreamError(
-      res.status === 401 || res.status === 403 ? 502 : res.status,
-      res.status === 401 || res.status === 403 ? "custom_channel_auth" : "custom_channel_error",
-      `自定义渠道${why}（密钥 ${i + 1}/${attempts.length}）`
+    // 自定义渠道也要带诊断：否则记录里同样是 provider: null，查不出是哪个渠道
+    lastError = withUpstreamContext(
+      new UpstreamError(
+        res.status === 401 || res.status === 403 ? 502 : res.status,
+        res.status === 401 || res.status === 403 ? "custom_channel_auth" : "custom_channel_error",
+        `自定义渠道${why}（密钥 ${i + 1}/${attempts.length}）`,
+      ),
+      {
+        family: "custom",
+        provider: `custom/${channel.id}`,
+        channelName: channel.name || null,
+        accountId: null,
+        accountLabel: `密钥 ${i + 1}`,
+        groupName: null,
+        relayId: customRelay?.id || null,
+        model: modelId,
+      },
     );
     try { await res.body?.cancel(); } catch { /* ignore */ }
     if (attempts.length > 1) {
