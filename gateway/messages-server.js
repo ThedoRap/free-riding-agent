@@ -459,6 +459,8 @@ export async function handleMessages(req, res, deps) {
     let loopTruncated = false;
     // 重试前的复读结果：重试失败（抛错或返回错误响应）时回落到它再截断
     let lastAggregated = null;
+    // 重试失败回落：调用记录要能与「重试成功」区分开
+    let retryFallback = false;
 
     /** 截断到复读起点；命中返回 true。 */
     const applyTruncation = (agg, source) => {
@@ -508,6 +510,7 @@ export async function handleMessages(req, res, deps) {
       if (aggregated?.error && lastAggregated) {
         logWarn("gateway", `[LOOP] 重试返回错误响应（${aggregated.error.message || "unknown"}），回落到截断`);
         aggregated = lastAggregated;
+        retryFallback = true;
         applyTruncation(aggregated, "重试失败回落");
         break;
       }
@@ -560,7 +563,8 @@ export async function handleMessages(req, res, deps) {
           currentResponse = currentResult.upstreamResponse;
           continue;
         } catch (err) {
-          if (isClientDisconnect(err, req, res)) {
+          // 上游错误不是客户端断开（req 读完 body 后 destroyed 常为 true，会误判成断开）
+          if (!(err instanceof UpstreamError) && isClientDisconnect(err, req, res)) {
             logWarn("inbound", `客户端在重试期间断开：${err?.message || err}`);
             await appendRequest({
               ...logFields,
@@ -572,6 +576,8 @@ export async function handleMessages(req, res, deps) {
             return;
           }
           logWarn("gateway", `[LOOP] 重试请求失败：${err?.message || err}`);
+          retryFallback = true;
+          applyTruncation(aggregated, "重试请求失败");
           break;
         }
       }
@@ -602,7 +608,13 @@ export async function handleMessages(req, res, deps) {
       completionTokens: aggregated?.usage?.completion_tokens ?? null,
       cachedTokens: aggregatedCache.cachedTokens,
       cacheCreationTokens: aggregatedCache.cacheCreationTokens,
-      error: loopTruncated ? "repetition_loop_truncated" : retried > 0 ? "repetition_loop_retried" : null,
+      error: retryFallback
+        ? "repetition_loop_retry_failed"
+        : loopTruncated
+          ? "repetition_loop_truncated"
+          : retried > 0
+            ? "repetition_loop_retried"
+            : null,
     });
     sendJson(res, 200, openAIToAnthropicResponse(aggregated, currentResult.modelInfo.modelId));
     return;

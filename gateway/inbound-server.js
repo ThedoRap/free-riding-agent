@@ -466,6 +466,8 @@ export async function handleChatCompletions(req, res, deps) {
   // 重试前的复读结果：重试失败（抛错或返回错误响应）时回落到它再截断，
   // 否则「重试失败」会把原本可截断的答案变成整个请求 502。
   let lastAggregated = null;
+  // 重试失败回落：调用记录要能与「重试成功」区分开
+  let retryFallback = false;
 
   /** 截断到复读起点；命中返回 true。 */
   const applyTruncation = (agg, source) => {
@@ -516,6 +518,7 @@ export async function handleChatCompletions(req, res, deps) {
     if (aggregated?.error && lastAggregated) {
       logWarn("gateway", `[LOOP] 重试返回错误响应（${aggregated.error.message || "unknown"}），回落到截断`);
       aggregated = lastAggregated;
+      retryFallback = true;
       applyTruncation(aggregated, "重试失败回落");
       break;
     }
@@ -557,7 +560,10 @@ export async function handleChatCompletions(req, res, deps) {
         currentResponse = currentResult.upstreamResponse;
         continue;
       } catch (err) {
-        if (isClientDisconnect(err, req, res)) {
+        // 上游错误（UpstreamError）不是客户端断开：req 读完 body 后 destroyed 常为 true，
+        // 直接交给 isClientDisconnect 会把「重试失败」误判成断开，从而 closeWithoutResponse
+        // 让客户端只看到 socket hang up。
+        if (!(err instanceof UpstreamError) && isClientDisconnect(err, req, res)) {
           logWarn("inbound", `客户端在重试期间断开：${err?.message || err}`);
           await appendRequest({
             ...logFields,
@@ -570,6 +576,8 @@ export async function handleChatCompletions(req, res, deps) {
         }
         // 重试请求本身失败：用上一次的聚合结果走截断，不让整个请求失败
         logWarn("gateway", `[LOOP] 重试请求失败：${err?.message || err}`);
+        retryFallback = true;
+        applyTruncation(aggregated, "重试请求失败");
         break;
       }
     }
@@ -603,7 +611,13 @@ export async function handleChatCompletions(req, res, deps) {
     cachedTokens: aggregatedCache.cachedTokens,
     cacheCreationTokens: aggregatedCache.cacheCreationTokens,
     error: aggregated?.error?.message
-      || (loopTruncated ? "repetition_loop_truncated" : retried > 0 ? "repetition_loop_retried" : null),
+      || (retryFallback
+        ? "repetition_loop_retry_failed"
+        : loopTruncated
+          ? "repetition_loop_truncated"
+          : retried > 0
+            ? "repetition_loop_retried"
+            : null),
   });
   if (status >= 400) {
     logError("inbound", `上游返回 ${status}（非流式，模型 ${logFields.requestedModel || "-"}${aggregated?.error?.message ? `: ${aggregated.error.message}` : ""}）`);
