@@ -12,6 +12,26 @@ import { tokenTail } from "../util/token.js";
 export const CUSTOM_CHANNELS_FILE = () => join(gatewayDir(), "custom-channels.json");
 const VERSION = 1;
 
+/**
+ * 渠道能力（2026-11-05）：
+ *   chat   —— OpenAI / Anthropic 兼容对话（原有唯一形态）
+ *   image  —— 生图（/v1/images/generations、/v1/images/edits）
+ *   search —— 搜索（/v1/search）
+ *
+ * 以前一份自定义渠道只能跑对话，用户手上的生图 / 搜索 API 在网关里没有任何落点。
+ * 加一层 kind 后三种能力共用同一套 baseUrl + 多密钥 + 中继配置，路由按能力分流。
+ */
+export const CHANNEL_KINDS = ["chat", "image", "search"];
+
+function normalizeKind(raw) {
+  return raw === "image" || raw === "search" ? raw : "chat";
+}
+
+/** 鉴权头：bearer / x-api-key / custom（自定义头名，见 authHeader）。 */
+function normalizeAuth(raw) {
+  return raw === "x-api-key" || raw === "custom" ? raw : "bearer";
+}
+
 export function normalizeCustomChannel(raw) {
   if (!raw || typeof raw !== "object") return null;
 
@@ -38,7 +58,13 @@ export function normalizeCustomChannel(raw) {
     name: String(raw.name || ""),
     baseUrl: String(raw.baseUrl || "").replace(/\/+$/, ""),
     protocol: raw.protocol === "anthropic" ? "anthropic" : "openai",
-    auth: raw.auth === "x-api-key" ? "x-api-key" : "bearer",
+    kind: normalizeKind(raw.kind),
+    // 端点路径覆盖：生图 / 搜索上游的路径各家不同（Tavily 是 /search、
+    // Brave 是 /res/v1/web/search…），留空按 kind 的默认路径拼接。
+    endpoint: String(raw.endpoint || "").trim(),
+    auth: normalizeAuth(raw.auth),
+    // auth === "custom" 时使用的头名（Brave 的 X-Subscription-Token 这类）
+    authHeader: String(raw.authHeader || "").trim(),
     apiKeys: keys,
     // 兼容字段：取第一把，便于旧代码/旧接口读取
     apiKey: keys[0]?.apiKey || null,
@@ -109,7 +135,7 @@ function sealKeyEntries(entries, existing = []) {
   return out;
 }
 
-export async function createCustomChannel({ name, baseUrl, protocol, auth, apiKey, apiKeys, models, relayId = null }) {
+export async function createCustomChannel({ name, baseUrl, protocol, kind, endpoint, auth, authHeader, apiKey, apiKeys, models, relayId = null }) {
   const channels = await readCustomChannels();
   const sealed = sealKeyEntries(
     Array.isArray(apiKeys) ? apiKeys : apiKey ? [{ apiKey }] : []
@@ -119,11 +145,14 @@ export async function createCustomChannel({ name, baseUrl, protocol, auth, apiKe
     name,
     baseUrl: baseUrl.replace(/\/+$/, ""),
     protocol: protocol === "anthropic" ? "anthropic" : "openai",
-    auth: auth === "x-api-key" ? "x-api-key" : "bearer",
+    kind: normalizeKind(kind),
+    endpoint: String(endpoint || "").trim(),
+    auth: normalizeAuth(auth),
+    authHeader: String(authHeader || "").trim(),
     apiKeys: sealed,
     apiKey: sealed[0]?.apiKey || null,
     apiKeyTail: sealed[0]?.apiKeyTail || "",
-    models,
+    models: Array.isArray(models) ? models.map(String).filter(Boolean) : [],
     enabled: true,
     // 出网通道：渠道级绑定，null = 跟随全局默认中继 / 直连
     relayId: relayId ? String(relayId) : null,
@@ -141,7 +170,10 @@ export async function updateCustomChannel(id, patch) {
   if (patch.name !== undefined) channel.name = String(patch.name);
   if (patch.baseUrl !== undefined) channel.baseUrl = String(patch.baseUrl).replace(/\/+$/, "");
   if (patch.protocol !== undefined) channel.protocol = patch.protocol === "anthropic" ? "anthropic" : "openai";
-  if (patch.auth !== undefined) channel.auth = patch.auth === "x-api-key" ? "x-api-key" : "bearer";
+  if (patch.kind !== undefined) channel.kind = normalizeKind(patch.kind);
+  if (patch.endpoint !== undefined) channel.endpoint = String(patch.endpoint || "").trim();
+  if (patch.auth !== undefined) channel.auth = normalizeAuth(patch.auth);
+  if (patch.authHeader !== undefined) channel.authHeader = String(patch.authHeader || "").trim();
 
   const keyring = keyringKey();
   if (Array.isArray(patch.apiKeys)) {
@@ -197,7 +229,10 @@ export function customChannelForApi(channel) {
     name: channel.name,
     baseUrl: channel.baseUrl,
     protocol: channel.protocol,
+    kind: channel.kind || "chat",
+    endpoint: channel.endpoint || "",
     auth: channel.auth,
+    authHeader: channel.authHeader || "",
     // 管理台已鉴权：按用户要求同时返回明文，便于随时读取与复制。
     apiKeys: keys.map((entry, index) => ({
       index,
@@ -216,12 +251,13 @@ export function customChannelForApi(channel) {
   };
 }
 
-/** 解析 custom/<channelId>/<model> 或 <channelId>/<model>。 */
+/** 解析 custom/<channelId>/<model> 或 <channelId>/<model>（仅对话渠道）。 */
 export async function resolveCustomModel(modelInput) {
   const raw = String(modelInput || "").trim();
   const channels = await readCustomChannels({ withSecrets: true });
   for (const channel of channels) {
-    if (!channel.enabled) continue;
+    // 生图 / 搜索渠道的模型 id 不能进对话路径：它们走 /v1/images/* 与 /v1/search
+    if (!channel.enabled || channel.kind !== "chat") continue;
     const prefixes = [`custom/${channel.id}/`, `${channel.id}/`];
     for (const prefix of prefixes) {
       if (!raw.startsWith(prefix)) continue;
@@ -231,4 +267,55 @@ export async function resolveCustomModel(modelInput) {
     }
   }
   return null;
+}
+
+/**
+ * 解析生图 / 搜索请求要走的自定义渠道。
+ *
+ * 选择顺序（都限定 kind 与 enabled）：
+ *   1) 显式 channelId（客户端可用 ?channel=ch-xxx 指定）
+ *   2) model 形如 custom/<id>/<model> 或 <id>/<model>，且该渠道 models 含此模型
+ *   3) model 命中某渠道的 models 列表（裸 id）
+ *   4) 第一个启用的同类渠道（搜索这类请求通常不带 model，靠这一步兜底）
+ *
+ * 返回 { channel, modelId, fullId } 或 null；modelId 可能为空串（请求不带 model）。
+ */
+export async function resolveEndpointChannel(kind, { model = "", channelId = "" } = {}) {
+  const target = kind === "image" || kind === "search" ? kind : "chat";
+  const channels = (await readCustomChannels({ withSecrets: true })).filter(
+    (channel) => channel.enabled && channel.kind === target
+  );
+  if (channels.length === 0) return null;
+
+  const rawModel = String(model || "").trim();
+  const rawChannel = String(channelId || "").trim();
+
+  if (rawChannel) {
+    const hit = channels.find((channel) => channel.id === rawChannel);
+    if (!hit) return null;
+    const modelId = rawModel.startsWith(`custom/${hit.id}/`) ? rawModel.slice(`custom/${hit.id}/`.length) : rawModel;
+    return { channel: hit, modelId, fullId: modelId ? `custom/${hit.id}/${modelId}` : `custom/${hit.id}` };
+  }
+
+  if (rawModel) {
+    for (const channel of channels) {
+      for (const prefix of [`custom/${channel.id}/`, `${channel.id}/`]) {
+        if (!rawModel.startsWith(prefix)) continue;
+        const modelId = rawModel.slice(prefix.length);
+        if (channel.models.length > 0 && !channel.models.includes(modelId)) continue;
+        return { channel, modelId, fullId: `custom/${channel.id}/${modelId}` };
+      }
+    }
+    const byModel = channels.find((channel) => channel.models.includes(rawModel));
+    if (byModel) {
+      return { channel: byModel, modelId: rawModel, fullId: `custom/${byModel.id}/${rawModel}` };
+    }
+  }
+
+  const fallback = channels[0];
+  return {
+    channel: fallback,
+    modelId: rawModel || fallback.models[0] || "",
+    fullId: rawModel ? `custom/${fallback.id}/${rawModel}` : `custom/${fallback.id}`,
+  };
 }

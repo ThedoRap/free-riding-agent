@@ -596,6 +596,9 @@ export async function handleModels(req, res, deps) {
     const channels = await readCustomChannels();
     for (const channel of channels) {
       if (!channel.enabled) continue;
+      // 生图 / 搜索渠道的模型不走对话路由（resolveCustomModel 只认 kind=chat），
+      // 列进 /v1/models 只会诱导客户端去调 chat 然后拿到 404。
+      if (channel.kind !== "chat") continue;
       for (const model of channel.models) {
         const id = `custom/${channel.id}/${model}`;
         if (deps.modelAllowed && !deps.modelAllowed(auth, id)) continue;

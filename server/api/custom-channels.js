@@ -4,6 +4,7 @@ import {
   updateCustomChannel,
   removeCustomChannel,
   customChannelForApi,
+  CHANNEL_KINDS,
 } from "../../store/custom-channels-store.js";
 import { checkOutboundUrl } from "../../net/safe-fetch.js";
 import { fetchRemoteModels, testCustomChannelKey } from "../../store/custom-channel-models.js";
@@ -46,8 +47,39 @@ function validate(body, { partial = false } = {}) {
   if (body.protocol !== undefined || !partial) {
     out.protocol = body.protocol === "anthropic" ? "anthropic" : "openai";
   }
+  // 渠道能力：chat（默认）/ image / search。非对话渠道的 protocol 无意义，
+  // 但仍落盘一份 openai 值，便于前端表单回显。
+  if (body.kind !== undefined || !partial) {
+    const kind = String(body.kind || "chat");
+    if (!CHANNEL_KINDS.includes(kind)) return { error: "kind 只能是 chat / image / search" };
+    out.kind = kind;
+  }
+  // 端点路径覆盖：留空按 kind 的默认路径（/chat/completions、/images/generations、/search）
+  if (body.endpoint !== undefined) {
+    const endpoint = String(body.endpoint || "").trim();
+    if (endpoint && /[\s"'<>]/.test(endpoint)) return { error: "endpoint 含非法字符" };
+    // 只允许相对路径：绝对 URL 会绕过 baseUrl 的出站校验（SSRF 面）
+    if (/^http/i.test(endpoint) || (endpoint && !endpoint.startsWith("/"))) {
+      return { error: "endpoint 必须是相对路径，例如 /images/generations" };
+    }
+    out.endpoint = endpoint;
+  }
   if (body.auth !== undefined || !partial) {
-    out.auth = body.auth === "x-api-key" ? "x-api-key" : "bearer";
+    const auth = String(body.auth || "bearer");
+    if (!["bearer", "x-api-key", "custom"].includes(auth)) return { error: "auth 只能是 bearer / x-api-key / custom" };
+    out.auth = auth;
+  }
+  if (body.authHeader !== undefined) {
+    const authHeader = String(body.authHeader || "").trim();
+    // HTTP 头名必须是 token 字符集：含空格 / 冒号会让 fetch 抛 TypeError，
+    // 最后被吞成 502，用户完全看不出是头名写错了。
+    if (authHeader && !/^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/.test(authHeader)) {
+      return { error: "authHeader 必须是合法的 HTTP 头名（不能含空格或冒号）" };
+    }
+    out.authHeader = authHeader;
+  }
+  if ((out.auth || "bearer") === "custom" && !String(out.authHeader ?? body.authHeader ?? "").trim()) {
+    return { error: "auth=custom 时必须填写鉴权头名（如 X-Subscription-Token）" };
   }
   if (body.apiKey !== undefined) out.apiKey = String(body.apiKey || "").trim() || null;
   // 多密钥：每项 { apiKey?, label?, keep?, apiKeyTail? }；keep 表示沿用已保存的那把
@@ -62,10 +94,15 @@ function validate(body, { partial = false } = {}) {
         ...(entry.apiKeyTail !== undefined ? { apiKeyTail: String(entry.apiKeyTail || "") } : {}),
       }));
   }
-  if (body.models !== undefined || !partial) {
+  // 模型列表：对话渠道必须有（路由靠 model 命中）；生图 / 搜索渠道可留空，
+  // 此时按「第一个启用的同类渠道」兜底。
+  // 只在「本次请求明确声明 kind」时强制：局部更新（partial）不带 kind 时
+  // 无法判断存量渠道类型，不能拿 chat 的规则去卡生图 / 搜索渠道。
+  const declaredKind = out.kind;
+  if (body.models !== undefined || (!partial && declaredKind === "chat")) {
     const models = Array.isArray(body.models) ? body.models : String(body.models || "").split(",");
     out.models = models.map((m) => String(m).trim()).filter(Boolean);
-    if (out.models.length === 0) return { error: "至少填写一个模型 id" };
+    if (declaredKind === "chat" && out.models.length === 0) return { error: "对话渠道至少填写一个模型 id" };
   }
   // 出网通道：空串 / null 都表示「不单独绑定，跟随全局默认中继」。
   // 不校验 relay 是否存在 —— 中继被删时该字段留空即可回落到直连，
@@ -164,6 +201,19 @@ export async function testKeyHandler(body) {
   if (input.id) {
     stored = (await readCustomChannels({ withSecrets: true })).find((c) => c.id === input.id);
     if (!stored) return err(404, "not_found", "自定义渠道不存在");
+    // 生图 / 搜索渠道没有对话端点，用对话请求测 key 只会得到误导性的 401/404。
+    // 直接说明该按钮只适用于对话渠道，验证请调用 /v1/images/* 或 /v1/search。
+    if (stored.kind !== "chat") {
+      return {
+        ok: true,
+        data: {
+          ok: false,
+          reason: stored.kind === "image"
+            ? "生图渠道请用 POST /v1/images/generations 实测（测试按钮只适用于对话渠道）"
+            : "搜索渠道请用 POST /v1/search 实测（测试按钮只适用于对话渠道）",
+        },
+      };
+    }
     // 未指定尾号时测试第一把；指定了则精确定位那一把
     const tail = String(input.apiKeyTail || "");
     const hit = tail

@@ -5,6 +5,8 @@ import { guard, apiHeaders } from "./guard.js";
 import { handleChatCompletions, createRateLimiter } from "../gateway/inbound-server.js";
 import { runWithLoginFetch, loginFetchByRelayId } from "../net/login-scope.js";
 import { handleMessages, handleCountTokens, handleModels } from "../gateway/messages-server.js";
+import { handleImagesGenerations, handleImagesEdits } from "../gateway/image-server.js";
+import { handleSearch } from "../gateway/search-server.js";
 import { readConfig } from "../config/settings-store.js";
 import { readAccounts } from "../accounts/store.js";
 import { readRelays } from "../store/relays-store.js";
@@ -474,6 +476,19 @@ export function createHttpServer({ port, host }) {
         }
         if (req.method === "POST" && pathname === "/v1/chat/completions") {
           await handleChatCompletions(req, res, deps);
+          return;
+        }
+        // 生图 / 搜索：自定义渠道 kind=image / search 的上游落点（2026-11-05）
+        if (req.method === "POST" && pathname === "/v1/images/generations") {
+          await handleImagesGenerations(req, res, deps);
+          return;
+        }
+        if (req.method === "POST" && pathname === "/v1/images/edits") {
+          await handleImagesEdits(req, res, deps);
+          return;
+        }
+        if ((req.method === "POST" || req.method === "GET") && pathname === "/v1/search") {
+          await handleSearch(req, res, deps, requestUrl.searchParams);
           return;
         }
         logWarn("api", `入站端点不存在：${req.method} ${pathname}`);

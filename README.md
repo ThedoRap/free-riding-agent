@@ -305,7 +305,7 @@ export GATEWAY_API_KEY="your-key-at-least-16-chars"
 - **KimiWork**：账号页 → KimiWork → 手机号 + 短信验证码（可选「浏览器辅助」在窗口内过易盾滑块），或扫码登录；也可粘贴 cookie。
 - **MuseWeb**：账号页 → MuseWeb → 填邮箱收 OTP 验证码，或粘贴 `muse.ai` 网页 Cookie。
 - **Command Code**：账号页 → Command Code → 粘贴 API Key。
-- **自定义渠道**：账号页 → 自定义渠道，填写 Base URL、协议、鉴权头和模型 id。
+- **自定义渠道**：账号页 → 自定义渠道，填写渠道类型（对话 / 生图 / 搜索）、Base URL、端点路径、鉴权头和模型 id。
 
 也可以使用 CLI：
 
@@ -325,12 +325,51 @@ node bin/cli.js login intl        # CodeBuddy International OAuth
 | `POST /v1/chat/completions` | OpenAI | 流式/非流式；非流式由网关聚合 SSE |
 | `POST /v1/messages` | Anthropic | 支持 system、tools、`tool_use`/`tool_result`、thinking、流式 |
 | `POST /v1/messages/count_tokens` | Anthropic | 估算输入 token，供客户端做上下文预算 |
+| `POST /v1/images/generations` | OpenAI 形状 | 生图：转发到 kind=image 的自定义渠道，响应原样返回 |
+| `POST /v1/images/edits` | OpenAI 形状 | 改图：multipart 原始字节透传（含 boundary） |
+| `POST /v1/search` | 原样透传 | 搜索：JSON 请求原样转发；可用 `?channel=ch-xxx` 指定渠道 |
+| `GET /v1/search` | 原样透传 | 搜索：GET 查询串原样转发（去掉网关自用的 `channel`/`model`） |
 | `GET /v1/models` | OpenAI 形状 | 返回聚合模型、channels、倍率等元数据 |
 | `GET /api/models` | 管理 API | 管理台使用的模型目录 |
 | `GET /teleagent/callback` | 回调 | TeleAgent 网页授权回调落地 |
 | `GET /auth/callback` | 回调 | 通用 OAuth 回调落地 |
 
 鉴权：`Authorization: Bearer <GATEWAY_API_KEY>`、`x-api-key: <key>` 或 `x-gateway-api-key`。
+
+### 生图与搜索
+
+生图与搜索复用自定义渠道的 baseUrl、多密钥与中继配置，只是把「渠道能力」从对话扩展成三类：
+
+| 渠道类型 | 入站端点 | 上游默认路径 | 选渠道方式 |
+|---|---|---|---|
+| `chat` | `/v1/chat/completions`、`/v1/messages` | `/chat/completions` 或 `/messages` | 模型 id `custom/<渠道id>/<模型>` |
+| `image` | `POST /v1/images/generations`、`POST /v1/images/edits` | `/images/generations`、`/images/edits` | 请求体 `model`（裸 id 或 `custom/<渠道id>/<模型>`），缺省取第一个启用的生图渠道 |
+| `search` | `POST` / `GET /v1/search` | `/search` | `?channel=ch-xxx` 或 `?model=`，缺省取第一个启用的搜索渠道 |
+
+要点：
+
+- **端点路径可覆盖**：上游不是 `/search`、`/images/generations` 时，在渠道的「端点路径」里填实际路径（可含查询串）；Base URL 已含该路径时不会重复拼接。
+- **鉴权头可自定义**：`bearer` / `x-api-key` / 自定义头名（如 Brave 的 `X-Subscription-Token`）。
+- **不做形状转换**：搜索请求与响应原样透传，按上游文档发参数即可；生图 JSON 请求只把 `model` 归一成裸 id，multipart 原样转发。
+- **测试按钮只覆盖对话渠道**：生图 / 搜索请直接调用对应端点实测，避免测试时产生计费。
+- **API Key 模型白名单**：请求带 `model` 时按该值判定；不带 `model`（典型是搜索、改图 multipart）时按渠道 `custom/<渠道id>` 判定，因此白名单要放行 `custom/<渠道id>` 或 `*`。
+- 调用记录同样落盘（`family=custom`，带渠道名与端点），在日志页可见。
+
+```bash
+# 生图（OpenAI 兼容）
+curl http://127.0.0.1:8787/v1/images/generations \
+  -H "Authorization: Bearer $GATEWAY_API_KEY" -H "content-type: application/json" \
+  -d '{"model":"gpt-image-1","prompt":"一只赛博朋克风格的猫","size":"1024x1024"}'
+
+# 搜索（Tavily 形状，渠道 endpoint 留空即 /search）
+curl http://127.0.0.1:8787/v1/search \
+  -H "Authorization: Bearer $GATEWAY_API_KEY" -H "content-type: application/json" \
+  -d '{"query":"今天 AI 领域有什么新闻","max_results":5}'
+
+# 搜索（GET 形状，Brave 风格）
+curl "http://127.0.0.1:8787/v1/search?q=anthropic&count=5" \
+  -H "Authorization: Bearer $GATEWAY_API_KEY"
+```
 
 ### 模型寻址
 

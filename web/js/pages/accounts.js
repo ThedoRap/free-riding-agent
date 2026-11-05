@@ -1179,23 +1179,43 @@ function customChannelPanel(s) {
   // 编辑态的唯一判据是草稿带 id：新增时草稿也存在（用于携带所选协议），但没有 id
   const isEdit = Boolean(draft?.id);
   const editing = isEdit ? draft : null;
+  const kind = draft?.kind || "chat";
   const protocol = draft?.protocol || "openai";
+  const auth = draft?.auth || "bearer";
+
+  const KIND_LABEL = { chat: "对话", image: "生图", search: "搜索" };
+  const kindTagOf = (value) => {
+    const k = value === "image" || value === "search" ? value : "chat";
+    if (k === "chat") return "";
+    return `<span class="tag tag-cu">${KIND_LABEL[k]}</span>`;
+  };
+  const callHintOf = (channel) => {
+    const k = channel.kind === "image" || channel.kind === "search" ? channel.kind : "chat";
+    if (k === "image") return "POST /v1/images/generations（编辑图走 /v1/images/edits）";
+    if (k === "search") return "POST 或 GET /v1/search";
+    return `custom/${channel.id}/<model>`;
+  };
 
   const rows = s.customChannels.length === 0
-    ? `<p class="muted" style="font-size:11.5px">还没有自定义渠道。点上方按钮即可接入 OpenAI / Anthropic 兼容的第三方网关。</p>`
+    ? `<p class="muted" style="font-size:11.5px">还没有自定义渠道。点上方按钮即可接入对话（OpenAI / Anthropic 兼容）、生图或搜索 API。</p>`
     : s.customChannels.map((ch) => `<div class="account-card" style="padding:12px 14px">
         <div class="account-main">
           <div class="account-top">
             <span class="account-name">${esc(ch.name)}</span>
-            <span class="tag">${ch.protocol === "anthropic" ? "Anthropic" : "OpenAI"} 兼容</span>
-            <span class="tag">${esc(ch.auth)}</span>
+            ${kindTagOf(ch.kind)}
+            ${(ch.kind === "image" || ch.kind === "search")
+              ? `<span class="tag">${esc(ch.endpoint || (ch.kind === "image" ? "/images/generations" : "/search"))}</span>`
+              : `<span class="tag">${ch.protocol === "anthropic" ? "Anthropic" : "OpenAI"} 兼容</span>`}
+            <span class="tag">${esc(ch.auth)}${ch.auth === "custom" && ch.authHeader ? `: ${esc(ch.authHeader)}` : ""}</span>
             ${ch.apiKeySet
               ? `<span class="token-badge">${ch.apiKeyCount > 1 ? `${ch.apiKeyCount} 把密钥` : `••••${esc(ch.apiKeyTail)}`}</span>`
               : `<span class="tag">无密钥</span>`}
           </div>
           <div class="account-meta"><span class="mono">${esc(ch.baseUrl)}</span></div>
-          <div class="account-meta">${ch.models.map((m) => `<span class="tag">${esc(m)}</span>`).join("")}</div>
-          <div class="account-meta"><span class="muted">调用 id：</span><code>custom/${esc(ch.id)}/&lt;model&gt;</code></div>
+          <div class="account-meta">${(ch.models || []).length
+            ? ch.models.map((m) => `<span class="tag">${esc(m)}</span>`).join("")
+            : `<span class="muted">未填模型 id（按第一个启用的同类渠道兜底）</span>`}</div>
+          <div class="account-meta"><span class="muted">调用：</span><code>${esc(callHintOf(ch))}</code></div>
         </div>
         <div class="account-side">
           <button type="button" class="btn btn-sm" data-edit-channel="${esc(ch.id)}">${icon("edit", 13)} 编辑</button>
@@ -1205,17 +1225,25 @@ function customChannelPanel(s) {
 
   const isAnthropic = protocol === "anthropic";
   const title = editing ? `编辑自定义渠道 · ${editing.name}` : "新增自定义渠道";
-  const desc = isAnthropic
-    ? "Anthropic Messages 兼容：Base URL 填到 /v1 即可，系统会自动追加 /messages。"
-    : "OpenAI Chat Completions 兼容：Base URL 填到 /v1 即可，系统会自动追加 /chat/completions。";
+  const descByKind = {
+    chat: isAnthropic
+      ? "Anthropic Messages 兼容：Base URL 填到 /v1 即可，系统会自动追加 /messages。"
+      : "OpenAI Chat Completions 兼容：Base URL 填到 /v1 即可，系统会自动追加 /chat/completions。",
+    image: "生图：Base URL 填到 /v1，默认追加 /images/generations；上游路径不同时在「端点路径」里覆盖。",
+    search: "搜索：请求与响应原样透传，按上游文档填 Base URL、端点路径与鉴权头（如 Tavily 用 /search）。",
+  };
+  const desc = descByKind[kind] || descByKind.chat;
+  const endpointPlaceholder = kind === "image" ? "/images/generations（可留空）" : kind === "search" ? "/search（可留空）" : "留空按协议自动追加";
 
   return `<div class="page-stack">
     <section class="panel">
       <div class="panel-head">
-        <div><div class="panel-title">已接入的自定义渠道（${s.customChannels.length}）</div><div class="panel-desc">模型调用格式：custom/&lt;渠道id&gt;/&lt;模型id&gt;</div></div>
+        <div><div class="panel-title">已接入的自定义渠道（${s.customChannels.length}）</div><div class="panel-desc">对话：custom/&lt;渠道id&gt;/&lt;模型id&gt; · 生图：POST /v1/images/generations · 搜索：POST/GET /v1/search</div></div>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
           <button type="button" class="btn btn-sm" data-new-channel="anthropic">${icon("plus", 13)} 添加 Anthropic 兼容</button>
           <button type="button" class="btn btn-sm" data-new-channel="openai">${icon("plus", 13)} 添加 OpenAI 兼容</button>
+          <button type="button" class="btn btn-sm" data-new-channel="openai" data-new-kind="image">${icon("plus", 13)} 添加生图渠道</button>
+          <button type="button" class="btn btn-sm" data-new-channel="openai" data-new-kind="search">${icon("plus", 13)} 添加搜索渠道</button>
         </div>
       </div>
       <div class="panel-body"><div class="account-list">${rows}</div></div>
@@ -1225,11 +1253,21 @@ function customChannelPanel(s) {
       <div class="panel-body">
         <div class="grid grid-2">
           <div class="form-row"><label>渠道名</label><input id="ch-name" type="text" value="${esc(editing?.name || "")}" placeholder="my-gateway" autocomplete="off"></div>
-          <div class="form-row"><label>Base URL</label><input id="ch-base" type="url" value="${esc(editing?.baseUrl || "")}" placeholder="${isAnthropic ? "https://api.anthropic.com/v1" : "https://api.openai.com/v1"}" autocomplete="off"></div>
-          <div class="form-row"><label>鉴权头</label><select id="ch-auth">
-            <option value="bearer" ${(editing?.auth || "bearer") === "bearer" ? "selected" : ""}>Authorization: Bearer</option>
-            <option value="x-api-key" ${editing?.auth === "x-api-key" ? "selected" : ""}>x-api-key</option>
+          <div class="form-row"><label>渠道类型</label><select id="ch-kind">
+            <option value="chat" ${kind === "chat" ? "selected" : ""}>对话（chat completions / messages）</option>
+            <option value="image" ${kind === "image" ? "selected" : ""}>生图（images/generations）</option>
+            <option value="search" ${kind === "search" ? "selected" : ""}>搜索（search）</option>
           </select></div>
+          <div class="form-row"><label>Base URL</label><input id="ch-base" type="url" value="${esc(editing?.baseUrl || "")}" placeholder="${isAnthropic ? "https://api.anthropic.com/v1" : kind === "search" ? "https://api.tavily.com" : "https://api.openai.com/v1"}" autocomplete="off"></div>
+          <div class="form-row"><label>端点路径（可选）</label><input id="ch-endpoint" type="text" value="${esc(editing?.endpoint || "")}" placeholder="${esc(endpointPlaceholder)}" autocomplete="off">
+            <p class="form-hint">留空按类型默认：对话 /chat/completions 或 /messages、生图 /images/generations、搜索 /search。</p>
+          </div>
+          <div class="form-row"><label>鉴权头</label><select id="ch-auth">
+            <option value="bearer" ${auth === "bearer" ? "selected" : ""}>Authorization: Bearer</option>
+            <option value="x-api-key" ${auth === "x-api-key" ? "selected" : ""}>x-api-key</option>
+            <option value="custom" ${auth === "custom" ? "selected" : ""}>自定义头名</option>
+          </select></div>
+          <div class="form-row"><label>自定义头名（auth=自定义头名时必填）</label><input id="ch-auth-header" type="text" value="${esc(editing?.authHeader || "")}" placeholder="X-Subscription-Token" autocomplete="off"></div>
           <div class="form-row"><label>出网通道</label><select id="ch-relay">${relayOptions(editing?.relayId || null)}</select>
             <p class="form-hint">第三方网关在墙外时选中继；留空则跟随设置页的全局默认中继。</p>
           </div>
@@ -1240,12 +1278,12 @@ function customChannelPanel(s) {
           <button type="button" class="btn btn-sm" data-add-channel-key style="margin-top:8px">${icon("plus", 12)} 添加一个 key</button>
         </div>
         <div class="form-row" style="margin-top:10px">
-          <label>模型 id（逗号分隔）</label>
+          <label>模型 id（逗号分隔${kind === "chat" ? "，对话渠道必填" : "，可留空"}）</label>
           <div style="display:flex;gap:8px;align-items:flex-start">
             <input id="ch-models" type="text" style="flex:1" value="${esc((editing?.models || []).join(","))}" placeholder="gpt-4o-mini,claude-sonnet-4-5" autocomplete="off">
             <button type="button" class="btn" data-fetch-models ${editing ? `data-fetch-id="${esc(editing.id)}"` : ""}>${icon("refresh", 13)} 拉取模型</button>
           </div>
-          <p class="form-hint" id="ch-models-hint">点「拉取模型」从上游 /models 自动读取；上游不支持时会提示你手动填写。</p>
+          <p class="form-hint" id="ch-models-hint">点「拉取模型」从上游 /models 自动读取；上游不支持时会提示你手动填写。生图 / 搜索渠道可留空。</p>
         </div>
         <div style="display:flex;gap:9px;margin-top:14px">
           <button type="button" class="btn btn-primary" data-create-channel>${icon("check", 14)} ${editing ? "保存修改" : "添加渠道"}</button>
@@ -2781,13 +2819,18 @@ function bind() {
   // 新增：按协议进入表单（对应 上游的两个「添加兼容」按钮）。
   // 必须整体替换草稿（不带 id），否则会残留上一轮的编辑态。
   off("click", "[data-new-channel]", (_e, el) => {
+    const kind = el.dataset.newKind === "image" || el.dataset.newKind === "search" ? el.dataset.newKind : "chat";
     store.set({
       channelDraft: {
         id: null,
         name: "",
         baseUrl: "",
         protocol: el.dataset.newChannel || "openai",
+        // 生图 / 搜索渠道的 protocol 不参与路由，只用于表单回显
+        kind,
+        endpoint: "",
         auth: "bearer",
+        authHeader: "",
         models: [],
       },
     });
@@ -2802,7 +2845,10 @@ function bind() {
         name: ch.name,
         baseUrl: ch.baseUrl,
         protocol: ch.protocol,
+        kind: ch.kind || "chat",
+        endpoint: ch.endpoint || "",
         auth: ch.auth,
+        authHeader: ch.authHeader || "",
         apiKeySet: ch.apiKeySet,
         apiKeyTail: ch.apiKeyTail,
         apiKeys: Array.isArray(ch.apiKeys) ? ch.apiKeys : [],
@@ -2834,6 +2880,13 @@ function bind() {
     const row = el.closest("[data-key-row]");
     if (!row) return;
     const draft = store.get().channelDraft || {};
+    const kind = container.querySelector("#ch-kind")?.value || draft.kind || "chat";
+    if (kind !== "chat") {
+      toast.error(kind === "image"
+        ? "生图渠道请用 POST /v1/images/generations 实测（测试按钮只适用于对话渠道）"
+        : "搜索渠道请用 POST /v1/search 实测（测试按钮只适用于对话渠道）");
+      return;
+    }
     const baseUrl = container.querySelector("#ch-base")?.value.trim();
     const auth = container.querySelector("#ch-auth")?.value;
     const keepTail = row.dataset.keyKeep || "";
@@ -2921,29 +2974,39 @@ function bind() {
     const draft = store.get().channelDraft;
     const name = container.querySelector("#ch-name")?.value.trim();
     const baseUrl = container.querySelector("#ch-base")?.value.trim();
+    const kind = container.querySelector("#ch-kind")?.value || "chat";
+    const endpoint = container.querySelector("#ch-endpoint")?.value.trim() || "";
     const auth = container.querySelector("#ch-auth")?.value;
+    const authHeader = container.querySelector("#ch-auth-header")?.value.trim() || "";
     const apiKeys = collectChannelKeys(container);
     const models = (container.querySelector("#ch-models")?.value || "").split(",").map((m) => m.trim()).filter(Boolean);
-    if (!name || !baseUrl || models.length === 0) {
-      toast.error("请填写渠道名、Base URL 和模型 id（可点「拉取模型」自动获取）");
+    // 对话渠道必须填模型（路由按 model 命中）；生图 / 搜索渠道可留空，按首个同类渠道兜底
+    if (!name || !baseUrl || (kind === "chat" && models.length === 0)) {
+      toast.error(kind === "chat"
+        ? "请填写渠道名、Base URL 和模型 id（可点「拉取模型」自动获取）"
+        : "请填写渠道名与 Base URL");
+      return;
+    }
+    if (auth === "custom" && !authHeader) {
+      toast.error("鉴权头选「自定义头名」时必须填写头名，例如 X-Subscription-Token");
       return;
     }
     el.disabled = true;
     try {
       // 出网通道：空值表示不单独绑定（跟随全局默认中继 / 直连）
       const relayId = container.querySelector("#ch-relay")?.value || "";
+      const common = { name, baseUrl, kind, endpoint, auth, authHeader, models, relayId };
       if (draft?.id) {
         // 编辑：整组密钥一起提交；保留的行用 keep 标记（前端没有明文）
         await apiPut(`/api/custom-channels/${draft.id}`, {
-          name, baseUrl, auth, protocol: draft.protocol, models, apiKeys, relayId,
+          ...common, protocol: draft.protocol, apiKeys,
         });
         toast.success("自定义渠道已更新");
       } else {
         const protocol = draft?.protocol || "openai";
         await apiPost("/api/custom-channels", {
-          name, baseUrl, protocol, auth, models,
+          ...common, protocol,
           apiKeys: apiKeys.filter((k) => k.apiKey),
-          relayId,
         });
         toast.success("自定义渠道已添加");
       }
