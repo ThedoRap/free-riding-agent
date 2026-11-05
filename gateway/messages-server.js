@@ -19,6 +19,23 @@ import { labSettings } from "../rtk/labSettings.js";
 import { shouldApplyPurge, applyPurgeToBody } from "../rtk/purge.js";
 import { probe } from "./purge-probe.js";
 import { isClientDisconnect, closeWithoutResponse } from "../server/client-disconnect.js";
+import { createLoopGuard, truncateLoopContent } from "./loop-guard.js";
+import { readConfig } from "../config/settings-store.js";
+
+/**
+ * 复读守卫开关（默认开）：config.loopGuardEnabled=false 全局关闭，
+ * 请求头 x-loop-guard: off 按次关闭。见 gateway/loop-guard.js。
+ */
+async function loopGuardEnabledFor(req, deps) {
+  if (String(req.headers["x-loop-guard"] || "").toLowerCase() === "off") return false;
+  if (typeof deps.loopGuardEnabled === "boolean") return deps.loopGuardEnabled;
+  try {
+    const config = await readConfig();
+    return config.loopGuardEnabled !== false;
+  } catch {
+    return true;
+  }
+}
 
 /**
  * Anthropic Messages 入站端点与 /v1/models。
@@ -470,6 +487,23 @@ export async function handleMessages(req, res, deps) {
       logWarn("gateway", `[DSML] 已拦截上游泄漏的工具标记（Anthropic 非流式，${logFields.provider || "?"}/${result.modelInfo.modelId}）`);
     }
     const aggregatedCache = readCacheTokens(aggregated?.usage);
+    // 复读守卫（非流式）：与 OpenAI 入站同口径，截断后 finish_reason=length
+    let loopTruncated = false;
+    if (await loopGuardEnabledFor(req, deps)) {
+      const content = aggregated?.choices?.[0]?.message?.content;
+      if (typeof content === "string" && content) {
+        const loopResult = truncateLoopContent(content);
+        if (loopResult.tripped) {
+          aggregated.choices[0].message.content = loopResult.content;
+          aggregated.choices[0].finish_reason = "length";
+          loopTruncated = true;
+          logWarn(
+            "gateway",
+            `[LOOP] 已截断复读输出（Anthropic 非流式，${logFields.provider || "?"}/${result.modelInfo.modelId}，重复单元 ${loopResult.detail.unit} 字符 × ${loopResult.detail.repeats} 次）`
+          );
+        }
+      }
+    }
     await appendRequest({
       ...logFields,
       status: 200,
@@ -479,6 +513,7 @@ export async function handleMessages(req, res, deps) {
       completionTokens: aggregated?.usage?.completion_tokens ?? null,
       cachedTokens: aggregatedCache.cachedTokens,
       cacheCreationTokens: aggregatedCache.cacheCreationTokens,
+      error: loopTruncated ? "repetition_loop_truncated" : null,
     });
     sendJson(res, 200, openAIToAnthropicResponse(aggregated, result.modelInfo.modelId));
     return;
@@ -499,6 +534,9 @@ export async function handleMessages(req, res, deps) {
   });
   const dsmlDecoder = new TextDecoder();
   const reader = upstream.body.getReader();
+  // 复读守卫：与 OpenAI 入站同口径；命中后给翻译器补一帧 finish_reason=length
+  const loopGuard = createLoopGuard({ enabled: await loopGuardEnabledFor(req, deps) });
+  let loopTruncated = false;
   let ttfbMs = null;
   try {
     while (true) {
@@ -506,7 +544,14 @@ export async function handleMessages(req, res, deps) {
       if (done) break;
       if (ttfbMs == null) ttfbMs = Date.now() - startedAt;
       const asText = dsmlDecoder.decode(value, { stream: true });
-      const out = translator.push(dsmlGuard.push(asText));
+      const guarded = dsmlGuard.push(asText);
+      if (loopGuard.push(guarded).tripped) {
+        loopTruncated = true;
+        res.write(translator.push(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "length" }] })}\n\n`));
+        try { await reader.cancel(); } catch { /* ignore */ }
+        break;
+      }
+      const out = translator.push(guarded);
       if (out) res.write(out);
     }
     const flushed = dsmlGuard.flush();
@@ -516,6 +561,13 @@ export async function handleMessages(req, res, deps) {
     // 客户端断开
   } finally {
     res.end();
+    if (loopTruncated) {
+      const hit = loopGuard.detail();
+      logWarn(
+        "gateway",
+        `[LOOP] 已截断复读输出（Anthropic 流式，${logFields.provider || "?"}/${result.modelInfo.modelId}，重复单元 ${hit?.unit ?? "?"} 字符 × ${hit?.repeats ?? "?"} 次）`
+      );
+    }
     const dsml = dsmlGuard.summary();
     if (dsml.leaked) {
       logWarn(
@@ -537,6 +589,7 @@ export async function handleMessages(req, res, deps) {
       completionTokens: translator.sawUsage ? (translator.usage?.output_tokens ?? null) : null,
       cachedTokens: translator.cachedTokens,
       cacheCreationTokens: translator.cacheCreationTokens,
+      error: loopTruncated ? "repetition_loop_truncated" : null,
     });
   }
 }

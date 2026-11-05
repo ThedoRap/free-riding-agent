@@ -12,6 +12,7 @@ import { labSettings } from "../rtk/labSettings.js";
 import { shouldApplyPurge, applyPurgeToBody } from "../rtk/purge.js";
 import { probe } from "./purge-probe.js";
 import { isClientDisconnect, closeWithoutResponse } from "../server/client-disconnect.js";
+import { createLoopGuard, truncateLoopContent, openAiLoopStopFrame } from "./loop-guard.js";
 
 /** RTK 开关：config.rtkEnabled（默认开）+ 请求头 x-token-saver: off 按次关闭。 */
 async function rtkEnabledFor(req, deps) {
@@ -20,6 +21,21 @@ async function rtkEnabledFor(req, deps) {
   try {
     const config = await readConfig();
     return config.rtkEnabled !== false;
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * 复读守卫开关（默认开）：config.loopGuardEnabled=false 全局关闭，
+ * 请求头 x-loop-guard: off 按次关闭。见 gateway/loop-guard.js。
+ */
+async function loopGuardEnabledFor(req, deps) {
+  if (String(req.headers["x-loop-guard"] || "").toLowerCase() === "off") return false;
+  if (typeof deps.loopGuardEnabled === "boolean") return deps.loopGuardEnabled;
+  try {
+    const config = await readConfig();
+    return config.loopGuardEnabled !== false;
   } catch {
     return true;
   }
@@ -352,6 +368,9 @@ export async function handleChatCompletions(req, res, deps) {
     });
     const dsmlDecoder = new TextDecoder();
     const dsmlEncoder = new TextEncoder();
+    // 复读守卫：上游模型偶发复读时提前截断，避免客户端「一直转圈」（见 loop-guard.js）
+    const loopGuard = createLoopGuard({ enabled: await loopGuardEnabledFor(req, deps) });
+    let loopTruncated = false;
     try {
       while (true) {
         const readResult = await reader.read();
@@ -364,6 +383,14 @@ export async function handleChatCompletions(req, res, deps) {
           const guarded = dsmlGuard.push(asText);
           if (guarded !== asText) {
             chunk = dsmlEncoder.encode(guarded);
+          }
+          const loopState = loopGuard.push(guarded);
+          if (loopState.tripped) {
+            // 命中复读：不再转发本帧，补一帧 finish_reason=length 让客户端正常收尾
+            loopTruncated = true;
+            res.write(openAiLoopStopFrame());
+            try { await reader.cancel(); } catch { /* ignore */ }
+            break;
           }
         }
         usageSniffer.push(chunk);
@@ -389,6 +416,13 @@ export async function handleChatCompletions(req, res, deps) {
           `[DSML] 已拦截上游泄漏的工具标记（${logFields.provider || "?"}/${logFields.model || logFields.requestedModel || "?"}，吞掉 ${dsml.suppressedBytes}B 正文）`
         );
       }
+      if (loopTruncated) {
+        const hit = loopGuard.detail();
+        logWarn(
+          "gateway",
+          `[LOOP] 已截断复读输出（${logFields.provider || "?"}/${logFields.model || logFields.requestedModel || "?"}，重复单元 ${hit?.unit ?? "?"} 字符 × ${hit?.repeats ?? "?"} 次）`
+        );
+      }
       usageSniffer.flush();
       const usage = usageSniffer.usage();
       await appendRequest({
@@ -400,6 +434,7 @@ export async function handleChatCompletions(req, res, deps) {
         completionTokens: usage.completionTokens,
         cachedTokens: usage.cachedTokens,
         cacheCreationTokens: usage.cacheCreationTokens,
+        error: loopTruncated ? "repetition_loop_truncated" : null,
       });
       if (upstreamResponse.status >= 400) {
         logError("inbound", `上游返回 ${upstreamResponse.status}（流式，模型 ${logFields.requestedModel || "-"}`);
@@ -438,6 +473,23 @@ export async function handleChatCompletions(req, res, deps) {
     aggregated.choices[0].message.content = "";
     logWarn("gateway", `[DSML] 已拦截上游泄漏的工具标记（非流式，${logFields.provider || "?"}/${logFields.model || logFields.requestedModel || "?"}）`);
   }
+  // 复读守卫（非流式）：聚合后内容若已进入复读，截断到复读起点并标 finish_reason=length
+  let loopTruncated = false;
+  if (await loopGuardEnabledFor(req, deps)) {
+    const content = aggregated?.choices?.[0]?.message?.content;
+    if (typeof content === "string" && content) {
+      const loopResult = truncateLoopContent(content);
+      if (loopResult.tripped) {
+        aggregated.choices[0].message.content = loopResult.content;
+        aggregated.choices[0].finish_reason = "length";
+        loopTruncated = true;
+        logWarn(
+          "gateway",
+          `[LOOP] 已截断复读输出（非流式，${logFields.provider || "?"}/${logFields.model || logFields.requestedModel || "?"}，重复单元 ${loopResult.detail.unit} 字符 × ${loopResult.detail.repeats} 次）`
+        );
+      }
+    }
+  }
   const status = aggregated && aggregated.error ? 502 : 200;
   const aggregatedCache = readCacheTokens(aggregated?.usage);
   await appendRequest({
@@ -449,7 +501,7 @@ export async function handleChatCompletions(req, res, deps) {
     completionTokens: aggregated?.usage?.completion_tokens ?? null,
     cachedTokens: aggregatedCache.cachedTokens,
     cacheCreationTokens: aggregatedCache.cacheCreationTokens,
-    error: aggregated?.error?.message || null,
+    error: aggregated?.error?.message || (loopTruncated ? "repetition_loop_truncated" : null),
   });
   if (status >= 400) {
     logError("inbound", `上游返回 ${status}（非流式，模型 ${logFields.requestedModel || "-"}${aggregated?.error?.message ? `: ${aggregated.error.message}` : ""}）`);
