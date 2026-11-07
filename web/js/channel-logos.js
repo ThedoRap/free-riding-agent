@@ -40,6 +40,8 @@ const IMAGE = {
   cline: "cline.png",
   autoclaw: "autoclaw.png",
   opencode: "opencode-go.png",
+  // OpenDesign 官方 logo（r.open-design.ai 下载的 SVG，单色 #202020 → 走 mask 跟随品牌色）
+  opendesign: "opendesign.svg",
   kuku: "kuku.png",
   monkeycode: "monkeycode.png",
   commandcode: "commandcode.png",
@@ -87,6 +89,7 @@ const BRAND = {
   teleagent: "#38bdf8",
   dumate: "#fbbf24",
   opencode: "#94a3b8",
+  opendesign: "#7c8cf8",
   kuku: "#60a5fa",
   monkeycode: "#a3e635",
   commandcode: "#c084fc",

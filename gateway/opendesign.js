@@ -1,4 +1,4 @@
-import { directFetch } from "../net/direct-fetch.js";
+﻿import { directFetch } from "../net/direct-fetch.js";
 
 /**
  * OpenDesign 套餐用量查询（2026-11-05）。
@@ -53,18 +53,21 @@ const CONSOLE_BROWSER_HEADERS = {
  *   其余按 Bearer。
  * 不能按「含 = 就 Cookie」判断——base64/JWT 里常见 `=` padding，会被误发成 Cookie 头。
  */
-export function sessionHeaders(session) {
+export function sessionHeaders(session, { userAgent = "" } = {}) {
   const value = String(session || "").trim();
   if (!value) return null;
+  // UA 可被账号 meta.odUserAgent 覆盖：写死的 Chrome 大版本几个月后会"变旧"，
+  // Cloudflare 的 UA 新鲜度启发式可能开始拦，届时改这一项即可，无需改代码。
+  const browser = userAgent ? { ...CONSOLE_BROWSER_HEADERS, "User-Agent": String(userAgent) } : CONSOLE_BROWSER_HEADERS;
   const prefixed = value.match(/^(cookie|bearer)\s*:\s*(.+)$/is);
   if (prefixed) {
     return prefixed[1].toLowerCase() === "cookie"
-      ? { ...CONSOLE_BROWSER_HEADERS, Cookie: prefixed[2].trim() }
-      : { ...CONSOLE_BROWSER_HEADERS, Authorization: `Bearer ${prefixed[2].trim().replace(/^bearer\s+/i, "")}` };
+      ? { ...browser, Cookie: prefixed[2].trim() }
+      : { ...browser, Authorization: `Bearer ${prefixed[2].trim().replace(/^bearer\s+/i, "")}` };
   }
-  if (/^bearer\s+/i.test(value)) return { ...CONSOLE_BROWSER_HEADERS, Authorization: value };
-  if (value.includes(";") || /\s/.test(value)) return { ...CONSOLE_BROWSER_HEADERS, Cookie: value };
-  return { ...CONSOLE_BROWSER_HEADERS, Authorization: `Bearer ${value}` };
+  if (/^bearer\s+/i.test(value)) return { ...browser, Authorization: value };
+  if (value.includes(";") || /\s/.test(value)) return { ...browser, Cookie: value };
+  return { ...browser, Authorization: `Bearer ${value}` };
 }
 
 /** 从任意形状的响应里尽量取出「窗口 / 额度 / 到期」三个维度。 */
@@ -136,7 +139,7 @@ export async function opendesignModels(token, { fetchFn = directFetch } = {}) {
   const res = await fetchFn("https://amr-link.open-design.ai/v1/models", {
     method: "GET",
     headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
-    signal: AbortSignal.timeout(20_000),
+    signal: AbortSignal.timeout(6_000),
   });
   if (!res.ok) throw new Error(`模型列表 HTTP ${res.status}`);
   const json = await res.json().catch(() => null);
@@ -156,8 +159,8 @@ export async function opendesignModels(token, { fetchFn = directFetch } = {}) {
 /**
  * 查套餐用量。返回 { ok, ... } 或 { error }（quota-service 会把 error 显示在卡片上）。
  */
-export async function opendesignUsage({ session, workspaceId = "", fetchFn = directFetch } = {}) {
-  const headers = sessionHeaders(session);
+export async function opendesignUsage({ session, workspaceId = "", userAgent = "", fetchFn = directFetch } = {}) {
+  const headers = sessionHeaders(session, { userAgent });
   if (!headers) {
     // 官方 issue #8674：/v1/usage、/v1/me 对 API Key 恒 404；账号侧 amr-api 只认
     // 控制台网页的 Cookie 会话，或桌面端/CLI 设备授权签发的 vela_ctrl_ 控制键。
@@ -170,7 +173,7 @@ export async function opendesignUsage({ session, workspaceId = "", fetchFn = dir
       const cur = await fetchFn(`${CONSOLE_API}/workspaces/current`, {
         method: "GET",
         headers: { Accept: "application/json", ...headers },
-        signal: AbortSignal.timeout(15_000),
+        signal: AbortSignal.timeout(5_000),
       });
       if (cur.ok) {
         const body = await cur.json().catch(() => null);
@@ -182,7 +185,7 @@ export async function opendesignUsage({ session, workspaceId = "", fetchFn = dir
       const listRes = await fetchFn(`${CONSOLE_API}/workspaces`, {
         method: "GET",
         headers: { Accept: "application/json", ...headers },
-        signal: AbortSignal.timeout(15_000),
+        signal: AbortSignal.timeout(5_000),
       });
       if (listRes.status === 401 || listRes.status === 403) {
         return { error: "控制台会话已失效：请重新登录 OpenDesign 后更新 Cookie（或 vela_ctrl_ 控制键）" };
@@ -196,7 +199,7 @@ export async function opendesignUsage({ session, workspaceId = "", fetchFn = dir
     const res = await fetchFn(`${CONSOLE_API}/workspaces/${encodeURIComponent(ws)}/billing/coding-plan-usage`, {
       method: "GET",
       headers: { Accept: "application/json", ...headers },
-      signal: AbortSignal.timeout(20_000),
+      signal: AbortSignal.timeout(6_000),
     });
     if (res.status === 401 || res.status === 403) {
       return { error: "控制台会话已失效：请重新登录 OpenDesign 后更新 Cookie（或 vela_ctrl_ 控制键）" };
@@ -212,7 +215,7 @@ export async function opendesignUsage({ session, workspaceId = "", fetchFn = dir
       const wres = await fetchFn(`${CONSOLE_API}/workspaces/${encodeURIComponent(ws)}/wallet/balance`, {
         method: "GET",
         headers: { Accept: "application/json", ...headers },
-        signal: AbortSignal.timeout(15_000),
+        signal: AbortSignal.timeout(5_000),
       });
       if (wres.ok) wallet = await wres.json().catch(() => null);
     } catch {
@@ -230,3 +233,6 @@ export async function opendesignUsage({ session, workspaceId = "", fetchFn = dir
     return { error: err?.message || "用量查询失败" };
   }
 }
+
+
+

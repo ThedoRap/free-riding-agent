@@ -140,7 +140,11 @@ export function buildOpenDesignQuotas(data = {}) {
   }
   return {
     quotas,
-    credits: data.remainingUsd ?? data.walletBalanceUsd ?? null,
+    // 有窗口数据时不要把钱包美元余额当成 credits（面板会把两者并排显示，单位不同会误读）；
+    // 没窗口（例如只在余额侧的套餐）才用钱包余额兜底。
+    credits: Object.keys(quotas).length > 0
+      ? (data.remainingUsd ?? null)
+      : (data.remainingUsd ?? data.walletBalanceUsd ?? null),
   };
 }
 
@@ -348,7 +352,7 @@ async function getToken(account) {
   return token;
 }
 
-async function withTimeout(fn) {
+async function withTimeout(fn, ms = TIMEOUT_MS) {
   try {
     return await Promise.race([
       fn(),
@@ -1486,17 +1490,25 @@ export async function queryAllQuotas() {
         const data = await withTimeout(() => opendesignUsage({
           session: account.meta?.session,
           workspaceId: account.meta?.workspaceId,
-        }));
+          // 可选覆盖 UA（Cloudflare 的 UA 新鲜度启发式收紧时用）
+          userAgent: account.meta?.odUserAgent,
+        }), 12_000);
         if (data.error) throw new Error(data.error);
         const { quotas, credits } = buildOpenDesignQuotas(data);
+        // note 合并成一条，避免后一个展开覆盖前一个（审计第 8 轮 #1）
+        const notes = [];
+        if (data.expiresAt) notes.push(`套餐到期：${String(data.expiresAt)}`);
+        // 钱包余额到期 ≠ 套餐到期，文案必须分开（#2）
+        if (data.walletExpiresAt) notes.push(`钱包余额到期：${String(data.walletExpiresAt)}`);
+        if (data.walletBalanceUsd !== null && data.walletBalanceUsd !== undefined) {
+          notes.push(`钱包余额 $${data.walletBalanceUsd}`);
+        }
+        if (Object.keys(quotas).length === 0) notes.push(data.note || "上游未返回可识别的用量字段");
         result = {
           plan: data.plan || "OpenDesign",
           credits,
           quotas,
-          ...(data.expiresAt || data.walletExpiresAt
-            ? { note: `套餐到期：${String(data.expiresAt || data.walletExpiresAt)}` }
-            : {}),
-          ...(Object.keys(quotas).length === 0 ? { note: data.note || "上游未返回可识别的用量字段" } : {}),
+          ...(notes.length ? { note: notes.join("；") } : {}),
         };
       }
       else if (base.family === "ollama") {
