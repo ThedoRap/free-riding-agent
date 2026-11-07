@@ -110,15 +110,18 @@ export function buildOpenDesignQuotas(data = {}) {
     if (!w || typeof w !== "object") return;
     const total = Number(w.total ?? w.limit);
     const used = Number(w.used ?? w.consumed);
-    const resetAt = w.resetAt || w.resetsAt || w.resets_at || null;
+    // OpenDesign 是**百分比口径**（额度按比例展示，不是积分制）：
+    // 上游给的是 usedCredits/limitCredits 之类的绝对数，但面板按百分比更直观，
+    // 用户明确要求用百分比轴（percent: true → 只画比例条，不显示"1/50000"）。
     if (Number.isFinite(total) && total > 0 && Number.isFinite(used)) {
-      quotas[label] = { used, total, resetAt };
+      const percent = Math.max(0, Math.min(100, (used / total) * 100));
+      quotas[label] = { used: Math.round(percent * 10) / 10, total: 100, percent: true, resetAt: w.resetAt || null };
       return;
     }
-    // 官方建议形状用 used_percent（issue #8674），此处一并兼容
+    // 官方建议形状已经是 used_percent（issue #8674）
     const percent = Number(w.percent ?? w.usedPercent ?? w.used_percent);
     if (Number.isFinite(percent)) {
-      quotas[label] = { used: Math.max(0, Math.min(100, percent)), total: 100, percent: true, resetAt };
+      quotas[label] = { used: Math.round(Math.max(0, Math.min(100, percent)) * 10) / 10, total: 100, percent: true, resetAt: w.resetAt || null };
     }
   };
   addWindow("5 小时窗口", data.fiveHour);

@@ -471,7 +471,17 @@ export async function refreshProviderModels(providerId, { forceRates = false } =
       // OpenDesign：GET https://amr-link.open-design.ai/v1/models（Bearer Key）。
       // 该渠道常量里的 Accept 是 SSE，拉目录时必须显式换成 JSON（见 gateway/opendesign.js）。
       const { opendesignModels } = await import("../../gateway/opendesign.js");
-      models = await opendesignModels(token);
+      const ids = await opendesignModels(token);
+      // 倍率必须一起带上：applyDynamicProviderModels 会整表替换，只给 id 的话
+      // 刷新后模型页会全部显示「倍率未公布」（实测踩过）。
+      const { openDesignRateMap } = await import("../../gateway/opendesign-pricing.js");
+      const pricing = await openDesignRateMap({ force: forceRates }).catch(() => ({ map: {}, source: "bundled", error: "抓取失败" }));
+      ratesOutcome = { source: pricing.source, error: pricing.error || null };
+      models = ids.map((m) => ({
+        id: m.id,
+        name: m.name || m.id,
+        ...(pricing.map[m.id] !== undefined ? { rateMultiplier: pricing.map[m.id] } : {}),
+      }));
     } else if (providerId === "xiaohuanxiong") {
       models = await fetchXiaohuanxiongModels(token);
     } else if (providerId === "loomy") {
