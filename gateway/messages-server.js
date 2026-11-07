@@ -614,7 +614,9 @@ export async function handleMessages(req, res, deps) {
           ? "repetition_loop_truncated"
           : retried > 0
             ? "repetition_loop_retried"
-            : null,
+            : currentResponse?.traeError?.error
+              ? "trae_upstream_error"
+              : null,
     });
     sendJson(res, 200, openAIToAnthropicResponse(aggregated, currentResult.modelInfo.modelId));
     return;
@@ -699,7 +701,11 @@ export async function handleMessages(req, res, deps) {
       completionTokens: translator.sawUsage ? (translator.usage?.output_tokens ?? null) : null,
       cachedTokens: translator.cachedTokens,
       cacheCreationTokens: translator.cacheCreationTokens,
-      error: loopTruncated ? "repetition_loop_truncated" : null,
+      error: loopTruncated
+        ? "repetition_loop_truncated"
+        : upstream?.traeError?.error
+          ? "trae_upstream_error"
+          : null,
     });
   }
 }

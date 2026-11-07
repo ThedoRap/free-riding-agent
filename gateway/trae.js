@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { directFetch } from "../net/direct-fetch.js";
+import { logWarn } from "./logbuf.js";
 
 /**
  * Trae SOLO 上游（逆向自 上游）。
@@ -442,8 +443,15 @@ function buildToolCallDeltas(acc) {
     }));
 }
 
-/** 把 SOLO SSE 转成 OpenAI SSE。 */
-export function traeSseToOpenAI(upstreamBody, modelId) {
+/**
+ * 把 SOLO SSE 转成 OpenAI SSE。
+ *
+ * `diag` 是可选的可变诊断对象：上游发来 error 事件时写入 { code, message }，
+ * 由 wrapTraeResponse 挂到返回的 Response 上，调用方据此把这次请求记成
+ * `trae_upstream_error`，而不是静默 200（否则客户端把错误文案当模型输出，
+ * 运维侧也看不出失败）。
+ */
+export function traeSseToOpenAI(upstreamBody, modelId, diag = null) {
   const decoder = new TextDecoder();
   const encoder = new TextEncoder();
   const id = `chatcmpl-${randomBytes(8).toString("hex")}`;
@@ -501,6 +509,15 @@ export function traeSseToOpenAI(upstreamBody, modelId) {
         controller.enqueue(encoder.encode(openAiChunk(id, modelId, {}, payload.finish_reason || "stop")));
       }
     } else if (typeName === "error") {
+      // 上游错误事件（如 3003 context deadline exceeded）：客户端仍会看到这段文案，
+      // 但这里必须留下诊断，调用记录才能把它标成失败而不是 200 成功。
+      if (diag) {
+        diag.error = {
+          code: payload.code ?? null,
+          message: String(payload.message || ""),
+        };
+      }
+      logWarn("gateway", `[Trae] 上游错误事件 ${payload.code || ""}: ${payload.message || ""}`);
       const err = {
         id,
         object: "chat.completion.chunk",
@@ -572,7 +589,9 @@ export async function callTraeChat({ token, meta, bodyBuffer, modelId, providerI
 
 export function wrapTraeResponse(res, modelId) {
   if (!res.ok || !res.body) return res;
-  return new Response(traeSseToOpenAI(res.body, modelId), {
+  // diag 与流共享同一个对象引用：流跑到 error 事件时写入，调用方读完流即可读到
+  const diag = { error: null };
+  const wrapped = new Response(traeSseToOpenAI(res.body, modelId, diag), {
     status: 200,
     headers: {
       "content-type": "text/event-stream; charset=utf-8",
@@ -580,6 +599,8 @@ export function wrapTraeResponse(res, modelId) {
       connection: "keep-alive",
     },
   });
+  wrapped.traeError = diag;
+  return wrapped;
 }
 
 async function jsonRequest(url, init) {

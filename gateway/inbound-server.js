@@ -443,7 +443,11 @@ export async function handleChatCompletions(req, res, deps) {
         completionTokens: usage.completionTokens,
         cachedTokens: usage.cachedTokens,
         cacheCreationTokens: usage.cacheCreationTokens,
-        error: loopTruncated ? "repetition_loop_truncated" : null,
+        error: loopTruncated
+          ? "repetition_loop_truncated"
+          : upstreamResponse?.traeError?.error
+            ? "trae_upstream_error"
+            : null,
       });
       if (upstreamResponse.status >= 400) {
         logError("inbound", `上游返回 ${upstreamResponse.status}（流式，模型 ${logFields.requestedModel || "-"}）`);
@@ -617,7 +621,9 @@ export async function handleChatCompletions(req, res, deps) {
           ? "repetition_loop_truncated"
           : retried > 0
             ? "repetition_loop_retried"
-            : null),
+            : currentResponse?.traeError?.error
+              ? "trae_upstream_error"
+              : null),
   });
   if (status >= 400) {
     logError("inbound", `上游返回 ${status}（非流式，模型 ${logFields.requestedModel || "-"}${aggregated?.error?.message ? `: ${aggregated.error.message}` : ""}）`);
