@@ -14,6 +14,7 @@ import { probe } from "./purge-probe.js";
 import { isClientDisconnect, closeWithoutResponse } from "../server/client-disconnect.js";
 import { createLoopGuard, truncateLoopContent, openAiLoopStopFrame } from "./loop-guard.js";
 import { buildLoopRetryBody, loopRetryLimit } from "./loop-retry.js";
+import { traeErrorTag } from "./trae.js";
 
 /** RTK 开关：config.rtkEnabled（默认开）+ 请求头 x-token-saver: off 按次关闭。 */
 async function rtkEnabledFor(req, deps) {
@@ -443,11 +444,11 @@ export async function handleChatCompletions(req, res, deps) {
         completionTokens: usage.completionTokens,
         cachedTokens: usage.cachedTokens,
         cacheCreationTokens: usage.cacheCreationTokens,
-        error: loopTruncated
-          ? "repetition_loop_truncated"
-          : upstreamResponse?.traeError?.error
-            ? "trae_upstream_error"
-            : null,
+        // 复读截断与 Trae 上游错误可能同时发生：合并成 A+B，避免后者被遮蔽
+        error: [
+          loopTruncated ? "repetition_loop_truncated" : null,
+          traeErrorTag(upstreamResponse),
+        ].filter(Boolean).join("+") || null,
       });
       if (upstreamResponse.status >= 400) {
         logError("inbound", `上游返回 ${upstreamResponse.status}（流式，模型 ${logFields.requestedModel || "-"}）`);
@@ -502,7 +503,8 @@ export async function handleChatCompletions(req, res, deps) {
           ...logFields,
           status: 499,
           latencyMs: Date.now() - startedAt,
-          error: "client_aborted",
+          // 断开也要尽量留下上游错误诊断：否则这类失败在记录里只剩 client_aborted
+          error: ["client_aborted", traeErrorTag(currentResponse)].filter(Boolean).join("+"),
         });
         closeWithoutResponse(res);
         return;
@@ -573,7 +575,7 @@ export async function handleChatCompletions(req, res, deps) {
             ...logFields,
             status: 499,
             latencyMs: Date.now() - startedAt,
-            error: "client_aborted",
+            error: ["client_aborted", traeErrorTag(currentResponse)].filter(Boolean).join("+"),
           });
           closeWithoutResponse(res);
           return;
@@ -615,15 +617,17 @@ export async function handleChatCompletions(req, res, deps) {
     cachedTokens: aggregatedCache.cachedTokens,
     cacheCreationTokens: aggregatedCache.cacheCreationTokens,
     error: aggregated?.error?.message
-      || (retryFallback
-        ? "repetition_loop_retry_failed"
-        : loopTruncated
-          ? "repetition_loop_truncated"
-          : retried > 0
-            ? "repetition_loop_retried"
-            : currentResponse?.traeError?.error
-              ? "trae_upstream_error"
-              : null),
+      || [
+        retryFallback
+          ? "repetition_loop_retry_failed"
+          : loopTruncated
+            ? "repetition_loop_truncated"
+            : retried > 0
+              ? "repetition_loop_retried"
+              : null,
+        traeErrorTag(currentResponse),
+      ].filter(Boolean).join("+")
+      || null,
   });
   if (status >= 400) {
     logError("inbound", `上游返回 ${status}（非流式，模型 ${logFields.requestedModel || "-"}${aggregated?.error?.message ? `: ${aggregated.error.message}` : ""}）`);

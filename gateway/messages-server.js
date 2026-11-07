@@ -21,6 +21,7 @@ import { probe } from "./purge-probe.js";
 import { isClientDisconnect, closeWithoutResponse } from "../server/client-disconnect.js";
 import { createLoopGuard, truncateLoopContent } from "./loop-guard.js";
 import { buildLoopRetryBody, loopRetryLimit } from "./loop-retry.js";
+import { traeErrorTag } from "./trae.js";
 import { readConfig } from "../config/settings-store.js";
 
 /**
@@ -490,7 +491,8 @@ export async function handleMessages(req, res, deps) {
             ...logFields,
             status: 499,
             latencyMs: Date.now() - startedAt,
-            error: "client_aborted",
+            // 断开也尽量留下上游错误诊断
+            error: ["client_aborted", traeErrorTag(currentResponse)].filter(Boolean).join("+"),
           });
           logWarn("inbound", `客户端在等待 Anthropic 聚合响应时断开：${err?.message || err}`);
           closeWithoutResponse(res);
@@ -570,7 +572,7 @@ export async function handleMessages(req, res, deps) {
               ...logFields,
               status: 499,
               latencyMs: Date.now() - startedAt,
-              error: "client_aborted",
+              error: ["client_aborted", traeErrorTag(currentResponse)].filter(Boolean).join("+"),
             });
             closeWithoutResponse(res);
             return;
@@ -608,15 +610,16 @@ export async function handleMessages(req, res, deps) {
       completionTokens: aggregated?.usage?.completion_tokens ?? null,
       cachedTokens: aggregatedCache.cachedTokens,
       cacheCreationTokens: aggregatedCache.cacheCreationTokens,
-      error: retryFallback
-        ? "repetition_loop_retry_failed"
-        : loopTruncated
-          ? "repetition_loop_truncated"
-          : retried > 0
-            ? "repetition_loop_retried"
-            : currentResponse?.traeError?.error
-              ? "trae_upstream_error"
+      error: [
+        retryFallback
+          ? "repetition_loop_retry_failed"
+          : loopTruncated
+            ? "repetition_loop_truncated"
+            : retried > 0
+              ? "repetition_loop_retried"
               : null,
+        traeErrorTag(currentResponse),
+      ].filter(Boolean).join("+") || null,
     });
     sendJson(res, 200, openAIToAnthropicResponse(aggregated, currentResult.modelInfo.modelId));
     return;
@@ -701,11 +704,10 @@ export async function handleMessages(req, res, deps) {
       completionTokens: translator.sawUsage ? (translator.usage?.output_tokens ?? null) : null,
       cachedTokens: translator.cachedTokens,
       cacheCreationTokens: translator.cacheCreationTokens,
-      error: loopTruncated
-        ? "repetition_loop_truncated"
-        : upstream?.traeError?.error
-          ? "trae_upstream_error"
-          : null,
+      error: [
+        loopTruncated ? "repetition_loop_truncated" : null,
+        traeErrorTag(upstream),
+      ].filter(Boolean).join("+") || null,
     });
   }
 }

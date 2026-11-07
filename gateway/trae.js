@@ -511,7 +511,8 @@ export function traeSseToOpenAI(upstreamBody, modelId, diag = null) {
     } else if (typeName === "error") {
       // 上游错误事件（如 3003 context deadline exceeded）：客户端仍会看到这段文案，
       // 但这里必须留下诊断，调用记录才能把它标成失败而不是 200 成功。
-      if (diag) {
+      // first-wins：同一条流里可能连发多个 error 帧，首个才是根因，后面的多为级联。
+      if (diag && !diag.error) {
         diag.error = {
           code: payload.code ?? null,
           message: String(payload.message || ""),
@@ -601,6 +602,19 @@ export function wrapTraeResponse(res, modelId) {
   });
   wrapped.traeError = diag;
   return wrapped;
+}
+
+/**
+ * 把挂在响应上的 Trae 诊断转成调用记录用的 error 标记。
+ * 带上上游 code（`trae_upstream_error:3003`），否则运维还得去翻 logbuf 才知道原因。
+ * 没有诊断时返回 null，便于与其它标记（复读截断等）用 join("+") 合并。
+ */
+export function traeErrorTag(res) {
+  const err = res?.traeError?.error;
+  if (!err) return null;
+  const code = err.code;
+  const hasCode = code !== null && code !== undefined && String(code).trim() !== "";
+  return hasCode ? `trae_upstream_error:${String(code).trim()}` : "trae_upstream_error";
 }
 
 async function jsonRequest(url, init) {
