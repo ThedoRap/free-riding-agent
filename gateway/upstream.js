@@ -31,6 +31,7 @@ import { logError, logInfo, logWarn } from "./logbuf.js";
 import { callCatpawChat } from "./catpaw.js";
 import { callXiaohuanxiongChat } from "./xiaohuanxiong.js";
 import { callTraeChat, wrapTraeResponse } from "./trae.js";
+import { wrapOpenDesignResponse } from "./opendesign-stream.js";
 import { callQoderChat } from "./qoder.js";
 import { callDumateChat } from "./dumate.js";
 import { callTeleagentChat } from "./teleagent.js";
@@ -1419,7 +1420,13 @@ export async function callChatUpstream(opts) {
       relay: effectiveRelay?.id || null,
     });
 
-    const normalized = isAnthropic ? normalizeAnthropicUpstream(res, modelInfo.modelId) : res;
+    const normalizedRaw = isAnthropic ? normalizeAnthropicUpstream(res, modelInfo.modelId) : res;
+    // OpenDesign 的 tool_calls 偶发不规范（index 从 1 起 / 增量帧 name:null），
+    // 会让客户端把两次调用的 arguments 拼在一起（Unexpected non-whitespace character
+    // after JSON）。这里无条件重写，不依赖「本次是否触发」。
+    const normalized = provider.id === "opendesign"
+      ? await wrapOpenDesignResponse(normalizedRaw)
+      : normalizedRaw;
     return { upstreamResponse: normalized, account, modelInfo, provider, relay: effectiveRelay || null };
   }
 
