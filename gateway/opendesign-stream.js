@@ -26,21 +26,28 @@ export function createOpenDesignToolCallNormalizer() {
   const resolveSlot = (tc) => {
     const id = typeof tc.id === "string" && tc.id ? tc.id : "";
     const rawIndex = tc.index;
-    // ① 有 id 且见过 → 直接复用
-    if (id && slotById.has(id)) {
+    // ① 有 id：见过就复用，没见过一律新开槽。
+    //    **不能**在这条路径上按 index 复用——上游可能给两个不同调用相同的 index，
+    //    那样会把第二个调用并进第一个槽，正好复现「参数拼接」故障（审计 MED-1）。
+    if (id) {
+      if (!slotById.has(id)) {
+        const slot = nextSlot++;
+        slotById.set(id, slot);
+        if (rawIndex !== undefined && rawIndex !== null && !slotByIndex.has(String(rawIndex))) {
+          slotByIndex.set(String(rawIndex), slot);
+        }
+        return slot;
+      }
       const slot = slotById.get(id);
       if (rawIndex !== undefined && rawIndex !== null) slotByIndex.set(String(rawIndex), slot);
       return slot;
     }
-    // ② 无 id（或首次见该 id）但原 index 已映射到某 slot → 复用
+    // ② 没有 id（增量帧常态）：按原 index 复用已有槽
     if (rawIndex !== undefined && rawIndex !== null && slotByIndex.has(String(rawIndex))) {
-      const slot = slotByIndex.get(String(rawIndex));
-      if (id) slotById.set(id, slot);
-      return slot;
+      return slotByIndex.get(String(rawIndex));
     }
-    // ③ 新调用
+    // ③ 既无 id 又无声可依：新开槽
     const slot = nextSlot++;
-    if (id) slotById.set(id, slot);
     if (rawIndex !== undefined && rawIndex !== null) slotByIndex.set(String(rawIndex), slot);
     return slot;
   };
@@ -119,11 +126,8 @@ export function normalizeOpenDesignStream(body) {
  * normalizeAnthropicUpstream 后也是 OpenAI 形，所以这里统一处理）。
  */
 export function normalizeOpenDesignJson(json) {
-  const tcs = json?.choices?.[0]?.message?.tool_calls;
-  if (!Array.isArray(tcs) || tcs.length === 0) return json;
-  const normalizer = createOpenDesignToolCallNormalizer();
-  // 非流式是完整数组，重编号即可（顺序保持上游原序）
-  const rewritten = tcs.map((tc, i) => {
+  if (!Array.isArray(json?.choices) || json.choices.length === 0) return json;
+  const rewrite = (tcs) => tcs.map((tc, i) => {
     const out = { ...tc, index: i };
     if (out.id === null || out.id === undefined) delete out.id;
     if (out.function && typeof out.function === "object") {
@@ -133,7 +137,20 @@ export function normalizeOpenDesignJson(json) {
     }
     return out;
   });
-  return { ...json, choices: [{ ...json.choices[0], message: { ...json.choices[0].message, tool_calls: rewritten } }] };
+  // 多 choices 也要各自处理（有些上游 n>1）
+  const choices = json.choices.map((choice) => {
+    const tcs = choice?.message?.tool_calls;
+    if (!Array.isArray(tcs) || tcs.length === 0) return choice;
+    return { ...choice, message: { ...choice.message, tool_calls: rewrite(tcs) } };
+  });
+  return { ...json, choices };
+}
+
+/** 复制 headers 并删掉 content-length：改写后长度会变，留着会让客户端截断/报连接错误。 */
+function rewriteHeaders(headers, { keepLength = false } = {}) {
+  const out = new Headers(headers);
+  if (!keepLength) out.delete("content-length");
+  return out;
 }
 
 /**
@@ -143,6 +160,10 @@ export function normalizeOpenDesignJson(json) {
 export async function wrapOpenDesignResponse(res) {
   if (!res || !res.body) return res;
   const contentType = String(res.headers.get("content-type") || "");
+  if (!res.ok) {
+    // 非 2xx 原样返回：错误体不改写（避免 stringify 改变长度/形状而掩盖上游错误）
+    return res;
+  }
   if (contentType.includes("application/json")) {
     // 非流式：整包读出来改写再返回新 Response。
     // 不能用「展开 res + 覆盖 json()」——展开会丢 text()/arrayBuffer() 等原型方法，
@@ -157,17 +178,16 @@ export async function wrapOpenDesignResponse(res) {
     try {
       json = JSON.parse(text);
     } catch {
-      // 不是合法 JSON（错误页等）：原样回填，别吞掉内容
-      return new Response(text, { status: res.status, headers: res.headers });
+      // 不是合法 JSON（错误页等）：原样回填，长度不变，保留 content-length
+      return new Response(text, { status: res.status, headers: rewriteHeaders(res.headers, { keepLength: true }) });
     }
     return new Response(JSON.stringify(normalizeOpenDesignJson(json)), {
       status: res.status,
-      headers: res.headers,
+      headers: rewriteHeaders(res.headers),
     });
   }
-  if (!res.ok) return res;
   return new Response(normalizeOpenDesignStream(res.body), {
     status: res.status,
-    headers: res.headers,
+    headers: rewriteHeaders(res.headers),
   });
 }

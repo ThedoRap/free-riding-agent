@@ -2217,7 +2217,11 @@ async function callGroupUpstream(opts, group) {
       status: res.status,
       relay: effectiveRelay?.id || null,
     });
-    const normalized = isAnthropic ? normalizeAnthropicUpstream(res, member.model) : res;
+    const normalizedRawGroup = isAnthropic ? normalizeAnthropicUpstream(res, member.model) : res;
+    // 分组里若含 OpenDesign 成员，同样要归一化 tool_calls（否则并行调用参数仍会拼一起）
+    const normalized = account?.provider === "opendesign"
+      ? await wrapOpenDesignResponse(normalizedRawGroup)
+      : normalizedRawGroup;
     return {
       upstreamResponse: normalized,
       account,
