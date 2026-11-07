@@ -327,8 +327,9 @@ export async function updateAccount(id, patch = {}) {
     const meta = { ...(account.meta || {}) };
     if (patch.odSession !== undefined) {
       const session = String(patch.odSession || "").trim();
-      if (session.length > 4096 || /\r|\n/.test(session)) {
-        const err = new Error("控制键长度须 ≤4096 且不含换行");
+      // Cookie 头可能很长（控制台一次会带多个 cookie），上限放宽到 8192
+      if (session.length > 8192 || /\r|\n/.test(session)) {
+        const err = new Error("控制台 Cookie/控制键长度须 ≤8192 且不含换行");
         err.code = "validation_failed";
         throw err;
       }

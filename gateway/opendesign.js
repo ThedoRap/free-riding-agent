@@ -19,24 +19,41 @@ import { directFetch } from "../net/direct-fetch.js";
 const CONSOLE_API = "https://amr-api.open-design.ai/api/v1";
 
 /**
+ * 控制台请求的浏览器特征头。
+ *
+ * 控制台在 Cloudflare 后面（响应头有 Server: cloudflare / cf-ray），
+ * 纯 Node 请求很容易被 bot 规则拦。带上与网页一致的 UA/Origin/Referer 能显著提高通过率；
+ * 不带也不影响 Bearer 控制键路径（那条本来就少被拦）。
+ */
+const CONSOLE_BROWSER_HEADERS = {
+  Origin: "https://open-design.ai",
+  Referer: "https://open-design.ai/cloud/dashboard",
+  "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+};
+
+/**
  * 把用户填的会话统一成请求头。
  *
- * 显式前缀优先（`cookie:` / `bearer:`），其次按形态推断：
- * 含 `;` 或空格（`k=v; k2=v2`）视为 Cookie，其余视为不透明的会话 token。
+ * 控制台网页（F12 里能看到 get-session / production?placementKey=vela.web.console…）
+ * 用的是 **Cookie 会话**；桌面端 / CLI 设备授权签发的是 `vela_ctrl_…` 控制键（Bearer）。
+ * 两种都要支持：
+ *   显式前缀 `cookie:` / `bearer:` 优先；
+ *   含 `;` 或空格（`k=v; k2=v2`）按 Cookie；
+ *   其余按 Bearer。
  * 不能按「含 = 就 Cookie」判断——base64/JWT 里常见 `=` padding，会被误发成 Cookie 头。
  */
 export function sessionHeaders(session) {
   const value = String(session || "").trim();
   if (!value) return null;
-  const prefixed = value.match(/^(cookie|bearer)\s*:\s*(.+)$/i);
+  const prefixed = value.match(/^(cookie|bearer)\s*:\s*(.+)$/is);
   if (prefixed) {
     return prefixed[1].toLowerCase() === "cookie"
-      ? { Cookie: prefixed[2].trim() }
-      : { Authorization: `Bearer ${prefixed[2].trim().replace(/^bearer\s+/i, "")}` };
+      ? { ...CONSOLE_BROWSER_HEADERS, Cookie: prefixed[2].trim() }
+      : { ...CONSOLE_BROWSER_HEADERS, Authorization: `Bearer ${prefixed[2].trim().replace(/^bearer\s+/i, "")}` };
   }
-  if (/^bearer\s+/i.test(value)) return { Authorization: value };
-  if (value.includes(";") || /\s/.test(value)) return { Cookie: value };
-  return { Authorization: `Bearer ${value}` };
+  if (/^bearer\s+/i.test(value)) return { ...CONSOLE_BROWSER_HEADERS, Authorization: value };
+  if (value.includes(";") || /\s/.test(value)) return { ...CONSOLE_BROWSER_HEADERS, Cookie: value };
+  return { ...CONSOLE_BROWSER_HEADERS, Authorization: `Bearer ${value}` };
 }
 
 /** 从任意形状的响应里尽量取出「窗口 / 额度 / 到期」三个维度。 */
@@ -119,9 +136,9 @@ export async function opendesignModels(token, { fetchFn = directFetch } = {}) {
 export async function opendesignUsage({ session, workspaceId = "", fetchFn = directFetch } = {}) {
   const headers = sessionHeaders(session);
   if (!headers) {
-    // 官方 issue #8674：/v1/usage、/v1/me 对 API Key 恒 404；账号侧 amr-api 只认登录控制键
-    // （vela_ctrl_…，见 issue #8870），API Key（sk-amr-…）在那里被拒。
-    return { error: "未填控制键：用量与套餐到期只认 vela_ctrl_ 开头登录控制键（API Key 官方暂不支持查询，见 issue #8674）" };
+    // 官方 issue #8674：/v1/usage、/v1/me 对 API Key 恒 404；账号侧 amr-api 只认
+    // 控制台网页的 Cookie 会话，或桌面端/CLI 设备授权签发的 vela_ctrl_ 控制键。
+    return { error: "未填控制台会话：额度与套餐到期需要控制台 Cookie（F12 → Request Headers → Cookie）或 vela_ctrl_ 控制键；API Key 官方暂不支持查询（issue #8674）" };
   }
   let ws = String(workspaceId || "").trim();
   try {
@@ -145,7 +162,7 @@ export async function opendesignUsage({ session, workspaceId = "", fetchFn = dir
         signal: AbortSignal.timeout(15_000),
       });
       if (listRes.status === 401 || listRes.status === 403) {
-        return { error: "控制键已失效：请在控制台重新获取 vela_ctrl_ 控制键" };
+        return { error: "控制台会话已失效：请重新登录 OpenDesign 后更新 Cookie（或 vela_ctrl_ 控制键）" };
       }
       if (!listRes.ok) return { error: `工作区列表 HTTP ${listRes.status}` };
       const list = await listRes.json().catch(() => null);
@@ -159,7 +176,7 @@ export async function opendesignUsage({ session, workspaceId = "", fetchFn = dir
       signal: AbortSignal.timeout(20_000),
     });
     if (res.status === 401 || res.status === 403) {
-      return { error: "控制键已失效：请在控制台重新获取 vela_ctrl_ 控制键" };
+      return { error: "控制台会话已失效：请重新登录 OpenDesign 后更新 Cookie（或 vela_ctrl_ 控制键）" };
     }
     if (!res.ok) return { error: `用量接口 HTTP ${res.status}` };
     const json = await res.json().catch(() => null);

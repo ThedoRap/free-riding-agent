@@ -377,9 +377,12 @@ curl "http://127.0.0.1:8787/v1/search?q=anthropic&count=5" \
 - **聊天**：账号页导入 `sk-amr-…` API Key 即可，端点 `https://amr-link.open-design.ai/v1`（`/chat/completions` 实测 200）。
 - **倍率**：`models/catalog/opendesign.js` 按官方「Design Plan 额度扣除倍率」录入（0.27 / 0.5 / 1 / 2 / 4，越大越贵）。
 - **模型目录**：可从 `/v1/models` 刷新（14 个模型）。
-- **额度与套餐到期**：官方**尚未**提供 API Key 查询接口（issue #8674），`/v1/usage`、`/v1/me` 对 API Key 恒 404；控制台侧只认登录控制键 `vela_ctrl_…`（issue #8870）。因此在账号卡里另填「控制键 + workspaceId（可留空）」才显示额度，走
-  `GET https://amr-api.open-design.ai/api/v1/workspaces/{id}/billing/coding-plan-usage`。
-- **凭据存放**：控制键存在账号 `meta.session`，与 `meta.cookie` 等既有字段同待遇（明文落盘，勿外泄 accounts.json）。
+- **额度与套餐到期**：官方**尚未**提供 API Key 查询接口（issue #8674），`/v1/usage`、`/v1/me` 对 API Key 恒 404。控制台网页走的是 **Cookie 会话**（F12 里可看到 `get-session`、`production?placementKey=vela.web.console…`），桌面端 / CLI 设备授权签发的是 **`vela_ctrl_…` 控制键**（issue #8870）——两种都支持，填在账号卡「控制台 Cookie / 控制键」里即可：
+  - 最省事：登录 `open-design.ai/cloud/dashboard` → F12 → Network → 任一 `amr-api.open-design.ai` 请求 → Request Headers → 复制整条 `Cookie:` 后面的值；
+  - 或从桌面客户端本地数据里取 `vela_ctrl_…`；
+  - workspaceId 可选（URL 里 `/workspaces/<id>/…` 那串），留空会自动取 `workspaces/current`。
+  请求走 `GET https://amr-api.open-design.ai/api/v1/workspaces/{id}/billing/coding-plan-usage`，并自动带上浏览器 UA / Origin（该域在 Cloudflare 后面，纯 Node 请求容易被 bot 规则拦）。
+- **凭据存放**：控制台 Cookie/控制键存在账号 `meta.session`，与 `meta.cookie` 等既有字段同待遇（明文落盘，勿外泄 accounts.json）。
 
 ### 输出复读守卫
 
