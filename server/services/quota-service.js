@@ -1455,13 +1455,15 @@ export async function queryAllQuotas() {
           if (!w || typeof w !== "object") return;
           const total = Number(w.total ?? w.limit);
           const used = Number(w.used ?? w.consumed);
+          const resetAt = w.resetAt || w.resetsAt || w.resets_at || null;
           if (Number.isFinite(total) && total > 0 && Number.isFinite(used)) {
-            quotas[label] = { used, total, resetAt: w.resetAt || w.resetsAt || null };
+            quotas[label] = { used, total, resetAt };
             return;
           }
-          const percent = Number(w.percent ?? w.usedPercent);
+          // 官方建议形状用 used_percent（issue #8674），此处一并兼容
+          const percent = Number(w.percent ?? w.usedPercent ?? w.used_percent);
           if (Number.isFinite(percent)) {
-            quotas[label] = { used: Math.max(0, Math.min(100, percent)), total: 100, percent: true, resetAt: w.resetAt || w.resetsAt || null };
+            quotas[label] = { used: Math.max(0, Math.min(100, percent)), total: 100, percent: true, resetAt };
           }
         };
         addWindow("5 小时窗口", data.fiveHour);
@@ -1469,7 +1471,7 @@ export async function queryAllQuotas() {
         // 上游若改成数组形式（windows[]），逐个映射，避免「解析到了但面板空白」
         if (Array.isArray(data.windows)) {
           data.windows.forEach((w, index) => {
-            const label = String(w?.name || w?.label || w?.window || w?.kind || `窗口 ${index + 1}`);
+            const label = String(w?.label || w?.name || w?.window || w?.kind || `窗口 ${index + 1}`);
             addWindow(label, w);
           });
         }

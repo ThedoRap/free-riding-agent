@@ -364,7 +364,7 @@ const FAMILIES = {
     tokenLabel: "API Key",
     placeholder: "粘贴 sk-amr- 开头的 API Key",
     apiKeyOnly: true,
-    note: "聊天走 https://amr-link.open-design.ai/v1（OpenAI 兼容，也支持 Messages）。额度与套餐到期要查控制台接口，需另填控制台 Cookie（账号 meta.session）与 workspaceId（meta.workspaceId）；只填 API Key 也能聊天，额度显示为需会话。",
+    note: "聊天走 https://amr-link.open-design.ai/v1（OpenAI 兼容）。额度/套餐到期：官方暂无 API Key 查询接口（issue #8674），需另填控制台控制键 vela_ctrl_…（meta.session）与可选 workspaceId（meta.workspaceId）；只填 API Key 也能聊天，额度会提示需要控制键。",
   },
   commandcode: {
     label: "Command Code",

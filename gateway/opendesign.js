@@ -71,6 +71,8 @@ export function parseCodingPlanUsage(raw) {
       : Array.isArray(raw.usageWindows)
         ? raw.usageWindows
         : null,
+    // 官方 issue #8674 建议的形状：windows[{label, used_percent, resets_at}] + wallet_balance_usd
+    walletBalanceUsd: number(pick("wallet_balance_usd", "walletBalanceUsd", "wallet.balanceUsd")),
     fiveHour: pick("fiveHour", "window5h", "usage.5h", "usage.fiveHour") || null,
     sevenDay: pick("sevenDay", "window7d", "usage.7d", "usage.sevenDay") || null,
     limitUsd: number(pick("limitUsd", "monthlyLimitUsd", "totalLimitUsd", "usage.limitUsd")),
@@ -81,7 +83,7 @@ export function parseCodingPlanUsage(raw) {
   // 不回传原始响应体：控制台返回可能含账号信息，也没必要整包塞进额度缓存。
   const known = parsed.plan || parsed.expiresAt || parsed.periodResetAt || parsed.periodStart || parsed.windows
     || parsed.fiveHour || parsed.sevenDay || parsed.limitUsd !== null || parsed.usedUsd !== null
-    || parsed.remainingUsd !== null;
+    || parsed.remainingUsd !== null || parsed.walletBalanceUsd !== null;
   if (!known) return { ok: false, reason: "未识别的用量响应形状（可能是接口已变更）" };
   return { ok: true, ...parsed };
 }
@@ -99,9 +101,16 @@ export async function opendesignModels(token, { fetchFn = directFetch } = {}) {
   if (!res.ok) throw new Error(`模型列表 HTTP ${res.status}`);
   const json = await res.json().catch(() => null);
   const list = Array.isArray(json?.data) ? json.data : Array.isArray(json) ? json : [];
+  // 必须返回 {id,name} 对象数组：applyDynamicProviderModels 读 model.id / model.name，
+  // 返回裸 string[] 会把目录写成 id:"undefined" 并持久化。
   return list
-    .map((item) => (typeof item === "string" ? item : item?.id))
-    .filter((id) => typeof id === "string" && id);
+    .map((item) => {
+      const id = typeof item === "string" ? item : item?.id;
+      if (typeof id !== "string" || !id) return null;
+      const name = typeof item === "object" && typeof item?.name === "string" && item.name ? item.name : id;
+      return { id, name };
+    })
+    .filter(Boolean);
 }
 
 /**
@@ -110,21 +119,39 @@ export async function opendesignModels(token, { fetchFn = directFetch } = {}) {
 export async function opendesignUsage({ session, workspaceId = "", fetchFn = directFetch } = {}) {
   const headers = sessionHeaders(session);
   if (!headers) {
-    return { error: "未填控制台会话：额度与到期时间需要 OpenDesign 控制台 Cookie（API Key 只能聊天）" };
+    // 官方 issue #8674：/v1/usage、/v1/me 对 API Key 恒 404；账号侧 amr-api 只认登录控制键
+    // （vela_ctrl_…，见 issue #8870），API Key（sk-amr-…）在那里被拒。
+    return { error: "未填控制键：用量与套餐到期只认 vela_ctrl_ 开头登录控制键（API Key 官方暂不支持查询，见 issue #8674）" };
   }
   let ws = String(workspaceId || "").trim();
   try {
+    if (!ws) {
+      // /workspaces/current 比列表接口更稳（#8870 实测控制键可读）
+      const cur = await fetchFn(`${CONSOLE_API}/workspaces/current`, {
+        method: "GET",
+        headers: { Accept: "application/json", ...headers },
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (cur.ok) {
+        const body = await cur.json().catch(() => null);
+        const item = body?.workspace || body?.data || body;
+        ws = String(item?.id || item?.workspaceId || "").trim();
+      }
+    }
     if (!ws) {
       const listRes = await fetchFn(`${CONSOLE_API}/workspaces`, {
         method: "GET",
         headers: { Accept: "application/json", ...headers },
         signal: AbortSignal.timeout(15_000),
       });
+      if (listRes.status === 401 || listRes.status === 403) {
+        return { error: "控制键已失效：请在控制台重新获取 vela_ctrl_ 控制键" };
+      }
       if (!listRes.ok) return { error: `工作区列表 HTTP ${listRes.status}` };
       const list = await listRes.json().catch(() => null);
       const items = Array.isArray(list?.workspaces) ? list.workspaces : Array.isArray(list?.data) ? list.data : [];
       ws = String(items[0]?.id || items[0]?.workspaceId || "").trim();
-      if (!ws) return { error: "工作区列表为空，请在账号里手动填 workspaceId" };
+      if (!ws) return { error: "取不到 workspaceId，请在账号里手动填 workspaceId" };
     }
     const res = await fetchFn(`${CONSOLE_API}/workspaces/${encodeURIComponent(ws)}/billing/coding-plan-usage`, {
       method: "GET",
@@ -132,7 +159,7 @@ export async function opendesignUsage({ session, workspaceId = "", fetchFn = dir
       signal: AbortSignal.timeout(20_000),
     });
     if (res.status === 401 || res.status === 403) {
-      return { error: "控制台会话已失效：请重新登录 OpenDesign 后更新 Cookie" };
+      return { error: "控制键已失效：请在控制台重新获取 vela_ctrl_ 控制键" };
     }
     if (!res.ok) return { error: `用量接口 HTTP ${res.status}` };
     const json = await res.json().catch(() => null);
