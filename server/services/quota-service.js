@@ -92,6 +92,7 @@ const PROVIDERS_WITH_TRUE_TOTAL = new Set([
   "officeace",   // officeace_points sku_value / used_value
   "ollama",      // included.allowance_usd / balance_usd
   "commandcode", // monthlyCredits + monthlyCreditsGranted（上游直接给总额度）
+  "opendesign",  // coding-plan-usage 的 limitUsd 是真分母（美元额度）
 ]);
 
 /**
@@ -1450,19 +1451,27 @@ export async function queryAllQuotas() {
           };
         }
         // Design Plan 窗口（5 小时 / 7 天）：上游可能是 {used,total} 或 {percent}
-        for (const [key, label] of [["fiveHour", "5 小时窗口"], ["sevenDay", "7 天窗口"]]) {
-          const w = data[key];
-          if (!w || typeof w !== "object") continue;
+        const addWindow = (label, w) => {
+          if (!w || typeof w !== "object") return;
           const total = Number(w.total ?? w.limit);
           const used = Number(w.used ?? w.consumed);
           if (Number.isFinite(total) && total > 0 && Number.isFinite(used)) {
             quotas[label] = { used, total, resetAt: w.resetAt || w.resetsAt || null };
-          } else {
-            const percent = Number(w.percent ?? w.usedPercent);
-            if (Number.isFinite(percent)) {
-              quotas[label] = { used: Math.max(0, Math.min(100, percent)), total: 100, percent: true, resetAt: w.resetAt || w.resetsAt || null };
-            }
+            return;
           }
+          const percent = Number(w.percent ?? w.usedPercent);
+          if (Number.isFinite(percent)) {
+            quotas[label] = { used: Math.max(0, Math.min(100, percent)), total: 100, percent: true, resetAt: w.resetAt || w.resetsAt || null };
+          }
+        };
+        addWindow("5 小时窗口", data.fiveHour);
+        addWindow("7 天窗口", data.sevenDay);
+        // 上游若改成数组形式（windows[]），逐个映射，避免「解析到了但面板空白」
+        if (Array.isArray(data.windows)) {
+          data.windows.forEach((w, index) => {
+            const label = String(w?.name || w?.label || w?.window || w?.kind || `窗口 ${index + 1}`);
+            addWindow(label, w);
+          });
         }
         result = {
           plan: data.plan || "OpenDesign",

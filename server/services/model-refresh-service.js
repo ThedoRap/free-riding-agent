@@ -467,6 +467,11 @@ export async function refreshProviderModels(providerId, { forceRates = false } =
       const pricing = await fetchOpenCodeRates({ plan, force: forceRates });
       ratesOutcome = { source: pricing.source, error: pricing.error || null };
       models = await fetchOpenCodeModels(providerId, token, pricing.rateFor);
+    } else if (providerId === "opendesign") {
+      // OpenDesign：GET https://amr-link.open-design.ai/v1/models（Bearer Key）。
+      // 该渠道常量里的 Accept 是 SSE，拉目录时必须显式换成 JSON（见 gateway/opendesign.js）。
+      const { opendesignModels } = await import("../../gateway/opendesign.js");
+      models = await opendesignModels(token);
     } else if (providerId === "xiaohuanxiong") {
       models = await fetchXiaohuanxiongModels(token);
     } else if (providerId === "loomy") {

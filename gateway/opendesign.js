@@ -61,8 +61,10 @@ export function parseCodingPlanUsage(raw) {
     status: pick("status", "subscriptionStatus", "subscription.status") || null,
     // 套餐到期 / 计费周期结束（面板按这个显示「到期时间」，不要塞进窗口重置）
     expiresAt: pick("expiresAt", "periodEnd", "currentPeriodEnd", "subscription.currentPeriodEnd") || null,
-    // 计费周期重置（额度复位）——与「订阅到期」是两个语义，分开存
-    periodResetAt: pick("renewsAt", "nextResetAt", "resetAt", "currentPeriodEnd") || null,
+    // 计费周期重置（额度复位）——与「订阅到期」是两个语义，分开存；
+    // 刻意不收 currentPeriodEnd：它已进 expiresAt，同一字段两处用会让面板把
+    // 「套餐到期」显示成「额度即将重置」。
+    periodResetAt: pick("renewsAt", "nextResetAt", "resetAt") || null,
     periodStart: pick("periodStart", "currentPeriodStart", "subscription.currentPeriodStart") || null,
     windows: Array.isArray(raw.windows)
       ? raw.windows
@@ -77,11 +79,29 @@ export function parseCodingPlanUsage(raw) {
   };
   // 一个字段都没认出来时明确报错：面板显示原因，比显示一堆空白更有用。
   // 不回传原始响应体：控制台返回可能含账号信息，也没必要整包塞进额度缓存。
-  const known = parsed.plan || parsed.expiresAt || parsed.periodStart || parsed.windows
+  const known = parsed.plan || parsed.expiresAt || parsed.periodResetAt || parsed.periodStart || parsed.windows
     || parsed.fiveHour || parsed.sevenDay || parsed.limitUsd !== null || parsed.usedUsd !== null
     || parsed.remainingUsd !== null;
   if (!known) return { ok: false, reason: "未识别的用量响应形状（可能是接口已变更）" };
   return { ok: true, ...parsed };
+}
+
+/**
+ * 拉取上游模型目录（GET /v1/models）。注意显式把 Accept 覆盖成 JSON：
+ * 渠道常量里的 Accept 是 SSE（聊天用），拉目录不能带 text/event-stream。
+ */
+export async function opendesignModels(token, { fetchFn = directFetch } = {}) {
+  const res = await fetchFn("https://amr-link.open-design.ai/v1/models", {
+    method: "GET",
+    headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
+    signal: AbortSignal.timeout(20_000),
+  });
+  if (!res.ok) throw new Error(`模型列表 HTTP ${res.status}`);
+  const json = await res.json().catch(() => null);
+  const list = Array.isArray(json?.data) ? json.data : Array.isArray(json) ? json : [];
+  return list
+    .map((item) => (typeof item === "string" ? item : item?.id))
+    .filter((id) => typeof id === "string" && id);
 }
 
 /**
