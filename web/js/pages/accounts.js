@@ -548,6 +548,18 @@ function opencodePlanSelect(account) {
     </select>`;
 }
 
+function openDesignSessionRow(account) {
+  if (account.provider !== "opendesign") return "";
+  return `<div class="account-meta" style="margin-top:8px;align-items:center;gap:6px;flex-wrap:wrap">
+    <span class="muted" style="font-size:10.5px">控制键</span>
+    <input type="password" data-od-session="${esc(account.id)}" placeholder="${account.odSessionSet ? "已填写（留空不修改）" : "vela_ctrl_…（查额度用，可留空）"}" autocomplete="off" style="width:220px;min-height:30px;font-size:11px;padding:4px 8px">
+    <span class="muted" style="font-size:10.5px">workspaceId</span>
+    <input type="text" data-od-workspace="${esc(account.id)}" value="${esc(account.odWorkspaceId || "")}" placeholder="可留空，自动取 current" autocomplete="off" style="width:180px;min-height:30px;font-size:11px;padding:4px 8px">
+    <button type="button" class="btn btn-sm" data-od-save="${esc(account.id)}">保存</button>
+    ${account.odSessionSet ? "" : `<span class="muted" style="font-size:10.5px">API Key 不能查额度（官方 issue #8674），需控制台控制键</span>`}
+  </div>`;
+}
+
 function accountCard(a, s) {
   const family = familyOf(a);
   const meta = providerMeta(a.provider);
@@ -581,6 +593,7 @@ function accountCard(a, s) {
       </div>
       ${usageBlock(a, s)}
       ${opencodePlanSelect(a) ? `<div class="account-meta" style="margin-top:8px;align-items:center">${opencodePlanSelect(a)}</div>` : ""}
+      ${openDesignSessionRow(a)}
       <div class="account-meta" style="margin-top:8px;align-items:center">
         <span class="muted" style="font-size:10.5px">中继</span>
         <select data-bind-relay="${esc(a.id)}" style="width:auto;min-width:150px;min-height:30px;padding:4px 28px 4px 8px;font-size:11px">
@@ -3058,6 +3071,22 @@ function bind() {
       el.value = store.get().accounts.find((a) => a.id === id)?.opencodePlan || "go";
     } finally {
       selectors.forEach((sel) => { sel.disabled = false; });
+    }
+  });
+  // OpenDesign 控制键 / workspaceId：保存后刷新用量（额度走控制台接口）
+  off("click", "[data-od-save]", async (_e, el) => {
+    const id = el.dataset.odSave;
+    const sessionEl = container.querySelector(`[data-od-session="${id}"]`);
+    const wsEl = container.querySelector(`[data-od-workspace="${id}"]`);
+    const patch = { odWorkspaceId: wsEl?.value.trim() || "" };
+    // 留空表示不修改控制键（避免每次保存都要重填）
+    if (sessionEl?.value.trim()) patch.odSession = sessionEl.value.trim();
+    try {
+      await apiPut(`/api/accounts/${id}`, patch);
+      toast.success("OpenDesign 控制键已保存，正在刷新用量…");
+      await handleUsage(id);
+    } catch (err) {
+      toast.error(errorMessage(err));
     }
   });
   off("change", "[data-bind-relay]", async (_e, el) => {

@@ -72,6 +72,10 @@ function accountForApi(a) {
       meta.family === "opencode" && OPENCODE_PLAN_VALUES.has(a.meta?.opencodePlan)
         ? a.meta.opencodePlan
         : null,
+    // OpenDesign 控制台凭据：控制键是敏感值，只回「已填/未填」与 workspaceId，
+    // 绝不把 vela_ctrl_… 明文塞进面板响应。
+    odSessionSet: meta.family === "opendesign" && Boolean(a.meta?.session),
+    odWorkspaceId: meta.family === "opendesign" ? (a.meta?.workspaceId || null) : null,
     providerLabel: getProvider(a.provider)?.label || a.provider,
     label: a.label || "",
     accessTokenTail: tokenTail(oauth.accessToken),
@@ -311,6 +315,37 @@ export async function updateAccount(id, patch = {}) {
       throw err;
     }
     account.meta = { ...(account.meta || {}), opencodePlan: plan };
+  }
+  // OpenDesign 控制台控制键 + workspaceId（额度查询用；API Key 官方不支持，见 issue #8674）。
+  // 仅 opendesign 家族可设；传空串表示清除。
+  if (patch.odSession !== undefined || patch.odWorkspaceId !== undefined) {
+    if (providerMeta(account.provider)?.family !== "opendesign") {
+      const err = new Error("该渠道不支持控制键配置（仅 OpenDesign 支持）");
+      err.code = "validation_failed";
+      throw err;
+    }
+    const meta = { ...(account.meta || {}) };
+    if (patch.odSession !== undefined) {
+      const session = String(patch.odSession || "").trim();
+      if (session.length > 4096 || /\r|\n/.test(session)) {
+        const err = new Error("控制键长度须 ≤4096 且不含换行");
+        err.code = "validation_failed";
+        throw err;
+      }
+      if (session) meta.session = session;
+      else delete meta.session;
+    }
+    if (patch.odWorkspaceId !== undefined) {
+      const ws = String(patch.odWorkspaceId || "").trim();
+      if (ws.length > 128 || /\s/.test(ws)) {
+        const err = new Error("workspaceId 不能含空白且长度 ≤128");
+        err.code = "validation_failed";
+        throw err;
+      }
+      if (ws) meta.workspaceId = ws;
+      else delete meta.workspaceId;
+    }
+    account.meta = meta;
   }
   // 覆盖凭据：把已登录账号的 OAuth token 换成平台 API Key（反之亦然）。
   // 校验口径与 importAccount 一致，避免写入超长/带换行的脏值。

@@ -1471,13 +1471,18 @@ export async function queryAllQuotas() {
         // 上游若改成数组形式（windows[]），逐个映射，避免「解析到了但面板空白」
         if (Array.isArray(data.windows)) {
           data.windows.forEach((w, index) => {
-            const label = String(w?.label || w?.name || w?.window || w?.kind || `窗口 ${index + 1}`);
+            const base = String(w?.label || w?.name || w?.window || w?.kind || `窗口 ${index + 1}`);
+            // 重名不覆盖：后者加序号后缀，避免「7d 把另一条 7d 顶掉」
+            let label = base;
+            let dup = 2;
+            while (quotas[label]) label = `${base} (${dup++})`;
             addWindow(label, w);
           });
         }
         result = {
           plan: data.plan || "OpenDesign",
-          credits: data.remainingUsd ?? null,
+          // 钱包余额作为剩余回退：上游只给 wallet_balance_usd 时也能显示一个数
+          credits: data.remainingUsd ?? data.walletBalanceUsd ?? null,
           quotas,
           ...(data.expiresAt ? { note: `套餐到期：${String(data.expiresAt)}` } : {}),
           ...(Object.keys(quotas).length === 0 ? { note: data.note || "上游未返回可识别的用量字段" } : {}),
