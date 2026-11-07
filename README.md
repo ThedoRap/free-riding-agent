@@ -220,6 +220,7 @@ ZCode 的 5 个档位是独立渠道（不是同一渠道的模型）：
 | **Command Code** | API Key | NDJSON 流 |
 | **CatPaw（美团妙手）** | Passport OAuth 或粘贴 token | nocode 两段式 + history 轮询转 SSE |
 | **任意自定义渠道** | 填 baseUrl + Key | OpenAI / Anthropic 兼容 |
+| **OpenDesign（Cloud）** | 控制台 API Key（`sk-amr-…`） | `https://amr-link.open-design.ai/v1`（OpenAI 兼容，实测可用） |
 
 ### 各渠道能力矩阵
 
@@ -370,6 +371,15 @@ curl http://127.0.0.1:8787/v1/search \
 curl "http://127.0.0.1:8787/v1/search?q=anthropic&count=5" \
   -H "Authorization: Bearer $GATEWAY_API_KEY"
 ```
+
+### OpenDesign 渠道
+
+- **聊天**：账号页导入 `sk-amr-…` API Key 即可，端点 `https://amr-link.open-design.ai/v1`（`/chat/completions` 实测 200）。
+- **倍率**：`models/catalog/opendesign.js` 按官方「Design Plan 额度扣除倍率」录入（0.27 / 0.5 / 1 / 2 / 4，越大越贵）。
+- **模型目录**：可从 `/v1/models` 刷新（14 个模型）。
+- **额度与套餐到期**：官方**尚未**提供 API Key 查询接口（issue #8674），`/v1/usage`、`/v1/me` 对 API Key 恒 404；控制台侧只认登录控制键 `vela_ctrl_…`（issue #8870）。因此在账号卡里另填「控制键 + workspaceId（可留空）」才显示额度，走
+  `GET https://amr-api.open-design.ai/api/v1/workspaces/{id}/billing/coding-plan-usage`。
+- **凭据存放**：控制键存在账号 `meta.session`，与 `meta.cookie` 等既有字段同待遇（明文落盘，勿外泄 accounts.json）。
 
 ### 输出复读守卫
 

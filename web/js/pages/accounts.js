@@ -3076,11 +3076,19 @@ function bind() {
   // OpenDesign 控制键 / workspaceId：保存后刷新用量（额度走控制台接口）
   off("click", "[data-od-save]", async (_e, el) => {
     const id = el.dataset.odSave;
+    const account = store.get().accounts.find((a) => a.id === id);
     const sessionEl = container.querySelector(`[data-od-session="${id}"]`);
     const wsEl = container.querySelector(`[data-od-workspace="${id}"]`);
-    const patch = { odWorkspaceId: wsEl?.value.trim() || "" };
+    const patch = {};
     // 留空表示不修改控制键（避免每次保存都要重填）
     if (sessionEl?.value.trim()) patch.odSession = sessionEl.value.trim();
+    // 只有用户真的改了 workspaceId 才提交：否则「只改控制键」的保存会把现值清空
+    const nextWs = wsEl?.value.trim() || "";
+    if (nextWs !== (account?.odWorkspaceId || "")) patch.odWorkspaceId = nextWs;
+    if (Object.keys(patch).length === 0) {
+      toast.error("没有需要保存的改动");
+      return;
+    }
     try {
       await apiPut(`/api/accounts/${id}`, patch);
       toast.success("OpenDesign 控制键已保存，正在刷新用量…");
