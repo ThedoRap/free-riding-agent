@@ -28,7 +28,18 @@ const CONSOLE_API = "https://amr-api.open-design.ai/api/v1";
 const CONSOLE_BROWSER_HEADERS = {
   Origin: "https://open-design.ai",
   Referer: "https://open-design.ai/cloud/dashboard",
-  "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+  // 实测：只带 Cookie + 上面两个头会被 401（Cloudflare/better-auth 判定非浏览器）；
+  // 补齐与 Chrome 一致的 sec-ch-ua / sec-fetch-* / accept-language 后返回 200。
+  "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36",
+  "accept-language": "zh-CN,zh;q=0.9",
+  "sec-ch-ua": '"Not:A-Brand";v="8", "Chromium";v="156", "Google Chrome";v="156"',
+  "sec-ch-ua-mobile": "?0",
+  "sec-ch-ua-platform": '"Windows"',
+  "sec-fetch-dest": "empty",
+  "sec-fetch-mode": "cors",
+  "sec-fetch-site": "same-site",
+  "cache-control": "no-cache",
+  pragma: "no-cache",
 };
 
 /**
@@ -74,8 +85,10 @@ export function parseCodingPlanUsage(raw) {
     return Number.isFinite(n) ? n : null;
   };
   const parsed = {
-    plan: pick("plan", "planName", "tier", "subscription.plan", "billing.plan") || null,
+    // 实测 coding-plan-usage 返回 { tier: "go", eligible: true, windows: [...] }
+    plan: pick("tier", "plan", "planName", "subscription.plan", "billing.plan") || null,
     status: pick("status", "subscriptionStatus", "subscription.status") || null,
+    eligible: typeof raw.eligible === "boolean" ? raw.eligible : null,
     // 套餐到期 / 计费周期结束（面板按这个显示「到期时间」，不要塞进窗口重置）
     expiresAt: pick("expiresAt", "periodEnd", "currentPeriodEnd", "subscription.currentPeriodEnd") || null,
     // 计费周期重置（额度复位）——与「订阅到期」是两个语义，分开存；
@@ -84,12 +97,22 @@ export function parseCodingPlanUsage(raw) {
     periodResetAt: pick("renewsAt", "nextResetAt", "resetAt") || null,
     periodStart: pick("periodStart", "currentPeriodStart", "subscription.currentPeriodStart") || null,
     windows: Array.isArray(raw.windows)
-      ? raw.windows
+      ? raw.windows.map((w) => ({
+          // 实测：/billing/coding-plan-usage 的窗口是
+          //   { policyId, durationSeconds, resetMode, usedCredits, limitCredits,
+          //     remainingCredits, windowStart, resetsAt }
+          durationSeconds: number(w?.durationSeconds),
+          used: number(w?.usedCredits ?? w?.used ?? w?.consumed),
+          total: number(w?.limitCredits ?? w?.total ?? w?.limit),
+          remaining: number(w?.remainingCredits ?? w?.remaining),
+          resetAt: w?.resetsAt || w?.resetAt || w?.resets_at || null,
+          usedPercent: number(w?.used_percent ?? w?.usedPercent),
+          label: w?.label || w?.name || null,
+        }))
       : Array.isArray(raw.usageWindows)
         ? raw.usageWindows
         : null,
-    // 官方 issue #8674 建议的形状：windows[{label, used_percent, resets_at}] + wallet_balance_usd
-    walletBalanceUsd: number(pick("wallet_balance_usd", "walletBalanceUsd", "wallet.balanceUsd")),
+    walletBalanceUsd: number(pick("wallet_balance_usd", "walletBalanceUsd", "balanceUsd", "wallet.balanceUsd")),
     fiveHour: pick("fiveHour", "window5h", "usage.5h", "usage.fiveHour") || null,
     sevenDay: pick("sevenDay", "window7d", "usage.7d", "usage.sevenDay") || null,
     limitUsd: number(pick("limitUsd", "monthlyLimitUsd", "totalLimitUsd", "usage.limitUsd")),
@@ -182,7 +205,27 @@ export async function opendesignUsage({ session, workspaceId = "", fetchFn = dir
     const json = await res.json().catch(() => null);
     const parsed = parseCodingPlanUsage(json);
     if (!parsed.ok) return { error: parsed.reason };
-    return { ...parsed, workspaceId: ws };
+    // 钱包余额与「钱包到期」另在 /wallet/balance（实测 {balanceUsd, expiresAt}）。
+    // 失败不影响主结果：额度窗口已经拿到，余额只是附加信息。
+    let wallet = null;
+    try {
+      const wres = await fetchFn(`${CONSOLE_API}/workspaces/${encodeURIComponent(ws)}/wallet/balance`, {
+        method: "GET",
+        headers: { Accept: "application/json", ...headers },
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (wres.ok) wallet = await wres.json().catch(() => null);
+    } catch {
+      // 忽略：余额是可选信息
+    }
+    const walletBalance = Number(wallet?.balanceUsd);
+    return {
+      ...parsed,
+      workspaceId: ws,
+      ...(Number.isFinite(walletBalance) ? { walletBalanceUsd: walletBalance } : {}),
+      // 钱包到期与套餐到期分开存：quota 只把 expiresAt 放进 note
+      ...(wallet?.expiresAt ? { walletExpiresAt: wallet.expiresAt } : {}),
+    };
   } catch (err) {
     return { error: err?.message || "用量查询失败" };
   }

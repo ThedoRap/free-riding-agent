@@ -364,7 +364,7 @@ const FAMILIES = {
     tokenLabel: "API Key",
     placeholder: "粘贴 sk-amr- 开头的 API Key",
     apiKeyOnly: true,
-    note: "聊天走 https://amr-link.open-design.ai/v1（OpenAI 兼容）。额度/套餐到期：官方暂无 API Key 查询接口（issue #8674），需另填控制台控制键 vela_ctrl_…（meta.session）与可选 workspaceId（meta.workspaceId）；只填 API Key 也能聊天，额度会提示需要控制键。",
+    note: "聊天走 https://amr-link.open-design.ai/v1（OpenAI 兼容）。额度/套餐到期需要控制台 Cookie：登录 open-design.ai/cloud 后 F12 → Network → 任一 amr-api 请求 → 复制整条 Cookie 填到账号卡「控制台 Cookie」；workspaceId 可留空，网关会用 /workspaces/current 自动取。API Key 官方不支持查额度（issue #8674）。",
   },
   commandcode: {
     label: "Command Code",
@@ -551,12 +551,12 @@ function opencodePlanSelect(account) {
 function openDesignSessionRow(account) {
   if (account.provider !== "opendesign") return "";
   return `<div class="account-meta" style="margin-top:8px;align-items:center;gap:6px;flex-wrap:wrap">
-    <span class="muted" style="font-size:10.5px">控制台 Cookie / 控制键</span>
-    <input type="password" data-od-session="${esc(account.id)}" placeholder="${account.odSessionSet ? "已填写（留空不修改）" : "粘贴 F12 里的 Cookie 或 vela_ctrl_…（查额度用，可留空）"}" autocomplete="off" style="width:300px;min-height:30px;font-size:11px;padding:4px 8px">
+    <span class="muted" style="font-size:10.5px">控制台 Cookie</span>
+    <input type="password" data-od-session="${esc(account.id)}" placeholder="${account.odSessionSet ? "已填写（留空不修改）" : "粘贴 F12 里的 Cookie（查额度用，可留空）"}" autocomplete="off" style="width:300px;min-height:30px;font-size:11px;padding:4px 8px">
     <span class="muted" style="font-size:10.5px">workspaceId</span>
-    <input type="text" data-od-workspace="${esc(account.id)}" value="${esc(account.odWorkspaceId || "")}" placeholder="可留空，自动取 current" autocomplete="off" style="width:180px;min-height:30px;font-size:11px;padding:4px 8px">
+    <input type="text" data-od-workspace="${esc(account.id)}" value="${esc(account.odWorkspaceId || "")}" placeholder="留空自动取 current" autocomplete="off" style="width:180px;min-height:30px;font-size:11px;padding:4px 8px">
     <button type="button" class="btn btn-sm" data-od-save="${esc(account.id)}">保存</button>
-    ${account.odSessionSet ? "" : `<span class="muted" style="font-size:10.5px">额度需控制台会话（Cookie 或 vela_ctrl_），API Key 官方暂不支持（issue #8674）</span>`}
+    ${account.odSessionSet ? "" : `<span class="muted" style="font-size:10.5px">额度需控制台 Cookie；API Key 官方暂不支持（issue #8674）</span>`}
   </div>`;
 }
 

@@ -92,8 +92,57 @@ const PROVIDERS_WITH_TRUE_TOTAL = new Set([
   "officeace",   // officeace_points sku_value / used_value
   "ollama",      // included.allowance_usd / balance_usd
   "commandcode", // monthlyCredits + monthlyCreditsGranted（上游直接给总额度）
-  "opendesign",  // coding-plan-usage 的 limitUsd 是真分母（美元额度）
+  "opendesign",  // coding-plan-usage 的 limitCredits 是真分母（额度积分）
 ]);
+
+/**
+ * OpenDesign 用量 → 面板额度结构（纯函数，便于单测）。
+ *
+ * 实测 /billing/coding-plan-usage 返回：
+ *   { tier: "go", eligible: true, windows: [{ durationSeconds, usedCredits,
+ *     limitCredits, remainingCredits, resetsAt }] }
+ * 18000s = 5 小时窗口，604800s = 7 天窗口；数值是字符串，统一转数字。
+ * 钱包余额（wallet/balance 的 balanceUsd）作为 credits 回退。
+ */
+export function buildOpenDesignQuotas(data = {}) {
+  const quotas = {};
+  const addWindow = (label, w) => {
+    if (!w || typeof w !== "object") return;
+    const total = Number(w.total ?? w.limit);
+    const used = Number(w.used ?? w.consumed);
+    const resetAt = w.resetAt || w.resetsAt || w.resets_at || null;
+    if (Number.isFinite(total) && total > 0 && Number.isFinite(used)) {
+      quotas[label] = { used, total, resetAt };
+      return;
+    }
+    // 官方建议形状用 used_percent（issue #8674），此处一并兼容
+    const percent = Number(w.percent ?? w.usedPercent ?? w.used_percent);
+    if (Number.isFinite(percent)) {
+      quotas[label] = { used: Math.max(0, Math.min(100, percent)), total: 100, percent: true, resetAt };
+    }
+  };
+  addWindow("5 小时窗口", data.fiveHour);
+  addWindow("7 天窗口", data.sevenDay);
+  if (Array.isArray(data.windows)) {
+    data.windows.forEach((w, index) => {
+      // 实测窗口只给 durationSeconds，按它命名；上游给了 label/name 则优先
+      const secs = Number(w?.durationSeconds);
+      const byDuration = Number.isFinite(secs) && secs > 0
+        ? (secs === 18000 ? "5 小时窗口" : secs === 604800 ? "7 天窗口" : `${Math.round(secs / 3600)} 小时窗口`)
+        : "";
+      const base = String(w?.label || w?.name || w?.window || w?.kind || byDuration || `窗口 ${index + 1}`);
+      // 重名不覆盖：后者加序号后缀
+      let label = base;
+      let dup = 2;
+      while (quotas[label]) label = `${base} (${dup++})`;
+      addWindow(label, w);
+    });
+  }
+  return {
+    quotas,
+    credits: data.remainingUsd ?? data.walletBalanceUsd ?? null,
+  };
+}
 
 /**
  * 「每日配额」渠道：上游每天把额度刷到一个固定值，用完当天归零、次日重置。
@@ -1439,52 +1488,14 @@ export async function queryAllQuotas() {
           workspaceId: account.meta?.workspaceId,
         }));
         if (data.error) throw new Error(data.error);
-        const quotas = {};
-        // 套餐模型额度（美元）：有绝对额度就用绝对轴
-        if (data.limitUsd && data.limitUsd > 0) {
-          const used = Number(data.usedUsd);
-          quotas["套餐额度"] = {
-            used: Number.isFinite(used) ? used : 0,
-            total: data.limitUsd,
-            // 计费周期结束 = 额度重置时间；套餐到期日另记 note，不能混作窗口重置
-            resetAt: data.periodResetAt || null,
-          };
-        }
-        // Design Plan 窗口（5 小时 / 7 天）：上游可能是 {used,total} 或 {percent}
-        const addWindow = (label, w) => {
-          if (!w || typeof w !== "object") return;
-          const total = Number(w.total ?? w.limit);
-          const used = Number(w.used ?? w.consumed);
-          const resetAt = w.resetAt || w.resetsAt || w.resets_at || null;
-          if (Number.isFinite(total) && total > 0 && Number.isFinite(used)) {
-            quotas[label] = { used, total, resetAt };
-            return;
-          }
-          // 官方建议形状用 used_percent（issue #8674），此处一并兼容
-          const percent = Number(w.percent ?? w.usedPercent ?? w.used_percent);
-          if (Number.isFinite(percent)) {
-            quotas[label] = { used: Math.max(0, Math.min(100, percent)), total: 100, percent: true, resetAt };
-          }
-        };
-        addWindow("5 小时窗口", data.fiveHour);
-        addWindow("7 天窗口", data.sevenDay);
-        // 上游若改成数组形式（windows[]），逐个映射，避免「解析到了但面板空白」
-        if (Array.isArray(data.windows)) {
-          data.windows.forEach((w, index) => {
-            const base = String(w?.label || w?.name || w?.window || w?.kind || `窗口 ${index + 1}`);
-            // 重名不覆盖：后者加序号后缀，避免「7d 把另一条 7d 顶掉」
-            let label = base;
-            let dup = 2;
-            while (quotas[label]) label = `${base} (${dup++})`;
-            addWindow(label, w);
-          });
-        }
+        const { quotas, credits } = buildOpenDesignQuotas(data);
         result = {
           plan: data.plan || "OpenDesign",
-          // 钱包余额作为剩余回退：上游只给 wallet_balance_usd 时也能显示一个数
-          credits: data.remainingUsd ?? data.walletBalanceUsd ?? null,
+          credits,
           quotas,
-          ...(data.expiresAt ? { note: `套餐到期：${String(data.expiresAt)}` } : {}),
+          ...(data.expiresAt || data.walletExpiresAt
+            ? { note: `套餐到期：${String(data.expiresAt || data.walletExpiresAt)}` }
+            : {}),
           ...(Object.keys(quotas).length === 0 ? { note: data.note || "上游未返回可识别的用量字段" } : {}),
         };
       }
