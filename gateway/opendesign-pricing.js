@@ -193,7 +193,8 @@ export async function fetchOpenDesignRates({ force = false, fetchFn = directFetc
       at: Date.now(),
       plans: Object.keys(plans).length ? plans : OPENDESIGN_PLANS,
       allowances: parsedOk ? allowances : OPENDESIGN_MODEL_ALLOWANCES,
-      source: "page",
+      // 解析为空说明拿到的是兜底表，source 如实标 bundled（别让上层以为用了页面数据）
+      source: parsedOk ? "page" : "bundled",
       error: parsedOk ? null : "定价页未解析到模型额度表",
       ttl: parsedOk ? CACHE_TTL_MS : FAILURE_TTL_MS,
     };
