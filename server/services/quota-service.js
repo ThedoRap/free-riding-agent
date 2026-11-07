@@ -1429,6 +1429,49 @@ export async function queryAllQuotas() {
           result = await withTimeout(() => opencodeQuota(token, account.meta || {}));
         }
       }
+      else if (base.family === "opendesign") {
+        // OpenDesign：聊天走 amr-link（API Key），额度/套餐走控制台 amr-api（需登录会话）。
+        // 账号里没填会话时，gateway 会返回明确 error，这里原样抛给面板显示原因。
+        const { opendesignUsage } = await import("../../gateway/opendesign.js");
+        const data = await withTimeout(() => opendesignUsage({
+          session: account.meta?.session,
+          workspaceId: account.meta?.workspaceId,
+        }));
+        if (data.error) throw new Error(data.error);
+        const quotas = {};
+        // 套餐模型额度（美元）：有绝对额度就用绝对轴
+        if (data.limitUsd && data.limitUsd > 0) {
+          const used = Number(data.usedUsd);
+          quotas["套餐额度"] = {
+            used: Number.isFinite(used) ? used : 0,
+            total: data.limitUsd,
+            // 计费周期结束 = 额度重置时间；套餐到期日另记 note，不能混作窗口重置
+            resetAt: data.periodResetAt || null,
+          };
+        }
+        // Design Plan 窗口（5 小时 / 7 天）：上游可能是 {used,total} 或 {percent}
+        for (const [key, label] of [["fiveHour", "5 小时窗口"], ["sevenDay", "7 天窗口"]]) {
+          const w = data[key];
+          if (!w || typeof w !== "object") continue;
+          const total = Number(w.total ?? w.limit);
+          const used = Number(w.used ?? w.consumed);
+          if (Number.isFinite(total) && total > 0 && Number.isFinite(used)) {
+            quotas[label] = { used, total, resetAt: w.resetAt || w.resetsAt || null };
+          } else {
+            const percent = Number(w.percent ?? w.usedPercent);
+            if (Number.isFinite(percent)) {
+              quotas[label] = { used: Math.max(0, Math.min(100, percent)), total: 100, percent: true, resetAt: w.resetAt || w.resetsAt || null };
+            }
+          }
+        }
+        result = {
+          plan: data.plan || "OpenDesign",
+          credits: data.remainingUsd ?? null,
+          quotas,
+          ...(data.expiresAt ? { note: `套餐到期：${String(data.expiresAt)}` } : {}),
+          ...(Object.keys(quotas).length === 0 ? { note: data.note || "上游未返回可识别的用量字段" } : {}),
+        };
+      }
       else if (base.family === "ollama") {
         const { ollamaBalance } = await import("../../gateway/ollama.js");
         const { loginFetchByRelayId } = await import("../../net/login-scope.js");

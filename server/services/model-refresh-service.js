@@ -23,6 +23,7 @@ const SUPPORTED = new Set([
   "zcode-highspeed",
   "opencode-zen",
   "opencode-go",
+  "opendesign",
   "xiaohuanxiong",
   "loomy",
   "trae",

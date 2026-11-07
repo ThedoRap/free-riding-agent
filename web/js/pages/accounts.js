@@ -357,6 +357,15 @@ const FAMILIES = {
     apiKeyOnly: true,
     note: "Zen 为按量计费，Go 为订阅制；同一个 API Key 可以分别导入两个渠道。",
   },
+  opendesign: {
+    label: "OpenDesign",
+    channels: [{ provider: "opendesign", label: "Cloud" }],
+    oauth: false,
+    tokenLabel: "API Key",
+    placeholder: "粘贴 sk-amr- 开头的 API Key",
+    apiKeyOnly: true,
+    note: "聊天走 https://amr-link.open-design.ai/v1（OpenAI 兼容，也支持 Messages）。额度与套餐到期要查控制台接口，需另填控制台 Cookie（账号 meta.session）与 workspaceId（meta.workspaceId）；只填 API Key 也能聊天，额度显示为需会话。",
+  },
   commandcode: {
     label: "Command Code",
     channels: [{ provider: "commandcode", label: "Command Code" }],

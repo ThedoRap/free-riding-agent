@@ -90,6 +90,7 @@ export const PROVIDER_META = {
   "autoclaw-global": { label: "AutoClaw Global", short: "AC-GL", tone: "ac" },
   "opencode-go": { label: "OpenCode Go", short: "OCG", tone: "oc" },
   "opencode-zen": { label: "OpenCode Zen", short: "OCZ", tone: "oc" },
+  opendesign: { label: "OpenDesign", short: "OD", tone: "od" },
   // 单渠道 family 同名 provider：补齐后 providerTag() 才不会退化成裸 id
   kuku: { label: "KukuAI", short: "KUKU", tone: "kk" },
   monkeycode: { label: "MonkeyCode 国内版", short: "MC-CN", tone: "mkc" },
@@ -143,6 +144,7 @@ export const FAMILY_META = {
   cline: { label: "Cline", short: "Cline", tone: "cl" },
   autoclaw: { label: "AutoClaw", short: "AutoClaw", tone: "ac" },
   opencode: { label: "OpenCode", short: "OpenCode", tone: "oc" },
+  opendesign: { label: "OpenDesign", short: "OpenDesign", tone: "od" },
   kuku: { label: "KukuAI", short: "KukuAI", tone: "kk" },
   monkeycode: { label: "MonkeyCode", short: "MonkeyCode", tone: "mkc" },
   commandcode: { label: "Command Code", short: "Command", tone: "cmd" },

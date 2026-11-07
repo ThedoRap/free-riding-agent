@@ -613,8 +613,13 @@ export function traeErrorTag(res) {
   const err = res?.traeError?.error;
   if (!err) return null;
   const code = err.code;
-  const hasCode = code !== null && code !== undefined && String(code).trim() !== "";
-  return hasCode ? `trae_upstream_error:${String(code).trim()}` : "trae_upstream_error";
+  // 上游实测是数字；对象/负数/0 都当「无 code」，避免 [object Object] 或 :0 这种误导标记
+  const codeStr = typeof code === "number"
+    ? (Number.isFinite(code) && code > 0 ? String(code) : "")
+    : typeof code === "string"
+      ? code.trim()
+      : "";
+  return codeStr ? `trae_upstream_error:${codeStr}` : "trae_upstream_error";
 }
 
 async function jsonRequest(url, init) {

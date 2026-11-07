@@ -149,7 +149,7 @@ export async function saveSettings(patch) {
       "catpaw", "xiaohuanxiong", "trae", "qoder", "qoder-cn", "qoder-intl", "dumate", "teleagent",
       "autoclaw", "autoclaw-cn", "autoclaw-global",
       "cline", "cline-free", "cline-pass",
-      "opencode", "opencode-zen", "opencode-go",
+      "opencode", "opencode-zen", "opencode-go", "opendesign",
     ];
     if (!allowed.includes(p)) {
       const err = new Error("defaultProvider 必须是受支持的 family 或其渠道");

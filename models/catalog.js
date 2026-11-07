@@ -31,6 +31,7 @@ import { qoderCnModels } from './catalog/qoder-cn.js';
 import { qoderIntlModels } from './catalog/qoder-intl.js';
 import { opencodeGoModels } from './catalog/opencode-go.js';
 import { opencodeZenModels } from './catalog/opencode-zen.js';
+import { opendesignModels } from './catalog/opendesign.js';
 import { dumateModels } from './catalog/dumate.js';
 import { teleagentModels } from './catalog/teleagent.js';
 import { autoclawCnModels } from './catalog/autoclaw-cn.js';
@@ -72,6 +73,7 @@ export const PROVIDER_MODELS = {
   "qoder-intl": qoderIntlModels,
   "opencode-go": opencodeGoModels,
   "opencode-zen": opencodeZenModels,
+  opendesign: opendesignModels,
   dumate: dumateModels,
   teleagent: teleagentModels,
   "autoclaw-cn": autoclawCnModels,
@@ -190,6 +192,11 @@ export const FAMILIES = [
     providers: ["opencode-zen", "opencode-go"],
     channelLabels: { "opencode-zen": "Zen", "opencode-go": "Go" },
   },
+  {
+    id: "opendesign",
+    label: "OpenDesign",
+    providers: ["opendesign"],
+    channelLabels: { "opendesign": "Cloud" },  },
   {
     id: "kuku",
     label: "KukuAI",

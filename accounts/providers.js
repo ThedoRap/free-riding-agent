@@ -1,4 +1,4 @@
-﻿import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import os from "node:os";
 
 /**
@@ -44,6 +44,7 @@ import { clineFree } from "./providers/cline-free.js";
 import { clinePass } from "./providers/cline-pass.js";
 import { opencodeZen } from "./providers/opencode-zen.js";
 import { opencodeGo } from "./providers/opencode-go.js";
+import { opendesign } from "./providers/opendesign.js";
 import { accio } from "./providers/accio.js";
 import { accioCn } from "./providers/accio-cn.js";
 import { codearts } from "./providers/codearts.js";
@@ -88,6 +89,7 @@ export const PROVIDERS = {
   "cline-pass": clinePass,
   "opencode-zen": opencodeZen,
   "opencode-go": opencodeGo,
+  opendesign,
   accio,
   "accio-cn": accioCn,
   codearts,

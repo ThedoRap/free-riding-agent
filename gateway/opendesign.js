@@ -1,0 +1,125 @@
+import { directFetch } from "../net/direct-fetch.js";
+
+/**
+ * OpenDesign 套餐用量查询（2026-11-05）。
+ *
+ * 公开文档只说明「在 Cloud 控制台查看额度」，没有给公开 API。实测：
+ *   · 模型网关 https://amr-link.open-design.ai/v1 只认 API Key（Bearer）。
+ *   · 控制台接口 https://amr-api.open-design.ai/api/v1/... 只认**登录会话**
+ *     （API Key 访问一律 401）。
+ *   · 用户指认的用量接口：
+ *     GET /api/v1/workspaces/{workspaceId}/billing/coding-plan-usage
+ *
+ * 因此账号可同时填：
+ *   meta.workspaceId —— 工作区 id（不填则先 GET /api/v1/workspaces 取第一个）
+ *   meta.session     —— 控制台会话（Cookie 字符串，或已带 Bearer 的 Authorization 值）
+ * 没填会话时返回明确原因，面板显示「需要控制台会话」而不是空白或报错弹窗。
+ */
+
+const CONSOLE_API = "https://amr-api.open-design.ai/api/v1";
+
+/**
+ * 把用户填的会话统一成请求头。
+ *
+ * 显式前缀优先（`cookie:` / `bearer:`），其次按形态推断：
+ * 含 `;` 或空格（`k=v; k2=v2`）视为 Cookie，其余视为不透明的会话 token。
+ * 不能按「含 = 就 Cookie」判断——base64/JWT 里常见 `=` padding，会被误发成 Cookie 头。
+ */
+export function sessionHeaders(session) {
+  const value = String(session || "").trim();
+  if (!value) return null;
+  const prefixed = value.match(/^(cookie|bearer)\s*:\s*(.+)$/i);
+  if (prefixed) {
+    return prefixed[1].toLowerCase() === "cookie"
+      ? { Cookie: prefixed[2].trim() }
+      : { Authorization: `Bearer ${prefixed[2].trim().replace(/^bearer\s+/i, "")}` };
+  }
+  if (/^bearer\s+/i.test(value)) return { Authorization: value };
+  if (value.includes(";") || /\s/.test(value)) return { Cookie: value };
+  return { Authorization: `Bearer ${value}` };
+}
+
+/** 从任意形状的响应里尽量取出「窗口 / 额度 / 到期」三个维度。 */
+export function parseCodingPlanUsage(raw) {
+  if (!raw || typeof raw !== "object") return { ok: false, reason: "响应不是 JSON 对象" };
+  const pick = (...keys) => {
+    for (const key of keys) {
+      const value = key.split(".").reduce((acc, part) => (acc && typeof acc === "object" ? acc[part] : undefined), raw);
+      if (value !== undefined && value !== null && value !== "") return value;
+    }
+    return null;
+  };
+  const number = (value) => {
+    // null/undefined/"" 必须是 null 而不是 0：Number(null) === 0 会让「字段不存在」
+    // 变成「额度为 0」，既污染 known 判定也会把额度显示成 0。
+    if (value === null || value === undefined || value === "") return null;
+    const n = Number(value);
+    return Number.isFinite(n) ? n : null;
+  };
+  const parsed = {
+    plan: pick("plan", "planName", "tier", "subscription.plan", "billing.plan") || null,
+    status: pick("status", "subscriptionStatus", "subscription.status") || null,
+    // 套餐到期 / 计费周期结束（面板按这个显示「到期时间」，不要塞进窗口重置）
+    expiresAt: pick("expiresAt", "periodEnd", "currentPeriodEnd", "subscription.currentPeriodEnd") || null,
+    // 计费周期重置（额度复位）——与「订阅到期」是两个语义，分开存
+    periodResetAt: pick("renewsAt", "nextResetAt", "resetAt", "currentPeriodEnd") || null,
+    periodStart: pick("periodStart", "currentPeriodStart", "subscription.currentPeriodStart") || null,
+    windows: Array.isArray(raw.windows)
+      ? raw.windows
+      : Array.isArray(raw.usageWindows)
+        ? raw.usageWindows
+        : null,
+    fiveHour: pick("fiveHour", "window5h", "usage.5h", "usage.fiveHour") || null,
+    sevenDay: pick("sevenDay", "window7d", "usage.7d", "usage.sevenDay") || null,
+    limitUsd: number(pick("limitUsd", "monthlyLimitUsd", "totalLimitUsd", "usage.limitUsd")),
+    usedUsd: number(pick("usedUsd", "usageUsd", "spentUsd", "usage.usedUsd")),
+    remainingUsd: number(pick("remainingUsd", "usage.remainingUsd")),
+  };
+  // 一个字段都没认出来时明确报错：面板显示原因，比显示一堆空白更有用。
+  // 不回传原始响应体：控制台返回可能含账号信息，也没必要整包塞进额度缓存。
+  const known = parsed.plan || parsed.expiresAt || parsed.periodStart || parsed.windows
+    || parsed.fiveHour || parsed.sevenDay || parsed.limitUsd !== null || parsed.usedUsd !== null
+    || parsed.remainingUsd !== null;
+  if (!known) return { ok: false, reason: "未识别的用量响应形状（可能是接口已变更）" };
+  return { ok: true, ...parsed };
+}
+
+/**
+ * 查套餐用量。返回 { ok, ... } 或 { error }（quota-service 会把 error 显示在卡片上）。
+ */
+export async function opendesignUsage({ session, workspaceId = "", fetchFn = directFetch } = {}) {
+  const headers = sessionHeaders(session);
+  if (!headers) {
+    return { error: "未填控制台会话：额度与到期时间需要 OpenDesign 控制台 Cookie（API Key 只能聊天）" };
+  }
+  let ws = String(workspaceId || "").trim();
+  try {
+    if (!ws) {
+      const listRes = await fetchFn(`${CONSOLE_API}/workspaces`, {
+        method: "GET",
+        headers: { Accept: "application/json", ...headers },
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (!listRes.ok) return { error: `工作区列表 HTTP ${listRes.status}` };
+      const list = await listRes.json().catch(() => null);
+      const items = Array.isArray(list?.workspaces) ? list.workspaces : Array.isArray(list?.data) ? list.data : [];
+      ws = String(items[0]?.id || items[0]?.workspaceId || "").trim();
+      if (!ws) return { error: "工作区列表为空，请在账号里手动填 workspaceId" };
+    }
+    const res = await fetchFn(`${CONSOLE_API}/workspaces/${encodeURIComponent(ws)}/billing/coding-plan-usage`, {
+      method: "GET",
+      headers: { Accept: "application/json", ...headers },
+      signal: AbortSignal.timeout(20_000),
+    });
+    if (res.status === 401 || res.status === 403) {
+      return { error: "控制台会话已失效：请重新登录 OpenDesign 后更新 Cookie" };
+    }
+    if (!res.ok) return { error: `用量接口 HTTP ${res.status}` };
+    const json = await res.json().catch(() => null);
+    const parsed = parseCodingPlanUsage(json);
+    if (!parsed.ok) return { error: parsed.reason };
+    return { ...parsed, workspaceId: ws };
+  } catch (err) {
+    return { error: err?.message || "用量查询失败" };
+  }
+}
