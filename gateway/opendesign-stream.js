@@ -25,40 +25,46 @@ export function createOpenDesignToolCallNormalizer() {
   // 避免把同一调用拆成两个槽（审计 LOW-3）。
   const slotHasId = new Set();
   let nextSlot = 0;
+  // 最近一次带 id 的调用槽。上游是**顺序**发调用的（先 A 的全部增量、再 B），
+  // 所以「不带 id 的增量帧」属于最近开始的那个调用，而不是按 index 归属——
+  // 实测上游会把多个调用复用同一个 index，按 index 归属会把两段 arguments 拼一起。
+  let lastSlot = null;
 
   const resolveSlot = (tc) => {
     const id = typeof tc.id === "string" && tc.id ? tc.id : "";
     const rawIndex = tc.index;
-    // ① 有 id：见过就复用；没见过但有「无 id 的同 index 槽」就认领它；否则新开槽。
-    //    **不能**无条件按 index 复用——上游可能给两个不同调用相同的 index，
-    //    那样会把第二个调用并进第一个槽，正好复现「参数拼接」故障（审计 MED-1）。
+
     if (id) {
       if (slotById.has(id)) {
         const slot = slotById.get(id);
         if (rawIndex !== undefined && rawIndex !== null) slotByIndex.set(String(rawIndex), slot);
+        lastSlot = slot;
         return slot;
       }
+      // 没见过这个 id：可能是「先无 id 帧、后来带 id」（认领旧槽），也可能是新调用
       const indexSlot = rawIndex !== undefined && rawIndex !== null ? slotByIndex.get(String(rawIndex)) : undefined;
       if (indexSlot !== undefined && !slotHasId.has(indexSlot)) {
         slotById.set(id, indexSlot);
         slotHasId.add(indexSlot);
+        lastSlot = indexSlot;
         return indexSlot;
       }
       const slot = nextSlot++;
       slotById.set(id, slot);
       slotHasId.add(slot);
-      if (rawIndex !== undefined && rawIndex !== null && !slotByIndex.has(String(rawIndex))) {
-        slotByIndex.set(String(rawIndex), slot);
-      }
+      if (rawIndex !== undefined && rawIndex !== null) slotByIndex.set(String(rawIndex), slot);
+      lastSlot = slot;
       return slot;
     }
-    // ② 没有 id（增量帧常态）：按原 index 复用已有槽
+
+    // 无 id：优先归属「最近开始的调用」
+    if (lastSlot !== null) return lastSlot;
     if (rawIndex !== undefined && rawIndex !== null && slotByIndex.has(String(rawIndex))) {
       return slotByIndex.get(String(rawIndex));
     }
-    // ③ 既无 id 又无从复用：新开槽
     const slot = nextSlot++;
     if (rawIndex !== undefined && rawIndex !== null) slotByIndex.set(String(rawIndex), slot);
+    lastSlot = slot;
     return slot;
   };
 
