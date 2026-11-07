@@ -21,32 +21,42 @@ export function createOpenDesignToolCallNormalizer() {
   // 只按 id 做键的话，后续帧会被当成新调用、另起一个 slot（正是拼接的根因之一）。
   const slotById = new Map();
   const slotByIndex = new Map();
+  // 记录某个槽是否已经绑定过 id：用于「先来无 id 帧、后来同 index 带 id」时认领旧槽，
+  // 避免把同一调用拆成两个槽（审计 LOW-3）。
+  const slotHasId = new Set();
   let nextSlot = 0;
 
   const resolveSlot = (tc) => {
     const id = typeof tc.id === "string" && tc.id ? tc.id : "";
     const rawIndex = tc.index;
-    // ① 有 id：见过就复用，没见过一律新开槽。
-    //    **不能**在这条路径上按 index 复用——上游可能给两个不同调用相同的 index，
+    // ① 有 id：见过就复用；没见过但有「无 id 的同 index 槽」就认领它；否则新开槽。
+    //    **不能**无条件按 index 复用——上游可能给两个不同调用相同的 index，
     //    那样会把第二个调用并进第一个槽，正好复现「参数拼接」故障（审计 MED-1）。
     if (id) {
-      if (!slotById.has(id)) {
-        const slot = nextSlot++;
-        slotById.set(id, slot);
-        if (rawIndex !== undefined && rawIndex !== null && !slotByIndex.has(String(rawIndex))) {
-          slotByIndex.set(String(rawIndex), slot);
-        }
+      if (slotById.has(id)) {
+        const slot = slotById.get(id);
+        if (rawIndex !== undefined && rawIndex !== null) slotByIndex.set(String(rawIndex), slot);
         return slot;
       }
-      const slot = slotById.get(id);
-      if (rawIndex !== undefined && rawIndex !== null) slotByIndex.set(String(rawIndex), slot);
+      const indexSlot = rawIndex !== undefined && rawIndex !== null ? slotByIndex.get(String(rawIndex)) : undefined;
+      if (indexSlot !== undefined && !slotHasId.has(indexSlot)) {
+        slotById.set(id, indexSlot);
+        slotHasId.add(indexSlot);
+        return indexSlot;
+      }
+      const slot = nextSlot++;
+      slotById.set(id, slot);
+      slotHasId.add(slot);
+      if (rawIndex !== undefined && rawIndex !== null && !slotByIndex.has(String(rawIndex))) {
+        slotByIndex.set(String(rawIndex), slot);
+      }
       return slot;
     }
     // ② 没有 id（增量帧常态）：按原 index 复用已有槽
     if (rawIndex !== undefined && rawIndex !== null && slotByIndex.has(String(rawIndex))) {
       return slotByIndex.get(String(rawIndex));
     }
-    // ③ 既无 id 又无声可依：新开槽
+    // ③ 既无 id 又无从复用：新开槽
     const slot = nextSlot++;
     if (rawIndex !== undefined && rawIndex !== null) slotByIndex.set(String(rawIndex), slot);
     return slot;
@@ -62,7 +72,8 @@ export function createOpenDesignToolCallNormalizer() {
     if (out.function && typeof out.function === "object") {
       const fn = { ...out.function };
       if (fn.name === null || fn.name === undefined) delete fn.name;
-      if (fn.arguments === null || fn.arguments === undefined) fn.arguments = fn.arguments ?? "";
+      // arguments 缺失/为 null 时补空串：客户端通常按字符串追加，null 会抛 TypeError
+      if (fn.arguments === null || fn.arguments === undefined) fn.arguments = "";
       out.function = fn;
     }
     return out;
