@@ -36,10 +36,26 @@ export const OPENDESIGN_PLANS = {
   max: { label: "Go Max", monthlyUsd: 200, totalUsd: 900 },
 };
 
-/** 每个模型在 Go/Plus 等套餐下分到的美元额度（2026-11-07 实测 pricing 页，兜底表）。 */
+/**
+ * 每个模型在各套餐下分到的美元额度（2026-11-07 实测 pricing 页）。
+ * 抓取失败时用这张表算倍率，**必须覆盖全部 14 个模型**，否则断网刷新会让
+ * 大部分模型退回「倍率未公布」（审计第 9 轮 #1）。
+ */
 export const OPENDESIGN_MODEL_ALLOWANCES = {
   "DeepSeek V4.1 Flash": { go: 120, plus: 160, pro: 360, max: 600 },
   "DeepSeek V4.1 Flash Eco": { go: 220, plus: 290 },
+  "MiniMax M3.1 Flash": { go: 60, plus: 80, pro: 180, max: 300 },
+  "MiMo V2.6 Flash": { go: 60, plus: 80, pro: 180, max: 300 },
+  "MiMo V2.6 Pro": { go: 60, plus: 80, pro: 180, max: 300 },
+  "Hy4 Preview": { go: 60, plus: 80, pro: 180, max: 300 },
+  "DeepSeek V4 Flash": { go: 60, plus: 80, pro: 180, max: 300 },
+  "DeepSeek V4 Flash Vision Exp": { go: 60, plus: 80, pro: 180, max: 300 },
+  "DeepSeek V4 Pro": { go: 60, plus: 80, pro: 180, max: 300 },
+  "GLM-5.3 Flash": { go: 60, plus: 80, pro: 180, max: 300 },
+  "Kimi K2.7 Code": { go: 60, plus: 80, pro: 180, max: 300 },
+  "Claude Haiku 5.5": { go: 30, plus: 40, pro: 90, max: 150 },
+  "GLM-5.3 Flash-X": { go: 30, plus: 40, pro: 90, max: 150 },
+  "GPT-6 Luna": { go: 15, plus: 20, pro: 45, max: 75 },
 };
 
 /** 模型展示名 → 上游模型 id。 */
@@ -136,18 +152,31 @@ export function rateForModel(nameOrId, { planKey = DEFAULT_PLAN, plans = OPENDES
   const matchKey = Object.keys(allowances).find((k) => normalizeName(k) === normalizeName(displayName))
     || Object.keys(allowances).find((k) => normalizeName(k) === key);
   if (!matchKey) return null;
-  const usd = allowances[matchKey]?.[planKey];
-  return computeRateMultiplier(usd, planKey, plans);
+  const row = allowances[matchKey] || {};
+  // 只有部分套餐公布额度的模型（如 Eco 只有 go/plus）：该套餐缺额度时回落 go，
+  // 而不是静默返回 null 让刷新后丢倍率（审计第 9 轮 #4）。
+  const usd = row[planKey] ?? row[DEFAULT_PLAN];
+  return computeRateMultiplier(usd, planKey in row ? planKey : DEFAULT_PLAN, plans);
 }
 
-let cache = { at: 0, plans: OPENDESIGN_PLANS, allowances: OPENDESIGN_MODEL_ALLOWANCES, source: "bundled", error: null };
+/** 模型展示名 → 是否有该套餐额度（供上层决定是否提示）。 */
+export function allowanceForModel(nameOrId, { planKey = DEFAULT_PLAN, allowances = OPENDESIGN_MODEL_ALLOWANCES } = {}) {
+  const key = normalizeName(nameOrId);
+  const matchKey = Object.keys(allowances).find((k) => normalizeName(k) === key);
+  if (!matchKey) return null;
+  return allowances[matchKey]?.[planKey] ?? null;
+}
+
+let cache = { at: 0, plans: OPENDESIGN_PLANS, allowances: OPENDESIGN_MODEL_ALLOWANCES, source: "bundled", error: null, ttl: CACHE_TTL_MS };
+const FAILURE_TTL_MS = 5 * 60 * 1000;
 
 /**
  * 抓取定价页 + 套餐页，解析套餐与每模型额度。失败回落内置表并如实返回 source/error。
- * 30 分钟内复用缓存；面板「刷新」传 force 绕过。
+ * 成功缓存 30 分钟；**失败只缓存 5 分钟**，避免一次瞬时网络错误把「兜底表」
+ * 钉住半小时、拖慢恢复（审计第 9 轮 #2）。面板「刷新」传 force 绕过。
  */
 export async function fetchOpenDesignRates({ force = false, fetchFn = directFetch } = {}) {
-  if (!force && cache.at && Date.now() - cache.at < CACHE_TTL_MS) return cache;
+  if (!force && cache.at && Date.now() - cache.at < (cache.ttl || CACHE_TTL_MS)) return cache;
   try {
     const headers = { "User-Agent": OPENDESIGN_USER_AGENT, Accept: "text/html" };
     const [pricingRes, plansRes] = await Promise.all([
@@ -159,12 +188,14 @@ export async function fetchOpenDesignRates({ force = false, fetchFn = directFetc
     const plansHtml = plansRes.ok ? await plansRes.text() : "";
     const allowances = parseModelAllowancesHtml(pricingHtml);
     const plans = plansHtml ? parsePlanTableHtml(plansHtml) : {};
+    const parsedOk = Object.keys(allowances).length > 0;
     cache = {
       at: Date.now(),
       plans: Object.keys(plans).length ? plans : OPENDESIGN_PLANS,
-      allowances: Object.keys(allowances).length ? allowances : OPENDESIGN_MODEL_ALLOWANCES,
+      allowances: parsedOk ? allowances : OPENDESIGN_MODEL_ALLOWANCES,
       source: "page",
-      error: Object.keys(allowances).length ? null : "定价页未解析到模型额度表",
+      error: parsedOk ? null : "定价页未解析到模型额度表",
+      ttl: parsedOk ? CACHE_TTL_MS : FAILURE_TTL_MS,
     };
   } catch (err) {
     cache = {
@@ -173,18 +204,25 @@ export async function fetchOpenDesignRates({ force = false, fetchFn = directFetc
       allowances: OPENDESIGN_MODEL_ALLOWANCES,
       source: "bundled",
       error: err?.message || "定价页抓取失败",
+      ttl: FAILURE_TTL_MS,
     };
   }
   return cache;
 }
 
-/** 供模型刷新使用：id → rateMultiplier 映射。 */
+/**
+ * 供模型刷新使用：id → rateMultiplier 映射。
+ * 抓取失败的模型回落内置 catalog 的静态倍率，保证「刷新后倍率不会丢」（审计 #1）。
+ */
 export async function openDesignRateMap({ force = false, fetchFn, planKey = DEFAULT_PLAN } = {}) {
   const rates = await fetchOpenDesignRates({ force, fetchFn });
+  const { opendesignModels } = await import("../models/catalog/opendesign.js");
+  const staticRates = Object.fromEntries(opendesignModels.map((m) => [m.id, m.rateMultiplier]));
   const map = {};
   for (const id of new Set(Object.values(NAME_TO_ID))) {
     const value = rateForModel(id, { planKey, plans: rates.plans, allowances: rates.allowances });
     if (value !== null) map[id] = value;
+    else if (staticRates[id] !== undefined) map[id] = staticRates[id];
   }
   return { map, source: rates.source, error: rates.error };
 }

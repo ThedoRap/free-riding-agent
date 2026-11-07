@@ -92,7 +92,7 @@ const PROVIDERS_WITH_TRUE_TOTAL = new Set([
   "officeace",   // officeace_points sku_value / used_value
   "ollama",      // included.allowance_usd / balance_usd
   "commandcode", // monthlyCredits + monthlyCreditsGranted（上游直接给总额度）
-  "opendesign",  // coding-plan-usage 的 limitCredits 是真分母（额度积分）
+  "opendesign",  // 额度按百分比展示（coding-plan-usage 的 used/limit 换算），有真分母
 ]);
 
 /**
@@ -143,11 +143,9 @@ export function buildOpenDesignQuotas(data = {}) {
   }
   return {
     quotas,
-    // 有窗口数据时不要把钱包美元余额当成 credits（面板会把两者并排显示，单位不同会误读）；
-    // 没窗口（例如只在余额侧的套餐）才用钱包余额兜底。
-    credits: Object.keys(quotas).length > 0
-      ? (data.remainingUsd ?? null)
-      : (data.remainingUsd ?? data.walletBalanceUsd ?? null),
+    // 有窗口时严格置 null：百分比条与美元余额并排会让人误读单位（审计第 9 轮 #3）。
+    // 余额信息已由调用方写进 note。
+    credits: Object.keys(quotas).length > 0 ? null : (data.remainingUsd ?? data.walletBalanceUsd ?? null),
   };
 }
 
