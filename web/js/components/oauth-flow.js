@@ -94,6 +94,7 @@ export function renderImportCard(providerId, providerLabel, options = {}) {
           <label>备注名（可选）</label>
           <input type="text" data-import-field="label" maxlength="64" placeholder="例如：主账号">
         </div>
+        ${options.extraFields || ""}
         <button type="button" class="btn btn-secondary btn-block" data-import-submit="${esc(providerId)}">
           ${icon("plus", 14)} 导入账号
         </button>

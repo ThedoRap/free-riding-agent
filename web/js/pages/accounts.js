@@ -1116,15 +1116,31 @@ function authSection(s) {
   const providerInfo = providerMeta(provider);
   const flow = s.flows[provider];
   const banner = reloginBanner(s, provider);
+  // OpenDesign：导入时就可一并填控制台 Cookie / workspaceId（额度查询用），
+  // 否则用户得先导入再回账号卡补填。都是可选项，不影响聊天。
+  const importCfg = provider === "opendesign"
+    ? {
+        ...cfg,
+        extraFields: `
+          <div class="form-row">
+            <label>控制台 Cookie（可选，查额度用）</label>
+            <textarea rows="2" data-import-field="odSession" placeholder="登录 open-design.ai/cloud 后 F12 → Request Headers → Cookie 整段粘贴；不填也能聊天"></textarea>
+          </div>
+          <div class="form-row">
+            <label>workspaceId（可选）</label>
+            <input type="text" data-import-field="odWorkspaceId" placeholder="留空自动取 workspaces/current">
+          </div>`,
+      }
+    : cfg;
   if (cfg.oauth) {
     return `${banner}<div class="auth-grid">
       ${renderOAuthCard(provider, providerInfo.label, flow)}
-      ${renderImportCard(provider, providerInfo.label, cfg)}
+      ${renderImportCard(provider, providerInfo.label, importCfg)}
     </div>`;
   }
   return `${banner}<div class="auth-grid">
     ${loginCard(s, provider)}
-    ${renderImportCard(provider, providerInfo.label, cfg)}
+    ${renderImportCard(provider, providerInfo.label, importCfg)}
   </div>`;
 }
 
@@ -2763,6 +2779,9 @@ function bind() {
     const accessToken = card.querySelector('[data-import-field="accessToken"]').value.trim();
     const refreshToken = card.querySelector('[data-import-field="refreshToken"]')?.value.trim();
     const deviceId = card.querySelector('[data-import-field="deviceId"]')?.value.trim();
+    // OpenDesign 导入卡附带的额度凭据（都可选）
+    const odSession = card.querySelector('[data-import-field="odSession"]')?.value.trim() || "";
+    const odWorkspaceId = card.querySelector('[data-import-field="odWorkspaceId"]')?.value.trim() || "";
     const label = card.querySelector('[data-import-field="label"]').value.trim();
     const apiKeyOnly = FAMILIES[familyOfProvider(provider)]?.apiKeyOnly === true;
     if (!accessToken) {
@@ -2783,10 +2802,12 @@ function bind() {
         // 实际发网校验 Cookie（warmup / token 三元组 / Noise 凭据），被墙时
         // 必须经中继，否则报错看起来像「Cookie 无效」。
         relayId: currentLoginRelayId(IMPORT_RELAY_SELECT_ID) || cpaLoginRelayId(),
-        ...((deviceId || apiKeyOnly) ? {
+        ...((deviceId || apiKeyOnly || odSession || odWorkspaceId) ? {
           meta: {
             ...(deviceId ? { deviceId } : {}),
             ...(apiKeyOnly ? { authStyle: "x-api-key", loginVia: "manual-apikey" } : {}),
+            ...(odSession ? { session: odSession } : {}),
+            ...(odWorkspaceId ? { workspaceId: odWorkspaceId } : {}),
           },
         } : {}),
       });
