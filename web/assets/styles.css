@@ -2585,8 +2585,14 @@ html[data-theme="light"] .baidu-qr-status.is-warn { color: #b45309; }
   overflow-y: auto;
   padding: 10px 12px 14px;
   font-family: var(--mono);
-  font-size: var(--fs-sm);
-  line-height: 1.65;
+  /* 终端正文用等宽字号 token，不是正文字号。
+     原来是 var(--fs-sm)=12px，落在 7 级阶梯里但语义错位 ——
+     这一区是等宽日志，应跟 --fs-mono(12.5px) 一致。
+     line-height 从 1.65 调到 1.6：12.5 * 1.6 = 20px（原 12 * 1.65 = 19.8），
+     保持接近原有视觉密度，避免改字号后终端整体变高。
+     改完必须验 scrollH == clientH（12.5px 字符更宽，长消息可能折行）。 */
+  font-size: var(--fs-mono);
+  line-height: 1.6;
   scrollbar-color: rgba(148, 163, 184, 0.35) transparent;
 }
 .term-body::-webkit-scrollbar { width: 10px; }

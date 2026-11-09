@@ -266,7 +266,7 @@ function logsSection(s) {
       <div class="strip-cell">
         <div class="strip-label">成功</div>
         <div class="strip-value">${okN}</div>
-        <div class="strip-sub">${execN ? `占执行 ${okRate}%` : "当前筛选"}</div>
+        <div class="strip-sub">${execN ? `执行成功率 ${okRate}%` : "当前筛选"}</div>
       </div>
       <div class="strip-cell">
         <div class="strip-label">失败</div>
@@ -281,7 +281,7 @@ function logsSection(s) {
       <div class="strip-cell">
         <div class="strip-label">累计耗时</div>
         <div class="strip-value">${(totalMs / 1000).toFixed(1)}s</div>
-        <div class="strip-sub">${timedN ? `均 ${Math.round(totalMs / timedN)}ms` : "—"}</div>
+        <div class="strip-sub">${timedN ? `均 ${Math.round(totalMs / timedN)}ms（按执行计）` : "—"}</div>
       </div>
     </div>
 
