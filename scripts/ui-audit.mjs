@@ -138,7 +138,65 @@ for (const v of VIEWS) {
         if (label && label !== el) return label.getBoundingClientRect();
         return el.getBoundingClientRect();
       };
-      const tiny = interactive.filter(el => { const r = hitBox(el); return r.width > 0 && r.height > 0 && (r.height < 28 || r.width < 28); }).map(el => { const r = hitBox(el); const own = el.getBoundingClientRect(); return { tag: el.tagName, cls: (el.className||"").toString().slice(0,50), w: Math.round(own.width), h: Math.round(own.height), hitW: Math.round(r.width), hitH: Math.round(r.height), text: (el.textContent||"").trim().slice(0,24) }; });
+      // 真实命中高度：getBoundingClientRect 测不到 ::before 透明扩展区，
+      // 所以用 elementFromPoint 沿垂直中线逐像素探测，找到「能落到自己身上」的范围。
+      // 这比「元素尺寸」和「假设扩展生效」都可靠 —— 实测过 .mdl-fold 的扩展区
+      // 被 .pnl-head 接收（命中祖先而非按钮）的情况，只有真实探测才能区分。
+      //
+      // 限制：元素不在视口内时 elementFromPoint 恒返回 null，探测会失败。
+      // 这种情况回退到「读 ::before 的计算高度」——伪元素扩展是我们自己的规则，
+      // 读计算值即可，不需要点击验证。
+      const effectiveHeight = (el) => {
+        const r = hitBox(el);
+        const cx = Math.round(r.x + r.width / 2);
+        const inViewport = r.top >= 0 && r.bottom <= window.innerHeight && r.left >= 0 && r.right <= window.innerWidth;
+        if (!inViewport) {
+          // 不在视口：用「真正承载命中区那个元素」的 ::before 计算高度。
+          // 注意必须查 hitBox 的宿主（.switch 内的 input 要看 label.switch 的伪元素，
+          // 查 input 自己是 none），否则会把已扩展的元素误判为未扩展。
+          const host = el.closest("label") || el;
+          const bf = getComputedStyle(host, "::before");
+          const expanded = bf.content !== "none" && parseFloat(bf.height) > 0 ? parseFloat(bf.height) : 0;
+          const h = Math.max(r.height, expanded);
+          return { h: Math.round(h), w: Math.round(r.width), via: "pseudo" };
+        }
+        let top = r.top, bottom = r.bottom;
+        const lb = el.closest("label");
+        const inside = (y) => {
+          const h = document.elementFromPoint(cx, y);
+          if (!h) return false;
+          if (h === el || el.contains(h)) return true;
+          if (lb && (h === lb || lb.contains(h))) return true;
+          return false;
+        };
+        for (let y = Math.round(r.top) - 1; y > r.top - 30 && y >= 0; y--) { if (inside(y)) top = y; else break; }
+        for (let y = Math.round(r.bottom) + 1; y < r.bottom + 30 && y <= window.innerHeight; y++) { if (inside(y)) bottom = y; else break; }
+        return { top, bottom, h: Math.round(bottom - top), w: Math.round(r.width), via: "probe" };
+      };
+      const tiny = interactive.filter(el => {
+        const r = hitBox(el);
+        if (r.width <= 0 || r.height <= 0) return false;
+        if (r.height >= 28 && r.width >= 28) return false;
+        // 尺寸不达标再用真实命中探测复核（可能已由 ::before 扩展）
+        const eff = effectiveHeight(el);
+        return eff.h < 28 || eff.w < 28;
+      }).map(el => {
+        const r = hitBox(el);
+        const own = el.getBoundingClientRect();
+        const eff = effectiveHeight(el);
+        // ownerCls：记录最近的归属容器（如 .switch 内部的 input 归 .switch）
+        // 归因时用它，避免「.switch 的 input 因 cls 为空而被当成未知债务」。
+        const owner = el.closest("label.switch") ? "label.switch" : null;
+        return {
+          tag: el.tagName,
+          cls: (el.className || "").toString().slice(0, 50),
+          ownerCls: owner,
+          w: Math.round(own.width), h: Math.round(own.height),
+          hitW: Math.round(r.width), hitH: Math.round(r.height),
+          effH: eff.h,
+          text: (el.textContent || "").trim().slice(0, 24),
+        };
+      });
       const noName = interactive
         .filter((el) => !(el.textContent || "").trim())
         .filter((el) => !(el.getAttribute("aria-label") || el.getAttribute("title") || el.getAttribute("aria-labelledby")))
@@ -591,7 +649,7 @@ for (const r of report) {
   // tiny 分两类：.switch 是已知的既有问题（38x22 低于 32 触摸下限），
   // 其余 tiny 才是需要立即处理的。不注释检查、不假装全绿 ——
   // 之前 tiny=0 是因为选择器根本没查 .switch，不是真的没问题。
-  const tinySwitch = (r.tiny || []).filter((t) => /switch/.test(t.cls || "")).length;
+  const tinySwitch = (r.tiny || []).filter((t) => /switch/.test(t.cls || "") || /switch/.test(t.ownerCls || "")).length;
   const tinyOther = r.tinyCount - tinySwitch;
   if (tinyOther > 0) flags.push(`tiny=${tinyOther}`);
   if (tinySwitch > 0) flags.push(`tiny-switch=${tinySwitch}(已知)`);
@@ -647,7 +705,13 @@ const layoutTotal = report.reduce((s, r) => s + (r.layout?.total || 0), 0);
 // 改成「全部归因」判据：每个 tiny 项都必须能归到已知债务（.switch），
 // 归不上的才算真问题。这样基线自动跟随，只需维护归因规则。
 {
-  const isKnownDebt = (t) => /switch/.test(t.cls || "") || (t.tag === "LABEL" && /switch/.test(t.cls || ""));
+  // ownerCls 是采集时记录的「最近归属容器」，用于把 .switch 内部的 input
+  // （自身 cls 为空）也归到 .switch 债务上 —— 否则它们会被当成未知 tiny 误报。
+  // 实测踩过：38 项 cls 为空的 .switch 内部 input 未被 /switch/ 匹配到。
+  const isKnownDebt = (t) =>
+    /switch/.test(t.cls || "") ||
+    /switch/.test(t.ownerCls || "") ||
+    (t.tag === "LABEL" && /switch/.test(t.cls || ""));
   const allTiny = report.flatMap((r) => (r.tiny || []).map((t) => ({ ...t, view: r.view, route: r.route })));
   const knownDebt = allTiny.filter(isKnownDebt);
   const unknownTiny = allTiny.filter((t) => !isKnownDebt(t));

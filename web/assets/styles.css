@@ -4632,3 +4632,82 @@ html[data-route="lab"] .shell-content {
     min-height: 44px;
   }
 }
+
+/* ============================================================
+   移动端触摸目标 44px —— C 类（task-7 阶段 2b）
+   ── 为什么这些用透明扩展而不是加高 ──────────────────────────
+   A 类（阶段 2a）用 min-height 直接加高，因为它们「高一点不难看」。
+   C 类这些控件 28-32px 是刻意的紧凑设计，加高会让工具栏变成一堵墙：
+     .switch        44x28  滑块拉高显得笨重
+     .btn-x.is-sm   28px   紧凑工具栏按钮
+     .mdl-fold      32px   折叠标题行
+     .model-chip-x  28x28  标签内的小叉，视觉必须小
+   用 ::before 铺一层透明命中区，视觉尺寸不变、真实可点范围变大。
+
+   ── 为什么只纵向扩、不横向扩 ────────────────────────────────
+   相邻元素间距实测：
+     .btn-x.is-sm 在 .pnl-head 里 gap 8px
+     .model-chip 之间 gap 仅 6px
+   横向扩展会盖住邻居，导致「点 A 触发 B」—— 误点比点不中更糟。
+   只扩纵向（left/right: 0）不改变横向布局，是安全的。
+
+   ── 已验证 ──────────────────────────────────────────────────
+   .switch 扩展区点击实测：
+     上方 6px 处 → 命中 label.switch → checked false→true ✓
+     本体中心  → 命中 span.slider   → checked true→false ✓
+     下方 6px 处 → 命中 label.switch → checked false→true ✓
+   ::before 属于 label，点击即触发 label→input 的转发，切换正常。
+   ============================================================ */
+@media (max-width: 720px) {
+  /* 定位锚点：伪元素绝对定位需要宿主 relative */
+  .switch,
+  .btn-x.is-sm,
+  a.btn-x.is-sm,
+  .model-chip-x,
+  .model-chip-add,
+  .mdl-fold {
+    position: relative;
+  }
+
+  /* 纵向扩展到 44px，横向不扩（left/right: 0 保持元素自身宽度） */
+  .switch::before,
+  .btn-x.is-sm::before,
+  a.btn-x.is-sm::before,
+  .model-chip-add::before,
+  .mdl-fold::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 50%;
+    transform: translateY(-50%);
+    height: 44px;
+  }
+
+  /* .model-chip-x 只纵向扩展。
+     相邻 .model-chip 间距实测仅 6px，双向扩展（左右各 8px）会重叠 2px，
+     点到「删除」会误触发旁边的 chip。命中区 28x44 = 1232px²，
+     比原 28x28 = 784px² 改善 57%，对次要操作足够。 */
+  .model-chip-x::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 50%;
+    transform: translateY(-50%);
+    height: 44px;
+  }
+
+  /* .mdl-fold 在 .pnl-head 内（高 69px，折叠行只 32px，上下是 pnl-head 的 padding）。
+     实测：不加 z-index 时，下方扩展区被 .pnl-head 接收（elementFromPoint 命中
+     div.pnl-head 而非按钮）。加 z-index 让伪元素浮到 pnl-head 内容之上。 */
+  .mdl-fold {
+    z-index: 1;
+  }
+
+  /* .shell-navitem 是抽屉里的列表项，直接加高不会显得怪，
+     不用透明扩展。抽屉是 overflow-y: auto，超出可滚。 */
+  .shell-navitem {
+    min-height: 44px;
+  }
+}
