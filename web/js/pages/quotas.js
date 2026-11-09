@@ -310,7 +310,7 @@ export function aggregateQuotaItems(items) {
 
 function view(s) {
   if (s.loading && s.quotas.length === 0) {
-    return `<div class="page-stack"><div class="panel"><div class="panel-body">${loadingBlock(4)}</div></div></div>`;
+    return `<div class="stack"><div class="panel"><div class="panel-body">${loadingBlock(4)}</div></div></div>`;
   }
   if (s.error && s.quotas.length === 0) {
     return `<div class="panel"><div class="panel-body">${emptyState({

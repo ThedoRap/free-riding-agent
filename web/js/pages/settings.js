@@ -79,7 +79,7 @@ function view(s) {
   return `<div class="stack">
     ${strip}
     <div class="settings-grid">
-    <div class="page-stack">
+    <div class="stack">
       <section class="pnl">
         <div class="pnl-head">
           <div>
@@ -227,7 +227,7 @@ function view(s) {
       </section>
     </div>
 
-    <div class="page-stack">
+    <div class="stack">
       <section class="pnl">
         <div class="pnl-head">
           <div>

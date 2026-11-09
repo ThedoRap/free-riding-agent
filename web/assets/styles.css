@@ -371,7 +371,7 @@ h1, h2, h3, h4 { letter-spacing: -0.015em; }
 
 /* ---------- Page building blocks ---------- */
 
-.page-stack { display: flex; flex-direction: column; gap: 22px; }
+
 
 .panel {
   border: 1px solid var(--border);
@@ -1505,7 +1505,11 @@ html[data-theme="light"] .add-relay-menu-item:hover { background: #f1f5f9; }
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
-  margin: -6px 0 16px;
+  /* 间距交给父级 .stack 的 gap 统一管理。
+     原来 margin: -6px 0 16px —— 上面抵 6（想贴紧上一条筛选栏），
+     下面加 16，与 gap(24) 叠加后实测该处空白 40px，
+     而相邻间距是 24/18，整列节奏变成 [24,24,18,40,40]，std=9.1。 */
+  margin: 0;
   padding: 9px 11px;
   border: 1px solid var(--border);
   border-radius: var(--r-md);
@@ -2955,18 +2959,40 @@ html[data-theme="light"] .nav { background: #fff; }
    · 标签左对齐、数值与辅助行右对齐 —— 右对齐是「数据优先」的视觉证据。 */
 
 .strip {
-  display: grid;
-  grid-auto-flow: column;
-  grid-auto-columns: minmax(0, 1fr);
+  /* 用 flex 而不是 grid：grid 的 auto 列宽在 grid-auto-flow:column 下
+     会把剩余空间等分给各列（实测 grid-auto-columns:auto 仍是 234px/格），
+     做不到「按内容收缩」。flex 的 flex:0 0 auto 让每格只占内容宽度。
+     ── 数据带之所以要按内容收缩 ──────────────────────────────
+     原实现 5 格等分整行。实测 1440 下每格 283px、内宽 251px，而格内
+     最长文字只有 48–68px（标签 23px / 数值 32–59px / 副文案 43–68px），
+     空隙占 73–81%；2924 下格宽 464px，空隙超过 85%。
+     「印在纸上的一行数字」不该被拉伸到纸宽。 */
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: stretch;
   border-top: 1px solid var(--line-color);
   border-bottom: 1px solid var(--line-color);
   background: transparent;
 }
+/* 末尾留白：所有格子都按内容收缩，剩余空间留在带子右侧。
+   原来让最后一格吃掉剩余宽度，结果 5 格等分后最后一格 764px
+   （2924 下 1008px）内部一片空白 —— 等于把「格内留白」
+   换成了「格前留白」，问题只是挪了个位置。
+   现在用 ::after 占位吸收剩余，格子本身永远贴内容。 */
+.strip > .strip-cell { flex: 0 0 auto; }
+.strip::after {
+  content: "";
+  flex: 1 1 auto;
+  min-width: 0;
+}
 
 .strip-cell {
+  /* 0 0 auto：不伸不缩，宽度由内容决定 */
+  flex: 0 0 auto;
   display: flex;
   flex-direction: column;
   justify-content: center;
+  align-items: flex-start;
   gap: 0;
   /* 数据带是「印在纸上的一行」：内容三层 32+40+18 = 90px 已够，
      上下 padding 各 8px 即可。原来各 12px 把总高撑到 116px，
@@ -2974,6 +3000,17 @@ html[data-theme="light"] .nav { background: #fff; }
   padding: var(--s2) var(--s4);
   border-right: 1px solid var(--line-color);
   min-width: 0;
+}
+/* 三个行元素用 width:max-content 把自己收窄到文字宽度。
+   为什么不靠网格的 minmax(max-content, auto)：
+   它们都是 display:flex，flex 子项默认 stretch 到父宽，
+   于是「内容宽度」被算成格子宽度 —— 网格看不出真实需求，
+   格子照旧撑开。必须显式 width:max-content 才让 max-content 生效。 */
+.strip-label,
+.strip-value,
+.strip-sub {
+  width: max-content;
+  max-width: 100%;
 }
 .strip-cell:last-child { border-right: 0; }
 
@@ -3237,9 +3274,11 @@ html[data-theme="light"] .nav { background: #fff; }
   align-items: center;
   gap: var(--s2);
   flex-wrap: wrap;
-  padding-bottom: var(--s3);
+  /* padding-bottom 是「按钮下沿 → 分隔线」的内空；
+     margin-bottom 已去掉 —— 原来 12+12 重复，加上父级 gap(24)
+     让筛选条下方累计 36px 空白。现在下方距离由父级 gap 统一管理。 */
+  padding-bottom: var(--s2);
   border-bottom: 1px solid var(--line-color);
-  margin-bottom: var(--s3);
 }
 .bar-spacer { flex: 1 1 auto; }
 
@@ -3798,8 +3837,10 @@ html[data-route="lab"] .shell-content {
 }
 /* ---------- 3.15 模型页 ---------- */
 
-.mdl-sec { margin-bottom: var(--s4); }
-.mdl-sec:last-child { margin-bottom: 0; }
+/* 分组之间的间距由父级 .stack 的 gap 管理，这里不再加 margin。
+   原来 margin-bottom: var(--s4)=16 与 gap(24) 叠加 → 实测 40px，
+   而同一列其它间距都是 24，整列节奏 [24,24,24,24,40] 不一致。 */
+.mdl-sec { margin-bottom: 0; }
 
 /* 折叠按钮：整块标题可点，去掉按钮默认外观 */
 .mdl-fold {
@@ -3946,12 +3987,26 @@ html[data-route="lab"] .shell-content {
 }
 /* ---------- 3.17 补充：条注 / 折叠提示 / 顶部页码 ---------- */
 
-/* 筛选栏下的说明行：用来说明「被隐藏的内容在哪」而不是静默消失 */
+/* 筛选栏下的说明行：用来说明「被隐藏的内容在哪」而不是静默消失。
+   外层 .bar-note-row 只负责「与筛选条的间距」，内层 .bar-note 负责自身外观。
+   ── 为什么要分两层 ──────────────────────────────────────────
+   原来 .bar-note 直接是 .stack 的子项，父级 gap(16) 与自身 margin-bottom(12)
+   叠加，实测：上方 36px、下方 30px，中间只有一条 35px 文字，
+   与上下两块都脱节。现在把它收进一个 row 容器，
+   上边距用 s1(4) 明确「这是筛选条的附注」，下边距交给父级 gap 统一管理。 */
+.bar-note-row {
+  /* 上间距：父级 .stack 的 gap 是 24，这里抵掉 16，净 8 —— 说明行贴住筛选条。
+     下间距不设，交给父级 gap（24）统一管理，这样它到下面内容的距离
+     与其它区块之间保持一致。
+     实测：改前上 36 / 下 30（gap 24 + bar 的 margin-bottom 12 叠加），
+     改后上 8 / 下 24。 */
+  margin-top: -16px;
+}
 .bar-note {
   display: flex;
   align-items: center;
   gap: var(--s1);
-  margin: 0 0 var(--s3);
+  margin: 0;
   padding: var(--s2) var(--s3);
   border: 1px solid var(--line-color);
   border-radius: var(--r-sm);

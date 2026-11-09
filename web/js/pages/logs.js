@@ -630,7 +630,7 @@ function view(s) {
     })}</div></div>`;
   }
 
-  return `<div class="page-stack">
+  return `<div class="stack">
     <div class="model-toolbar">
       <div class="tabs-scroll"><div class="tabs">${familyTabs(s)}</div></div>
       <button type="button" class="btn btn-sm" data-act="reload">${icon("refresh", 13)} 刷新</button>

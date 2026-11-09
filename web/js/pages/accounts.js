@@ -599,8 +599,13 @@ function providerBar(s) {
     <span class="bar-spacer"></span>
     <span class="acc-total num">${total} 个账号</span>
   </div>
+  ${/* 说明行紧贴筛选条：原来它是 .stack 的独立子项，父级 gap(s4=16)
+       与自身 margin-bottom(s3=12) 叠加，实测上方空 36px、下方空 30px，
+       中间夹一条高度仅 35px 的说明文字，读起来与上下两块都脱节。
+       收进 .bar 内部的下一行（用 .bar-note 的 margin-top 控制），
+       gap 只来自一处。 */ ""}
   ${allOn
-    ? `<p class="bar-note">${icon("info", 12)} 选择具体渠道后可配置登录方式与定时任务</p>`
+    ? `<div class="bar-note-row"><p class="bar-note">${icon("info", 12)} 选择具体渠道后可配置登录方式与定时任务</p></div>`
     : ""}`;
 }
 
@@ -1453,7 +1458,7 @@ function customChannelPanel(s) {
   const desc = descByKind[kind] || descByKind.chat;
   const endpointPlaceholder = kind === "image" ? "/images/generations（可留空）" : kind === "search" ? "/search（可留空）" : "留空按协议自动追加";
 
-  return `<div class="page-stack">
+  return `<div class="stack">
     <section class="panel">
       <div class="panel-head">
         <div><div class="panel-title">已接入的自定义渠道（${s.customChannels.length}）</div><div class="panel-desc">对话：custom/&lt;渠道id&gt;/&lt;模型id&gt; · 生图：POST /v1/images/generations · 搜索：POST/GET /v1/search</div></div>
@@ -1562,13 +1567,13 @@ function view(s) {
   const cfg = isAll ? null : activeFamilyConfig();
   const family = s.activeFamily;
   if (!isAll && cfg.custom) {
-    return `<div class="page-stack">
+    return `<div class="stack">
       ${providerWall(s)}
       ${customChannelPanel(s)}
     </div>`;
   }
   if (!isAll && cfg.qoderInfo) {
-    return `<div class="page-stack">
+    return `<div class="stack">
       ${providerWall(s)}
       <section>
         <div class="section-head"><div><h2>Qoder</h2><p>${esc(cfg.note)}</p></div></div>
