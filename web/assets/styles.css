@@ -4491,3 +4491,71 @@ html[data-route="lab"] .shell-content {
     display: none;
   }
 }
+
+/* ============================================================
+   移动端表格：恢复被隐藏的信息列 + 首列 sticky（task-7 P1b）
+   ── 修什么问题 ──────────────────────────────────────────────
+   task-4 做「窄屏隐藏次要列」时留了两处 display:none：
+     relays  ≤640 隐藏「类型」、≤960 隐藏「出口 IP」
+     models  ≤720 隐藏「标签」「渠道」
+   隐藏的是信息（这一条中继是 CF 还是 VPS、这个模型属于哪个渠道），
+   不是装饰 —— 用户在手机上看不到，属于功能缺失。
+
+   实测恢复后的表格总宽（390px 视口，容器 .tbl-wrap 364px）：
+     relays  644 → 799px（横滑 435px）
+     models  439 → 677px（横滑 313px）
+   两者都超过容器，所以配首列 sticky：横滑时「这是哪一行」始终可见。
+
+   ── 为什么用相对判据验 sticky ────────────────────────────────
+   首列 th 的 getBoundingClientRect().left 在滑动前后都是 13px
+   （表格距容器左边界有 padding）。所以「left ≈ 0」是错的判据，
+   正确判据是「滑动前后 left 不变」+「第 2 列确实移动了」（证明容器真滚了）。
+
+   ── 未覆盖 ──────────────────────────────────────────────────
+   accounts 的「操作」列不在此列：恢复后它只有 33px（5 列在 364px
+   里竞争，table-layout:auto 按内容需求分配），按钮装不下 ——
+   恢复列对「能不能操作」没有实际改善，留到卡片化处理。
+   ============================================================ */
+
+/* relays：「出口 IP」列原在 ≤960 隐藏 */
+@media (max-width: 960px) {
+  .rl-tbl thead th:nth-child(4),
+  .rl-tbl tbody td:nth-child(4) {
+    display: table-cell;
+  }
+}
+
+@media (max-width: 720px) {
+  /* relays：「类型」列恢复 */
+  .rl-tbl thead th:nth-child(2),
+  .rl-tbl tbody td:nth-child(2) {
+    display: table-cell;
+  }
+  /* relays：首列（名称 / 地址）sticky —— 横滑 435px 时不丢行标识。
+     背景必须不透明，否则滑动的列会从下面透出来。 */
+  .rl-tbl thead th:first-child,
+  .rl-tbl tbody td:first-child {
+    position: sticky;
+    left: 0;
+    z-index: 2;
+    background: var(--bg-elev);
+    box-shadow: 1px 0 0 var(--line-color);
+  }
+
+  /* models：「标签」「渠道」两列恢复 */
+  .mdl-tbl thead th:nth-child(3),
+  .mdl-tbl tbody td:nth-child(3),
+  .mdl-tbl thead th:nth-child(4),
+  .mdl-tbl tbody td:nth-child(4) {
+    display: table-cell;
+  }
+  /* models：首列（模型名）sticky —— 横滑 313px 时保持行标识 */
+  .mdl-tbl thead th:first-child,
+  .mdl-tbl tbody td:first-child {
+    position: sticky;
+    left: 0;
+    z-index: 2;
+    background: var(--bg-elev);
+    box-shadow: 1px 0 0 var(--line-color);
+  }
+}
