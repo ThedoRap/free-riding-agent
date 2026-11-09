@@ -1602,6 +1602,18 @@ function view(s) {
   const enabledN = all.filter((a) => a.enabled !== false).length;
   const badN = all.filter((a) => a.status === "credential_invalid").length;
   const famN = new Set(all.map((a) => familyOf(a))).size;
+  // 数据带的 7 个指标：每个都要能回答「用户看到它做什么决定」。
+  //   可刷新 → 有多少号能自动续期（不用手动重新登录）
+  //   即将过期 → 7 天内要续期的量（提前处理，别等断）
+  //   探测失败 → lastProbe.ok === false 的量（提示用户点「探测凭据」）
+  // 全部来自 /api/accounts 已有字段，不新增请求。
+  const refreshableN = all.filter((a) => a.refreshable).length;
+  const soonExpireN = all.filter((a) => {
+    if (!a.expiresAt) return false;
+    const ms = new Date(a.expiresAt).getTime() - Date.now();
+    return ms > 0 && ms < 7 * 24 * 3600 * 1000;
+  }).length;
+  const probeFailN = all.filter((a) => a.lastProbe && a.lastProbe.ok === false).length;
   return `<div class="stack">
     <div class="strip">
       <div class="strip-cell">
@@ -1618,6 +1630,21 @@ function view(s) {
         <div class="strip-label">异常</div>
         <div class="strip-value ${badN ? "is-bad" : ""}">${badN}</div>
         <div class="strip-sub">${badN ? "需重新登录" : "全部正常"}</div>
+      </div>
+      <div class="strip-cell">
+        <div class="strip-label">可刷新</div>
+        <div class="strip-value">${refreshableN}</div>
+        <div class="strip-sub">支持自动续期</div>
+      </div>
+      <div class="strip-cell">
+        <div class="strip-label">即将过期</div>
+        <div class="strip-value ${soonExpireN ? "is-warn" : ""}">${soonExpireN}</div>
+        <div class="strip-sub">7 天内</div>
+      </div>
+      <div class="strip-cell">
+        <div class="strip-label">探测失败</div>
+        <div class="strip-value ${probeFailN ? "is-bad" : ""}">${probeFailN}</div>
+        <div class="strip-sub">${probeFailN ? "凭据可能失效" : "全部通过"}</div>
       </div>
       <div class="strip-cell">
         <div class="strip-label">当前视图</div>

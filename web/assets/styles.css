@@ -2959,32 +2959,26 @@ html[data-theme="light"] .nav { background: #fff; }
    · 标签左对齐、数值与辅助行右对齐 —— 右对齐是「数据优先」的视觉证据。 */
 
 .strip {
-  /* 用 flex 而不是 grid：grid 的 auto 列宽在 grid-auto-flow:column 下
-     会把剩余空间等分给各列（实测 grid-auto-columns:auto 仍是 234px/格），
-     做不到「按内容收缩」。flex 的 flex:0 0 auto 让每格只占内容宽度。
-     ── 数据带之所以要按内容收缩 ──────────────────────────────
-     原实现 5 格等分整行。实测 1440 下每格 283px、内宽 251px，而格内
-     最长文字只有 48–68px（标签 23px / 数值 32–59px / 副文案 43–68px），
-     空隙占 73–81%；2924 下格宽 464px，空隙超过 85%。
-     「印在纸上的一行数字」不该被拉伸到纸宽。 */
+  /* 格内紧凑 + 整条横贯：用 space-between 把格间空隙均分。
+     ── 两个口径都要满足，只修一个是错的 ────────────────────
+     口径一「格内空隙」：格宽 vs 格内文字宽。原来 grid 等分整行，
+       每格 283px 而文字仅 48–68px，格内空 73–81%。
+     口径二「整条填充率」：各格宽合计 / 带子容器宽。改成 flex 0 0 auto
+       后格内确实紧了（283→101），但格全挤到左边，1440 下右空 771px
+       （填充率 31.9%）、2924 下右空 1495px（19%）—— 换了个位置空。
+     数据带是「横贯页顶的一条」，格间均匀分摊才符合它的语义。
+     justify-content:space-between 让空隙落在格与格之间，
+     既不拉伸格内，也不在末尾堆一大块空。 */
   display: flex;
   flex-wrap: nowrap;
   align-items: stretch;
+  justify-content: space-between;
   border-top: 1px solid var(--line-color);
   border-bottom: 1px solid var(--line-color);
   background: transparent;
 }
-/* 末尾留白：所有格子都按内容收缩，剩余空间留在带子右侧。
-   原来让最后一格吃掉剩余宽度，结果 5 格等分后最后一格 764px
-   （2924 下 1008px）内部一片空白 —— 等于把「格内留白」
-   换成了「格前留白」，问题只是挪了个位置。
-   现在用 ::after 占位吸收剩余，格子本身永远贴内容。 */
+/* 格子本身不伸不缩，宽度由内容决定 */
 .strip > .strip-cell { flex: 0 0 auto; }
-.strip::after {
-  content: "";
-  flex: 1 1 auto;
-  min-width: 0;
-}
 
 .strip-cell {
   /* 0 0 auto：不伸不缩，宽度由内容决定 */

@@ -462,6 +462,18 @@ function view(s) {
       </section>`;
     }).join("");
 
+  // 数据带的 7 个指标。新增的三个都对应一个具体决定：
+  //   免费 → 「哪些模型不花钱」，直接决定调用选择
+  //   高价 → 「哪些要谨慎用」，倍率 ≥ 10 的模型烧额度快
+  //   Anthropic 格式 → 「哪些能用 /v1/messages」，决定客户端协议是否要转换
+  const allVisibleModels = visible.flatMap((p) => p.models);
+  const freeN = allVisibleModels.filter((m) => {
+    const r = Number(m.rateMultiplier);
+    return Number.isFinite(r) && r === 0;
+  }).length;
+  const priceyN = allVisibleModels.filter((m) => Number(m.rateMultiplier) >= 10).length;
+  const anthropicN = allVisibleModels.filter((m) => m.format === "anthropic").length;
+
   return `<div class="stack">
     <div class="strip">
       <div class="strip-cell">
@@ -473,6 +485,21 @@ function view(s) {
         <div class="strip-label">渠道</div>
         <div class="strip-value">${visible.filter((p) => p.models.length > 0).length}</div>
         <div class="strip-sub">按 provider 分组</div>
+      </div>
+      <div class="strip-cell">
+        <div class="strip-label">免费</div>
+        <div class="strip-value">${freeN}</div>
+        <div class="strip-sub">倍率 0</div>
+      </div>
+      <div class="strip-cell">
+        <div class="strip-label">高价</div>
+        <div class="strip-value ${priceyN ? "is-warn" : ""}">${priceyN}</div>
+        <div class="strip-sub">倍率 ≥10</div>
+      </div>
+      <div class="strip-cell">
+        <div class="strip-label">Anthropic</div>
+        <div class="strip-value">${anthropicN}</div>
+        <div class="strip-sub">可用 /v1/messages</div>
       </div>
       <div class="strip-cell">
         <div class="strip-label">已筛选</div>

@@ -286,8 +286,11 @@ function usageSection(s) {
     <div class="pnl-body">
       ${logsFilterBar(s)}
     </div>
-    ${/* 数据带（task-4 签名元素）：6 张 stat-card → 一条横排指标。
-         数字等宽右对齐，跨页切换时基线不动。 */ ""}
+    ${/* 数据带（task-4 签名元素）：一条横排指标，数字等宽。
+          7 格，每格对应一个决定：
+            失败     → 要不要去下面筛「失败」看具体错误
+            缓存命中 → 命中高说明成本低；低则考虑调 prompt 结构
+            总 tokens→ 当前筛选的总体量，判断是否要缩小时间范围 */ ""}
     <div class="strip">
       <div class="strip-cell">
         <div class="strip-label">请求</div>
@@ -300,6 +303,11 @@ function usageSection(s) {
         <div class="strip-sub">${t.requests ? "当前筛选" : "无请求"}</div>
       </div>
       <div class="strip-cell">
+        <div class="strip-label">失败</div>
+        <div class="strip-value ${t.failed ? "is-bad" : ""}">${fmtNum(t.failed)}</div>
+        <div class="strip-sub">${t.failed ? "下方筛失败可查" : "无失败"}</div>
+      </div>
+      <div class="strip-cell">
         <div class="strip-label">输入 tokens</div>
         <div class="strip-value">${fmtNum(t.promptTokens)}</div>
         <div class="strip-sub">${t.cachedTokens ? `缓存命中 ${fmtNum(t.cachedTokens)}` : "无缓存数据"}</div>
@@ -310,9 +318,14 @@ function usageSection(s) {
         <div class="strip-sub">${stats?.recordsWithCache ? `${stats.recordsWithCache} 条有命中` : "上游未报缓存"}</div>
       </div>
       <div class="strip-cell">
+        <div class="strip-label">缓存命中率</div>
+        <div class="strip-value">${fmtRate(stats?.cacheHitRate ?? t.cacheHitRate)}</div>
+        <div class="strip-sub">cached / prompt</div>
+      </div>
+      <div class="strip-cell">
         <div class="strip-label">总 tokens</div>
         <div class="strip-value">${fmtNum(t.totalTokens)}</div>
-        <div class="strip-sub">缓存命中率 ${fmtRate(t.cacheHitRate)}</div>
+        <div class="strip-sub">入 + 出</div>
       </div>
     </div>
     <div class="pnl-body">
