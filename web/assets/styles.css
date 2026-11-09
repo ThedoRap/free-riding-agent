@@ -261,28 +261,14 @@ h1, h2, h3, h4 { letter-spacing: -0.015em; }
 }
 
 
-.nav-item .icon { color: var(--muted); transition: color 0.18s ease; }
-.nav-item:hover .icon { color: var(--text-soft); }
 
-.nav-item.active {
-  color: #eaf2ff;
-  background: var(--accent-soft);
-  box-shadow: inset 0 0 0 1px rgba(79, 140, 255, 0.16);
-}
-.nav-item.active .icon { color: #8fb7ff; }
-.nav-item.active::before {
-  content: "";
-  position: absolute;
-  left: -16px;
-  top: 11px;
-  bottom: 11px;
-  width: 3px;
-  border-radius: var(--r-sm);
-  background: var(--accent);
-  box-shadow: 0 0 16px rgba(79, 140, 255, 0.6);
-}
 
-.sidebar-spacer { flex: 1; }
+
+
+
+
+
+
 
 
 .status-dot {
@@ -872,16 +858,9 @@ html[data-theme="light"] .trend-bar.is-empty { background: #e2e8f0; }
 
 html[data-theme="light"] body { background: var(--bg); }
 /* 浅色主题的网格不需要单独写一份：--grid-line 本身随主题切换（见 §1 token）。 */
-html[data-theme="light"] .sidebar {
-  background: var(--bg);
-  border-right-color: var(--line-color);
-}
-html[data-theme="light"] .nav-item.active {
-  color: #1d4ed8;
-  background: var(--accent-soft);
-  box-shadow: inset 0 0 0 1px rgba(37, 99, 235, 0.16);
-}
-html[data-theme="light"] .nav-item.active .icon { color: #2563eb; }
+
+
+
 html[data-theme="light"] .icon-btn { background: #fff; }
 html[data-theme="light"] .icon-btn:hover { background: #f1f5f9; }
 html[data-theme="light"] .stat-card,
@@ -2291,17 +2270,9 @@ html[data-theme="light"] .baidu-qr-status.is-warn { color: #b45309; }
 @media (max-width: 960px) {
   :root { --topbar-h: auto; }
   .app { flex-direction: column; }
-  .sidebar {
-    position: static;
-    width: 100%;
-    height: auto;
-    flex: 0 0 auto;
-    padding: 14px 16px 10px;
-    border-right: 0;
-    border-bottom: 1px solid var(--border);
-  }
-  .nav-item.active::before { display: none; }
-  .sidebar-spacer { display: none; }
+  
+  
+  
   .grid-3 { grid-template-columns: 1fr; }
   .auth-grid { grid-template-columns: 1fr; }
   .setting-row { grid-template-columns: 1fr; gap: 8px; }
@@ -2903,20 +2874,7 @@ html[data-theme="light"] .relogin-banner {
 /* 手机端最终覆盖：导航抽屉、触控尺寸与易错控件（放在末尾避免旧规则回盖） */
 @media (max-width: 640px) {
   body.nav-open { overflow: hidden; }
-  .sidebar {
-    position: relative;
-    /* 960px 断点把 sidebar 改成了「顶部横条」，但没重置 flex-direction，
-       于是这里继承了基础样式的 column —— 纵向排列下 justify-content 只
-       作用于垂直方向、水平位置完全由 align-items:center 决定，
-       结果 .brand 与 .mobile-nav-toggle 都居中叠在一起（用户反馈「菜单跟
-       logo 重叠」）。必须显式改成 row。 */
-    flex-direction: row;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    padding: 10px 12px;
-  }
+  
   /* 单行头部：汉堡按钮靠左，品牌 logo 占满剩余空间。
      ── 曾经的重叠 bug ──────────────────────────────────────────
      之前这里用 `justify-content: flex-start` + `.brand { position: absolute;
@@ -2944,9 +2902,9 @@ html[data-theme="light"] .relogin-banner {
     width: 40px;
     height: 40px;
   }
-html[data-theme="light"] .nav { background: #fff; }
-.nav.is-open { transform: translateX(0); box-shadow: 18px 0 48px rgba(0, 0, 0, 0.35); }
-  .nav-item { display: flex; width: 100%; height: 44px; padding: 0 12px; }
+
+
+  
   .nav-backdrop {
     display: block;
     position: fixed;
@@ -3020,8 +2978,8 @@ html[data-theme="light"] .nav { background: #fff; }
   .add-relay-menu { right: -12px; }
   /* 380px 以下连副标题一起收掉：brand 实测含副标题宽 172px，
      320px 屏减去左右 padding 只剩 296px，留着会挤压汉堡按钮。 */
-  .sidebar .brand-text > span { display: none; }
-  .sidebar .brand-text > strong { font-size: var(--fs-body); }
+  
+  
 }
 
 /* ============================================================
@@ -4404,4 +4362,86 @@ html[data-route="lab"] .shell-content {
   }
   /* is-bad / is-warn 的方块标记在窄格里占位，收窄 margin */
   .stack > .strip .strip-value.is-bad::before { margin-right: var(--s1); }
+}
+
+/* ============================================================
+   移动端侧栏：抽屉化（task-7 P1a）
+   ── 修什么问题 ──────────────────────────────────────────────
+   390px 下原始状态：.app 因 @media(max-width:960px) 变成 flex-direction:column，
+   但 .shell-side 仍是 position:sticky + top:0 + height:100vh —— 它既占文档流
+   第一段（390x794），滚动时又钉在视口，把 .main 整块盖住。
+
+   实测（elementFromPoint 逐格命中测试）：
+     数据带 7 个格子的左边缘全部命中 .shell-navitem，7/7 被遮挡。
+     侧栏右边界 244px，而数据带从 x=12 开始 —— 整条被压在侧栏下面。
+
+   ── 修法 ────────────────────────────────────────────────────
+   移动端把 .shell-side 改成 fixed 抽屉：默认 translateX(-100%) 收起，
+   JS 切 .is-open 时滑入。脱离文档流后 .main 拿回全部 390px。
+
+   同时把 .sidebar/.nav -> .shell-side/.shell-nav 改名时漏掉的
+   #main-nav 提到 body 的逻辑一并去掉（见 main.js setNavOpen 注释）。
+   ============================================================ */
+@media (max-width: 960px) {
+  .shell-side {
+    position: fixed;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    width: var(--sidebar-w);
+    height: 100vh;
+    z-index: 180; /* 高于 .nav-backdrop(170)，低于 #toast-root(200) */
+    transform: translateX(-100%);
+    transition: transform 0.2s ease;
+    /* 覆盖 sticky 时代遗留的定位约束 */
+    margin: 0;
+    overflow-y: auto;
+  }
+  .shell-side.is-open {
+    transform: none;
+    box-shadow: 18px 0 48px rgba(0, 0, 0, 0.35);
+  }
+  /* 侧栏 fixed 后 .main 不再被 flex 挤压，显式占满即可 */
+  .main { width: 100%; }
+}
+
+/* ============================================================
+   移动端抽屉的头部与关闭按钮（task-7 P1a）
+   ── 为什么需要抽屉内的关闭按钮 ────────────────────────────
+   移动端 .shell-side 是 fixed 抽屉（z=180），打开时覆盖顶栏
+   .shell-top（z=20）所在的左上区域。汉堡按钮在顶栏里，
+   其中心 x=180 落在抽屉覆盖范围（0..244）内 ——
+   elementFromPoint(180,30) 命中抽屉里的品牌文字，而非按钮。
+
+   所以「同一个按钮开/关」在覆盖式抽屉里不成立：
+   打开之后，原来那个按钮已经点不到了。
+   关闭入口必须放在抽屉内部（本文件的 × 按钮），
+   才不会被抽屉自己挡住。这同时是 Material / iOS 抽屉的标准做法。
+   ============================================================ */
+
+.shell-side-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s2);
+  margin-bottom: var(--s3);
+}
+
+/* 桌面端侧栏常驻不覆盖内容，不需要关闭按钮 */
+#nav-close { display: none; }
+
+@media (max-width: 960px) {
+  /* 抽屉内的关闭按钮：44x44 触摸目标 */
+  #nav-close {
+    display: grid;
+    place-items: center;
+    flex: 0 0 auto;
+    width: 44px;
+    height: 44px;
+    border-radius: var(--r-sm);
+    color: var(--ink-2);
+  }
+  #nav-close:hover { background: var(--bg-soft); color: var(--ink-1); }
+  /* 头部随抽屉一起出现在视口内，brand 与 × 左右分开 */
+  .shell-side-head { flex: 0 0 auto; }
 }

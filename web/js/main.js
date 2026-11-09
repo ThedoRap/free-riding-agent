@@ -153,11 +153,6 @@ async function boot() {
   });
 }
 
-export function restoreMainNav(nav, sidebar) {
-  if (!nav || nav.parentElement !== document.body || !sidebar) return;
-  sidebar.insertBefore(nav, sidebar.querySelector(".sidebar-spacer") || null);
-}
-
 document.addEventListener("DOMContentLoaded", () => {
   const themeToggle = document.getElementById("theme-toggle");
   const moonIcon = `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/></svg>`;
@@ -192,20 +187,29 @@ document.addEventListener("DOMContentLoaded", () => {
   }
   const navToggle = document.getElementById("mobile-nav-toggle");
   const mainNav = document.getElementById("main-nav");
+  const shellSide = document.getElementById("shell-side");
   const navBackdrop = document.getElementById("nav-backdrop");
+  // 移动端导航：整个侧栏（.shell-side）作为抽屉滑入/滑出。
+  // 原实现把 #main-nav 提到 body 再靠 .nav.is-open 滑入，但 task-4 把类名
+  // 从 .sidebar/.nav 改成 .shell-side/.shell-nav 后，CSS 与 restoreMainNav
+  // 里的 .sidebar / .sidebar-spacer 都成了不存在的旧类名 —— 打开后 nav 被
+  // appendChild 到 body 就再也回不去。侧栏改 position:fixed 后自带层叠上下文，
+  // 不再需要「把 nav 提到 body」这一步，所以整段逻辑去掉，只切一个 class。
+  const isNavOpen = () => !!shellSide?.classList.contains("is-open");
   const setNavOpen = (open) => {
-    if (open && mainNav && mainNav.parentElement !== document.body) {
-      document.body.appendChild(mainNav);
-    }
-    if (!open) restoreMainNav(mainNav, document.querySelector(".sidebar"));
-    mainNav?.classList.toggle("is-open", open);
+    shellSide?.classList.toggle("is-open", open);
     navBackdrop?.classList.toggle("is-open", open);
     navToggle?.setAttribute("aria-expanded", String(open));
     navToggle?.setAttribute("aria-label", open ? "关闭导航" : "打开导航");
     document.body.classList.toggle("nav-open", open);
   };
-  navToggle?.addEventListener("click", () => setNavOpen(!mainNav?.classList.contains("is-open")));
+  navToggle?.addEventListener("click", () => setNavOpen(!isNavOpen()));
   navBackdrop?.addEventListener("click", () => setNavOpen(false));
+  // 关闭入口之二：抽屉内的 × 按钮。
+  // 移动端侧栏（z=180）打开时会盖住顶栏（z=20）左半，汉堡按钮因此不可点 ——
+  // 这正是「同一个按钮开/关」在覆盖式抽屉里不成立的原因。关闭入口必须放在
+  // 抽屉内部，才不会被抽屉自己挡住。
+  document.getElementById("nav-close")?.addEventListener("click", () => setNavOpen(false));
   mainNav?.addEventListener("click", (event) => {
     if (event.target.closest("a")) setNavOpen(false);
   });

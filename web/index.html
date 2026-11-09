@@ -16,24 +16,26 @@
 </head>
 <body>
   <div class="app">
-    <aside class="shell-side">
-      <a class="shell-brand" href="#/overview" aria-label="白嫖 Agent 网关首页">
-        <span class="shell-brand-mark" aria-hidden="true">
-          <svg viewBox="0 0 32 32" width="18" height="18" fill="none">
-            <path d="M16 5 26 10.7v10.6L16 27l-10-5.7V10.7L16 5Z" stroke="currentColor" stroke-width="1.8" opacity=".7"/>
-            <path d="M16 11l4.6 2.6v5.2L16 21.4l-4.6-2.6v-5.2L16 11Z" fill="currentColor"/>
-          </svg>
-        </span>
-        <span class="shell-brand-text">
-          <strong>白嫖 Agent</strong>
-          <span>Freeload Gateway</span>
-        </span>
-      </a>
+    <aside class="shell-side" id="shell-side">
+      <div class="shell-side-head">
+        <a class="shell-brand" href="#/overview" aria-label="白嫖 Agent 网关首页">
+          <span class="shell-brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 32 32" width="18" height="18" fill="none">
+              <path d="M16 5 26 10.7v10.6L16 27l-10-5.7V10.7L16 5Z" stroke="currentColor" stroke-width="1.8" opacity=".7"/>
+              <path d="M16 11l4.6 2.6v5.2L16 21.4l-4.6-2.6v-5.2L16 11Z" fill="currentColor"/>
+            </svg>
+          </span>
+          <span class="shell-brand-text">
+            <strong>白嫖 Agent</strong>
+            <span>Freeload Gateway</span>
+          </span>
+        </a>
+        <button class="icon-btn shell-navclose" id="nav-close" type="button" aria-label="关闭导航" aria-controls="main-nav">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </div>
 
       <div class="shell-navlabel">工作台</div>
-      <button class="icon-btn mobile-nav-toggle" id="mobile-nav-toggle" type="button" aria-label="打开导航" aria-expanded="false" aria-controls="main-nav">
-        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
-      </button>
       <nav class="shell-nav" id="main-nav" aria-label="主导航">
         <a class="shell-navitem" href="#/overview" data-nav="overview">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
@@ -119,6 +121,9 @@
           <p class="shell-sub" id="page-subtitle">网关运行状态与快捷入口</p>
         </div>
         <div class="shell-actions">
+          <button class="icon-btn mobile-nav-toggle" id="mobile-nav-toggle" type="button" aria-label="打开导航" aria-expanded="false" aria-controls="main-nav">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+          </button>
           <div class="shell-status" id="global-status">
             <span class="status-dot"></span>
             <span>运行中</span>
