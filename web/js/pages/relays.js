@@ -217,7 +217,7 @@ function relayRow(r) {
         ${isSocksDisplay(r)
           ? `<span title="SOCKS5 隧道直连目标，不经过 HTTP 中继">${esc(maskSocks(r.url))}</span>`
           : `<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(r.url)}">${esc(urlLabel)}</span>`}
-        ${!isSocksDisplay(r) ? `<button type="button" class="icon-btn" style="width:24px;height:24px" data-copy-url="${esc(r.url)}" title="复制 URL">${icon("copy", 11)}</button>` : ""}
+        ${!isSocksDisplay(r) ? `<button type="button" class="icon-btn" style="width:24px;height:24px" data-copy-url="${esc(r.url)}" title="复制 URL" aria-label="复制中继 ${esc(r.name || r.id)} 的 URL">${icon("copy", 11)}</button>` : ""}
       </div>
     </div>
     <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;justify-content:flex-end">
@@ -227,8 +227,8 @@ function relayRow(r) {
         <span class="slider"></span>
       </label>
       <button type="button" class="btn btn-sm" data-test="${esc(r.id)}">${icon("activity", 12)} 测试</button>
-      <button type="button" class="btn btn-sm" data-relay-edit="${esc(r.id)}" title="编辑">${icon("edit", 12)}</button>
-      <button type="button" class="btn btn-sm btn-danger" data-relay-delete="${esc(r.id)}" title="删除">${icon("trash", 12)}</button>
+      <button type="button" class="btn btn-sm" data-relay-edit="${esc(r.id)}" title="编辑" aria-label="编辑中继 ${esc(r.name || r.id)}">${icon("edit", 12)}</button>
+      <button type="button" class="btn btn-sm btn-danger" data-relay-delete="${esc(r.id)}" title="删除" aria-label="删除中继 ${esc(r.name || r.id)}">${icon("trash", 12)}</button>
     </div>
     ${r.type === "vps" ? `<div style="flex-basis:100%;display:flex;flex-wrap:wrap;align-items:center;gap:7px;padding-top:9px;border-top:1px dashed rgba(148,163,184,.1)">
       <span class="muted" style="font-size:10.5px">出口 IP 池</span>

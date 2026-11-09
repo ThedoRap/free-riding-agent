@@ -68,7 +68,7 @@ function subscriptionRow(sub) {
     </div>
     <div style="display:flex;gap:6px;flex-shrink:0">
       <button type="button" class="btn btn-sm" data-sub-toggle="${esc(sub.id)}" title="启用/停用">${sub.enabled === false ? "启用" : "停用"}</button>
-      <button type="button" class="btn btn-sm btn-danger" data-sub-del="${esc(sub.id)}" title="删除">${icon("trash", 12)}</button>
+      <button type="button" class="btn btn-sm btn-danger" data-sub-del="${esc(sub.id)}" title="删除" aria-label="删除订阅 ${esc(sub.name || sub.id)}">${icon("trash", 12)}</button>
     </div>
   </div>`;
 }
@@ -83,7 +83,7 @@ function manualNodeRow(entry) {
         <span class="tag mono">${esc(n.server || "")}:${esc(n.port || "")}</span>
       </div>
     </div>
-    <button type="button" class="btn btn-sm btn-danger" data-node-del="${esc(entry.id)}" title="删除">${icon("trash", 12)}</button>
+    <button type="button" class="btn btn-sm btn-danger" data-node-del="${esc(entry.id)}" title="删除" aria-label="删除节点 ${esc(entry.name || entry.id)}">${icon("trash", 12)}</button>
   </div>`;
 }
 
