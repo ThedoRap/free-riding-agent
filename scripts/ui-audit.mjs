@@ -176,7 +176,28 @@ for (const v of VIEWS) {
         .filter((i) => i.naturalWidth === 0)
         .map((i) => ({ src: i.getAttribute("src"), alt: i.hasAttribute("alt") || i.getAttribute("alt") === "" }));
       const hOrder = [...document.querySelectorAll("h1,h2,h3,h4,h5,h6")].filter(e=>e.offsetParent!==null).map(e=>({t:e.tagName, txt:e.textContent.trim().slice(0,30)}));
-      return { hOverflow, overflowing, tinyCount: tiny.length, tiny: tiny.slice(0,10), noName: noName.slice(0,8), lowContrastCount: lowContrast.length, lowContrast: lowContrast.slice(0,12), brokenImgs: imgs.slice(0,8), headings: hOrder, scrollH: de.scrollHeight, bodyFont: getComputedStyle(document.body).fontSize };
+      return { hOverflow, overflowing, tinyCount: tiny.length, tiny: tiny.slice(0,10), noName: noName.slice(0,8), lowContrastCount: lowContrast.length, lowContrast: lowContrast.slice(0,12), brokenImgs: imgs.slice(0,8), headings: hOrder, scrollH: de.scrollHeight, bodyFont: getComputedStyle(document.body).fontSize, pageMetrics: (() => {
+        // ── 内容体量 ────────────────────────────────────────────────
+        // 只量 documentElement.scrollHeight 是错的：布局里 main 是独立滚动容器，
+        // 而 html 被 overflow:hidden 压住，所以它永远等于视口高 —— 曾据此误判
+        // 「78 个模型的表格一屏装下」，实际是 4156px / 4.6 屏。
+        // 这里量真正的滚动内容高度，并换算成屏数，让「越改越长」能被自动抓到。
+        const view = document.querySelector("#view");
+        const scroller = [...document.querySelectorAll("*")].find((e) => {
+          const cs = getComputedStyle(e);
+          return /(auto|scroll)/.test(cs.overflowY) && e.scrollHeight > e.clientHeight + 20;
+        });
+        const contentH = (view ? view.scrollHeight : 0) || (scroller ? scroller.scrollHeight : 0) || document.body.scrollHeight;
+        const screens = +(contentH / window.innerHeight).toFixed(2);
+        return {
+          contentH,
+          screens,
+          rows: document.querySelectorAll("tbody tr").length,
+          tables: document.querySelectorAll("table").length,
+          // 5 屏以上视为「需要滚动才看得完」，标出来供人判断是否要分页/折叠
+          longPage: screens > 5,
+        };
+      })() };
     });
     report.push({ view: v.n, route: r, ...m, netErr: [...new Set(netErr)] });
     netErr.length = 0;
@@ -193,5 +214,20 @@ for (const r of report) {
   if (r.lowContrastCount) flags.push(`lowContrast=${r.lowContrastCount}`);
   if (r.brokenImgs.length) flags.push(`badImg=${r.brokenImgs.length}`);
   if (r.netErr.length) flags.push(`net=${r.netErr.length}`);
+  if (r.pageMetrics?.longPage) flags.push(`LONG=${r.pageMetrics.screens}屏/${r.pageMetrics.contentH}px`);
   console.log(`${r.view.padEnd(8)} ${r.route.padEnd(16)} ${flags.join(" ") || "clean"}`);
+}
+
+// ── 体量汇总 ────────────────────────────────────────────────────
+// 单独一段列出最长的页面。UI 缺陷（对比度/尺寸/名字）会回归，页面长度不会自己
+// 变好 —— 它只在有人重排结构时改变，所以必须显式看一眼，而不是等用户抱怨"太长"。
+const longest = [...report]
+  .filter((r) => r.pageMetrics)
+  .sort((a, b) => b.pageMetrics.screens - a.pageMetrics.screens)
+  .slice(0, 6);
+console.log("\n最长页面（屏数 / 内容高 / 行数）:");
+for (const r of longest) {
+  console.log(
+    `  ${(r.view + "/" + r.route).padEnd(24)} ${String(r.pageMetrics.screens).padStart(5)} 屏  ${String(r.pageMetrics.contentH).padStart(7)}px  ${String(r.pageMetrics.rows).padStart(4)} 行${r.pageMetrics.longPage ? "  ← 需分页或折叠" : ""}`
+  );
 }
