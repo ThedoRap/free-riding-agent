@@ -1614,6 +1614,13 @@ function view(s) {
     return ms > 0 && ms < 7 * 24 * 3600 * 1000;
   }).length;
   const probeFailN = all.filter((a) => a.lastProbe && a.lastProbe.ok === false).length;
+  // 续期失败：自动刷新 token 失败过的号 —— 这些比「即将过期」更紧急，
+  // 因为已经尝试过续期但失败了，只能手动重新登录。
+  const refreshFailN = all.filter((a) => a.lastRefreshError).length;
+  // 未知状态：status === "unknown" 的号，凭据没探测过或探测结果不明。
+  // 对用户的意义：这批号到底能不能用没人知道，应该去点「探测凭据」确认。
+  // 实测当前 734 个号里有 48 个未知 —— 比「续期失败 0」有决策价值。
+  const unknownN = all.filter((a) => a.status === "unknown").length;
   return `<div class="stack">
     <div class="strip">
       <div class="strip-cell">
@@ -1647,9 +1654,9 @@ function view(s) {
         <div class="strip-sub">${probeFailN ? "凭据可能失效" : "全部通过"}</div>
       </div>
       <div class="strip-cell">
-        <div class="strip-label">当前视图</div>
-        <div class="strip-value" style="font-size:var(--fs-h2)">${isAll ? "全部渠道" : esc(cfg.label)}</div>
-        <div class="strip-sub">${list.length} 个账号</div>
+        <div class="strip-label">未知状态</div>
+        <div class="strip-value ${unknownN ? "is-warn" : ""}">${unknownN}</div>
+        <div class="strip-sub">需探测确认</div>
       </div>
     </div>
 

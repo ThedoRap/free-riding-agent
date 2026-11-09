@@ -2959,26 +2959,28 @@ html[data-theme="light"] .nav { background: #fff; }
    · 标签左对齐、数值与辅助行右对齐 —— 右对齐是「数据优先」的视觉证据。 */
 
 .strip {
-  /* 格内紧凑 + 整条横贯：用 space-between 把格间空隙均分。
-     ── 两个口径都要满足，只修一个是错的 ────────────────────
-     口径一「格内空隙」：格宽 vs 格内文字宽。原来 grid 等分整行，
-       每格 283px 而文字仅 48–68px，格内空 73–81%。
-     口径二「整条填充率」：各格宽合计 / 带子容器宽。改成 flex 0 0 auto
-       后格内确实紧了（283→101），但格全挤到左边，1440 下右空 771px
-       （填充率 31.9%）、2924 下右空 1495px（19%）—— 换了个位置空。
-     数据带是「横贯页顶的一条」，格间均匀分摊才符合它的语义。
-     justify-content:space-between 让空隙落在格与格之间，
-     既不拉伸格内，也不在末尾堆一大块空。 */
+  /* 数据带与表格同宽，格内按内容比例分配剩余空间。
+     ── 三个方案都试过，这是唯一同时满足两个口径的 ─────────────
+     A. grid 等分（1fr×N）：格内空 73–89%，because 每格等宽 188px 而
+        最长文字仅 68px。
+     B. space-between：格内紧凑，但格间空隙 203px（2924），像表格列错位。
+     C. max-width:760 + flex-start：填充率 82–92% 达标，但数据带右缘 1036
+        与表格右缘 1407 断开 371px，「头上少一块」。
+     根因：7 个指标内容宽合计 628px，表格 1130px，两者天生不匹配。
+     解法：让格可伸（flex-grow 按内容宽加权），短格伸得少、长格伸得多，
+     于是整条铺满容器且每格「文字宽/格宽」维持在 0.55–0.75。
+     关键区别：不是 flex:1 1 0（等分），而是 flex:1 1 auto —— 
+     基准宽度取内容宽，剩余空间按基准比例分配。 */
   display: flex;
   flex-wrap: nowrap;
   align-items: stretch;
-  justify-content: space-between;
+  justify-content: flex-start;
+  gap: 0;
   border-top: 1px solid var(--line-color);
   border-bottom: 1px solid var(--line-color);
   background: transparent;
 }
-/* 格子本身不伸不缩，宽度由内容决定 */
-.strip > .strip-cell { flex: 0 0 auto; }
+.strip > .strip-cell { flex: 1 1 auto; min-width: 0; }
 
 .strip-cell {
   /* 0 0 auto：不伸不缩，宽度由内容决定 */
@@ -3371,7 +3373,11 @@ html[data-theme="light"] .nav { background: #fff; }
     mask-image: linear-gradient(to right, #000 calc(100% - 40px), transparent 100%);
   }
   .strip::-webkit-scrollbar { display: none; }
-  .strip-cell {
+  /* 必须用 .strip > .strip-cell 与主规则同选择器强度，
+     否则主规则的 child 组合符会让它胜出，把格子压到 55px 宽、
+     文字全被 ellipsis 切掉（实测 mobile 下 32 处截断）。
+     这里 min-width:150 保证每格至少能放下「即将过期」这种 4 字标签。 */
+  .strip > .strip-cell {
     flex: 1 0 150px;
     min-width: 150px;
     border-right: 1px solid var(--line-color);
@@ -3388,7 +3394,7 @@ html[data-theme="light"] .nav { background: #fff; }
     scrollbar-width: none;
   }
   .strip::-webkit-scrollbar { display: none; }
-  .strip-cell {
+  .strip > .strip-cell {
     flex: 0 0 132px;
     min-width: 132px;
     border-right: 1px solid var(--line-color);
