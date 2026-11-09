@@ -2459,12 +2459,21 @@ html[data-theme="light"] .baidu-qr-status.is-warn { color: #b45309; }
 .schedule-bulk {
   display: flex;
   flex-wrap: wrap;
+  /* 底部对齐：三组内容量差异是真实的（按序填充 7 个控件 / 统一时间 4 个 /
+     开关 2 个），强行等宽会让开关组两个按钮散在 300px 里。
+     flex-end 让三组按钮落在同一基线，视觉上是「一行动作」。 */
   align-items: flex-end;
-  gap: 18px;
+  gap: var(--s6);
   padding: 12px 14px;
   border: 1px solid var(--border);
   border-radius: var(--r-sm);
   background: var(--panel-2);
+}
+/* 三组之间加竖线分隔：421/321/163 三块并排且间距一致时会读成一个整体，
+   分隔线让「按序填充 / 统一时间 / 开关」三段关系明确。 */
+.schedule-bulk-group + .schedule-bulk-group {
+  padding-left: var(--s6);
+  border-left: 1px solid var(--line-color);
 }
 .schedule-bulk-group {
   display: flex;
@@ -2501,6 +2510,20 @@ html[data-theme="light"] .baidu-qr-status.is-warn { color: #b45309; }
 }
 @media (max-width: 720px) {
   .schedule-bulk { flex-direction: column; align-items: stretch; gap: 12px; }
+}
+
+/* 任务计划表：「启用」列按内容定宽。
+   实测该列 62px，里面只有一个 .switch 滑块（32×16），右侧空 30px。
+   表格是 table-layout:auto —— 实测 width:1% + min-width:48px 仍然算出 62px
+   （auto 布局下 1% 只是「尽量小」的提示，实际由内容+浏览器最小宽度决定）。
+   改用固定 44px：th 文字「启用」22px + padding 16px = 38px，留 6px 呼吸。
+   让出的 18px 流向「任务」「目标渠道」两个长文本列。 */
+.sch-tbl thead th:nth-child(3),
+.sch-tbl tbody td:nth-child(3) {
+  width: 44px;
+  min-width: 44px;
+  max-width: 44px;
+  white-space: nowrap;
 }
 
 /* 控制台日志 */
@@ -3835,9 +3858,7 @@ html[data-route="lab"] .shell-content {
   .acc-tbl td { height: 56px; }
   .meter-row { justify-content: flex-start; }
 }
-/* ---------- 3.15 模型页 ---------- */
-
-/* 分组之间的间距由父级 .stack 的 gap 管理，这里不再加 margin。
+/* ---------- 3.15 模型页 ---------- *//* 分组之间的间距由父级 .stack 的 gap 管理，这里不再加 margin。
    原来 margin-bottom: var(--s4)=16 与 gap(24) 叠加 → 实测 40px，
    而同一列其它间距都是 24，整列节奏 [24,24,24,24,40] 不一致。 */
 .mdl-sec { margin-bottom: 0; }

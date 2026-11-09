@@ -140,22 +140,24 @@ function scheduleSection(s) {
       <div class="strip-cell">
         <div class="strip-label">已开启</div>
         <div class="strip-value">${enabledCount}</div>
-        <div class="strip-sub">未开启 ${s.schedule.length - enabledCount}</div>
+        <div class="strip-sub">${enabledCount
+          ? `${enabledCount} 个会自动执行`
+          : "未开启任何自动任务"}</div>
       </div>
       <div class="strip-cell">
         <div class="strip-label">按序执行</div>
         <div class="strip-value">${s.schedule.length - arrivalCount}</div>
-        <div class="strip-sub">每天固定时间</div>
+        <div class="strip-sub">按间隔铺开</div>
       </div>
       <div class="strip-cell">
         <div class="strip-label">到家驱动</div>
         <div class="strip-value">${arrivalCount}</div>
-        <div class="strip-sub">按上游返回时间</div>
+        <div class="strip-sub">触发式</div>
       </div>
       <div class="strip-cell">
         <div class="strip-label">有执行记录</div>
         <div class="strip-value">${ranToday}</div>
-        <div class="strip-sub">最近一次已运行</div>
+        <div class="strip-sub">${ranToday ? `${ranToday} 个跑过` : "尚未执行过"}</div>
       </div>
     </div>
 
