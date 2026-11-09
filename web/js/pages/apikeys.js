@@ -39,14 +39,14 @@ function view(s) {
               </div>
               <div class="account-side">
                 <label class="switch" title="${key.enabled ? "已启用" : "已停用"}">
-                  <input type="checkbox" data-key-toggle="${esc(key.id)}" ${key.enabled ? "checked" : ""}>
+                  <input type="checkbox" data-key-toggle="${esc(key.id)}" ${key.enabled ? "checked" : ""} aria-label="启用或停用 ${esc(key.name)}">
                   <span class="slider"></span>
                 </label>
                 ${key.key
-                  ? `<button type="button" class="btn btn-sm" data-key-reveal="${esc(key.id)}" title="查看完整 Key">${icon("search", 13)}</button>`
-                  : `<button type="button" class="btn btn-sm" data-key-rotate="${esc(key.id)}" title="旧 Key 无明文留存，重置生成新密钥（名称/分组保留）">${icon("refresh", 13)}</button>`}
-                <button type="button" class="btn btn-sm" data-key-edit="${esc(key.id)}" title="编辑名称与模型限制">${icon("edit", 13)}</button>
-                <button type="button" class="btn btn-sm btn-danger" data-key-delete="${esc(key.id)}">${icon("trash", 13)}</button>
+                  ? `<button type="button" class="btn btn-sm" data-key-reveal="${esc(key.id)}" title="查看完整 Key" aria-label="查看 ${esc(key.name)} 的完整 Key">${icon("search", 13)}</button>`
+                  : `<button type="button" class="btn btn-sm" data-key-rotate="${esc(key.id)}" title="旧 Key 无明文留存，重置生成新密钥（名称/分组保留）" aria-label="重置 ${esc(key.name)} 的 Key">${icon("refresh", 13)}</button>`}
+                <button type="button" class="btn btn-sm" data-key-edit="${esc(key.id)}" title="编辑名称与模型限制" aria-label="编辑 ${esc(key.name)}">${icon("edit", 13)}</button>
+                <button type="button" class="btn btn-sm btn-danger" data-key-delete="${esc(key.id)}" aria-label="删除 ${esc(key.name)}">${icon("trash", 13)}</button>
               </div>
             </div>`).join("")}
       </div>
