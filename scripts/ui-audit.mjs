@@ -201,7 +201,7 @@ for (const v of VIEWS) {
       // 早期版本只查自家类名白名单，换一份通用 HTML 的负例就 8 项漏 6 项。
       const layout = {
         kvSplit: [], panelSparse: [], gridFlat: [], overlap: [],
-        truncated: [], gapOutlier: [], wideUnbounded: [],
+        truncated: [], gapOutlier: [], wideUnbounded: [], extremeAspect: [],
       };
       const rectOf = (el) => el.getBoundingClientRect();
       const visible = (el) => {
@@ -402,6 +402,42 @@ for (const v of VIEWS) {
         });
       }
 
+      // ⑤c 极端宽高比：元素高/宽 > 8 且内容很短 —— 通常是 flex 子项被挤到
+      // min-content 后文字逐字竖排。这类缺陷不会被截断/溢出/重叠任何一项抓到：
+      // 元素自己没溢出（它反而变得很窄）、也没和别人重叠、文字也没被裁。
+      //
+      // 实测案例：accounts 390px「账号列表」的 .pnl-head 左侧 div 被右侧
+      // 330px 的按钮组挤到 21px 宽、374px 高（比例 17.7），
+      // 「账号列表」4 字竖排，而当时所有指标都是 0。
+      //
+      // 判据组合三条一起，避免把侧边栏/图标列这类正常窄高元素算进来：
+      //   · 高/宽 > 8
+      //   · 直接子元素 <= 2（文本块或「标题+描述」这类）
+      //   · 文本长度 1..39（空元素和长列表排除）
+      // 排除 SVG 系与媒体元素：它们的比例天然多样（一条竖线图标 ratio 可能 >20）。
+      const ASPECT_EXCLUDE = new Set([
+        "svg", "path", "circle", "rect", "line", "polyline", "polygon", "g", "use",
+        "img", "canvas", "video", "iframe", "input", "select", "textarea", "hr",
+      ]);
+      for (const el of document.querySelectorAll("#view *, main *, body *")) {
+        if (!visible(el)) continue;
+        if (ASPECT_EXCLUDE.has(el.tagName.toLowerCase())) continue;
+        const b = rectOf(el);
+        if (b.width <= 0 || b.height <= 0) continue;
+        const ratio = b.height / b.width;
+        if (ratio <= 8) continue;
+        if (el.children.length > 2) continue;
+        const txt = (el.textContent || "").trim();
+        if (!txt || txt.length >= 40) continue;
+        layout.extremeAspect.push({
+          tag: el.tagName.toLowerCase(),
+          cls: String(el.className || "").slice(0, 28),
+          w: Math.round(b.width), h: Math.round(b.height),
+          ratio: +ratio.toFixed(1),
+          text: txt.slice(0, 26),
+        });
+      }
+
       // ⑥ 间距乱：所有「子项纵向排列」的容器都测（不限类名）
       // 判据：>=3 个子项、x 基本一致（纵向流）、相邻垂直 gap 的标准差 > 8
       //       且存在两种以上非零 gap（0 表示设计上的紧贴）
@@ -503,6 +539,7 @@ for (const v of VIEWS) {
         overlap: layout.overlap.length,
         truncated: layout.truncated.length,
         cellOverflow: (layout.cellOverflow || []).length,
+        extremeAspect: layout.extremeAspect.length,
         gapOutlier: layout.gapOutlier.length,
         wideUnbounded: layout.wideUnbounded.length,
       };
@@ -563,6 +600,7 @@ for (const r of report) {
     if (c.overlap) parts.push(`ovl=${c.overlap}`);
     if (c.truncated) parts.push(`trunc=${c.truncated}`);
     if (c.cellOverflow) parts.push(`cellOvf=${c.cellOverflow}`);
+    if (c.extremeAspect) parts.push(`aspect=${c.extremeAspect}`);
     if (c.gapOutlier) parts.push(`gap=${c.gapOutlier}`);
     if (c.wideUnbounded) parts.push(`wide=${c.wideUnbounded}`);
     flags.push(`LAYOUT:${parts.join(",")}`);
@@ -630,6 +668,7 @@ console.log(`\n布局缺陷（独立指标）: 共 ${layoutTotal} 处`);if (!lay
     ["overlap", "元素重叠"],
     ["truncated", "文本被截断"],
     ["cellOverflow", "单元格内容溢出"],
+    ["extremeAspect", "极端宽高比（文字逐字竖排）"],
     ["gapOutlier", "间距不一致"],
     ["wideUnbounded", "宽屏内容未收窄"],
   ];

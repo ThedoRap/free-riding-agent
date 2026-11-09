@@ -4445,3 +4445,49 @@ html[data-route="lab"] .shell-content {
   /* 头部随抽屉一起出现在视口内，brand 与 × 左右分开 */
   .shell-side-head { flex: 0 0 auto; }
 }
+
+/* ============================================================
+   移动端面板头（pnl-head）换行 + 隐藏重复的「刷新列表」（task-7）
+   ── 修什么问题 ──────────────────────────────────────────────
+   accounts 页 390px 下「账号列表」面板头塌陷：
+     .pnl-head 内左侧 div 被压到 21px 宽、374px 高，
+     「账号列表」4 字逐字竖排、desc「共 859 个账号…」也竖排。
+     标题宽高比 17.7（实测）。
+
+   根因不是「缺 min-width:0」，是右侧按钮组太宽：
+     .pnl-head 可用宽 390 - 32(padding) - 12(gap) = 346px
+     右侧 4 个按钮 = 探测凭据 82 + 刷新状态 82 + 刷新列表 82 + 分组 60 + 3×8 gap = 330px
+     左侧只剩 16px
+
+   实测过两种「只加 flex:1; min-width:0」的修法，都失败：
+     flex:1 会把 flex-basis 设成 0%，右侧 min-content 330px 不让位 → 左侧宽度 0
+   结论：min-width:0 只解除下限，不创造空间；必须有一方让位。
+
+   ── 修法 ────────────────────────────────────────────────────
+   1. 隐藏「刷新列表」—— 顶栏 #global-refresh 提供等价能力：
+      实测两者发出完全相同的 6 个 API 请求（accounts / relays / settings /
+      custom-channels / quotas / status，顺序一致），且顶栏那个还有
+      disabled + svg.spin 视觉反馈。隐藏不损失任何能力。
+   2. 面板头允许换行：左侧标题+desc 占满第一行，按钮组换到第二行。
+   ============================================================ */
+@media (max-width: 720px) {
+  .pnl-head {
+    flex-wrap: wrap;
+    row-gap: var(--s2);
+  }
+  /* 左侧标题块占满第一行，min-width:0 让它能正常收缩而不是撑出容器 */
+  .pnl-head > div:first-child {
+    flex: 1 1 100%;
+    min-width: 0;
+  }
+  /* 右侧按钮组换到第二行；自身再允许换行以适配更窄的屏 */
+  .pnl-head > div:last-child {
+    flex: 0 1 auto;
+    flex-wrap: wrap;
+  }
+  /* 精确隐藏「刷新列表」而不用通用类（.hide-mobile 这类是不可追溯的隐藏）：
+     顶栏已有等价入口，见本块开头说明。 */
+  .pnl-head [data-act="reload"] {
+    display: none;
+  }
+}
