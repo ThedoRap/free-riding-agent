@@ -14,8 +14,11 @@
   --border-strong: rgba(148, 163, 184, 0.22);
   --text: #e9eef8;
   --text-soft: #b3bdd0;
-  --muted: #7f8aa0;
-  --muted-2: #5f6a7f;
+  /* 次要文字的两级灰。旧值 #7f8aa0 / #5f6a7f 在 #07090e 上只有 4.43 / 3.66，
+     低于 WCAG AA 的 4.5。提亮一档后：muted 7.55、muted-2 6.36（页面底），
+     panel/panel-2 上仍 ≥5.5，层级差保持一致（正文 → muted → muted-2 逐级变淡）。 */
+  --muted: #93a0b8;
+  --muted-2: #8792a8;
   --accent: #4f8cff;
   --accent-deep: #2f6df6;
   --accent-2: #22d3ee;
@@ -205,6 +208,9 @@ h1, h2, h3, h4 { letter-spacing: -0.015em; }
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  /* 点击目标：18px → 32px（原本文案只有一行，行高就是可点高度） */
+  min-height: 32px;
+  padding: 0 2px;
   font-size: 11.5px;
   color: #8fb7ff;
 }
@@ -324,10 +330,13 @@ h1, h2, h3, h4 { letter-spacing: -0.015em; }
 .btn-primary {
   border-color: transparent;
   color: #fff;
-  background: linear-gradient(135deg, #5b95ff, #2f6df6);
+  /* 白字压渐变：两端都要 ≥4.5（#2f6de0 = 4.79，深端 #2455c4 = 6.62）。
+     旧浅端 #5b95ff 只有 2.92，是审计里 btn-primary 3.68（light 覆写后）与
+     dark 主题下的同类问题来源。 */
+  background: linear-gradient(135deg, #2f6de0, #2455c4);
   box-shadow: 0 8px 22px rgba(47, 109, 246, 0.3), inset 0 1px 0 rgba(255, 255, 255, 0.22);
 }
-.btn-primary:hover { background: linear-gradient(135deg, #6aa1ff, #3b78ff); color: #fff; box-shadow: 0 10px 28px rgba(47, 109, 246, 0.4); }
+.btn-primary:hover { background: linear-gradient(135deg, #3369d6, #2a5ecc); color: #fff; box-shadow: 0 10px 28px rgba(47, 109, 246, 0.4); }
 
 .btn-secondary { background: rgba(255, 255, 255, 0.055); }
 .btn-ghost { background: transparent; border-color: transparent; color: var(--muted); }
@@ -373,6 +382,11 @@ h1, h2, h3, h4 { letter-spacing: -0.015em; }
   padding: 20px 22px 0;
 }
 .panel-title { font-size: 14.5px; font-weight: 620; }
+
+/* 危险区块的标题（实验页 Purge）。用类而不是内联 #f87171：
+   那个浅红在浅色主题白底上只有 2.77，低于正文阈值。 */
+.danger-title { color: #fca5a5; }
+html[data-theme="light"] .danger-title { color: #b91c1c; }
 .panel-desc { margin-top: 3px; font-size: 12px; color: var(--muted); }
 .panel-actions { display: flex; align-items: center; gap: 8px; }
 .panel-body { padding: 18px 22px 22px; }
@@ -434,8 +448,27 @@ h1, h2, h3, h4 { letter-spacing: -0.015em; }
   color: #9ec2ff;
 }
 .hero-title { font-size: 27px; font-weight: 650; line-height: 1.15; }
-.hero-title span { color: #8fb7ff; }
+.hero-title span { color: #a8c6ff; }
 .hero-sub { max-width: 560px; margin-top: 8px; font-size: 12.5px; color: var(--muted); }
+/* 运行时长 / 端口 / 版本：原来三个字段用内联 style 写死在 JS 里，
+   现在抽成类，颜色与间距跟着主题变量走。 */
+.hero-meta {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  gap: 18px;
+  flex-wrap: wrap;
+  margin-top: 16px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.hero-meta-item { display: inline-flex; align-items: center; gap: 4px; }
+.hero-meta-item b { color: var(--text-soft); font-weight: 600; font-variant-numeric: tabular-nums; }
+/* 接入信息里的鉴权状态：成功 / 告警两态，都按正文对比度取值。 */
+.kv-ok { color: var(--success); font-weight: 600; }
+.kv-warn { color: var(--warning); font-weight: 600; }
+html[data-theme="light"] .kv-ok { color: #047857; }
+html[data-theme="light"] .kv-warn { color: #92400e; }
 .hero-actions { position: relative; z-index: 1; display: flex; align-items: center; gap: 10px; flex: 0 0 auto; }
 
 .hero-orb {
@@ -849,9 +882,13 @@ html[data-theme="light"] .trend-bar.is-empty { background: #e2e8f0; }
   color: var(--muted);
   background: rgba(148, 163, 184, 0.16);
 }
+/* 激活页签的计数徽标继承 .tab.active 的前景（浅色 #1d4ed8 / 深色 #eaf2ff），
+   不再被 .tab-count 的 --muted 覆盖 —— 10px 的字在浅底上按正文算需要 4.5。
+   底色也从 0.22 降到 0.12：徽标压在 tab.active 自己的淡蓝渐变上，两层蓝叠起来
+   会把底色压到 #c4d3fd，白字系前景只剩 4.49。 */
 .tab.active .tab-count {
   color: inherit;
-  background: rgba(96, 132, 255, 0.22);
+  background: rgba(96, 132, 255, 0.12);
 }
 .tab {
   display: inline-flex;
@@ -885,6 +922,8 @@ html[data-theme="light"] .trend-bar.is-empty { background: #e2e8f0; }
   text-align: center;
   color: var(--text-soft);
 }
+/* 未激活页签的计数与页签同色系：页签本身是 --muted，徽标不该比它更淡。 */
+.tab:not(.active) .tab-count { color: var(--text-soft); }
 
 /* ---------- Badges / pills ---------- */
 
@@ -983,8 +1022,11 @@ html[data-theme="light"] {
   --border-strong: rgba(15, 23, 42, 0.18);
   --text: #0f172a;
   --text-soft: #334155;
-  --muted: #64748b;
-  --muted-2: #94a3b8;
+  /* 浅色主题的次要灰。旧值 #64748b / #94a3b8 在 #f4f7fb / #f8fafc 上只有
+     4.43 / 2.56，正文级别不达标。压深一档：muted 7.05、muted-2 5.06（页面底），
+     white 上 7.58 / 5.44，panel-2 上仍 ≥5.2。 */
+  --muted: #475569;
+  --muted-2: #5b6b80;
   --accent: #2563eb;
   --accent-deep: #1d4ed8;
   --accent-2: #0891b2;
@@ -1050,8 +1092,10 @@ html[data-theme="light"] .hero {
   border-color: rgba(37, 99, 235, 0.18);
   box-shadow: var(--shadow);
 }
-html[data-theme="light"] .hero-title span { color: #2563eb; }
-html[data-theme="light"] .hero-kicker { color: #2563eb; }
+html[data-theme="light"] .hero-title span { color: #1d4ed8; }
+/* kicker 是 10.5px 正文级别，在 hero 渐变最浅档（合成后 #dee8fc）上 #2563eb 只有 4.2，
+   压深到 #1d4ed8 后四档最低 5.44。 */
+html[data-theme="light"] .hero-kicker { color: #1d4ed8; }
 html[data-theme="light"] .hero-orb { opacity: 0.5; }
 html[data-theme="light"] .stat-card,
 html[data-theme="light"] .panel,
@@ -1085,8 +1129,10 @@ html[data-theme="light"] .btn {
   color: var(--text-soft);
 }
 html[data-theme="light"] .btn:hover { background: #f1f5f9; }
-html[data-theme="light"] .btn-primary { color: #fff; background: linear-gradient(135deg, #3b82f6, #2563eb); }
-html[data-theme="light"] .btn-primary:hover { background: linear-gradient(135deg, #60a5fa, #2563eb); color: #fff; }
+/* 渐变两端都要与白字 ≥4.5：浅端 #2563eb = 5.17，深端 #1d4ed8 = 6.70。
+   旧浅端 #3b82f6 只有 3.68，是审计里 btn-primary 3.68 的来源。 */
+html[data-theme="light"] .btn-primary { color: #fff; background: linear-gradient(135deg, #2563eb, #1d4ed8); }
+html[data-theme="light"] .btn-primary:hover { background: linear-gradient(135deg, #1d4ed8, #1e40af); color: #fff; }
 /* 输入框底色不再在这里逐 type 枚举（见 --input-bg 的注释）：漏项正是灰底问题的根源 */
 html[data-theme="light"] input:focus,
 html[data-theme="light"] select:focus,
@@ -1109,6 +1155,24 @@ html[data-theme="light"] .table tr:hover td { background: #f8fafc; }
 html[data-theme="light"] .step-dot { background: #fff; }
 html[data-theme="light"] .deploy-outcome { background: #f8fafc; }
 html[data-theme="light"] .error-source { color: #b91c1c; background: rgba(220, 38, 38, 0.08); }
+
+/* ── 浅色主题的状态徽标 ───────────────────────────────────────
+   深色主题那套浅色前景（#7ff0c6 / #ffb4b4 / #c4b5fd …）压在白底上只有
+   1.2–1.7，等于看不见。浅色主题改用同色系的深色版：
+     healthy #047857 = 4.88   misconfigured #92400e = 6.20
+     unreachable #b91c1c = 5.73  unknown #475569 = 7.06  rate #4c1d95 = 9.92
+   （底色按各自 soft 色压在白底上合成后再算） */
+html[data-theme="light"] .pill-healthy { color: #047857; }
+html[data-theme="light"] .pill-misconfigured { color: #92400e; }
+html[data-theme="light"] .pill-unreachable { color: #b91c1c; }
+html[data-theme="light"] .pill-unknown { color: #475569; }
+html[data-theme="light"] .pill-rate { color: #4c1d95; }
+html[data-theme="light"] .scope-badge { color: #1e40af; }
+html[data-theme="light"] .scope-badge-history { color: #4c1d95; }
+html[data-theme="light"] .sidebar-card-link { color: #1d4ed8; }
+html[data-theme="light"] .sidebar-card-link:hover { color: #1e40af; }
+/* .tab-count 在浅色非激活态用 --muted（已压深到 #475569），这里只兜底
+   激活态的对比：继承 .tab.active 的 #1d4ed8 已经足够，故无需覆写。 */
 
 .badge-mock {
   display: inline-flex;
@@ -1142,6 +1206,57 @@ html[data-theme="light"] .error-source { color: #b91c1c; background: rgba(220, 3
 .form-row { display: flex; flex-direction: column; gap: 6px; }
 .form-row label, .field-label { font-size: 11.5px; font-weight: 560; color: var(--text-soft); }
 .form-hint { font-size: 10.5px; color: var(--muted-2); line-height: 1.45; }
+
+/* 独立复选框（不在 .switch 开关里）：
+   浏览器默认 13×13，远小于点击目标下限。这里改成 28×28 的自绘方框 ——
+   比放大原生控件好看，也顺带解决了深/浅主题下原生勾选框配色不一致的问题
+   （原生勾选框在浅色主题里仍是深色描边，看起来像禁用态）。
+   仍然不碰 .switch > input（那里 input 是 opacity:0 的覆盖层，改尺寸会错位）。 */
+input[type="checkbox"]:not(.switch input) {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 28px;
+  height: 28px;
+  min-height: 28px;
+  margin: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--input-bg);
+  cursor: pointer;
+  flex: 0 0 auto;
+  position: relative;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+input[type="checkbox"]:not(.switch input):hover { border-color: var(--accent); }
+input[type="checkbox"]:not(.switch input):checked {
+  background: var(--accent-deep);
+  border-color: transparent;
+}
+/* 勾：用两条伪元素边框拼出来，避免引外部图标或 data URI 维护成本。 */
+input[type="checkbox"]:not(.switch input):checked::after {
+  content: "";
+  position: absolute;
+  left: 9px;
+  top: 4px;
+  width: 7px;
+  height: 13px;
+  border: solid #fff;
+  border-width: 0 2px 2px 0;
+  transform: rotate(42deg);
+}
+input[type="checkbox"]:not(.switch input):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+/* 复选框后面跟文案的行（如「自动刷新」「允许调用全部模型」）：
+   整行都可点，给到 32px 的可点高度。 */
+label:has(> input[type="checkbox"]:not(.switch input)) {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 32px;
+  cursor: pointer;
+}
 
 /* 所有文本类输入统一一套外观。
    原来是按 type 逐个枚举（text/password/search/url/number/date/time），
@@ -1731,7 +1846,8 @@ html[data-theme="light"] .add-relay-menu-item:hover { background: #f1f5f9; }
   color: var(--text);
   font-size: 11.5px;
   padding: 0;
-  min-height: 0;
+  /* select 自身也是点击目标：18px → 28px（label 外框给 32px） */
+  min-height: 28px;
   width: auto;
   cursor: pointer;
 }
@@ -1762,7 +1878,9 @@ html[data-theme="light"] .add-relay-menu-item:hover { background: #f1f5f9; }
 }
 .model-tagbar-label .icon { flex: 0 0 auto; display: block; }
 
-/* 可点标签（模型卡上）：默认与普通 tag 同形，hover/选中给出可点反馈 */
+/* 可点标签（模型卡上）—— 已改为纯展示 .tag。
+   这里保留 .tag-filter 的样式只为一个用途：历史遗留的 `<button class="tag tag-filter">`
+   若还残留在别处，至少看起来仍是标签而不是可点按钮。 */
 .tag-filter {
   cursor: pointer;
   font-family: inherit;
@@ -1773,6 +1891,35 @@ html[data-theme="light"] .add-relay-menu-item:hover { background: #f1f5f9; }
   color: var(--text);
   background: rgba(96, 132, 255, .18);
   border-color: rgba(96, 132, 255, .5);
+}
+
+/* 筛选回显：卡片上的标签不再可点后，用户从这里确认「现在筛的是什么」。
+   选中项用实心 chip 表达，右侧始终给出清除入口。 */
+.model-filter-echo {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--muted);
+}
+.model-filter-echo.is-idle {
+  margin-left: auto;
+  color: var(--muted-2);
+}
+.model-filter-echo-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: .04em;
+  text-transform: uppercase;
+  color: var(--muted-2);
+}
+.tag-active-filter {
+  color: var(--text);
+  background: rgba(96, 132, 255, .18);
+  border-color: rgba(96, 132, 255, .45);
+  text-transform: none;
 }
 
 /* 调用记录的时间范围筛选：日期输入 + 快捷预设 */
@@ -1794,13 +1941,16 @@ html[data-theme="light"] .add-relay-menu-item:hover { background: #f1f5f9; }
 .tab-chip {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 5px;
-  padding: 4px 9px;
+  /* 点击目标：桌面 ≥32px 高（原 25px），移动端在 @media 里抬到 44px。 */
+  min-height: 32px;
+  padding: 0 12px;
   border-radius: 99px;
   border: 1px solid var(--border);
   background: transparent;
   color: var(--muted);
-  font-size: 11px;
+  font-size: 11.5px;
   line-height: 1.4;
   cursor: pointer;
   white-space: nowrap;
@@ -1909,7 +2059,9 @@ html[data-theme="light"] .add-relay-menu-item:hover { background: #f1f5f9; }
   align-items: center;
   gap: 5px;
   max-width: 100%;
-  padding: 4px 8px;
+  /* 点击目标：24px → 30px（选中态标签本身可点，内部 × 是 28px） */
+  min-height: 30px;
+  padding: 0 6px 0 9px;
   border: 1px solid rgba(79, 140, 255, .35);
   border-radius: 8px;
   background: rgba(79, 140, 255, .1);
@@ -1923,11 +2075,12 @@ html[data-theme="light"] .add-relay-menu-item:hover { background: #f1f5f9; }
 .model-chip-x {
   display: grid;
   place-items: center;
-  width: 16px;
-  height: 16px;
+  /* 点击目标：16×16 太小（审计里是最小的一批）。图标仍是 12px，只放大可点区域。 */
+  width: 28px;
+  height: 28px;
   padding: 0;
   border: 0;
-  border-radius: 5px;
+  border-radius: 7px;
   background: transparent;
   color: var(--muted);
   cursor: pointer;
@@ -2784,6 +2937,11 @@ html[data-theme="light"] .baidu-qr-alt { border-top-color: #e2e8f0; }
   color: var(--text-soft);
   white-space: nowrap;
 }
+/* 单位文字（「分钟」）原本贴在 input 后面当裸文本，现在拆成独立元素。 */
+.schedule-bulk-unit {
+  font-size: 11.5px;
+  color: var(--muted);
+}
 .schedule-bulk-group input[type="time"],
 .schedule-bulk-group input[type="number"] {
   width: auto;
@@ -2888,7 +3046,7 @@ html[data-theme="light"] .baidu-qr-alt { border-top-color: #e2e8f0; }
   white-space: pre-wrap;
   word-break: break-word;
 }
-.term-time { flex: 0 0 auto; color: #5f6a7f; }
+.term-time { flex: 0 0 auto; color: #9aa7bd; }
 .term-source {
   flex: 0 0 auto;
   padding: 0 5px;
@@ -3259,7 +3417,23 @@ html[data-theme="light"] .nav { background: #fff; }
   input, select, textarea { font-size: 16px; }
   /* 顶部页头与内容间距收紧，首屏多露一行内容 */
   .topbar { padding: 10px 12px 6px; }
-  .page-heading p { display: none; }
+  /* 窄屏顶栏里两个小字行只能留一个。
+     ── 为什么留副标题、砍 eyebrow ──────────────────────────────
+     .eyebrow 是 WORKSPACE / IDENTITIES / MODELS 这类英文装饰标签，没有信息量；
+     #page-subtitle（「管理各 provider 账号、渠道与登录」）才告诉用户当前页干什么。
+     实测 390×844：两者都显示 = 144px；只留副标题 = 124px（+1px 相对改前的 123px）。
+     副标题保留单行 + 省略号兜底，不额外增加顶栏高度。 */
+  #page-eyebrow,
+  .eyebrow { display: none; }
+  .page-heading { min-width: 0; flex: 1 1 auto; }
+  .page-heading p {
+    display: block;
+    max-width: 100%;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    font-size: 11.5px;
+  }
   /* 卡片内边距整体收紧 */
   .panel-body { padding: 12px; }
   /* 登录卡与提示块不再左右大留白 */

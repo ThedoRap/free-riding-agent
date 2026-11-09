@@ -140,13 +140,19 @@ function scheduleSection(s) {
         <div class="schedule-bulk">
           <div class="schedule-bulk-group">
             <span class="schedule-bulk-title">按序填充</span>
-            <label>起始 <input type="time" id="bulk-start" value="${esc(s.schedule[0]?.time || "00:10")}"></label>
-            <label>间隔 <input type="number" id="bulk-step" value="5" min="0" max="180" step="1" style="width:74px"> 分钟</label>
+            <label for="bulk-start">起始</label>
+            <input type="time" id="bulk-start" value="${esc(s.schedule[0]?.time || "00:10")}" aria-label="按序填充的起始时间">
+            <label for="bulk-step">间隔</label>
+            <input type="number" id="bulk-step" value="5" min="0" max="180" step="1" aria-label="按序填充的间隔分钟数" style="width:74px">
+            <span class="schedule-bulk-unit">分钟</span>
             <button type="button" class="btn btn-sm btn-primary" data-act="bulk-fill">${icon("clock", 13)} 按顺序铺开</button>
           </div>
           <div class="schedule-bulk-group">
             <span class="schedule-bulk-title">统一时间</span>
-            <label><input type="time" id="bulk-same" value="00:10"></label>
+            <!-- 这一组原来只有一个空 <label> 包着 time 控件，读写全靠 id：
+                 既没有可见文案也没有可访问名。补了 label 关联与 aria-label。 -->
+            <label for="bulk-same">目标时间</label>
+            <input type="time" id="bulk-same" value="00:10" aria-label="统一设置为该时间">
             <button type="button" class="btn btn-sm" data-act="bulk-same">${icon("check", 13)} 全部设为该时间</button>
           </div>
           <div class="schedule-bulk-group">

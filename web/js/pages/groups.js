@@ -107,7 +107,7 @@ function groupForm(s) {
     <div class="panel-body">
       <div class="panel-desc" style="margin-bottom:10px">步骤：填分组名 → 选择渠道和模型 → 点「添加成员」→ 调整顺序/权重 → 保存分组。</div>
       <div class="grid grid-2">
-        <div class="form-row"><label>分组名</label><input id="group-name" type="text" value="${esc(s.groupDraft.name)}" placeholder="glm-5.3" autocomplete="off"></div>
+        <div class="form-row"><label for="group-name">分组名</label><input id="group-name" type="text" value="${esc(s.groupDraft.name)}" placeholder="glm-5.3" autocomplete="off" aria-label="分组名"></div>
         <div class="form-row"><label>策略</label><select id="group-strategy">
           <option value="sticky" ${s.groupDraft.strategy === "sticky" ? "selected" : ""}>sticky · 会话跟随，按权重选首选</option>
           <option value="round_robin" ${s.groupDraft.strategy === "round_robin" ? "selected" : ""}>round_robin · 顺序轮换，权重决定占比</option>

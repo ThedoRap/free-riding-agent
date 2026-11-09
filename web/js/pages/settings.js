@@ -58,12 +58,12 @@ function view(s) {
         <h3>面板登录</h3>
         <p>启用后访问管理台需要用户名密码；<code>/v1/*</code> 仍使用 API Key。</p>
         <div class="setting-row">
-          <div><div class="setting-label">用户名</div><div class="setting-hint">默认 admin。</div></div>
-          <div class="setting-control"><input id="panel-username" type="text" value="${esc(st.panelAuth?.username || "admin")}" autocomplete="username"></div>
+          <div><div class="setting-label" id="panel-username-label">用户名</div><div class="setting-hint">默认 admin。</div></div>
+          <div class="setting-control"><input id="panel-username" type="text" value="${esc(st.panelAuth?.username || "admin")}" autocomplete="username" aria-labelledby="panel-username-label" aria-label="面板登录用户名"></div>
         </div>
         <div class="setting-row">
-          <div><div class="setting-label">密码</div><div class="setting-hint">至少 8 位；留空保持不变。</div></div>
-          <div class="setting-control"><input id="panel-password" type="password" placeholder="不修改则留空" autocomplete="new-password"></div>
+          <div><div class="setting-label" id="panel-password-label">密码</div><div class="setting-hint">至少 8 位；留空保持不变。</div></div>
+          <div class="setting-control"><input id="panel-password" type="password" placeholder="不修改则留空" autocomplete="new-password" aria-labelledby="panel-password-label" aria-label="面板登录密码（留空保持不变）"></div>
         </div>
         <div class="setting-row">
           <div>
@@ -83,8 +83,8 @@ function view(s) {
         <h3>系统日志</h3>
         <p>系统日志只保存在内存，最多 2000 条；保存时长到期后自动删除旧条目。设为 0 表示不按时间清理，仍受条数上限约束。</p>
         <div class="setting-row">
-          <div><div class="setting-label">保存时长（小时）</div><div class="setting-hint">默认 24 小时，最长 8760 小时。</div></div>
-          <div class="setting-control"><input id="setting-system-log-retention" type="number" min="0" max="8760" step="1" value="${esc(st.systemLogRetentionHours ?? 24)}"></div>
+          <div><div class="setting-label" id="setting-system-log-retention-label">保存时长（小时）</div><div class="setting-hint">默认 24 小时，最长 8760 小时。</div></div>
+          <div class="setting-control"><input id="setting-system-log-retention" type="number" min="0" max="8760" step="1" value="${esc(st.systemLogRetentionHours ?? 24)}" aria-labelledby="setting-system-log-retention-label" aria-label="系统日志保存时长（小时）"></div>
         </div>
       </section>
 

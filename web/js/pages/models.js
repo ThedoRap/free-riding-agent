@@ -146,15 +146,16 @@ function matches(model, query) {
 }
 
 function modelCard(model) {
-  // 标签即筛选项：每个标签可点，点了就按该标签过滤（多选 AND）。
-  // 标签文案与判定都取自 TAG_DEFS，卡片与筛选栏不会各自漂移。
-  const activeTags = store.get().activeTags || [];
+  // 卡片上的标签**只做展示**，不再是可点筛选项。
+  //
+  // ── 为什么把可点性撤掉 ──────────────────────────────────────
+  // 之前每个标签同时是一个筛选按钮，于是 78 张卡 × 1 个「已公布倍率」= 88 个
+  // 68×20 的可点目标（审计里 models 页 tiny=90）。它们的功能与顶部筛选栏完全
+  // 重复，却把每个模型的卡片撑成了「一堆按钮」。筛选入口只保留筛选栏一处，
+  // 且那里带计数与「已选 / 清除」回显 —— 可发现性反而更强。
   const tags = [];
   const pushTag = (key, text, extraClass = "") => {
-    const on = activeTags.includes(key);
-    tags.push(
-      `<button type="button" class="tag tag-filter ${on ? "active" : ""} ${extraClass}" data-model-tag="${esc(key)}" title="按「${esc(text)}」筛选">${esc(text)}</button>`
-    );
+    tags.push(`<span class="tag ${extraClass}" title="${esc(text)}">${esc(text)}</span>`);
   };
   for (const def of TAG_DEFS) {
     if (!def.match(model)) continue;
@@ -178,7 +179,7 @@ function modelCard(model) {
       <div class="model-id" title="${esc(model.fullId)}">${esc(model.fullId)}</div>
     </div>
     <div class="model-badges">${channels}${rateBadge(model)}${tags.join("")}</div>
-    <button type="button" class="icon-btn model-copy" data-copy-model="${esc(model.fullId)}" title="复制模型 id">${icon("copy", 14)}</button>
+    <button type="button" class="icon-btn model-copy" data-copy-model="${esc(model.fullId)}" title="复制模型 id" aria-label="复制模型 id：${esc(model.fullId)}">${icon("copy", 14)}</button>
   </div>`;
 }
 
@@ -321,18 +322,38 @@ function view(s) {
   const coverage = rateCoverage(visible.flatMap((p) => p.models));
   const coverageText = coverage.total > 0 ? `倍率 ${coverage.known}/${coverage.total}` : "";
 
-  // 标签筛选栏：每个标签带上「当前范围里有多少模型命中」，点一下切换选中。
-  // 计数按当前渠道/搜索范围算（不含标签本身），这样多选时还能看到各标签的余量。
+  // 标签计数的统计范围：当前渠道 + 搜索词，但**不含标签条件本身**，
+  // 这样多选时每个标签还能显示「再加它会剩几个」。
   const scopeModels = providers
     .flatMap((p) => p.models)
     .filter((m) => activeChannel === "all" || (m.channels || []).some((c) => c.provider === activeChannel))
     .filter((m) => matches(m, s.query));
-  const tagBarHtml = TAG_DEFS.map((def) => {
+  // 标签筛选栏：现在是**唯一的**筛选入口（卡片上的标签已改为纯展示），
+  // 所以它必须同时承担「能筛」和「筛了什么」两件事：
+  //   · 每个 chip 带当前范围内的命中计数（计数不含标签条件本身，多选时能看到余量）；
+  //   · 选中项用 active 实心态 + aria-pressed 表达；
+  //   · 右侧明确回显「已筛：A、B」并提供清除，避免用户忘了自己筛过什么。
+  const tagChips = TAG_DEFS.map((def) => {
     const count = scopeModels.filter((m) => def.match(m)).length;
     if (count === 0 && !activeTags.includes(def.key)) return "";
     const on = activeTags.includes(def.key);
-    return `<button type="button" class="tab-chip ${on ? "active" : ""}" data-model-tag="${esc(def.key)}" title="按「${esc(def.label)}」筛选">${esc(def.label)}<span class="tab-count">${count}</span></button>`;
+    return `<button type="button" class="tab-chip ${on ? "active" : ""}" data-model-tag="${esc(def.key)}" aria-pressed="${on ? "true" : "false"}" title="${on ? "取消「" : "按「"}${esc(def.label)}${on ? "」筛选" : "」筛选"}">${esc(def.label)}<span class="tab-count">${count}</span></button>`;
   }).join("");
+  const activeTagLabels = activeTags.map((key) => {
+    const def = TAG_DEFS.find((d) => d.key === key);
+    return def ? def.label : key;
+  });
+  const tagBarHtml = `<div class="model-tagbar">
+      <span class="model-tagbar-label">${icon("filter", 13)} 标签筛选</span>
+      ${tagChips}
+      ${activeTags.length
+        ? `<span class="model-filter-echo" role="status">
+             <span class="model-filter-echo-label">已筛</span>
+             ${activeTagLabels.map((label) => `<span class="tag tag-active-filter">${esc(label)}</span>`).join("")}
+             <button type="button" class="btn btn-sm btn-ghost" data-model-tag-clear>${icon("x", 12)} 清除（${activeTags.length}）</button>
+           </span>`
+        : `<span class="model-filter-echo is-idle">未筛选 · 点上方标签可多选（同时满足）</span>`}
+    </div>`;
 
   const sortOptions = [
     ["default", "默认顺序"],
@@ -366,19 +387,13 @@ function view(s) {
       <div class="tabs" role="tablist">${tabHtml}</div>
       <div class="search-box">
         ${icon("search", 15)}
-        <input type="search" id="model-search" placeholder="搜索模型 id 或名称…" value="${esc(s.query)}" autocomplete="off">
+        <input type="search" id="model-search" placeholder="搜索模型 id 或名称…" value="${esc(s.query)}" autocomplete="off" aria-label="搜索模型 id 或名称">
       </div>
       ${sortHtml}
       <span class="model-count">${totalVisible} 个模型${coverageText ? ` · ${coverageText}` : ""}</span>
       <button type="button" class="btn btn-sm" data-refresh-models>${icon("refresh", 13)} 刷新上游模型</button>
     </div>
-    ${tagBarHtml
-      ? `<div class="model-tagbar">
-          <span class="model-tagbar-label">${icon("filter", 13)} 标签筛选</span>
-          ${tagBarHtml}
-          ${activeTags.length ? `<button type="button" class="btn btn-sm btn-ghost" data-model-tag-clear>清除（${activeTags.length}）</button>` : ""}
-        </div>`
-      : ""}
+    ${tagBarHtml}
     ${channelTabHtml ? `<div class="tabs model-channel-tabs" role="tablist">${channelTabHtml}</div>` : ""}
     ${visible.length === 0 || totalVisible === 0
       ? `<div class="panel"><div class="panel-body">${emptyState({

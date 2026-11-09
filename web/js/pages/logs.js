@@ -354,7 +354,7 @@ function logsFilterBar(s) {
     </select>
     <div class="search-box">
       ${icon("search", 15)}
-      <input type="search" id="log-search" placeholder="按模型过滤…" value="${esc(s.model)}" autocomplete="off">
+      <input type="search" id="log-search" placeholder="按模型过滤…" value="${esc(s.model)}" autocomplete="off" aria-label="按模型过滤调用记录">
     </div>
     <div class="date-range">
       <input type="date" id="log-from" value="${esc(s.from)}" title="开始日期（含）">

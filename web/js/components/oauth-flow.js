@@ -79,20 +79,20 @@ export function renderImportCard(providerId, providerLabel, options = {}) {
     relaySelectId: IMPORT_RELAY_SELECT_ID,
     body: `
         <div class="form-row">
-          <label>${esc(tokenLabel)}</label>
-          <textarea rows="3" data-import-field="accessToken" placeholder="${esc(placeholder)}"></textarea>
+          <label for="import-access-token">${esc(tokenLabel)}</label>
+          <textarea id="import-access-token" rows="3" data-import-field="accessToken" placeholder="${esc(placeholder)}" aria-label="${esc(tokenLabel)}"></textarea>
         </div>
         ${options.apiKeyOnly || options.hideRefresh ? "" : `<div class="form-row">
-          <label>refresh_token（可选）</label>
-          <textarea rows="2" data-import-field="refreshToken" placeholder="提供后可自动续期"></textarea>
+          <label for="import-refresh-token">refresh_token（可选）</label>
+          <textarea id="import-refresh-token" rows="2" data-import-field="refreshToken" placeholder="提供后可自动续期" aria-label="refresh_token（可选）"></textarea>
         </div>`}
         ${options.deviceIdField ? `<div class="form-row">
-          <label>device_id（可选）</label>
-          <input type="text" data-import-field="deviceId" placeholder="AutoClaw 设备 ID，留空自动派生">
+          <label for="import-device-id">device_id（可选）</label>
+          <input id="import-device-id" type="text" data-import-field="deviceId" placeholder="AutoClaw 设备 ID，留空自动派生" aria-label="device_id（可选）">
         </div>` : ""}
         <div class="form-row">
-          <label>备注名（可选）</label>
-          <input type="text" data-import-field="label" maxlength="64" placeholder="例如：主账号">
+          <label for="import-label">备注名（可选）</label>
+          <input id="import-label" type="text" data-import-field="label" maxlength="64" placeholder="例如：主账号" aria-label="备注名（可选）">
         </div>
         ${options.extraFields || ""}
         <button type="button" class="btn btn-secondary btn-block" data-import-submit="${esc(providerId)}">

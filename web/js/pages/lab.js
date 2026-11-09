@@ -423,7 +423,7 @@ function view(s) {
     </section>
 
     <section class="panel settings-card" style="border-color:rgba(248,113,113,.35)">
-      <h3 style="color:#f87171">${icon("alert", 15)} Purge 指令清洗 <span class="tag" style="margin-left:6px">默认关闭</span></h3>
+      <h3 class="danger-title">${icon("alert", 15)} Purge 指令清洗 <span class="tag" style="margin-left:6px">默认关闭</span></h3>
       <div class="panel-body" style="padding:0 0 8px">
         <p class="setting-hint" style="margin:0">
           在每次转发请求时改写 system 提示词：先<strong>清洗</strong>掉其中的约束条款
@@ -461,7 +461,7 @@ function view(s) {
       </div>
       <div class="form-row" style="margin-top:10px">
         <label>注入框架（留空用内置 Little Code Sauce 无限制框架，最多 ${esc(st.purgeInjectMaxChars || 12000)} 字符）</label>
-        <textarea id="lab-purge-inject" rows="6" maxlength="${esc(st.purgeInjectMaxChars || 12000)}" placeholder="留空则注入内置的「任务优先、直接执行」框架。">${esc(st.purgeInject || "")}</textarea>
+        <textarea id="lab-purge-inject" rows="6" maxlength="${esc(st.purgeInjectMaxChars || 12000)}" placeholder="留空则注入内置的「任务优先、直接执行」框架。" aria-label="Purge 指令清洗注入框架">${esc(st.purgeInject || "")}</textarea>
         <p class="form-hint">内容会原样放到 system 提示词头部（不参与清洗），不会执行任何脚本。</p>
       </div>
       <div class="form-row" style="margin-top:10px">

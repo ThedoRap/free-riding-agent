@@ -9,11 +9,61 @@ import { gatewayOpenAIBaseUrl } from "../endpoint-url.js";
  * 总览页（#/overview）：服务状态、账号/模型/中继统计、快捷入口、最近错误。
  */
 
-const store = createStore({ status: null, relays: [], loading: true, error: null });
+const store = createStore({ status: null, relays: [], settings: null, loading: true, error: null });
 let pollTimer = null;
 let unsubscribe = null;
 let container = null;
 let refreshHandler = null;
+
+/**
+ * 服务健康判定。
+ *
+ * 原来写的是 `d.service.uptimeSec >= 0 ? "在线" : "未知"` —— uptimeSec 恒为非负数，
+ * 于是这一格**永远是「在线」**，等于没有状态。现在按真实信号分三档：
+ *   · down     取不到 /api/status（refresh 里已经有 error 分支，这里兜底）
+ *   · degraded 最近 5 分钟内有错误记录
+ *   · healthy  其余
+ * 阈值取 5 分钟而不是「最近 10 条里有没有错误」：环形日志里的旧错误不该让
+ * 一个新启动的网关一直显示异常。
+ */
+const DEGRADED_WINDOW_MS = 5 * 60_000;
+
+function serviceHealth(d, now = Date.now()) {
+  if (!d || !d.service) return { key: "down", label: "未知", tone: "amber", detail: "未取到状态" };
+  const errors = Array.isArray(d.recentErrors) ? d.recentErrors : [];
+  const recent = errors.filter((e) => {
+    const t = Date.parse(e?.ts);
+    return Number.isFinite(t) && now - t <= DEGRADED_WINDOW_MS;
+  });
+  if (recent.length) {
+    return {
+      key: "degraded",
+      label: "有错误",
+      tone: "amber",
+      detail: `最近 5 分钟 ${recent.length} 条错误`,
+    };
+  }
+  return { key: "healthy", label: "在线", tone: "green", detail: `启动于 ${esc(d.service.startedAt || "—")}` };
+}
+
+/**
+ * 「鉴权」一行：显示**实际状态**，不再写「Bearer GATEWAY_API_KEY（如已配置）」。
+ *
+ * 那句含糊文案有两个毛病：一是「如已配置」把不确定性丢给用户；二是它挂的
+ * 判据是 `d.service.version`（只要有版本号就成立），和鉴权开没开毫无关系。
+ *
+ * 真实来源是 /api/settings 的 gatewayApiKeySet / gatewayApiKeyHint：
+ *   · 已设置 → 显示 Bearer + Key 尾号（服务端只存哈希与尾号，前端拿不到明文）
+ *   · 未设置 → 明确告警：/v1/* 当前不校验 Key，任何能访问端口的人都能调用
+ */
+function authText(settings) {
+  if (!settings) return `<span class="kv-warn">读取设置失败，无法确认鉴权状态</span>`;
+  if (settings.gatewayApiKeySet) {
+    const hint = settings.gatewayApiKeyHint ? ` · Key 尾号 ${esc(settings.gatewayApiKeyHint)}` : "";
+    return `<span class="kv-ok">Bearer 已启用${hint}</span>`;
+  }
+  return `<span class="kv-warn">未启用 · /v1/* 不校验 API Key</span>`;
+}
 
 function view(s) {
   if (s.loading && !s.status) {
@@ -34,6 +84,8 @@ function view(s) {
   const relay = d.relay || {};
   const activeRelay = relay.activeRelay;
   const errors = d.recentErrors || [];
+  const health = serviceHealth(d);
+  const settings = s.settings;
   const cnCount = d.accounts.byFamily?.codebuddy ?? d.accounts.byProvider["codebuddy-cn"] ?? 0;
   const zcCount = d.accounts.byFamily?.zcode || 0;
   const relayCount = s.relays.length;
@@ -51,10 +103,10 @@ function view(s) {
           <a class="btn btn-primary btn-lg" href="#/accounts">${icon("plus", 16)} 添加账号</a>
           <a class="btn btn-lg" href="#/relays">${icon("rocket", 16)} 部署中继</a>
         </div>
-        <div class="hero-meta" style="position:relative;z-index:1;display:flex;gap:18px;flex-wrap:wrap;margin-top:16px;font-size:11.5px;color:var(--muted)">
-          <span>运行 ${formatUptime(d.service.uptimeSec)}</span>
-          <span>端口 ${esc(d.service.port)}</span>
-          <span>v${esc(d.service.version)}</span>
+        <div class="hero-meta">
+          <span class="hero-meta-item">运行 ${formatUptime(d.service.uptimeSec)}</span>
+          <span class="hero-meta-item">端口 <b>${esc(d.service.port)}</b></span>
+          <span class="hero-meta-item">v${esc(d.service.version)}</span>
         </div>
       </div>
       <div class="hero-orb"></div>
@@ -64,7 +116,7 @@ function view(s) {
       ${statCard({ iconName: "users", tone: "", value: d.accounts.total, label: "已连接账号", sub: `覆盖 ${familyCount} 个渠道${cnCount ? ` · CodeBuddy ${cnCount}` : ""}${zcCount ? ` · ZCode ${zcCount}` : ""}` })}
       ${statCard({ iconName: "layers", tone: "purple", value: modelTotal, label: "可用模型", sub: `来自 ${modelProviderCount} 个 provider` })}
       ${statCard({ iconName: "rocket", tone: "green", value: relayCount, label: "已部署中继", sub: activeRelay ? `当前：${activeRelay.name}` : "默认直连" })}
-      ${statCard({ iconName: "activity", tone: "amber", value: d.service.uptimeSec >= 0 ? "在线" : "未知", label: "服务状态", sub: `启动于 ${esc(d.service.startedAt || "—")}` })}
+      ${statCard({ iconName: "activity", tone: health.tone, value: health.label, label: "服务状态", sub: health.detail })}
     </div>
 
     <div class="grid grid-2">
@@ -110,7 +162,7 @@ function view(s) {
           <div class="kv-row"><span>OpenAI Chat</span><span>POST /v1/chat/completions</span></div>
           <div class="kv-row"><span>Anthropic Messages</span><span>POST /v1/messages</span></div>
           <div class="kv-row"><span>Models</span><span>GET /v1/models</span></div>
-          <div class="kv-row"><span>鉴权</span><span>${d.service && d.service.version ? "Bearer GATEWAY_API_KEY（如已配置）" : "—"}</span></div>
+          <div class="kv-row"><span>鉴权</span><span>${authText(settings)}</span></div>
         </div>
       </div>
     </section>
@@ -119,8 +171,14 @@ function view(s) {
 
 async function refresh() {
   try {
-    const [status, relaysData] = await Promise.all([apiGet("/api/status"), apiGet("/api/relays")]);
-    store.set({ status, relays: relaysData.relays || [], loading: false, error: null });
+    // /api/settings 只用 gatewayApiKeySet / gatewayApiKeyHint 两个字段判断鉴权是否启用。
+    // 与 status/relays 并行取，不额外增加一次串行等待。
+    const [status, relaysData, settings] = await Promise.all([
+      apiGet("/api/status"),
+      apiGet("/api/relays"),
+      apiGet("/api/settings").catch(() => null),
+    ]);
+    store.set({ status, relays: relaysData.relays || [], settings, loading: false, error: null });
   } catch (err) {
     store.set({ loading: false, error: err.message });
   }

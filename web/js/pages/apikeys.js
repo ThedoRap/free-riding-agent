@@ -51,9 +51,9 @@ function view(s) {
             </div>`).join("")}
       </div>
       <div class="grid grid-2">
-        <div class="form-row"><label>名称</label><input id="api-key-name" type="text" placeholder="例如：claude-code" autocomplete="off"></div>
-        <div class="form-row"><label>Key（留空随机生成）</label>
-          <input id="api-key-custom" type="text" placeholder="sk-fgw-…（可自定义，8-128 位字母数字-_）" autocomplete="off" spellcheck="false">
+        <div class="form-row"><label for="api-key-name">名称</label><input id="api-key-name" type="text" placeholder="例如：claude-code" autocomplete="off" aria-label="Key 名称"></div>
+        <div class="form-row"><label for="api-key-custom">Key（留空随机生成）</label>
+          <input id="api-key-custom" type="text" placeholder="sk-fgw-…（可自定义，8-128 位字母数字-_）" autocomplete="off" spellcheck="false" aria-label="自定义 Key（留空随机生成）">
         </div>
       </div>
       <div class="form-row" style="margin-top:10px">
