@@ -30,18 +30,12 @@ const VIEWS = [
   { n: "mobile", w: 390, h: 844 },
 ];
 
-// ── 已知问题基线 ────────────────────────────────────────────────
+// ── 已知债务说明 ────────────────────────────────────────────────
 // .switch（label 伪装的开关）实测 38x22px，高度 22 < 32 触摸下限。
 // 这是既有问题，不是回归；检查器之前查不到是因为选择器里没有 .switch。
 // 修法见 TASK-9（::before 透明扩展命中区到 54x32）。
-// 这里显式记录基线数字，输出时区分「已知」与「新增」，而不是注释掉检查
-// —— 注释掉会让这段代码永远没人恢复，也会让审计假装全绿。
-//
-// 基线 60 = 4 个桌面级视口（wide/fhd/desktop/tablet）× 15 处
-//   tasks-schedule 10 + groups 2 + relays 1 + apikeys 2 = 15
-// mobile 视口不计：表格横向滚动，视口外的 .switch offsetParent 为 null，
-// 按 visible() 定义不算「可见」，这不是漏报。
-const SWITCH_TINY_KNOWN = 60;
+// 判定不用固定基线数字（写过 99，实际 60，数量随渲染时机漂），
+// 改用「全部归因」：每个 tiny 项必须能归到 .switch，归不上的才算真问题。
 const SWITCH_TINY_NOTE = "待修 TASK-9：::before 扩展命中区到 54x32";
 
 const browser = await chromium.launch({ executablePath: "C:/Program Files/Google/Chrome/Application/chrome.exe", headless: true });
@@ -589,26 +583,32 @@ const layoutRows = report.filter((r) => r.layout?.total);
 const layoutTotal = report.reduce((s, r) => s + (r.layout?.total || 0), 0);
 
 // ── 已知问题汇总 ────────────────────────────────────────────────
-// 把「已知待修」和「本轮新增」分开报，避免用一个数字掩盖两类问题。
+// 把「已归因的已知债务」和「未归因的问题」分开报。
+// ── 为什么不用固定基线数字 ──────────────────────────────────
+// 先写过 const SWITCH_TINY_KNOWN = 99，结果实际是 60 —— 因为渲染时机不同
+// （accounts 页 50 行里没有 switch、quotas 折叠后不渲染），数量会漂。
+// 维护一个会过期的数字本身就是新的技术债。
+// 改成「全部归因」判据：每个 tiny 项都必须能归到已知债务（.switch），
+// 归不上的才算真问题。这样基线自动跟随，只需维护归因规则。
 {
+  const isKnownDebt = (t) => /switch/.test(t.cls || "") || (t.tag === "LABEL" && /switch/.test(t.cls || ""));
   const allTiny = report.flatMap((r) => (r.tiny || []).map((t) => ({ ...t, view: r.view, route: r.route })));
-  const swTiny = allTiny.filter((t) => /switch/.test(t.cls || ""));
-  const otherTiny = allTiny.filter((t) => !/switch/.test(t.cls || ""));
-  const swTotalNote = swTiny.length >= SWITCH_TINY_KNOWN
-    ? `（基线 ${SWITCH_TINY_KNOWN}，${SWITCH_TINY_NOTE}）`
-    : `（基线 ${SWITCH_TINY_KNOWN}，低于基线，可能是部分页面未渲染）`;
-  if (swTiny.length || otherTiny.length) {
-    console.log(`\n已知问题: `);
-    if (swTiny.length) {
-      const byRoute = {};
-      for (const t of swTiny) byRoute[t.route] = (byRoute[t.route] || 0) + 1;
-      console.log(`  .switch 尺寸 38x22 < 32 触摸下限: ${swTiny.length} 处 ${swTotalNote}`);
-      console.log(`    按路由: ${Object.entries(byRoute).map(([k, v]) => k + "=" + v).join(" ")}`);
-    }
-    if (otherTiny.length) {
-      console.log(`  其他 tiny: ${otherTiny.length} 处（需要处理）`);
-      for (const t of otherTiny.slice(0, 6)) console.log(`    ${t.view}/${t.route} ${t.tag}.${t.cls} ${t.w}x${t.h}`);
-    }
+  const knownDebt = allTiny.filter(isKnownDebt);
+  const unknownTiny = allTiny.filter((t) => !isKnownDebt(t));
+
+  console.log(`\n已知债务（不计入 clean 判定，但必须能归因）:`);
+  if (knownDebt.length) {
+    const byRoute = {};
+    for (const t of knownDebt) byRoute[t.route] = (byRoute[t.route] || 0) + 1;
+    console.log(`  .switch 尺寸 ${knownDebt[0].w}x${knownDebt[0].h} < 32 触摸下限: ${knownDebt.length} 处`);
+    console.log(`    按路由: ${Object.entries(byRoute).map(([k, v]) => k + "=" + v).join(" ")}`);
+    console.log(`    ${SWITCH_TINY_NOTE}`);
+  } else {
+    console.log(`  无（.switch 已全部 >= 32px，可以删除本段与 TASK-9）`);
+  }
+  console.log(`  未归因 tiny: ${unknownTiny.length} 处${unknownTiny.length ? "  ← 需要处理，这是真正的缺陷" : " ✓"}`);
+  for (const t of unknownTiny.slice(0, 8)) {
+    console.log(`    ${t.view}/${t.route} ${t.tag}.${t.cls} ${t.w}x${t.h} "${(t.text || "").slice(0, 20)}"`);
   }
 }
 
