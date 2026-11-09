@@ -119,7 +119,12 @@ function scheduleRow(task) {
     </td>
     <td>${task.arrivalDriven
       ? `<span class="muted" style="font-size:11px">按上游到家时间自动；失败延后 10 分钟</span>`
-      : `<input type="time" data-schedule-time="${esc(task.key)}" value="${esc(task.time)}" aria-label="${esc(task.label)}执行时间" style="width:118px;min-height:32px;padding:4px 8px;font-size:12px">`}</td>
+      : /* 时间输入框：不写内联 min-height。
+           原内联值是 32px，优先级高于任何选择器，
+           导致移动端 @media 里的 min-height:44px 完全失效
+           （实测这 19 个输入框始终是 118x32，而其他 time input 已是 44px）。
+           高度交给 styles.css 的移动端规则统一控制。 */
+        `<input type="time" data-schedule-time="${esc(task.key)}" value="${esc(task.time)}" aria-label="${esc(task.label)}执行时间" style="width:118px;padding:4px 8px;font-size:12px">`}</td>
     <td class="muted mono" style="font-size:11px">${esc(task.lastRun || "—")}</td>
     <td style="text-align:right"><button type="button" class="btn btn-sm" data-schedule-run="${esc(task.key)}" title="立即执行（不受计划时间限制）">${icon("sparkles", 12)} 立即执行</button></td>
   </tr>`;

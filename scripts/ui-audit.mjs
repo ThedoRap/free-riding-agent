@@ -128,7 +128,17 @@ for (const v of VIEWS) {
       const interactive = [...document.querySelectorAll(sel)]
         .filter((el) => el.offsetParent !== null)
         .filter((el) => !(el.tagName === "MAIN" && el.getAttribute("tabindex") === "-1"));
-      const tiny = interactive.filter(el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && (r.height < 28 || r.width < 28); }).map(el => ({ tag: el.tagName, cls: (el.className||"").toString().slice(0,50), w: Math.round(el.getBoundingClientRect().width), h: Math.round(el.getBoundingClientRect().height), text: (el.textContent||"").trim().slice(0,24) }));
+      // 触摸目标的「有效命中区」= 最近的可点击祖先，不是元素自身尺寸。
+      // 实测踩过：input[type=checkbox] 自身 28x28，但被 32px 的 <label> 包裹
+      // （CSS: label:has(> input[type=checkbox]) { min-height:32px; cursor:pointer }），
+      // 用户点 label 文字也能切换 —— 真实命中区是 32px，按自身尺寸算会误报。
+      // 同理 .switch 是 <label> 包 input，也按 label 算。
+      const hitBox = (el) => {
+        const label = el.closest("label");
+        if (label && label !== el) return label.getBoundingClientRect();
+        return el.getBoundingClientRect();
+      };
+      const tiny = interactive.filter(el => { const r = hitBox(el); return r.width > 0 && r.height > 0 && (r.height < 28 || r.width < 28); }).map(el => { const r = hitBox(el); const own = el.getBoundingClientRect(); return { tag: el.tagName, cls: (el.className||"").toString().slice(0,50), w: Math.round(own.width), h: Math.round(own.height), hitW: Math.round(r.width), hitH: Math.round(r.height), text: (el.textContent||"").trim().slice(0,24) }; });
       const noName = interactive
         .filter((el) => !(el.textContent || "").trim())
         .filter((el) => !(el.getAttribute("aria-label") || el.getAttribute("title") || el.getAttribute("aria-labelledby")))

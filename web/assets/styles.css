@@ -4559,3 +4559,76 @@ html[data-route="lab"] .shell-content {
     box-shadow: 1px 0 0 var(--line-color);
   }
 }
+
+/* ============================================================
+   移动端触摸目标 44px —— A 类（task-7 阶段 2a）
+   ── 依据 ────────────────────────────────────────────────────
+   iOS HIG / Material Design 的触摸目标下限是 44x44px。
+   390px 下实测基线：188 个可交互元素 < 44px（按元素自身尺寸算）。
+
+   其中 15 个 input[type=checkbox] 是**测量口径问题**而非缺陷：
+   它们都被 32px 的 <label> 包裹，CSS 里已有
+   `label:has(> input[type="checkbox"]:not(.switch input)) { min-height:32px; cursor:pointer }`
+   用户点 label 文字也能切换 —— 真实命中区是 32px，不是 28px。
+   本块直接把这些 label 提到 44px。
+
+   ── 为什么分 A / C 两类，判据是「视觉变化幅度」而非「控件类型」───
+   A 类（本块）：变化 4-16px，且控件本身适合变高
+     input/select/textarea  32-41 → 44   表单控件高一点是正常的
+     .btn 系列              38-40 → 44   按钮变高可接受
+     .icon-btn              40    → 44   只差 4px，方块图标按钮不变形
+     checkbox 的 label      32    → 44   只差 12px，整行可点更好按
+
+   C 类（阶段 2b，透明扩展 ::before，不改视觉尺寸）：
+     .switch              44x28  滑块拉高会显得笨重
+     .btn-x.is-sm         28px   紧凑工具栏按钮，拉高会让工具栏变一堵墙
+     a.btn-x.is-sm        28px   同上
+     .model-chip-x        28x28  标签内的小叉，视觉必须小
+     .model-chip-add      30px   同上
+     .mdl-fold            32px   折叠标题行
+   ============================================================ */
+@media (max-width: 720px) {
+  /* 表单控件。选择器必须与 L1073 的基础规则**完全一致**（含 :not([type=hidden])），
+     否则 specificity 少一位（0,4,1 vs 0,5,1），压不过基础的 min-height:38px。
+     实测踩过：只写 4 个 :not 时 input 仍是 38px，而 select（两边同为 0,0,1）
+     因为后位胜出变成了 44px —— 同一个块里两个控件行为不同，就是这个原因。 */
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="hidden"]),
+  select,
+  textarea {
+    min-height: 44px;
+  }
+
+  /* 旧按钮层（.btn / .btn-sm / .btn-primary / .btn-secondary）
+     与新按钮层（.btn-x）是两套类名，这里只处理旧层里需要变高的；
+     .btn-x.is-sm 留给 2b 用透明扩展。 */
+  .btn,
+  .btn-sm,
+  .btn-primary,
+  .btn-secondary {
+    min-height: 44px;
+  }
+
+  /* 方块图标按钮：36-40 → 44x44。
+     L2247 的 `.icon-btn { width:36px; height:36px }` 与 ≤640 的
+     `.icon-btn { width:40px; height:40px }` 定死了宽高，所以 min-height
+     只能把高度撑到 44，宽度仍是 40 —— 必须同时给 min-width。
+     实测：只写 min-height 时得到 40x44（宽不够）。 */
+  .icon-btn {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  /* .model-sort 里的 select：L1525 的 `.model-sort select { min-height:28px }`
+     是 (0,1,1)，压过上面那条纯元素选择器 (0,0,1)，所以要单独点名。
+     同类情况：本文件里凡是「容器类 + 元素」的紧凑控件规则，都需要单独覆盖。 */
+  .model-sort select {
+    min-height: 44px;
+  }
+
+  /* checkbox 的包裹 label：32 → 44，让整行文字都可点。
+     用 :has() 精确匹配「直接子级是本类 checkbox」的 label，
+     不影响 .switch 里的 input（那个由 2b 的 ::before 处理）。 */
+  label:has(> input[type="checkbox"]:not(.switch input)) {
+    min-height: 44px;
+  }
+}
