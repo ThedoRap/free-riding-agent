@@ -911,7 +911,73 @@ html[data-theme="light"] input:focus,
 html[data-theme="light"] select:focus,
 html[data-theme="light"] textarea:focus { background: var(--input-bg-focus); }
 html[data-theme="light"] .token-badge { background: #f1f5f9; color: #334155; }
-html[data-theme="light"] .tag { background: #f8fafc; color: var(--muted); }
+/* ---------- 3.21 标签渠道色：浅色主题值（每个变体显式声明） ----------
+   背景：html[data-theme="light"] .tag 一条规则把 35 个变体拍平成同一个灰
+   （specificity 0,2,1 压过 .tag-xxx 的 0,1,0），导致浅色下所有渠道标签
+   颜色相同，用户无法区分。这里为每个变体给显式浅色值，然后删掉拍平规则。
+
+   色值设计原则：
+     · 保留深色主题的色相，明度压到 24-58%（白底和页面底都要 ≥4.7）
+     · 同族渠道（icons.js 里多个 provider 共用一个 tone）浅色同色是设计正确；
+       只有三对「不同渠道但同色相」需要明度差 ≥15%：
+         tag-ca(CodeArts) vs tag-mm(MiniMax)      红系
+         tag-cp(CatPaw 橙) vs tag-zc(ZCode 深棕黄)  黄系
+         tag-intl(CodeBuddy Intl) vs tag-qd(Qoder)  紫系
+     · 背景保持 rgba(...,.08)、边框 .22，与深色主题的强度一致 */
+
+/* 红系 */
+html[data-theme="light"] .tag-ca { color: #821717; background: rgba(130, 23, 23, 0.08); border-color: rgba(130, 23, 23, 0.22); }  /* 对比 9.40 L30% */
+html[data-theme="light"] .tag-mm { color: #d81313; background: rgba(216, 19, 19, 0.08); border-color: rgba(216, 19, 19, 0.22); }  /* 对比 4.87 L46% */
+html[data-theme="light"] .tag-oa { color: #b30f27; background: rgba(179, 15, 39, 0.08); border-color: rgba(179, 15, 39, 0.22); }  /* 对比 6.50 L38% */
+/* 橙系 */
+html[data-theme="light"] .tag-cp { color: #bb460c; background: rgba(187, 70, 12, 0.08); border-color: rgba(187, 70, 12, 0.22); }  /* 对比 4.90 L39% */
+html[data-theme="light"] .tag-cld { color: #ad4a14; background: rgba(173, 74, 20, 0.08); border-color: rgba(173, 74, 20, 0.22); }  /* 对比 5.20 L38% */
+html[data-theme="light"] .tag-acc { color: #af560e; background: rgba(175, 86, 14, 0.08); border-color: rgba(175, 86, 14, 0.22); }  /* 对比 4.71 L37% */
+html[data-theme="light"] .tag-cloudflare { color: #aa590e; background: rgba(170, 89, 14, 0.08); border-color: rgba(170, 89, 14, 0.22); }  /* 对比 4.73 L36% */
+html[data-theme="light"] .tag-xh { color: #a55c0d; background: rgba(165, 92, 13, 0.08); border-color: rgba(165, 92, 13, 0.22); }  /* 对比 4.74 L35% */
+html[data-theme="light"] .tag-oc { color: #a55c0d; background: rgba(165, 92, 13, 0.08); border-color: rgba(165, 92, 13, 0.22); }  /* 对比 4.74 L35% */
+html[data-theme="light"] .tag-zc { color: #744c06; background: rgba(116, 76, 6, 0.08); border-color: rgba(116, 76, 6, 0.22); }  /* 对比 7.05 L24% */
+/* 绿系 */
+html[data-theme="light"] .tag-mkc { color: #4e760f; background: rgba(78, 118, 15, 0.08); border-color: rgba(78, 118, 15, 0.22); }  /* 对比 4.99 L26% */
+html[data-theme="light"] .tag-tr { color: #107e39; background: rgba(16, 126, 57, 0.08); border-color: rgba(16, 126, 57, 0.22); }  /* 对比 4.82 L28% */
+html[data-theme="light"] .tag-deno { color: #0e7b53; background: rgba(14, 123, 83, 0.08); border-color: rgba(14, 123, 83, 0.22); }  /* 对比 4.93 L27% */
+html[data-theme="light"] .tag-lo { color: #0e7b53; background: rgba(14, 123, 83, 0.08); border-color: rgba(14, 123, 83, 0.22); }  /* 对比 4.93 L27% */
+html[data-theme="light"] .tag-cx { color: #1c7d5a; background: rgba(28, 125, 90, 0.08); border-color: rgba(28, 125, 90, 0.22); }  /* 对比 4.74 L30% */
+/* 青系 */
+html[data-theme="light"] .tag-km { color: #107a6a; background: rgba(16, 122, 106, 0.08); border-color: rgba(16, 122, 106, 0.22); }  /* 对比 4.88 L27% */
+html[data-theme="light"] .tag-ac { color: #0b7684; background: rgba(11, 118, 132, 0.08); border-color: rgba(11, 118, 132, 0.22); }  /* 对比 4.97 L28% */
+html[data-theme="light"] .tag-ot { color: #0d74a0; background: rgba(13, 116, 160, 0.08); border-color: rgba(13, 116, 160, 0.22); }  /* 对比 4.87 L34% */
+html[data-theme="light"] .tag-ag { color: #0d75a5; background: rgba(13, 117, 165, 0.08); border-color: rgba(13, 117, 165, 0.22); }  /* 对比 4.77 L35% */
+/* 蓝系 */
+html[data-theme="light"] .tag-ol { color: #4c5761; background: rgba(76, 87, 97, 0.08); border-color: rgba(76, 87, 97, 0.22); }  /* 对比 6.89 L34% */
+html[data-theme="light"] .tag-dm { color: #0f5bb3; background: rgba(15, 91, 179, 0.08); border-color: rgba(15, 91, 179, 0.22); }  /* 对比 6.18 L38% */
+html[data-theme="light"] .tag-mu { color: #0f5bb3; background: rgba(15, 91, 179, 0.08); border-color: rgba(15, 91, 179, 0.22); }  /* 对比 6.18 L38% */
+html[data-theme="light"] .tag-kk { color: #0f59b3; background: rgba(15, 89, 179, 0.08); border-color: rgba(15, 89, 179, 0.22); }  /* 对比 6.32 L38% */
+html[data-theme="light"] .tag-gk { color: #275b9b; background: rgba(39, 91, 155, 0.08); border-color: rgba(39, 91, 155, 0.22); }  /* 对比 6.41 L38% */
+html[data-theme="light"] .tag-custom { color: #0f4bb3; background: rgba(15, 75, 179, 0.08); border-color: rgba(15, 75, 179, 0.22); }  /* 对比 7.32 L38% */
+html[data-theme="light"] .tag-cu { color: #0f4bb3; background: rgba(15, 75, 179, 0.08); border-color: rgba(15, 75, 179, 0.22); }  /* 对比 7.32 L38% */
+html[data-theme="light"] .tag-cn { color: #0f48b3; background: rgba(15, 72, 179, 0.08); border-color: rgba(15, 72, 179, 0.22); }  /* 对比 7.54 L38% */
+html[data-theme="light"] .tag-cb { color: #0f48b3; background: rgba(15, 72, 179, 0.08); border-color: rgba(15, 72, 179, 0.22); }  /* 对比 7.54 L38% */
+html[data-theme="light"] .tag-vercel { color: #192957; background: rgba(25, 41, 87, 0.08); border-color: rgba(25, 41, 87, 0.22); }  /* 对比 13.09 L22% */
+html[data-theme="light"] .tag-ta { color: #0f2ab3; background: rgba(15, 42, 179, 0.08); border-color: rgba(15, 42, 179, 0.22); }  /* 对比 9.78 L38% */
+/* 紫系 */
+html[data-theme="light"] .tag-cl { color: #2f0fb3; background: rgba(47, 15, 179, 0.08); border-color: rgba(47, 15, 179, 0.22); }  /* 对比 10.65 L38% */
+html[data-theme="light"] .tag-dv { color: #2f0fb3; background: rgba(47, 15, 179, 0.08); border-color: rgba(47, 15, 179, 0.22); }  /* 对比 10.65 L38% */
+html[data-theme="light"] .tag-intl { color: #531eae; background: rgba(83, 30, 174, 0.08); border-color: rgba(83, 30, 174, 0.22); }  /* 对比 9.05 L40% */
+html[data-theme="light"] .tag-cmd { color: #610fb3; background: rgba(97, 15, 179, 0.08); border-color: rgba(97, 15, 179, 0.22); }  /* 对比 8.79 L38% */
+html[data-theme="light"] .tag-qd { color: #9739ef; background: rgba(151, 57, 239, 0.08); border-color: rgba(151, 57, 239, 0.22); }  /* 对比 4.72 L58% */
+
+/* .tag-od：icons.js 里 opendesign 映射到 tone: "od"，但此前 CSS 从未定义过这个变体，
+   有 OpenDesign 渠道时标签会退化成 .tag 基础灰。补上深色值（浅色值见上）。 */
+.tag-od { color: #a78bfa; border-color: rgba(167, 139, 250, 0.25); background: rgba(167, 139, 250, 0.08); }
+html[data-theme="light"] .tag-od { color: #3a09ce; background: rgba(58, 9, 206, 0.08); border-color: rgba(58, 9, 206, 0.22); }  /* 对比 9.28 L42% */
+
+/* 这里原本有一条拍平规则：
+     html[data-theme="light"] .tag { background: #f8fafc; color: var(--muted); }
+   它的 specificity 是 0,2,1（html[data-theme] + .tag），压过所有 .tag-xxx 变体（0,1,0），
+   导致浅色主题下 35 个渠道标签全部变成同一个灰 —— 用户在浅色下无法区分渠道。
+   现已为每个变体补显式浅色值（见上方 .tag-xxx 规则），这条兜底规则不再需要。
+   ⚠ 若以后新增 .tag-xxx 变体，必须同时给它的浅色值，否则会退回不带主题色的基础样式。 */
 html[data-theme="light"] .modal {
   background: var(--bg-elev);
   box-shadow: 0 34px 90px rgba(15, 23, 42, 0.18);
