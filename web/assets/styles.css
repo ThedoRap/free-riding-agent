@@ -3836,8 +3836,7 @@ html[data-route="lab"] .shell-content {
   background: var(--danger-soft);
 }
 
-/* 危险面板（实验室的 Purge 指令清洗）：边线与标题染成 danger 色。
-   原来这是 lab.js 里的内联 style `border-color:rgba(248,113,113,.35)`，
+/* 危险面板（实验室的 Purge 指令清洗）：边线与标题染成 danger 色。   原来这是 lab.js 里的内联 style `border-color:rgba(248,113,113,.35)`，
    换成类之后必须有这条定义，否则危险语义会静默丢失 —— 实测过：
    只改类名不补规则，Purge 卡片就退回成普通 .pnl，用户看不出这是危险区。 */
 .pnl.is-danger {
@@ -3846,6 +3845,47 @@ html[data-route="lab"] .shell-content {
 .pnl.is-danger .pnl-title {
   color: var(--danger);
 }
+
+/* 实验室「高级配置」折叠块（按分组覆盖注入框架）。
+   实测该块展开占 252px，是 Purge 面板 990px 里最大的一块，
+   但属于高级可选配置，默认折叠后显著降低页面高度。
+   用原生 <details>：无需 JS 状态管理、键盘天然可达。
+   summary 的默认三角要重置，改自己画的 ▸/▾（随 [open] 切换）。 */
+.lab-adv {
+  margin-top: var(--s3);
+  border-top: 1px solid var(--line-color);
+  padding-top: var(--s2);
+}
+.lab-adv-summary {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  padding: var(--s2) 0;
+  cursor: pointer;
+  list-style: none;
+  font-size: var(--fs-body);
+  font-weight: 500;
+  color: var(--ink-1);
+}
+.lab-adv-summary::-webkit-details-marker { display: none; }
+.lab-adv-summary::marker { content: ""; }
+/* 自绘指示：折叠 ▸ / 展开 ▾ */
+.lab-adv-caret::before {
+  content: "▸";
+  display: inline-block;
+  width: 12px;
+  color: var(--ink-3);
+  font-size: var(--fs-xs);
+}
+.lab-adv[open] .lab-adv-caret::before { content: "▾"; }
+.lab-adv-summary:hover { color: var(--accent); }
+.lab-adv-summary:focus-visible {
+  outline: 2px solid rgba(79, 140, 255, 0.7);
+  outline-offset: 2px;
+  border-radius: var(--r-sm);
+}
+.lab-adv-title { flex: 0 0 auto; }
+.lab-adv-count { flex: 0 0 auto; }
 
 /* 工具条上的标签 */
 .bar-label {

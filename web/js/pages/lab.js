@@ -501,14 +501,33 @@ function view(s) {
         <textarea id="lab-purge-inject" rows="6" maxlength="${esc(st.purgeInjectMaxChars || 12000)}" placeholder="留空则注入内置的「任务优先、直接执行」框架。" aria-label="Purge 指令清洗注入框架">${esc(st.purgeInject || "")}</textarea>
         <p class="form-hint">内容会原样放到 system 提示词头部（不参与清洗），不会执行任何脚本。</p>
       </div>
-      <div class="form-row" style="margin-top:10px">
-        <label>按分组覆盖注入框架（可选：一条规则 = <strong>多个分组</strong>共用一段注入词；点「选择分组」从分组管理里下拉多选，也可直接输入分组名后回车；分组名不区分大小写和 <code>.</code> <code>-</code> 分隔符；一条都没选即删除该行，未列出的分组用上面的全局/默认框架）</label>
-        <div id="lab-purge-by-model">
-          ${byModelRowsHtml(st)}
+      ${/* 「按分组覆盖注入框架」默认折叠。
+           实测这块占 252px（label 37 + 规则列表 166 + 添加按钮 31 + 提示 18），
+           是整个 Purge 面板 990px 里最大的一块，但它是**高级可选配置**，
+           不是主流程。用原生 <details> 折叠：
+             · 无需 JS 状态管理（store 不加字段）
+             · 键盘可达性天然支持（Tab 聚焦 + Enter/Space 切换）
+             · 无手写 aria-expanded
+           summary 里带规则计数 —— 否则折叠后用户看不到「已配过几条」，
+           那是一个看不见的状态。 */ ""}
+      <details class="lab-adv" data-lab-by-model-details>
+        <summary class="lab-adv-summary">
+          <span class="lab-adv-caret" aria-hidden="true"></span>
+          <span class="lab-adv-title">按分组覆盖注入框架</span>
+          <span class="bdg is-plain is-muted lab-adv-count">${(() => {
+            const n = byModelRows(st).length;
+            return n ? `已配置 ${n} 条` : "未配置规则";
+          })()}</span>
+        </summary>
+        <div class="form-row" style="margin-top:var(--s3)">
+          <label>可选：一条规则 = <strong>多个分组</strong>共用一段注入词；点「选择分组」从分组管理里下拉多选，也可直接输入分组名后回车；分组名不区分大小写和 <code>.</code> <code>-</code> 分隔符；一条都没选即删除该行，未列出的分组用上面的全局/默认框架</label>
+          <div id="lab-purge-by-model">
+            ${byModelRowsHtml(st)}
+          </div>
+          <button type="button" class="btn btn-sm btn-ghost" data-act="add-by-model" style="margin-top:6px">${icon("plus", 13)} 添加规则</button>
+          ${suppressedHint(st)}
         </div>
-        <button type="button" class="btn btn-sm btn-ghost" data-act="add-by-model" style="margin-top:6px">${icon("plus", 13)} 添加规则</button>
-        ${suppressedHint(st)}
-      </div>
+      </details>
       <div class="save-bar">
         <span class="save-note">保存后立即生效，无需重启。</span>
         <button type="button" class="btn btn-primary" data-act="save-purge" ${s.saving ? "disabled" : ""}>
@@ -833,6 +852,9 @@ function bind() {
     const box = container.querySelector("#lab-purge-by-model");
     if (!box) return;
     box.insertAdjacentHTML("beforeend", byModelRow("", "", box.children.length));
+    // 折叠状态下点「添加规则」必须自动展开，否则用户加了却看不到
+    const details = box.closest("details");
+    if (details) details.open = true;
     // 新建行直接拉开下拉：用户点「添加规则」紧接着就是要选模型
     const fresh = box.lastElementChild;
     if (fresh) openPicker(fresh);
