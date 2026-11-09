@@ -1123,12 +1123,12 @@ function authSection(s) {
         ...cfg,
         extraFields: `
           <div class="form-row">
-            <label>控制台 Cookie（可选，查额度用）</label>
-            <textarea rows="2" data-import-field="odSession" placeholder="登录 open-design.ai/cloud 后 F12 → Request Headers → Cookie 整段粘贴；不填也能聊天"></textarea>
+            <label for="import-od-session">控制台 Cookie（可选，查额度用）</label>
+            <textarea id="import-od-session" rows="2" data-import-field="odSession" placeholder="登录 open-design.ai/cloud 后 F12 → Request Headers → Cookie 整段粘贴；不填也能聊天" aria-label="控制台 Cookie（可选，查额度用）"></textarea>
           </div>
           <div class="form-row">
-            <label>workspaceId（可选）</label>
-            <input type="text" data-import-field="odWorkspaceId" placeholder="留空自动取 workspaces/current">
+            <label for="import-od-workspace">workspaceId（可选）</label>
+            <input id="import-od-workspace" type="text" data-import-field="odWorkspaceId" placeholder="留空自动取 workspaces/current" aria-label="workspaceId（可选）">
           </div>`,
       }
     : cfg;

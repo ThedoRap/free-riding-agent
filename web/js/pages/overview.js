@@ -59,7 +59,9 @@ function serviceHealth(d, now = Date.now()) {
 function authText(settings) {
   if (!settings) return `<span class="kv-warn">读取设置失败，无法确认鉴权状态</span>`;
   if (settings.gatewayApiKeySet) {
-    const hint = settings.gatewayApiKeyHint ? ` · Key 尾号 ${esc(settings.gatewayApiKeyHint)}` : "";
+    // hint 由服务端拼成 `****<尾号>`（settings-service.js），这里直接展示，
+    // 不要再补「尾号」二字 —— 否则会读成「尾号 ****abcd」的双重掩码观感。
+    const hint = settings.gatewayApiKeyHint ? ` · <code>${esc(settings.gatewayApiKeyHint)}</code>` : "";
     return `<span class="kv-ok">Bearer 已启用${hint}</span>`;
   }
   return `<span class="kv-warn">未启用 · /v1/* 不校验 API Key</span>`;

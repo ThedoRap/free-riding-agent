@@ -1943,7 +1943,8 @@ html[data-theme="light"] .add-relay-menu-item:hover { background: #f1f5f9; }
   align-items: center;
   justify-content: center;
   gap: 5px;
-  /* 点击目标：桌面 ≥32px 高（原 25px），移动端在 @media 里抬到 44px。 */
+  /* 点击目标：桌面 32px 高（原 25px）。移动端由 @media (max-width:640px)
+     里的 `.tab, .tab-chip, .tab-more { min-height:44px }` 抬到 44px。 */
   min-height: 32px;
   padding: 0 12px;
   border-radius: 99px;
@@ -2741,8 +2742,10 @@ html[data-theme="light"] .baidu-qr-alt { border-top-color: #e2e8f0; }
   .date-range input[type="date"] { flex: 1 1 42%; min-width: 0; }
   .date-presets { width: 100%; justify-content: flex-start; }
 
-  /* 触控目标放大 */
-  .tab, .tab-chip, .tab-more { min-height: 40px; }
+  /* 触控目标放大。这里是**唯一**的移动端尺寸来源：
+     640px 以下的 .tab / .tab-chip 走这条，桌面尺寸由各自基础规则给。
+     原来写 40px，低于触控下限 44（任务清单 B 的要求），现抬到 44。 */
+  .tab, .tab-chip, .tab-more { min-height: 44px; }
   .btn { min-height: 38px; }
   .btn-sm { min-height: 34px; }
 
