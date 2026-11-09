@@ -146,7 +146,12 @@ export async function navigate() {
   // 不用 :has(th:nth-child(n)) 按列数探测 —— 那种写法会随页面改版静默失效。
   document.documentElement.setAttribute("data-route", name);
   document.querySelectorAll("[data-nav]").forEach((a) => {
-    a.classList.toggle("active", a.dataset.nav === name);
+    // 用 .is-on 而不是 .active：导航项类名在 task-4 从 .nav-item 改成 .shell-navitem，
+    // 配套的选中态样式是 .shell-navitem.is-on（左 2px 实线 + 轻微底色）。
+    // 原来这里加的是 .active —— CSS 里只有旧的 .nav-item.active，早已失效，
+    // 导致桌面端和移动端的「当前页高亮」都不显示。
+    // .is-on 是本项目表示「选中态」的统一类名（chip / pg-btn 同用）。
+    a.classList.toggle("is-on", a.dataset.nav === name);
     if (a.dataset.nav === name) a.setAttribute("aria-current", "page");
     else a.removeAttribute("aria-current");
   });
