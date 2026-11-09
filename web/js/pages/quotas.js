@@ -36,6 +36,8 @@ const store = createStore({
   error: null,
   source: "all",
   collapsed: null,
+  // 每个渠道组各自的页码：749 个账号全平铺会到 4.3 屏，改为每页 50 行。
+  quotaPages: {},
 });
 let container = null;
 let unsubscribe = null;
@@ -136,7 +138,7 @@ function accountLine(item) {
  *   百分比轴账号 → 取最紧窗口的剩余比例；
  *   多种并存     → 主数字用额度轴，另起行标注其它口径。
  */
-function familyCard(family, items) {
+function familyCard(family, items, s) {
   if (family === "museweb") {
     const valid = items.filter((item) => !item.error && item.creditSummary?.displayKind === "museweb");
     let weeklyRemaining = null;
@@ -249,8 +251,23 @@ function familyCard(family, items) {
   if (errors > 0) {
     parts.push(`<div class="quota-bind-line error-text">${errors} 个账号查询失败</div>`);
   }
-  // 组内账号明细（一行一个）
-  parts.push(`<div class="quota-accounts">${items.map(accountLine).join("")}</div>`);
+  // 组内账号明细（一行一个），**分页渲染**。
+  // 749 个账号全平铺时，单是 OpenCode 组就 3538px（154 行），
+  // 整页 3912px / 4.3 屏。渠道折叠只能折叠整组，
+  // 用户想看完一个渠道仍要滚 3 屏。改为每页 50 行，
+  // 分页器只在超出时出现（与 accounts 页一致的做法）。
+  const PER_PAGE = 50;
+  const totalPages = Math.max(1, Math.ceil(items.length / PER_PAGE));
+  const curPage = Math.min(Math.max(1, s?.quotaPages?.[family] || 1), totalPages);
+  const pageItems = totalPages > 1 ? items.slice((curPage - 1) * PER_PAGE, curPage * PER_PAGE) : items;
+  parts.push(`<div class="quota-accounts">${pageItems.map(accountLine).join("")}</div>`);
+  if (totalPages > 1) {
+    parts.push(`<div class="pager quota-pager">
+      <button type="button" class="pg-btn" data-quota-page="${esc(family)}" data-quota-page-dir="prev" ${curPage <= 1 ? "disabled" : ""} aria-label="上一页">上一页</button>
+      <span class="pg-total">第 <span class="num">${curPage}</span> / ${totalPages} 页 · 共 <span class="num">${items.length}</span> 个账号</span>
+      <button type="button" class="pg-btn" data-quota-page="${esc(family)}" data-quota-page-dir="next" ${curPage >= totalPages ? "disabled" : ""} aria-label="下一页">下一页</button>
+    </div>`);
+  }
 
   return `<div class="account-card family-card">
     ${channelLogo(family, 22)}
@@ -343,15 +360,11 @@ function view(s) {
     agg.tokenAccounts > 0 ? `永久词元 ${fmtToken(agg.tokenOnly)}` : null,
     agg.minPct !== null ? `最紧 ${agg.minPct.toFixed(0)}%` : null,
   ].filter(Boolean).join(" · ") || "—";
-  // 空值态（Lead 要求）：`—` 孤零零挂着看不出是「没数据」「加载中」还是「查询失败」。
-  // 这里明确区分三种：
-  //   · 全部账号都查询失败 → 短横线用 --ink-4 + 「查询失败」小字
-  //   · 有账号但没有任何额度轴 → 短横线用 --ink-4 + 「无额度数据」
-  //   · 正常有值 → 显示数值
+  // 失败态标记：749 个账号全查询失败时（本地环境常见），
+  // 「剩余总额 —」是无效信息 —— 显示「不可用 / 全部查询失败」比一个孤立的
+  // 短横线明确，用户能立刻判断是「没数据」还是「后端挂了」。
   const allFailed = filtered.length > 0 && agg.errors >= filtered.length;
-  const noAxes = agg.total <= 0 && agg.minPct === null && agg.balanceAccounts === 0 && agg.tokenAccounts === 0;
   const remainEmpty = remainLabel === "—";
-  const emptyKind = remainEmpty ? (allFailed ? "查询失败" : noAxes ? "无额度数据" : "未返回") : null;
   // 汇总进度条：只有存在真分母（额度轴）时才画。
   // 只有余额 / 只有百分比时用最紧窗口比例；两者都没有就不画空条。
   const overallPct = agg.total > 0
@@ -380,9 +393,11 @@ function view(s) {
       <div class="strip-cell">
         <div class="strip-label">剩余总额</div>
         ${remainEmpty
-          ? `<div class="strip-value is-empty" title="${esc(emptyKind)}">—</div>`
+          ? `<div class="strip-value is-empty" style="font-size:var(--fs-h2)">不可用</div>`
           : `<div class="strip-value" style="color:${pctColor}">${esc(remainLabel)}</div>`}
-        <div class="strip-sub">${remainEmpty ? esc(emptyKind) : `${families.length} 个渠道${overallPct !== null ? ` · ${overallPct.toFixed(0)}%` : ""}`}</div>
+        <div class="strip-sub">${remainEmpty
+          ? (allFailed ? "全部查询失败" : "无额度数据")
+          : `${families.length} 个渠道${overallPct !== null ? ` · ${overallPct.toFixed(0)}%` : ""}`}</div>
       </div>
       <div class="strip-cell">
         <div class="strip-label">渠道</div>
@@ -392,7 +407,12 @@ function view(s) {
       <div class="strip-cell">
         <div class="strip-label">查询失败</div>
         <div class="strip-value ${agg.errors ? "is-bad" : ""}">${agg.errors}</div>
-        <div class="strip-sub">${agg.errors ? (allFailed ? "全部失败 · 请检查凭据" : "需重试") : "全部成功"}</div>
+        <div class="strip-sub">${agg.errors ? (allFailed ? "请检查上游凭据" : "需重试") : "全部成功"}</div>
+      </div>
+      <div class="strip-cell">
+        <div class="strip-label">可用账号</div>
+        <div class="strip-value">${filtered.length - agg.errors}</div>
+        <div class="strip-sub">${agg.errors ? `${agg.errors} 个不可查询` : "全部可查询"}</div>
       </div>
     </div>
 
@@ -425,7 +445,7 @@ function view(s) {
               </button>
             </div>
             <div ${isCollapsed ? "hidden" : ""}>
-              ${familyCard(family, items)}
+              ${familyCard(family, items, s)}
             </div>
           </section>`;
         }).join("")}
@@ -464,8 +484,17 @@ function bind() {
     base[family] = !base[family];
     store.set({ collapsed: base });
   });
+  on(container, "click", "[data-quota-page]", (_e, el) => {
+    const family = el.dataset.quotaPage;
+    const dir = el.dataset.quotaPageDir;
+    const s = store.get();
+    const cur = s.quotaPages?.[family] || 1;
+    const next = Math.max(1, cur + (dir === "next" ? 1 : -1));
+    store.set({ quotaPages: { ...(s.quotaPages || {}), [family]: next } });
+  });
   on(container, "change", "#quota-source", (_e, el) => {
-    store.set({ source: el.value || "all" });
+    // 换来源时重置页码，否则会停在上一来源的第 N 页而在新来源里显示空
+    store.set({ source: el.value || "all", quotaPages: {} });
   });
 }
 

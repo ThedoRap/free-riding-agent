@@ -1649,14 +1649,14 @@ function view(s) {
         <div class="strip-sub">7 天内</div>
       </div>
       <div class="strip-cell">
-        <div class="strip-label">探测失败</div>
+        <div class="strip-label">已拒绝</div>
         <div class="strip-value ${probeFailN ? "is-bad" : ""}">${probeFailN}</div>
-        <div class="strip-sub">${probeFailN ? "凭据可能失效" : "全部通过"}</div>
+        <div class="strip-sub">${probeFailN ? "上游明确拒绝" : "无拒绝"}</div>
       </div>
       <div class="strip-cell">
-        <div class="strip-label">未知状态</div>
+        <div class="strip-label">待确认</div>
         <div class="strip-value ${unknownN ? "is-warn" : ""}">${unknownN}</div>
-        <div class="strip-sub">需探测确认</div>
+        <div class="strip-sub">未探测过</div>
       </div>
     </div>
 

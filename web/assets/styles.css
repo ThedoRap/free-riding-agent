@@ -4101,6 +4101,22 @@ html[data-route="lab"] .shell-content {
   .rl-tbl thead th:nth-child(4),
   .rl-tbl tbody td:nth-child(4) { display: none; }
 }
+
+/* 「操作」列按内容定宽，不参与剩余宽度分配。
+   实测：4 个按钮合计 156px（32+60+32+32）+ 3 个 gap(4) = 168px + td padding 24
+   = 192px 是内容真实需求；而 td 原宽 322px（1440）/ 560px（2924），
+   多出的 130/368px 全是空白 —— 表格把剩余宽度平摊给了所有列。
+   用 width:1% + white-space:nowrap 让浏览器把这一列压到内容宽，
+   剩余宽度自然流向「名称/地址」这类需要空间的列。
+   （width:1% 是 table 布局的惯用技巧：不指定绝对宽，只声明「尽量小」，
+     浏览器仍会保证内容不被裁切。） */
+.rl-tbl thead th:last-child,
+.rl-tbl tbody td:last-child {
+  width: 1%;
+  white-space: nowrap;
+}
+.rl-actions { flex-wrap: nowrap; }
+
 @media (max-width: 640px) {
   .rl-tbl thead th:nth-child(2),
   .rl-tbl tbody td:nth-child(2) { display: none; }
