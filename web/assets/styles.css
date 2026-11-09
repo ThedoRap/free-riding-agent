@@ -4740,10 +4740,11 @@ html[data-route="lab"] .shell-content {
   .acc-tbl tbody tr[data-account-toggle] {
     position: relative;
   }
-  /* 额度列让出 14px 给指示符：实测内容右缘 365、td 右界 377、padding-right 12px，
-     ::after 若放在 right:16 会压住内容 4px。把 padding-right 从 12 加到 26，
-     内容右缘退到 351，::after 占 361..372，间隙 10px。 */
-  .acc-tbl tbody td.col-num:not(.acc-exp) {
+  /* 额度列右侧留出 26px，给展开指示符 ::after 让位。
+     用 .acc-quota 语义类而不是 td.col-num:not(.acc-exp) ——
+     后者会命中该表格未来新增的所有数值列，静默给它们加上 26px 右 padding。
+     也不用 nth-child(4)：列顺序一变就错位。 */
+  .acc-tbl tbody td.acc-quota {
     padding-right: 26px;
   }
   .acc-tbl tbody tr[data-account-toggle]::after {

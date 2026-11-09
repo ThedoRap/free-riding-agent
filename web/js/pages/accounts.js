@@ -774,7 +774,7 @@ function accountRow(a, s) {
     </td>
     <td class="acc-fam">${family === a.provider ? familyMeta(family).label : `${familyMeta(family).label} · ${meta?.label || a.provider}`}</td>
     <td>${statusBadge(a.status, { locallyExpired: a.locallyExpired, probe: a.lastProbe })}</td>
-    <td class="col-num">
+    <td class="col-num acc-quota">
       ${pct === null
         ? `<span class="acc-none">—</span>`
         : `<div class="meter-row"><div class="meter"><div class="meter-fill ${pct >= 90 ? "is-bad" : pct >= 70 ? "is-warn" : ""}" style="width:${pct}%"></div></div><span class="num">${Math.round(pct)}%</span></div>`}
@@ -1696,7 +1696,7 @@ function view(s) {
             })}</div>`
           : `<div class="tbl-wrap"><table class="tbl acc-tbl">
               <thead><tr>
-                <th>账号</th><th>渠道</th><th>状态</th><th class="col-num">额度</th><th class="col-num"></th>
+                <th>账号</th><th>渠道</th><th>状态</th><th class="col-num acc-quota">额度</th><th class="col-num"></th>
               </tr></thead>
               <tbody>${pageList.map((a) => accountRow(a, s)).join("")}</tbody>
             </table></div>
