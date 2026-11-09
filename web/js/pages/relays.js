@@ -217,7 +217,7 @@ function relayRow(r) {
         ${isSocksDisplay(r)
           ? `<span title="SOCKS5 隧道直连目标，不经过 HTTP 中继">${esc(maskSocks(r.url))}</span>`
           : `<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(r.url)}">${esc(urlLabel)}</span>`}
-        ${!isSocksDisplay(r) ? `<button type="button" class="icon-btn" style="width:24px;height:24px" data-copy-url="${esc(r.url)}" title="复制 URL" aria-label="复制中继 ${esc(r.name || r.id)} 的 URL">${icon("copy", 11)}</button>` : ""}
+        ${!isSocksDisplay(r) ? `<button type="button" class="icon-btn" style="width:28px;height:28px" data-copy-url="${esc(r.url)}" title="复制 URL" aria-label="复制中继 ${esc(r.name || r.id)} 的 URL">${icon("copy", 11)}</button>` : ""}
       </div>
     </div>
     <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;justify-content:flex-end">

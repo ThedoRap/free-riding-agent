@@ -3061,7 +3061,8 @@ html[data-theme="light"] .baidu-qr-alt { border-top-color: #e2e8f0; }
 .term-msg { flex: 1 1 auto; min-width: 0; }
 .term-line.lv-warn .term-msg { color: #fcd34d; }
 .term-line.lv-error .term-msg { color: #fca5a5; }
-.term-empty { padding: 14px 4px; color: #5f6a7f; }
+/* 终端空态：底色是深色终端面板，和 .term-time 用同一个可读灰（原 #5f6a7f 只有 3.57） */
+.term-empty { padding: 14px 4px; color: #9aa7bd; }
 /* 回到底部：用户往上翻历史时浮动出现 */
 .term-jump {
   position: sticky;
