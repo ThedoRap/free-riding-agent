@@ -2512,17 +2512,19 @@ html[data-theme="light"] .baidu-qr-status.is-warn { color: #b45309; }
   .schedule-bulk { flex-direction: column; align-items: stretch; gap: 12px; }
 }
 
-/* 任务计划表：「启用」列按内容定宽。
-   实测该列 62px，里面只有一个 .switch 滑块（32×16），右侧空 30px。
-   表格是 table-layout:auto —— 实测 width:1% + min-width:48px 仍然算出 62px
-   （auto 布局下 1% 只是「尽量小」的提示，实际由内容+浏览器最小宽度决定）。
-   改用固定 44px：th 文字「启用」22px + padding 16px = 38px，留 6px 呼吸。
-   让出的 18px 流向「任务」「目标渠道」两个长文本列。 */
+/* 任务计划表：「启用」列 62px 是精确需求，不要收窄。
+   ── 这一列曾被我误改过，记录实测数据避免重复犯错 ──────────
+   .switch 滑块   38 x 22 px
+   td padding     12 x 12 px（td 用的是 var(--s3)，不是 --s2）
+   → 精确需求 = 38 + 12 + 12 = 62px，余量 0。
+   一度改成 44px，实测 td.scrollWidth=50 / clientWidth=44，
+   溢出 6px（滑块右侧被切一半）—— 那是错的，已回退。
+   注意 .switch 高度 22px 低于 32px 触摸下限，是既有问题，
+   统一在组 C 收尾时处理，不在此处单独改（会影响全站所有开关）。 */
 .sch-tbl thead th:nth-child(3),
 .sch-tbl tbody td:nth-child(3) {
-  width: 44px;
-  min-width: 44px;
-  max-width: 44px;
+  width: 62px;
+  min-width: 62px;
   white-space: nowrap;
 }
 

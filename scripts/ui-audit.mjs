@@ -29,6 +29,21 @@ const VIEWS = [
   { n: "tablet", w: 820, h: 1000 },
   { n: "mobile", w: 390, h: 844 },
 ];
+
+// ── 已知问题基线 ────────────────────────────────────────────────
+// .switch（label 伪装的开关）实测 38x22px，高度 22 < 32 触摸下限。
+// 这是既有问题，不是回归；检查器之前查不到是因为选择器里没有 .switch。
+// 修法见 TASK-9（::before 透明扩展命中区到 54x32）。
+// 这里显式记录基线数字，输出时区分「已知」与「新增」，而不是注释掉检查
+// —— 注释掉会让这段代码永远没人恢复，也会让审计假装全绿。
+//
+// 基线 60 = 4 个桌面级视口（wide/fhd/desktop/tablet）× 15 处
+//   tasks-schedule 10 + groups 2 + relays 1 + apikeys 2 = 15
+// mobile 视口不计：表格横向滚动，视口外的 .switch offsetParent 为 null，
+// 按 visible() 定义不算「可见」，这不是漏报。
+const SWITCH_TINY_KNOWN = 60;
+const SWITCH_TINY_NOTE = "待修 TASK-9：::before 扩展命中区到 54x32";
+
 const browser = await chromium.launch({ executablePath: "C:/Program Files/Google/Chrome/Application/chrome.exe", headless: true });
 const report = [];
 for (const v of VIEWS) {
@@ -110,7 +125,10 @@ for (const v of VIEWS) {
         }
         return { color: acc, gradient: null };
       };
-      const sel = "a,button,input,select,textarea,[role=button],[tabindex]";
+      // label.switch 必须进来：它的真实控件是伪装成滑块的 <input type=checkbox>，
+      // 而 .switch 本身高 22px，低于 32px 触摸下限 —— 早期选择器只有
+      // a/button/input/select/textarea，看不到它（input 被隐藏成 0x0，也被尺寸过滤掉）。
+      const sel = "a,button,input,select,textarea,[role=button],[tabindex],label.switch,.switch";
       // 路由容器 main#view（tabindex=-1）不是控件，它没有任何可访问名属正常。
       // 之前把它算进 noName 会逼出一种「给容器加 aria-label 消除告警」的假修法。
       const interactive = [...document.querySelectorAll(sel)]
@@ -343,7 +361,7 @@ for (const v of VIEWS) {
         }
       }
 
-      // ⑤ 文本截断：只看元素自身文本节点被切，且没给 title/aria-label
+      // ⑤a 文本截断：只看元素自身文本节点被切，且没给 title/aria-label
       for (const el of document.querySelectorAll("*")) {
         if (!visible(el)) continue;
         const cs = getComputedStyle(el);
@@ -358,6 +376,27 @@ for (const v of VIEWS) {
           tag: el.tagName.toLowerCase(),
           cls: String(el.className || "").slice(0, 28),
           sw: el.scrollWidth, cw: el.clientWidth, text: txt.slice(0, 30),
+        });
+      }
+
+      // ⑤b 单元格溢出：td/th 的内容需求宽 > 可用宽。
+      // 与 ⑤a 是**两个不同指标** —— ⑤a 要求 overflow:hidden 且元素只含文本；
+      // 而 td 默认 overflow:visible，内容照样可能超出格子（被相邻列压住或裁掉）。
+      // 实测踩过：启用列 44px，td.scrollWidth=50 / clientWidth=44，
+      // 滑块右侧被切 6px，但当时所有指标都是 0（表头没截断、元素不重叠）。
+      // 注意 scrollWidth 含 padding-left 不含 padding-right（CSS 规范行为），
+      // 所以判据只能用 scrollWidth vs clientWidth，不能自己加 padding。
+      for (const el of document.querySelectorAll("td, th")) {
+        if (!visible(el)) continue;
+        if (el.scrollWidth <= el.clientWidth) continue;
+        layout.cellOverflow = layout.cellOverflow || [];
+        layout.cellOverflow.push({
+          tag: el.tagName.toLowerCase(),
+          cls: String(el.className || "").slice(0, 24),
+          row: el.parentElement ? [...el.parentElement.children].indexOf(el) : -1,
+          sw: el.scrollWidth, cw: el.clientWidth,
+          over: el.scrollWidth - el.clientWidth,
+          text: (el.textContent || "").trim().slice(0, 24),
         });
       }
 
@@ -461,6 +500,7 @@ for (const v of VIEWS) {
         gridFlat: layout.gridFlat.length,
         overlap: layout.overlap.length,
         truncated: layout.truncated.length,
+        cellOverflow: (layout.cellOverflow || []).length,
         gapOutlier: layout.gapOutlier.length,
         wideUnbounded: layout.wideUnbounded.length,
       };
@@ -499,7 +539,13 @@ writeFileSync(OUT, JSON.stringify(report, null, 1));
 for (const r of report) {
   const flags = [];
   if (r.hOverflow > 1) flags.push(`HOVERFLOW+${r.hOverflow}`);
-  if (r.tinyCount) flags.push(`tiny=${r.tinyCount}`);
+  // tiny 分两类：.switch 是已知的既有问题（38x22 低于 32 触摸下限），
+  // 其余 tiny 才是需要立即处理的。不注释检查、不假装全绿 ——
+  // 之前 tiny=0 是因为选择器根本没查 .switch，不是真的没问题。
+  const tinySwitch = (r.tiny || []).filter((t) => /switch/.test(t.cls || "")).length;
+  const tinyOther = r.tinyCount - tinySwitch;
+  if (tinyOther > 0) flags.push(`tiny=${tinyOther}`);
+  if (tinySwitch > 0) flags.push(`tiny-switch=${tinySwitch}(已知)`);
   if (r.noName.length) flags.push(`noname=${r.noName.length}`);
   if (r.lowContrastCount) flags.push(`lowContrast=${r.lowContrastCount}`);
   if (r.brokenImgs.length) flags.push(`badImg=${r.brokenImgs.length}`);
@@ -514,6 +560,7 @@ for (const r of report) {
     if (c.gridFlat) parts.push(`grid=${c.gridFlat}`);
     if (c.overlap) parts.push(`ovl=${c.overlap}`);
     if (c.truncated) parts.push(`trunc=${c.truncated}`);
+    if (c.cellOverflow) parts.push(`cellOvf=${c.cellOverflow}`);
     if (c.gapOutlier) parts.push(`gap=${c.gapOutlier}`);
     if (c.wideUnbounded) parts.push(`wide=${c.wideUnbounded}`);
     flags.push(`LAYOUT:${parts.join(",")}`);
@@ -540,8 +587,32 @@ for (const r of longest) {
 // 必须单独看得见，不能被 tiny/noname 的 0 掩盖。
 const layoutRows = report.filter((r) => r.layout?.total);
 const layoutTotal = report.reduce((s, r) => s + (r.layout?.total || 0), 0);
-console.log(`\n布局缺陷（独立指标）: 共 ${layoutTotal} 处`);
-if (!layoutTotal) {
+
+// ── 已知问题汇总 ────────────────────────────────────────────────
+// 把「已知待修」和「本轮新增」分开报，避免用一个数字掩盖两类问题。
+{
+  const allTiny = report.flatMap((r) => (r.tiny || []).map((t) => ({ ...t, view: r.view, route: r.route })));
+  const swTiny = allTiny.filter((t) => /switch/.test(t.cls || ""));
+  const otherTiny = allTiny.filter((t) => !/switch/.test(t.cls || ""));
+  const swTotalNote = swTiny.length >= SWITCH_TINY_KNOWN
+    ? `（基线 ${SWITCH_TINY_KNOWN}，${SWITCH_TINY_NOTE}）`
+    : `（基线 ${SWITCH_TINY_KNOWN}，低于基线，可能是部分页面未渲染）`;
+  if (swTiny.length || otherTiny.length) {
+    console.log(`\n已知问题: `);
+    if (swTiny.length) {
+      const byRoute = {};
+      for (const t of swTiny) byRoute[t.route] = (byRoute[t.route] || 0) + 1;
+      console.log(`  .switch 尺寸 38x22 < 32 触摸下限: ${swTiny.length} 处 ${swTotalNote}`);
+      console.log(`    按路由: ${Object.entries(byRoute).map(([k, v]) => k + "=" + v).join(" ")}`);
+    }
+    if (otherTiny.length) {
+      console.log(`  其他 tiny: ${otherTiny.length} 处（需要处理）`);
+      for (const t of otherTiny.slice(0, 6)) console.log(`    ${t.view}/${t.route} ${t.tag}.${t.cls} ${t.w}x${t.h}`);
+    }
+  }
+}
+
+console.log(`\n布局缺陷（独立指标）: 共 ${layoutTotal} 处`);if (!layoutTotal) {
   console.log("  无");
 } else {
   const KIND = [
@@ -550,6 +621,7 @@ if (!layoutTotal) {
     ["gridFlat", "多栏网格未生效"],
     ["overlap", "元素重叠"],
     ["truncated", "文本被截断"],
+    ["cellOverflow", "单元格内容溢出"],
     ["gapOutlier", "间距不一致"],
     ["wideUnbounded", "宽屏内容未收窄"],
   ];
