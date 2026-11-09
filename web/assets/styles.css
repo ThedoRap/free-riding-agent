@@ -2995,9 +2995,12 @@ html[data-theme="light"] .nav { background: #fff; }
   height: 40px;
   display: flex;
   align-items: center;
-  /* 右对齐走 flex，不走 text-align：flex 容器里 text-align 对块级子项无效，
-     实测 textAlign 会算成 start，数值贴左反而破坏「数字优先」的读法。 */
-  justify-content: flex-end;
+  /* 左对齐：标签与数值同起点，读起来是「一列数字」，不是对角线。
+     ── 为什么不再是 flex-end ────────────────────────────────
+     原实现标签左对齐、数值右对齐，在 226px 的格子里还行；但宽屏每格
+     275px+ 时两者被拉到单元格两端，中间空出 200px，看起来像两个不相关
+     的东西。数字优先靠的是等宽 + 字号 + 位置一致，不是靠贴右边。 */
+  justify-content: flex-start;
   font-family: var(--mono);
   font-size: var(--fs-display);
   font-weight: 600;
@@ -3007,7 +3010,7 @@ html[data-theme="light"] .nav { background: #fff; }
   color: var(--ink-1);
   white-space: nowrap;
   overflow: hidden;
-  text-align: right;
+  text-align: left;
 }
 /* 数值异常：改前景色 + 前置 6px 方块，不加底色（底色会破坏那条细线的干净） */
 .strip-value.is-bad { color: var(--danger); }
@@ -3379,27 +3382,46 @@ html[data-theme="light"] .nav { background: #fff; }
   align-items: start;
 }
 
-/* 键值列表：左键右值，行间细线，行高 40 与表格一致 */
-.kv { display: flex; flex-direction: column; }
-.kv > * { border-bottom: 1px solid var(--line-color); }
-.kv > *:last-child { border-bottom: 0; }
+/* 键值列表：**两列网格，键值同行**。
+   ── 这里修的是一个真实布局 bug ────────────────────────────
+   原来 `.kv { display:flex; flex-direction:column }` 让 .kv-k 和 .kv-v
+   变成上下两个 flex 项，于是「OpenAI Base URL」和它的值各占一行（y 相差 40px），
+   整个「接入信息」看起来像表格断成两半。实测 1440/1920/2924 三个宽度都错。
+   改成 grid 后：第 1 列键、第 2 列值，同一行内自动对齐。
+   行高从 40px 压到 32px —— 5 行键值占 471px 的信息密度太低。 */
+.kv {
+  display: grid;
+  grid-template-columns: minmax(140px, max-content) minmax(0, 1fr);
+  align-items: stretch;
+}
+/* 行分隔线：grid 下不能靠 .kv > * 加 border（会画在单元格内边），
+   改用每对的键与值各带下边线，视觉上连成一条横线。 */
 .kv-k,
 .kv-v {
-  min-height: 40px;
+  min-height: 32px;
   display: flex;
   align-items: center;
   padding: 0 var(--s4);
   font-size: var(--fs-body);
+  border-bottom: 1px solid var(--line-color);
+}
+/* 最后一行（倒数第二个是键、倒数第一个是值）去掉下边线 */
+.kv > .kv-k:nth-last-child(2),
+.kv > .kv-v:last-child {
+  border-bottom: 0;
 }
 .kv-k {
   color: var(--ink-2);
   background: var(--bg-soft);
+  font-weight: 500;
+  white-space: nowrap;
 }
 .kv-v {
   color: var(--ink-1);
   justify-content: flex-end;
   text-align: right;
   word-break: break-all;
+  min-width: 0;
   font-family: var(--mono);
   font-size: var(--fs-mono);
   gap: var(--s2);
@@ -3592,11 +3614,15 @@ html[data-theme="light"] .nav { background: #fff; }
   line-height: 1.2;
 }
 .shell-sub {
-  font-size: var(--fs-sm);
-  color: var(--ink-2);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  font-size: var(--fs-xs);
+  color: var(--ink-3);
+  /* 窄屏换行而不是省略。
+     ── 为什么改 ──────────────────────────────────────────
+     原来是 nowrap + ellipsis，390px 下「VPS / Cloudflare / Vercel /
+     SOCKS 出网通道」被切成「... / SO」，且没给 title，用户无从得知全称。
+     副标题只有一行文字，换行成本极低，信息完整更重要。 */
+  overflow-wrap: break-word;
+  line-height: 1.4;
 }
 .shell-actions { display: flex; align-items: center; gap: var(--s2); flex: 0 0 auto; }
 
@@ -3612,7 +3638,43 @@ html[data-theme="light"] .nav { background: #fff; }
   color: var(--ink-2);
 }
 
-.shell-content { padding: var(--s5) var(--s6) var(--s8); }
+/* 内容区：**按页面类型分档收窄并居中**。
+   ── 这里修的是 2924px 高分屏下的核心问题 ───────────────────
+   `--content-max: 1440px` 在 token 层定义了，但从来没有规则引用它 ——
+   于是一个纯粹的「死 token」。1440 窗口下看不出问题（窗口正好等于 1440），
+   一旦到 1920 / 2924，内容铺满整个可用宽度：实测 #view 宽 2680px、
+   数据带每格 523px，文字被拉到左右两极、中间大片空白，行宽过长难读。
+
+   ── 为什么分两档而不是统一 1440 ───────────────────────────
+   实测 accounts 在 2924 下：
+     1440 → 表格宽 1374，5 列各 428/533/242/138/33，行内空隙过大显稀
+     1920 → 表格宽 1854，列宽 582/724/328/187/33，比例更协调
+   管理后台是「看数据」不是「读文章」，数据页宽一点更实用；
+   表单页（settings/lab）行内是 label+control 对，太宽反而要跨屏看，
+   保持 1440。这里用 html[data-page] 而不是 :has() —— 后者按列数探测
+   会随页面改版失效（早期写过 :has(th:nth-child(9))，accounts 只有 5 列，
+   那条规则永远不会命中，是条死规则）。 */
+.shell-content {
+  padding: var(--s5) var(--s6) var(--s8);
+  width: 100%;
+  max-width: var(--content-max);
+  margin-inline: auto;
+}
+
+/* 数据展示页：表格/列表为主体，放宽到 1920 */
+html[data-route="accounts"] .shell-content,
+html[data-route="models"] .shell-content,
+html[data-route="logs"] .shell-content,
+html[data-route="quotas"] .shell-content,
+html[data-route="relays"] .shell-content {
+  max-width: 1920px;
+}
+
+/* 表单页：label + control 成对出现，过宽会让标签和输入框相距太远 */
+html[data-route="settings"] .shell-content,
+html[data-route="lab"] .shell-content {
+  max-width: 1200px;
+}
 
 @media (max-width: 960px) {
   .shell-top { padding: var(--s3) var(--s4); gap: var(--s3); }

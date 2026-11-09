@@ -23,6 +23,8 @@ const ROUTES = (process.env.ROUTES ||
   "overview,accounts,relays,models,groups,logs,tasks-schedule,tasks-logs,system-logs,apikeys,quotas,lab,settings"
 ).split(",");
 const VIEWS = [
+  { n: "wide", w: 2924, h: 1434 },   // 用户真实屏幕；宽屏收窄、数据带排布只在这里能看出来
+  { n: "fhd", w: 1920, h: 1080 },
   { n: "desktop", w: 1440, h: 900 },
   { n: "tablet", w: 820, h: 1000 },
   { n: "mobile", w: 390, h: 844 },
@@ -176,7 +178,295 @@ for (const v of VIEWS) {
         .filter((i) => i.naturalWidth === 0)
         .map((i) => ({ src: i.getAttribute("src"), alt: i.hasAttribute("alt") || i.getAttribute("alt") === "" }));
       const hOrder = [...document.querySelectorAll("h1,h2,h3,h4,h5,h6")].filter(e=>e.offsetParent!==null).map(e=>({t:e.tagName, txt:e.textContent.trim().slice(0,30)}));
-      return { hOverflow, overflowing, tinyCount: tiny.length, tiny: tiny.slice(0,10), noName: noName.slice(0,8), lowContrastCount: lowContrast.length, lowContrast: lowContrast.slice(0,12), brokenImgs: imgs.slice(0,8), headings: hOrder, scrollH: de.scrollHeight, bodyFont: getComputedStyle(document.body).fontSize, pageMetrics: (() => {
+
+      // ── 布局检查组 ────────────────────────────────────────────────
+      // 前 6 项指标（对比度/尺寸/名字/溢出/图片/网络）全部为 0 时，页面依然可能
+      // 是坏的：键值被拆成两行、面板空了一半、两栏没生效 —— 这些都不触发任何
+      // 已有告警。这里补 6 项「几何」检查，全部基于 getBoundingClientRect() /
+      // getComputedStyle() 的真实渲染值，不用「类名存不存在」这类代理指标。
+      // ── 布局检查组（全部基于几何特征，不依赖类名）───────────────
+      // 设计原则：判据必须是「渲染出来的样子」，不是「类名是不是 .pnl」。
+      // 早期版本只查自家类名白名单，换一份通用 HTML 的负例就 8 项漏 6 项。
+      const layout = {
+        kvSplit: [], panelSparse: [], gridFlat: [], overlap: [],
+        truncated: [], gapOutlier: [], wideUnbounded: [],
+      };
+      const rectOf = (el) => el.getBoundingClientRect();
+      const visible = (el) => {
+        if (!el || el.offsetParent === null) return false;
+        const cs = getComputedStyle(el);
+        if (cs.visibility === "hidden" || cs.display === "none" || Number(cs.opacity) === 0) return false;
+        const b = rectOf(el);
+        return b.width > 0 && b.height > 0;
+      };
+      const ownText = (el) => [...el.childNodes].filter((n) => n.nodeType === 3).map((n) => n.textContent).join("").trim();
+
+      // ① 键值必须同行
+      // 判据：键元素（类名含 kv-k / key / label 且短文本）与它的下一个兄弟不在同一水平线。
+      // 用「相邻兄弟」这个结构关系而不是固定类名，配合 .kv 家族的类名做补充识别。
+      for (const k of document.querySelectorAll(".kv-k, [class*='kv-k'], dt")) {
+        if (!visible(k)) continue;
+        const v = k.nextElementSibling;
+        if (!v || !visible(v)) continue;
+        const kb = rectOf(k), vb = rectOf(v);
+        const dy = Math.abs(kb.y - vb.y);
+        if (dy >= 4) {
+          layout.kvSplit.push({ key: (k.textContent || "").trim().slice(0, 24), dy: Math.round(dy), keyH: Math.round(kb.height) });
+        }
+      }
+
+      // ② 面板内容过空（不依赖类名）
+      // 判据：有边框或背景色 + 高>200 + 宽>200 + 无可视图元（img/svg/canvas/table）
+      //       + 文字密度极低（每 10000px² 少于 1.5 个字符）
+      for (const el of document.querySelectorAll("div,section,article,aside,main")) {
+        if (!visible(el)) continue;
+        const b = rectOf(el);
+        if (b.height < 200 || b.width < 200) continue;
+        const cs = getComputedStyle(el);
+        const bw = parseFloat(cs.borderTopWidth) + parseFloat(cs.borderBottomWidth);
+        const hasSurface = bw > 0 || cs.backgroundColor !== "rgba(0, 0, 0, 0)";
+        if (!hasSurface) continue;
+        // 有可视图元就跳过（表格/图表靠行高占位，文字密度天然低）
+        if (el.querySelector("img,svg,canvas,video,iframe,table")) continue;
+        // 有滚动条说明内容超出，不算空
+        if (el.scrollHeight > b.height + 4) continue;
+        const textLen = (el.textContent || "").replace(/\s+/g, "").length;
+        const density = textLen / ((b.width * b.height) / 10000);
+        if (density < 1.5) {
+          layout.panelSparse.push({
+            tag: el.tagName.toLowerCase(),
+            cls: String(el.className || "").slice(0, 24),
+            w: Math.round(b.width), h: Math.round(b.height),
+            textLen, density: +density.toFixed(2),
+          });
+        }
+      }
+
+      // ③ 多栏网格塌成单列（不依赖类名）
+      // 判据：display:grid 且宽度 > 700（宽屏该有多栏）且解析出 1 列。
+      // 例外：某个命中的 @media 规则显式设成单列（响应式设计）。
+      const responsiveSingle = (el) => {
+        for (const sheet of document.styleSheets) {
+          let list;
+          try { list = sheet.cssRules; } catch { continue; }
+          for (const r of list) {
+            if (r.type !== CSSRule.MEDIA_RULE) continue;
+            if (!window.matchMedia(r.conditionText).matches) continue;
+            for (const inner of r.cssRules) {
+              if (!inner.selectorText || !inner.style.gridTemplateColumns) continue;
+              let hit = false;
+              try { hit = el.matches(inner.selectorText); } catch { continue; }
+              if (!hit) continue;
+              const tpl = inner.style.gridTemplateColumns;
+              let depth = 0, parts = [], cur = "";
+              for (const ch of tpl) {
+                if (ch === "(") depth++;
+                if (ch === ")") depth--;
+                if (/\s/.test(ch) && depth === 0) { if (cur) parts.push(cur); cur = ""; continue; }
+                cur += ch;
+              }
+              if (cur) parts.push(cur);
+              if (parts.length === 1) return true;
+            }
+          }
+        }
+        return false;
+      };
+      for (const el of document.querySelectorAll("*")) {
+        if (!visible(el)) continue;
+        const cs = getComputedStyle(el);
+        if (cs.display !== "grid" && cs.display !== "inline-grid") continue;
+        if (cs.gridTemplateColumns === "none") continue;
+        const b = rectOf(el);
+        if (b.width < 700) continue;
+        const cols = cs.gridTemplateColumns.trim().split(/\s+/).filter(Boolean).length;
+        // 只有「有多个子项」才可能是「本该多栏」
+        if (el.children.length < 2) continue;
+        if (cols < 2 && !responsiveSingle(el)) {
+          layout.gridFlat.push({
+            tag: el.tagName.toLowerCase(),
+            cls: String(el.className || "").slice(0, 30),
+            cols, w: Math.round(b.width), tpl: cs.gridTemplateColumns.slice(0, 40),
+          });
+        }
+      }
+
+      // ④ 元素重叠（absolute 也要查）
+      // 只跳过「明确的浮层」：z-index >= 100，或类名属于 modal/toast/menu 等。
+      const FLOAT_RE = /modal|toast|menu|dropdown|backdrop|overlay|tooltip|popover|sr-only|fixed|sticky/;
+      const isFloat = (el) => {
+        const cs = getComputedStyle(el);
+        if (Number(cs.zIndex) >= 100) return true;
+        if (FLOAT_RE.test(String(el.className))) return true;
+        if (cs.position === "fixed") return true;
+        return false;
+      };
+      const overlapSeen = new Set();
+      for (const parent of document.querySelectorAll("div,section,article,aside,main,header,footer,li")) {
+        if (!visible(parent)) continue;
+        if (isFloat(parent)) continue;
+        // 排除「图标 + 控件」的合法嵌套组合：<svg> 与 <input>/<label> 叠在一起
+        // 是 checkbox/select 内嵌图标的常见写法，不是布局错误。
+        const isDecorative = (el) => {
+          const tag = el.tagName.toLowerCase();
+          return tag === "svg" || tag === "path" || tag === "use" || tag === "i"
+            || /icon|caret|arrow|chev|check|dot|glyph/.test(String(el.className && el.className.baseVal !== undefined ? el.className.baseVal : el.className));
+        };
+        const kidsAll = [...parent.children].filter((c) => visible(c) && !isFloat(c));
+        const kids = kidsAll.filter((c) => {
+          const tag = c.tagName.toLowerCase();
+          if (tag === "input" || tag === "select" || tag === "textarea" || tag === "label") {
+            // 控件自身与装饰图标重叠是正常的
+            if (kidsAll.some((o) => o !== c && isDecorative(o))) return false;
+          }
+          if (isDecorative(c)) return false;
+          return true;
+        });
+        if (kids.length < 2 || kids.length > 30) continue;
+        for (let i = 0; i < kids.length; i++) {
+          for (let j = i + 1; j < kids.length; j++) {
+            const a = rectOf(kids[i]), c = rectOf(kids[j]);
+            const ox = Math.min(a.right, c.right) - Math.max(a.left, c.left);
+            const oy = Math.min(a.bottom, c.bottom) - Math.max(a.top, c.top);
+            if (ox > 8 && oy > 8) {
+              const clsOf = (el) => (el.className && el.className.baseVal !== undefined ? el.className.baseVal : el.className) || el.tagName;
+              const k = String(clsOf(kids[i])) + "|" + String(clsOf(kids[j]));
+              if (overlapSeen.has(k)) continue;
+              overlapSeen.add(k);
+              layout.overlap.push({
+                a: String(clsOf(kids[i]) || kids[i].tagName).slice(0, 22),
+                b: String(clsOf(kids[j]) || kids[j].tagName).slice(0, 22),
+                ox: Math.round(ox), oy: Math.round(oy),
+              });
+            }
+          }
+        }
+      }
+
+      // ⑤ 文本截断：只看元素自身文本节点被切，且没给 title/aria-label
+      for (const el of document.querySelectorAll("*")) {
+        if (!visible(el)) continue;
+        const cs = getComputedStyle(el);
+        if (!/hidden|clip/.test(cs.overflowX)) continue;
+        if (/auto|scroll/.test(cs.overflowX)) continue;
+        if (el.scrollWidth <= el.clientWidth + 2) continue;
+        if (el.getAttribute("title") || el.getAttribute("aria-label")) continue;
+        const txt = ownText(el);
+        if (!txt) continue;
+        if (el.querySelector("table,div,section,ul,ol,p,span")) continue;
+        layout.truncated.push({
+          tag: el.tagName.toLowerCase(),
+          cls: String(el.className || "").slice(0, 28),
+          sw: el.scrollWidth, cw: el.clientWidth, text: txt.slice(0, 30),
+        });
+      }
+
+      // ⑥ 间距乱：所有「子项纵向排列」的容器都测（不限类名）
+      // 判据：>=3 个子项、x 基本一致（纵向流）、相邻垂直 gap 的标准差 > 8
+      //       且存在两种以上非零 gap（0 表示设计上的紧贴）
+      const std = (arr) => {
+        if (arr.length < 2) return 0;
+        const m = arr.reduce((x, y) => x + y, 0) / arr.length;
+        return Math.sqrt(arr.reduce((x, y) => x + (y - m) ** 2, 0) / arr.length);
+      };
+      for (const parent of document.querySelectorAll("div,section,ul,ol,form,nav,article,aside,main")) {
+        if (!visible(parent)) continue;
+        const pcs = getComputedStyle(parent);
+        if (pcs.display === "grid") continue; // 网格由 ③ 负责
+        const kids = [...parent.children].filter((c) => visible(c) && !isFloat(c));
+        if (kids.length < 3) continue;
+        // 纵向流判定：所有子项左边界基本一致
+        const lefts = kids.map((c) => Math.round(rectOf(c).left));
+        const sameLeft = lefts.every((x) => Math.abs(x - lefts[0]) <= 2);
+        if (!sameLeft) continue;
+        const gaps = [];
+        for (let i = 1; i < kids.length; i++) {
+          const prev = rectOf(kids[i - 1]);
+          const cur = rectOf(kids[i]);
+          gaps.push(Math.round(cur.top - prev.bottom));
+        }
+        const nz = [...new Set(gaps.filter((g) => g !== 0 && g >= 0))];
+        const sd = std(gaps);
+        if (sd > 8 && nz.length >= 2) {
+          layout.gapOutlier.push({
+            tag: parent.tagName.toLowerCase(),
+            cls: String(parent.className || "").slice(0, 26),
+            gaps: gaps.slice(0, 10), std: +sd.toFixed(1),
+          });
+        }
+      }
+
+      // ⑧ 宽屏未收窄：视口很宽但内容铺满可用宽度
+      // 判据：innerWidth > 1800 且内容实际占用的宽度 / innerWidth > 0.9。
+      // ── 为什么不找「最大的那个容器」────────────────────────
+      // 早期实现去找 `#view` 或「宽度>60%、高度>50% 的 main/div」。
+      // 换一份没有 #view 的通用页面就全落空 —— 负例 fixture 里
+      // 每个 section 都只有几十像素高，没有任何 div 满足 50% 高度条件。
+      // 改成直接量 body 的内容盒：哪怕页面只有几个短 section，
+      // body 的 scrollWidth 依然反映「内容铺到多宽」。
+      // 判据：视口 > 1800，且**文字内容的实际行宽**铺满视口。
+      // ── 为什么不用「最宽的 div」────────────────────────────
+      // 最外层容器（.app / #view / body 的直接子节点）本来就该占满，
+      // 拿它算 ratio 恒为 1，26 个视口全误报。
+      // 真正该收窄的是「承载正文的那一层」。用两种信号判定：
+      //   a) 存在 max-width 且该值 < 视口 90% —— 说明已经收窄过
+      //   b) 用最长的段落/列表项/表格的实际宽度代表行宽
+      if (window.innerWidth > 1800) {
+        const vw = document.documentElement.clientWidth || window.innerWidth;
+        // a) 找「有 max-width 限制」的内容容器
+        let constrained = false;
+        for (const el of document.querySelectorAll("body *")) {
+          const cs = getComputedStyle(el);
+          const mw = cs.maxWidth;
+          if (!mw || mw === "none") continue;
+          const mwPx = mw.endsWith("px") ? parseFloat(mw) : (mw.endsWith("%") ? (parseFloat(mw) / 100) * vw : null);
+          // mwPx <= vw 就算「已经声明了上限」：1920 视口下 max-width:1920px
+          // 是**设计意图**（这一档就是这么宽），不是「忘记收窄」。
+          // 只有完全没有 max-width、或 max-width 大到等于视口时才继续判定。
+          if (mwPx && mwPx <= vw * 1.02) { constrained = true; break; }
+        }
+        if (!constrained) {
+          // b) 量正文行宽：取最长的 p/li/td/h1-h3 的宽度
+          let lineW = 0;
+          let sample = null;
+          for (const el of document.querySelectorAll("p,li,td,h1,h2,h3,article,section")) {
+            if (!visible(el)) continue;
+            const txt = (el.textContent || "").trim();
+            if (txt.length < 20) continue;
+            const b = rectOf(el);
+            if (b.width > lineW) { lineW = b.width; sample = el; }
+          }
+          if (lineW === 0) {
+            // 页面只有短文本（如负例 fixture）：退回 body 内容盒宽度
+            const bodyCs = getComputedStyle(document.body);
+            lineW = document.body.getBoundingClientRect().width
+              - (parseFloat(bodyCs.paddingLeft) || 0)
+              - (parseFloat(bodyCs.paddingRight) || 0);
+          }
+          const ratio = lineW / vw;
+          if (ratio > 0.9) {
+            layout.wideUnbounded.push({
+              ratio: +ratio.toFixed(2),
+              viewport: window.innerWidth,
+              lineW: Math.round(lineW),
+              sample: sample ? sample.tagName.toLowerCase() : "body",
+            });
+          }
+        }
+      }
+
+      layout.counts = {
+        kvSplit: layout.kvSplit.length,
+        panelSparse: layout.panelSparse.length,
+        gridFlat: layout.gridFlat.length,
+        overlap: layout.overlap.length,
+        truncated: layout.truncated.length,
+        gapOutlier: layout.gapOutlier.length,
+        wideUnbounded: layout.wideUnbounded.length,
+      };
+      layout.total = Object.values(layout.counts).reduce((a, b) => a + b, 0);
+
+      return { layout, hOverflow, overflowing, tinyCount: tiny.length, tiny: tiny.slice(0,10), noName: noName.slice(0,8), lowContrastCount: lowContrast.length, lowContrast: lowContrast.slice(0,12), brokenImgs: imgs.slice(0,8), headings: hOrder, scrollH: de.scrollHeight, bodyFont: getComputedStyle(document.body).fontSize, pageMetrics: (() => {
         // ── 内容体量 ────────────────────────────────────────────────
         // 只量 documentElement.scrollHeight 是错的：布局里 main 是独立滚动容器，
         // 而 html 被 overflow:hidden 压住，所以它永远等于视口高 —— 曾据此误判
@@ -215,6 +505,19 @@ for (const r of report) {
   if (r.brokenImgs.length) flags.push(`badImg=${r.brokenImgs.length}`);
   if (r.netErr.length) flags.push(`net=${r.netErr.length}`);
   if (r.pageMetrics?.longPage) flags.push(`LONG=${r.pageMetrics.screens}屏/${r.pageMetrics.contentH}px`);
+  // 布局指标独立成一类前缀 LAYOUT:，不与上面 6 个无障碍/资源指标混在一起
+  if (r.layout?.total) {
+    const c = r.layout.counts;
+    const parts = [];
+    if (c.kvSplit) parts.push(`kv=${c.kvSplit}`);
+    if (c.panelSparse) parts.push(`sparse=${c.panelSparse}`);
+    if (c.gridFlat) parts.push(`grid=${c.gridFlat}`);
+    if (c.overlap) parts.push(`ovl=${c.overlap}`);
+    if (c.truncated) parts.push(`trunc=${c.truncated}`);
+    if (c.gapOutlier) parts.push(`gap=${c.gapOutlier}`);
+    if (c.wideUnbounded) parts.push(`wide=${c.wideUnbounded}`);
+    flags.push(`LAYOUT:${parts.join(",")}`);
+  }
   console.log(`${r.view.padEnd(8)} ${r.route.padEnd(16)} ${flags.join(" ") || "clean"}`);
 }
 
@@ -230,4 +533,33 @@ for (const r of longest) {
   console.log(
     `  ${(r.view + "/" + r.route).padEnd(24)} ${String(r.pageMetrics.screens).padStart(5)} 屏  ${String(r.pageMetrics.contentH).padStart(7)}px  ${String(r.pageMetrics.rows).padStart(4)} 行${r.pageMetrics.longPage ? "  ← 需分页或折叠" : ""}`
   );
+}
+
+// ── 布局缺陷汇总 ────────────────────────────────────────────────
+// 独立成段：这些是「无障碍全绿但页面看起来缺胳膊少腿」的那一类缺陷，
+// 必须单独看得见，不能被 tiny/noname 的 0 掩盖。
+const layoutRows = report.filter((r) => r.layout?.total);
+const layoutTotal = report.reduce((s, r) => s + (r.layout?.total || 0), 0);
+console.log(`\n布局缺陷（独立指标）: 共 ${layoutTotal} 处`);
+if (!layoutTotal) {
+  console.log("  无");
+} else {
+  const KIND = [
+    ["kvSplit", "键值被拆成两行"],
+    ["panelSparse", "面板内容过空"],
+    ["gridFlat", "多栏网格未生效"],
+    ["overlap", "元素重叠"],
+    ["truncated", "文本被截断"],
+    ["gapOutlier", "间距不一致"],
+    ["wideUnbounded", "宽屏内容未收窄"],
+  ];
+  for (const [k, label] of KIND) {
+    const hits = report.filter((r) => r.layout?.counts?.[k]);
+    if (!hits.length) continue;
+    console.log(`  ${label}: ${hits.reduce((s, r) => s + r.layout.counts[k], 0)} 处（${hits.length} 个视口/路由）`);
+    for (const r of hits.slice(0, 4)) {
+      const sample = (r.layout[k] || []).slice(0, 2).map((x) => JSON.stringify(x)).join(" ");
+      console.log(`     ${(r.view + "/" + r.route).padEnd(26)} ${sample.slice(0, 130)}`);
+    }
+  }
 }

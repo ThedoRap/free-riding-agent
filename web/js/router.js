@@ -141,6 +141,10 @@ export async function navigate() {
   const route = ROUTES[name];
   current = route;
   setHeading(route);
+  // 把当前路由写到 <html data-route>，供 CSS 按页面类型调整内容宽度：
+  // 数据页（accounts/models/logs/quotas/relays）用 1920，表单页（settings/lab）用 1200。
+  // 不用 :has(th:nth-child(n)) 按列数探测 —— 那种写法会随页面改版静默失效。
+  document.documentElement.setAttribute("data-route", name);
   document.querySelectorAll("[data-nav]").forEach((a) => {
     a.classList.toggle("active", a.dataset.nav === name);
     if (a.dataset.nav === name) a.setAttribute("aria-current", "page");
