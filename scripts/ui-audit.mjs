@@ -158,10 +158,18 @@ for (const v of VIEWS) {
       const overflowing = [...document.querySelectorAll("*")].filter(el => { const r = el.getBoundingClientRect(); return r.width > 0 && (r.right > de.clientWidth + 2 || r.left < -2); }).slice(0,12).map(el => ({ tag: el.tagName, cls: (el.className||"").toString().slice(0,50), right: Math.round(el.getBoundingClientRect().right), left: Math.round(el.getBoundingClientRect().left) }));
       // ── 图片健康检查：先等解码，再判定 ──────────────────────────
       // 原来直接读 `naturalWidth`，会把 `loading="lazy"` 且仍在视口外的图判成坏图
-      // （complete=false 只是「还没开始加载」，不等于 404）。误报会逼出错误的修法
-      // （把 lazy 改成 eager），所以这里先对全部 img 等一次 decode，再滚到底触发懒加载，
-      // 然后才采样。真正的坏图（404 / 非法 PNG）此时仍是 naturalWidth===0。
-      await Promise.all([...document.images].map((i) => i.decode().catch(() => {})));
+      // （complete=false 只是「还没开始加载」，不等于 404）。同一份代码曾三次跑出
+      // 16/8/0 三个不同结果，这个指标一度不可信。
+      //
+      // 修法：采样前把全部 img 强制成 eager 并等 decode()。不能改成「只查视口内」——
+      // 那样会漏掉视口外的真 404；也不能把 lazy 改成 eager 写进页面——那是为工具改产品。
+      // 强制 eager 只发生在审计页面里，不影响真实加载策略。
+      await Promise.all(
+        [...document.images].map((i) => {
+          i.loading = "eager";
+          return i.decode().catch(() => {});
+        })
+      );
       window.scrollTo(0, document.body.scrollHeight);
       await new Promise((r) => setTimeout(r, 400));
       const imgs = [...document.querySelectorAll("img")]
