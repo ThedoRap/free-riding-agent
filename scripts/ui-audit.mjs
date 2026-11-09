@@ -240,6 +240,14 @@ for (const v of VIEWS) {
         if (!hasSurface) continue;
         // 有可视图元就跳过（表格/图表靠行高占位，文字密度天然低）
         if (el.querySelector("img,svg,canvas,video,iframe,table")) continue;
+        // 等宽字体的滚动日志区（终端）跳过：每行是短日志片段，
+        // 纵向撑满容器，文字密度必然低 —— 那是终端形态本身，不是「面板空」。
+        // 实测 wide/system-logs 的 .term 密度 1.46，刚好卡在阈值下，属于误报。
+        // 注意等宽字体在 .term 的后代（.term-line）上，.term 自己是 sans-serif，
+        // 所以必须搜后代而不是只看自身 computed font。
+        const monoTab = [...el.querySelectorAll("*")].slice(0, 20)
+          .map((c) => getComputedStyle(c).fontFamily).join(" ");
+        if (/mono|consolas|cascadia|courier/i.test(cs.fontFamily + " " + monoTab)) continue;
         // 有滚动条说明内容超出，不算空
         if (el.scrollHeight > b.height + 4) continue;
         const textLen = (el.textContent || "").replace(/\s+/g, "").length;

@@ -244,7 +244,17 @@ function logsSection(s) {
 
   const okN = allLogs.filter((r) => ["ok", "success", "checked-in", "already", "claimed", "scheduled"].includes(r.status)).length;
   const failN = allLogs.filter((r) => r.status === "failed").length;
-  const totalMs = allLogs.reduce((n, r) => n + (Number(r.elapsedMs) || 0), 0);
+  // 字段名是 latencyMs（见 gateway/task-log.js 的 sanitize），不是 elapsedMs。
+  // 这里曾写成 r.elapsedMs，导致数据带「累计耗时」恒为 0 —— 而表格单元格
+  // 那列用的 latencyMs 是对的，所以只有总计错了、明细对，很难一眼看出。
+  // skipped 状态的 latencyMs 为 null，按 0 计（它没真正执行）。
+  const totalMs = allLogs.reduce((n, r) => n + (Number(r.latencyMs) || 0), 0);
+  const timedN = allLogs.filter((r) => Number(r.latencyMs) > 0).length;
+  // 跳过数：既不成功也不失败，是「已签到过 / 条件不满足」这类，不该混进失败里
+  const skipN = allLogs.length - okN - failN;
+  // 成功率分母只算「真跑过」的（成功+失败），跳过的不该拉低成功率
+  const execN = okN + failN;
+  const okRate = execN ? ((okN / execN) * 100).toFixed(0) : null;
 
   return `<div class="stack">
     <div class="strip">
@@ -256,7 +266,7 @@ function logsSection(s) {
       <div class="strip-cell">
         <div class="strip-label">成功</div>
         <div class="strip-value">${okN}</div>
-        <div class="strip-sub">当前筛选</div>
+        <div class="strip-sub">${execN ? `占执行 ${okRate}%` : "当前筛选"}</div>
       </div>
       <div class="strip-cell">
         <div class="strip-label">失败</div>
@@ -264,9 +274,14 @@ function logsSection(s) {
         <div class="strip-sub">${failN ? "需排查" : "无失败"}</div>
       </div>
       <div class="strip-cell">
+        <div class="strip-label">跳过</div>
+        <div class="strip-value">${skipN}</div>
+        <div class="strip-sub">已签到 / 条件不满足</div>
+      </div>
+      <div class="strip-cell">
         <div class="strip-label">累计耗时</div>
         <div class="strip-value">${(totalMs / 1000).toFixed(1)}s</div>
-        <div class="strip-sub">${allLogs.length ? `均 ${Math.round(totalMs / allLogs.length)}ms` : "—"}</div>
+        <div class="strip-sub">${timedN ? `均 ${Math.round(totalMs / timedN)}ms` : "—"}</div>
       </div>
     </div>
 
