@@ -275,23 +275,12 @@ function usageSection(s) {
     </section>`;
   }
 
-  return `<section class="pnl">
-    <div class="pnl-head">
-      <div>
-        <div class="pnl-title">用量统计</div>
-        <div class="pnl-desc">统计 / 请求记录 / 历史趋势共用同一筛选与时间轴 · 历史来自按日聚合（明细清理后仍在）</div>
-      </div>
-      ${stats?.recordsWithoutUsage ? `<span class="bdg is-plain is-muted" title="部分上游 SSE 不返回 usage（如 loomy），这些请求不计 token">${esc(stats.recordsWithoutUsage)} 条无 usage</span>` : ""}
-    </div>
-    <div class="pnl-body">
-      ${logsFilterBar(s)}
-    </div>
-    ${/* 数据带（task-4 签名元素）：一条横排指标，数字等宽。
-          7 格，每格对应一个决定：
-            失败     → 要不要去下面筛「失败」看具体错误
-            缓存命中 → 命中高说明成本低；低则考虑调 prompt 结构
-            总 tokens→ 当前筛选的总体量，判断是否要缩小时间范围 */ ""}
-    <div class="strip">
+  // 数据带提到 .stack 直接子级，与其余 12 页结构一致。
+  // 原来它被包在 <section class="pnl"> 内部（pnl-head | pnl-body | strip | pnl-body），
+  // 是 task-4 迁移时留下的层级错位：数据带是「页级摘要」，
+  // 不该塞进「用量统计」这个分析模块里。提到外层后移动端的
+  // `.stack > .strip` 2 列网格选择器才能覆盖到这一页。
+  const stripHtml = `<div class="strip">
       <div class="strip-cell">
         <div class="strip-label">请求</div>
         <div class="strip-value">${fmtNum(t.requests)}</div>
@@ -327,6 +316,18 @@ function usageSection(s) {
         <div class="strip-value">${fmtNum(t.totalTokens)}</div>
         <div class="strip-sub">入 + 出</div>
       </div>
+    </div>`;
+
+  return `${stripHtml}<section class="pnl">
+    <div class="pnl-head">
+      <div>
+        <div class="pnl-title">用量统计</div>
+        <div class="pnl-desc">统计 / 请求记录 / 历史趋势共用同一筛选与时间轴 · 历史来自按日聚合（明细清理后仍在）</div>
+      </div>
+      ${stats?.recordsWithoutUsage ? `<span class="bdg is-plain is-muted" title="部分上游 SSE 不返回 usage（如 loomy），这些请求不计 token">${esc(stats.recordsWithoutUsage)} 条无 usage</span>` : ""}
+    </div>
+    <div class="pnl-body">
+      ${logsFilterBar(s)}
     </div>
     <div class="pnl-body">
       ${providerPie || groupPie || keyPie

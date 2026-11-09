@@ -4310,3 +4310,98 @@ html[data-route="lab"] .shell-content {
 /* 额度分组：组头用统一折叠按钮，内容区贴边 */
 .quota-group > div[hidden] { display: none; }
 .quota-group + .quota-group { margin-top: 0; }
+
+/* ============================================================
+   移动端数据带：2 列网格，全部指标可见（task-7 阶段 1）
+   ── 为什么放文件最末尾 ──────────────────────────────────────
+   这份样式表有 28 个 @media 块散落全文（640px 出现 13 次、720px 6 次），
+   同一断点的规则前后覆盖。L3494 的 `.strip > .strip-cell`（0,2,0）
+   会把格子设成 flex:0 0 132px，插在中间会被它压掉。
+   放末尾 + 用 (0,3,0) 强度，双重保证不被覆盖。
+
+   ── 解决什么问题 ────────────────────────────────────────────
+   390px 下原实现是横向滚动：strip clientWidth 366px 而 scrollWidth
+   528-924px，4-7 个指标只露出 3 个，用户不知道右边还有内容。
+   改成 2 列网格后全部可见。
+
+   ── 布局：label 与 value 同行 ───────────────────────────────
+   桌面是三行（label 28 + value 34 + sub 18 = 80px + padding = 96px）。
+   2 列网格下 96px × 4 行 = 384px，占 844px 视口的 45% —— 摘要带不该
+   占近半屏。移动端改成两行：
+     row1: label（左） + value（右）
+     row2: sub（跨两列）
+   实测高度约 60px，4 行 240px，省 144px。
+   ============================================================ */
+@media (max-width: 720px) {
+  /* 容器：(0,2,0)，压过 L3487 的 .strip（0,1,0） */
+  .stack > .strip {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0;
+    overflow: visible;
+    border: 1px solid var(--line-color);
+    border-radius: var(--r-sm);
+    /* 去掉横滑时代的渐隐遮罩与滚动吸附 */
+    -webkit-mask-image: none;
+    mask-image: none;
+    scroll-snap-type: none;
+  }
+
+  /* 格子：(0,3,0)，明确强于 L3494 的 .strip > .strip-cell（0,2,0），
+     不依赖文件顺序 */
+  .stack > .strip > .strip-cell {
+    display: grid;
+    grid-template-areas:
+      "label value"
+      "sub   sub";
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-content: center;
+    align-items: baseline;
+    gap: 2px var(--s2);
+    min-width: 0;
+    min-height: 60px;
+    padding: var(--s2) var(--s3);
+    border-right: 1px solid var(--line-color);
+    border-bottom: 1px solid var(--line-color);
+    scroll-snap-align: none;
+  }
+  /* 右列不画右边框（外框由 .strip 提供） */
+  .stack > .strip > .strip-cell:nth-child(2n) { border-right: 0; }
+
+  /* label / value / sub 定位到网格区域 */
+  .stack > .strip .strip-label {
+    grid-area: label;
+    height: auto;
+    min-height: 0;
+    font-size: var(--fs-xs);
+    align-self: center;
+  }
+  .stack > .strip .strip-value {
+    grid-area: value;
+    height: auto;
+    min-height: 0;
+    font-size: var(--fs-h2);
+    justify-content: flex-end;
+    justify-self: end;
+    align-self: center;
+    /* 值过长时允许缩小而不是溢出 */
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .stack > .strip .strip-sub {
+    grid-area: sub;
+    height: auto;
+    min-height: 0;
+    font-size: var(--fs-xs);
+    justify-content: flex-start;
+    /* 允许折行，但不裁切 —— 长副文案在 180px 格里放不下时换行 */
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+    line-height: 1.35;
+    text-align: left;
+  }
+  /* is-bad / is-warn 的方块标记在窄格里占位，收窄 margin */
+  .stack > .strip .strip-value.is-bad::before { margin-right: var(--s1); }
+}
