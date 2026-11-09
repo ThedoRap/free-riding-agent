@@ -4711,3 +4711,56 @@ html[data-route="lab"] .shell-content {
     min-height: 44px;
   }
 }
+
+/* ============================================================
+   移动端 accounts 行展开指示符（task-7 阶段 3）
+   ── 修什么问题 ──────────────────────────────────────────────
+   桌面端表格第 5 列是展开指示符（.acc-exp，32px 宽的 ▸/▾），
+   但 ≤720px 时该列被 display:none —— 移动端用户看不到任何
+   「这一行可以点开」的提示。整行虽然可点（cursor:pointer），
+   但移动端没有 cursor，等于零提示。
+
+   展开区的操作按钮本身是完整的（实测 5 个按钮滚入视口后全部命中自身）：
+     刷新用量 / 调用记录 / 编辑 / 重登 / 删除
+   （代码里共 7 个，另两个按数据条件渲染：run-tasks 需要任务配置、
+     refresh 需要账号可续期）
+
+   ── 为什么用 ::after 而不是恢复第 5 列 ──────────────────────
+   恢复 28-32px 的第 5 列会让表格总宽 364 → 392+，超出容器 364，
+   给本来不横滑的 accounts 页新增横滑。用 ::after 绝对定位在行尾，
+   不占列宽，表格宽度不变。
+
+   ── 定位余量 ────────────────────────────────────────────────
+   实测：right:12px 时 ::after 的 x=365，与额度列内容的右缘 365
+   正好贴边（额度列 315..377，内容右缘 365）。贴边无余量，
+   改为 right:16px，落在额度列 padding 区内，与「—」文字的
+   右缘留 4px 间隙。
+   ============================================================ */
+@media (max-width: 720px) {
+  .acc-tbl tbody tr[data-account-toggle] {
+    position: relative;
+  }
+  /* 额度列让出 14px 给指示符：实测内容右缘 365、td 右界 377、padding-right 12px，
+     ::after 若放在 right:16 会压住内容 4px。把 padding-right 从 12 加到 26，
+     内容右缘退到 351，::after 占 361..372，间隙 10px。 */
+  .acc-tbl tbody td.col-num:not(.acc-exp) {
+    padding-right: 26px;
+  }
+  .acc-tbl tbody tr[data-account-toggle]::after {
+    content: "▸";
+    position: absolute;
+    /* 落在额度列增大的 padding 区内，不压内容 */
+    right: 13px;
+    top: 50%;
+    transform: translateY(-50%);
+    color: var(--ink-3);
+    font-size: var(--fs-xs);
+    line-height: 1;
+    /* 不拦截点击：整行仍然是点击目标 */
+    pointer-events: none;
+  }
+  /* 展开态切 ▾ —— .is-active 由 accounts.js 的 toggle 逻辑维护 */
+  .acc-tbl tbody tr[data-account-toggle].is-active::after {
+    content: "▾";
+  }
+}
