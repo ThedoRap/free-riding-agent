@@ -231,32 +231,37 @@ function view(s) {
       <section class="pnl">
         <div class="pnl-head">
           <div>
-            <div class="pnl-title">运行信息</h3>
-        <div class="kv-list" style="margin-top:14px">
-          <div class="kv-row"><span>版本</span><span>v${esc(status?.service?.version || "1.0.0")}</span></div>
-          <div class="kv-row"><span>端口</span><span>${esc(port)}</span></div>
-          <div class="kv-row"><span>运行时长</span><span>${status ? esc(formatUptime(status.service.uptimeSec)) : "—"}</span></div>
-          <div class="kv-row"><span>数据目录</span><span>~/.codebuddy-gateway</span></div>
-          <div class="kv-row"><span>中继模式</span><span>${status?.relay?.mode === "relay" ? "中继" : "直连"}</span></div>
+            <div class="pnl-title">运行信息</div>
+          </div>
         </div>
-      </div>
+        <div class="pnl-body is-flush">
+          <div class="kv-list">
+            <div class="kv-row"><span>版本</span><span>v${esc(status?.service?.version || "1.0.0")}</span></div>
+            <div class="kv-row"><span>端口</span><span>${esc(port)}</span></div>
+            <div class="kv-row"><span>运行时长</span><span>${status ? esc(formatUptime(status.service.uptimeSec)) : "—"}</span></div>
+            <div class="kv-row"><span>数据目录</span><span>~/.codebuddy-gateway</span></div>
+            <div class="kv-row"><span>中继模式</span><span>${status?.relay?.mode === "relay" ? "中继" : "直连"}</span></div>
+          </div>
+        </div>
       </section>
 
       <section class="pnl">
-        <h3>API 端点</div>
+        <div class="pnl-head">
+          <div>
+            <div class="pnl-title">API 端点</div>
             <div class="pnl-desc">OpenAI 兼容客户端连接地址。按你当前访问面板的地址推导（反向代理下自动跟随域名）。</div>
           </div>
         </div>
         <div class="pnl-body is-flush">
-        <div class="kv-list" style="margin-top:14px">
-          <div class="kv-row"><span>Base URL</span><span>${esc(openaiBase)}</span></div>
-          <div class="kv-row"><span>Chat</span><span>POST /v1/chat/completions</span></div>
-          <div class="kv-row"><span>Models</span><span>GET /v1/models</span></div>
+          <div class="kv-list">
+            <div class="kv-row"><span>Base URL</span><span>${esc(openaiBase)}</span></div>
+            <div class="kv-row"><span>Chat</span><span>POST /v1/chat/completions</span></div>
+            <div class="kv-row"><span>Models</span><span>GET /v1/models</span></div>
+          </div>
+          <button type="button" class="btn btn-secondary btn-block" style="margin-top:14px" data-copy-text="${esc(openaiBase)}">
+            ${icon("copy", 14)} 复制 Base URL
+          </button>
         </div>
-        <button type="button" class="btn btn-secondary btn-block" style="margin-top:14px" data-copy-text="${esc(openaiBase)}">
-          ${icon("copy", 14)} 复制 Base URL
-        </button>
-      </div>
       </section>
     </div>
     </div>
