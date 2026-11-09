@@ -69,6 +69,40 @@ export function isProbeable(providerId) {
  *   - 抛出带 401/403 的错误  → ok=false 且 authRejected=true（真失效）
  *   - 其它一切（超时/5xx/空） → ok=null（无法判断，调用方据此不改状态）
  */
+/**
+ * 上游用「HTTP 200 + 业务码」表达凭据失效的识别。
+ *
+ * 线上实测（Loomy 6 个账号）：session 失效时 HTTP 仍返回 200，
+ * body 是 `{"code":"100002","desc":"登录已失效，请重新登录","data":{}}`。
+ * 只看 res.status 会把这类账号判成「有效」或「无法确认」——
+ * 前者是对用户撒谎（明明要重登），后者会让它永远停在「待确认」。
+ *
+ * 这里集中识别常见的业务错误码与文案，命中即判凭据被拒。
+ * 只认**明确的鉴权类**错误：配额不足、限流、模型不存在都不算凭据问题。
+ */
+const AUTH_ERROR_CODES = new Set([
+  "100002", // Loomy：登录已失效
+  "401",
+  "403",
+  "40100",
+  "40101",
+  "token_expired",
+  "invalid_token",
+  "session_expired",
+]);
+const AUTH_ERROR_TEXT_RE =
+  /登录已失效|登录失效|请重新登录|未登录|会话已过期|凭证.*(?:失效|过期)|unauthor|invalid[_\s-]?(?:token|session|credential)|session[_\s-]?expired|token[_\s-]?expired/i;
+
+function businessAuthRejection(json) {
+  if (!json || typeof json !== "object") return null;
+  const code = json.code ?? json.errCode ?? json.errorCode ?? json.error_code;
+  const desc = String(json.desc ?? json.message ?? json.msg ?? json.error ?? "");
+  const codeStr = code == null ? "" : String(code);
+  if (codeStr && AUTH_ERROR_CODES.has(codeStr)) return `业务码 ${codeStr}：${desc}`.slice(0, 160);
+  if (AUTH_ERROR_TEXT_RE.test(desc)) return `上游提示：${desc}`.slice(0, 160);
+  return null;
+}
+
 async function callModelList(providerId, token, account) {
   const p = (name) => import(`../../gateway/${name}`);
 
@@ -82,6 +116,11 @@ async function callModelList(providerId, token, account) {
     const json = await res.json().catch(() => null);
     if (res.status === 401 || res.status === 403) {
       return { ok: false, authRejected: true, httpStatus: res.status, models: 0 };
+    }
+    // HTTP 200 也可能表示失效：必须看业务码（线上实测 code=100002）
+    const biz = businessAuthRejection(json);
+    if (biz) {
+      return { ok: false, authRejected: true, httpStatus: res.status, models: 0, error: biz };
     }
     if (!res.ok) return { ok: null, httpStatus: res.status, models: 0 };
     const list = Array.isArray(json?.data) ? json.data : Array.isArray(json?.models) ? json.models : [];
