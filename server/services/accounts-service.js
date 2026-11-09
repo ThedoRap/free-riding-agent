@@ -50,8 +50,53 @@ export async function listAccounts() {
   return accounts.map((a) => accountForApi(a));
 }
 
+/**
+ * 账号「是否过期」的判定口径。
+ *
+ * 原来只看 `oauth.expiresAt <= now` 就写死 status=expired。这对 Loomy / CatPaw
+ * 这类渠道是错的：它们的 expiresIn 是**本地估算**（Loomy 写死 14 天、CatPaw 72 小时），
+ * 上游并没有真的在那一刻作废 session。于是账号明明还能正常调用，面板却标「已过期」。
+ *
+ * 现在的口径：`expiresAt` 只用来表达「本地估算已经过了」，能不能用要看上游。
+ * 真实可用性由探针（拉一次 /models）确认，结果缓存在 probe 里：
+ *   probe.ok === true   → 上游接受了这个凭据，有效；同时把本地 expiresAt 顺延
+ *   probe.ok === false  → 上游明确拒绝（401/403），才算失效
+ *   probe 缺失/失败      → 无法确认，标 "unknown" 而不是猜 "expired"
+ *
+ * 注意 probe 只影响**展示与选号**，不影响凭据本身：探测失败不会写账号库。
+ */
+const PROBE_TTL_MS = 10 * 60 * 1000;
+
+function isCredentialRejected(a) {
+  // 只有上游明确拒绝过（401/403 落到了 lastError 或显式标记）才算失效。
+  if (a.status === "credential_invalid") return true;
+  return false;
+}
+
+function accountStatusFor(a, oauth, probe) {
+  if (isCredentialRejected(a)) return "credential_invalid";
+
+  const expiresAt = oauth?.expiresAt ? new Date(oauth.expiresAt).getTime() : null;
+  const locallyExpired = Number.isFinite(expiresAt) && expiresAt <= Date.now();
+
+  // 上游刚确认可用：即使本地估算已过期，也按有效处理（本地时钟/估算不可信）
+  if (probe && probe.ok === true) return "valid";
+
+  // 上游明确拒绝：这才是真失效
+  if (probe && probe.ok === false && probe.authRejected) return "credential_invalid";
+
+  if (!locallyExpired) return "valid";
+
+  // 本地估算已过、但上游没有给出结论（超时 / 5xx / 空列表）→ **不能判过期**。
+  // 这里曾经写成 `return probe ? "expired" : "unknown"`，于是探测超时（ok=null）
+  // 反而把账号标成「已过期」—— 用户投诉的正是这种「没证据就下结论」。
+  // 只有 probe.ok === false 才允许说 expired；拿不到证据一律 unknown。
+  return "unknown";
+}
+
 function accountForApi(a) {
   const oauth = openOAuth(keyringKey(), a.oauth);
+  const probe = a.lastProbe || null;
   const expired = oauth.expiresAt ? new Date(oauth.expiresAt).getTime() <= Date.now() : false;
   const meta = providerMeta(a.provider) || {};
   const lastUsage = a.lastUsage && a.lastUsage.checkedAt
@@ -85,7 +130,13 @@ function accountForApi(a) {
     refreshable: Boolean(oauth.refreshToken) || isReloginRenewable(a),
     enabled: a.enabled !== false,
     expiresAt: oauth.expiresAt,
-    status: a.status === "credential_invalid" ? "credential_invalid" : expired ? "expired" : "valid",
+    status: accountStatusFor(a, oauth, probe),
+    // 本地估算口径（与 status 分开暴露）：前端可以据此提示
+    // 「本地估算已过，但上游确认可用」，而不是直接显示已过期。
+    locallyExpired: expired,
+    lastProbe: probe
+      ? { ok: probe.ok, at: probe.at, httpStatus: probe.httpStatus ?? null, models: probe.models ?? null }
+      : null,
     lastError: a.lastError || null,
     // 自动续期的最近一次失败原因：账号失效时用户想知道「为什么没续上」，
     // 而不是只看到一个 expired 状态。见 account-maintenance.js。

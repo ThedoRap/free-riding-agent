@@ -59,6 +59,7 @@ export function registerApiRoutes(router) {
   router.addRoute("GET", "/api/accounts", () => accountsApi.listHandler());
   router.addRoute("POST", "/api/accounts", (p, ctx, body) => accountsApi.createHandler(body));
   router.addRoute("POST", "/api/accounts/maintenance", () => accountsApi.maintenanceHandler());
+  router.addRoute("POST", "/api/accounts/probe", (p, ctx, body) => accountsApi.probeHandler(body));
   router.addRoute("PUT", "/api/accounts/:id", (p, ctx, body) => accountsApi.updateHandler(p, body));
   router.addRoute("DELETE", "/api/accounts/:id", (p) => accountsApi.removeHandler(p));
   router.addRoute("POST", "/api/accounts/:id/refresh", (p) => accountsApi.refreshHandler(p));

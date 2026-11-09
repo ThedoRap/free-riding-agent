@@ -14,11 +14,33 @@ import {
 import { openSse } from "../sse.js";
 import { logWarn } from "../../gateway/logbuf.js";
 import { refreshExpiringAccounts } from "../services/account-maintenance.js";
+import { probeAccounts } from "../services/account-probe.js";
 import { readAccounts } from "../../accounts/store.js";
 
 /** GET /api/accounts */
 export async function listHandler() {
   return { ok: true, data: { accounts: await listAccounts() } };
+}
+
+/**
+ * POST /api/accounts/probe { provider?, force?, limit? }
+ *
+ * 拉一次上游模型列表来确认凭据到底还有没有效。这是「账号是否过期」的
+ * 权威判据：本地 expiresAt 只是估算，不能作为失效依据。
+ *
+ * 探到「上游返回了内容」→ 状态按有效处理；只有上游明确 401/403 才判失效；
+ * 超时/5xx/空列表一律不改状态（避免网络抖动把能用的号踢出选号池）。
+ */
+export async function probeHandler(body) {
+  const providerId = body?.provider ? String(body.provider) : null;
+  const force = body?.force === true;
+  const limit = Number.isFinite(Number(body?.limit)) ? Number(body.limit) : null;
+  try {
+    const result = await probeAccounts({ providerId, force, limit });
+    return { ok: true, data: result };
+  } catch (error) {
+    return err(502, "probe_failed", String(error?.message || error));
+  }
 }
 
 /** POST /api/accounts/maintenance：刷新全部临期/过期账号的 token。 */

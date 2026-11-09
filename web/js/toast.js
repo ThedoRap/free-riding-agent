@@ -24,7 +24,9 @@ function show(kind, message) {
 
   const iconEl = document.createElement("span");
   iconEl.className = "toast-icon";
-  iconEl.innerHTML = kind === "error" ? icon("alert", 16) : icon("check", 16);
+  // info 用中立图标：它既不是成功也不是失败，用打勾会读成「操作成功」
+  iconEl.innerHTML =
+    kind === "error" ? icon("alert", 16) : kind === "info" ? icon("info", 16) : icon("check", 16);
 
   const text = document.createElement("span");
   text.className = "toast-text";
@@ -44,5 +46,9 @@ export const toast = {
   },
   error(message) {
     show("error", message);
+  },
+  /** 中性提示：没有成功/失败之分，只是告诉用户「发生了什么」。 */
+  info(message) {
+    show("info", message);
   },
 };

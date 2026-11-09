@@ -395,7 +395,10 @@ const store = createStore({
   // 默认 `__all__`：首屏给全部账号。旧默认是 "codebuddy"，用户只接别的渠道时
   // 首屏白屏（实测 599 个账号里全是 opencode/ollama，codebuddy 一个都没有）。
   activeFamily: "__all__",
-  activeProvider: "codebuddy-cn",
+  // 必须跟着 activeFamily 一起清空。这里曾残留 "codebuddy-cn"：家庭视图已是
+  // 「全部渠道」，而 provider 仍指向 codebuddy，于是所有按 activeProvider 取作用域
+  // 的操作（探测、登录、批量任务）都落在一个没有账号的渠道上，表现为「点了没反应」。
+  activeProvider: null,
   // 当前展开的账号 id（表格行内展开，一次只开一个；null 表示全收起）
   expandedAccount: null,
   // 分页：604 个账号全渲染实测 #view.scrollHeight = 27132px（30 屏），比
@@ -607,6 +610,34 @@ function providerBar(s) {
  * 主列表已经改用 providerBar + 表格；这张墙只在没有账号时会渲染一次，
  * 让用户能看到「支持哪些渠道」。有账号时不再铺满首屏。
  */
+/**
+ * 到期时间的展示文案。
+ *
+ * `expiresAt` 是**本地估算**，不是上游承诺。所以三档分开说，不能让用户以为
+ * 「本地时间过了 = 这个号废了」：
+ *   上游确认可用（探测到 /models 有返回）  → 只报时间，不报警
+ *   本地过期但没探过                      → 明说「本地估算」，提示可探测
+ *   上游明确拒绝                          → 才说真正过期
+ */
+function expiryText(a) {
+  if (!a.expiresAt) return `<span class="acc-exp">无到期时间</span>`;
+  const when = esc(formatDateTime(a.expiresAt));
+  const probeOk = a.lastProbe?.ok === true;
+  const rejected = a.lastProbe?.ok === false && a.lastProbe?.authRejected;
+
+  if (probeOk && a.locallyExpired) {
+    // 上游刚确认可用：本地时间只是估算偏了，说清楚别让人误判
+    return `<span class="acc-exp" title="本地估算已到期，但上游仍接受该凭据">本地估算 ${when}（上游确认可用）</span>`;
+  }
+  if (rejected) {
+    return `<span class="acc-exp is-bad">上游已拒绝 ${when}</span>`;
+  }
+  if (a.locallyExpired) {
+    return `<span class="acc-exp is-warn" title="本地估算已到期，尚未向上游确认；不代表示效">本地估算 ${when}（待确认）</span>`;
+  }
+  return `<span class="acc-exp">估算到期 ${when}</span>`;
+}
+
 /** 账号卡（旧实现，保留给自定义渠道的紧凑展示与兼容调用点） */
 function accountCard(a, s) {
   const family = familyOf(a);
@@ -620,12 +651,12 @@ function accountCard(a, s) {
       <div class="account-top">
         <span class="account-name">${esc(a.label) || "未命名账号"}</span>
         ${family === a.provider ? providerTag(a.provider) : `${familyTag(family)}${providerTag(a.provider)}`}
-        ${accountStatusPill(a.status)}
+        ${accountStatusPill(a.status, { locallyExpired: a.locallyExpired, probe: a.lastProbe })}
         ${a.refreshable ? "" : `<span class="tag">不可续期</span>`}
       </div>
       <div class="account-meta">
         ${tokenBadge(a.accessTokenTail)}
-        <span>${a.expiresAt ? `到期 ${esc(formatDateTime(a.expiresAt))}` : "无到期时间"}</span>
+        ${expiryText(a)}
         ${usage?.plan ? `<span>套餐 ${esc(usage.plan)}</span>` : ""}
         ${a.lastTasks?.checkin ? `<span>签到 ${esc(a.lastTasks.checkin.message || a.lastTasks.checkin.status)}</span>` : ""}
         ${a.lastTasks?.compensation ? `<span>领取 ${esc(a.lastTasks.compensation.status)}</span>` : ""}
@@ -675,16 +706,33 @@ function accountCard(a, s) {
   </div>`;
 }
 
-/** 账号状态 → 徽标色调 */
-function statusBadge(status) {
+/**
+ * 账号状态 → 徽标。
+ *
+ * 表格里原来只按 `a.status` 查表，但 status 现在有三档新的语义
+ * （valid / expired / unknown），旧的 map 里根本没有 expired 与 valid，
+ * 于是一律落进 `status || "未知"` —— 表格会把「已过期」显示成「expired」，
+ * 把「有效」显示成「valid」，中文全丢。
+ *
+ * 这里的文案必须与 accountStatusPill 一致，否则卡片和表格对同一个账号
+ * 给出两种说法。
+ */
+function statusBadge(status, { locallyExpired = false, probe = null } = {}) {
   const map = {
+    valid: ["is-ok", "有效"],
     healthy: ["is-ok", "正常"],
+    expired: ["is-bad", "已过期"],
     credential_invalid: ["is-bad", "凭据失效"],
     cooldown: ["is-warn", "冷却中"],
-    unknown: ["is-muted", "未知"],
+    unknown: ["is-warn", "待确认"],
   };
   const [tone, text] = map[status] || ["is-muted", status || "未知"];
-  return `<span class="bdg is-plain ${tone}">${esc(text)}</span>`;
+  let title = "";
+  if (status === "unknown") title = "本地估算已到期，尚未向上游确认";
+  else if (status === "valid" && locallyExpired) title = "本地估算已到期，但上游确认仍可用";
+  else if (status === "valid" && probe?.models) title = `上游返回 ${probe.models} 个模型`;
+  const attr = title ? ` title="${esc(title)}"` : "";
+  return `<span class="bdg is-plain ${tone}"${attr}>${esc(text)}</span>`;
 }
 
 /** 从 usage/quota 里取一个 0–100 的百分比，没有就返回 null */
@@ -720,7 +768,7 @@ function accountRow(a, s) {
       <div class="acc-sub">${metaBits.join(" · ") || "—"}</div>
     </td>
     <td class="acc-fam">${family === a.provider ? familyMeta(family).label : `${familyMeta(family).label} · ${meta?.label || a.provider}`}</td>
-    <td>${statusBadge(a.status)}</td>
+    <td>${statusBadge(a.status, { locallyExpired: a.locallyExpired, probe: a.lastProbe })}</td>
     <td class="col-num">
       ${pct === null
         ? `<span class="acc-none">—</span>`
@@ -731,7 +779,7 @@ function accountRow(a, s) {
   ${open ? `<tr class="acc-detail"><td colspan="5"><div class="acc-detail-body">
     <div class="acc-detail-meta">
       ${tokenBadge(a.accessTokenTail)}
-      <span>${a.expiresAt ? `到期 ${esc(formatDateTime(a.expiresAt))}` : "无到期时间"}</span>
+      ${expiryText(a)}
       ${usage?.plan ? `<span>套餐 ${esc(usage.plan)}</span>` : ""}
       ${a.refreshable ? "" : `<span class="bdg is-plain is-muted">不可续期</span>`}
       ${a.lastRefreshError ? `<span class="error-text">续期失败：${esc(a.lastRefreshError.message)}</span>` : ""}
@@ -1585,7 +1633,8 @@ function view(s) {
             : "登录或导入后显示在这里"}</div>
         </div>
         <div style="display:flex;gap:var(--s2)">
-          <button type="button" class="btn-x is-sm" data-refresh-statuses>${icon("activity", 12)} 刷新状态</button>
+          <button type="button" class="btn-x is-sm" data-probe-accounts title="拉一次上游模型列表，按有没有返回内容判断凭据是否还有效">${icon("search", 12)} 探测凭据</button>
+        <button type="button" class="btn-x is-sm" data-refresh-statuses>${icon("activity", 12)} 刷新状态</button>
           <button type="button" class="btn-x is-sm" data-act="reload">${icon("refresh", 12)} 刷新列表</button>
           <a class="btn-x is-sm" href="#/groups">${icon("layers", 12)} 分组</a>
         </div>
@@ -2867,6 +2916,37 @@ function bind() {
     try {
       const data = await apiPost("/api/accounts/maintenance", {});
       toast.success(`已检查 ${data.checked} 个临期账号，续期 ${data.updated} 个`);
+      await refresh();
+    } catch (err) {
+      toast.error(errorMessage(err));
+    } finally {
+      el.disabled = false;
+    }
+  });
+  // 探测凭据：拉一次上游 /models，按「有没有返回内容」判断还能不能用。
+  // 与「刷新状态」（续期 token）是两件事 —— 有些渠道没有 refresh_token，
+  // 只能靠上游的实际响应来确认凭据是否还有效。
+  off("click", "[data-probe-accounts]", async (_e, el) => {
+    el.disabled = true;
+    try {
+      const provider = store.get().activeProvider;
+      const scoped = provider && provider !== "__all__" ? { provider } : {};
+      const data = await apiPost("/api/accounts/probe", { ...scoped, force: true });
+      const ok = data.results.filter((r) => r.ok === true).length;
+      const rejected = data.results.filter((r) => r.ok === false).length;
+      const unknown = data.results.filter((r) => r.ok == null).length;
+      if (data.probed === 0 && !data.queued) {
+        toast.info("没有需要探测的账号（该渠道没有模型列表接口，或账号都还有效）");
+      } else {
+        const parts = [`探测 ${data.probed} 个：可用 ${ok} · 已拒绝 ${rejected} · 无法确认 ${unknown}`];
+        if (data.queued) parts.push(`其余 ${data.queued} 个在后台继续`);
+        toast.success(parts.join("，"));
+        // 后台还在跑，稍后再拉一次让状态跟上
+        if (data.queued) {
+          setTimeout(() => { refresh().catch(() => {}); }, 8000);
+          setTimeout(() => { refresh().catch(() => {}); }, 20000);
+        }
+      }
       await refresh();
     } catch (err) {
       toast.error(errorMessage(err));
