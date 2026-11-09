@@ -779,7 +779,7 @@ function accountRow(a, s) {
         ? `<span class="acc-none">—</span>`
         : `<div class="meter-row"><div class="meter"><div class="meter-fill ${pct >= 90 ? "is-bad" : pct >= 70 ? "is-warn" : ""}" style="width:${pct}%"></div></div><span class="num">${Math.round(pct)}%</span></div>`}
     </td>
-    <td class="col-num acc-exp">${open ? "▾" : "▸"}</td>
+    <td class="col-num acc-expand">${open ? "▾" : "▸"}</td>
   </tr>
   ${open ? `<tr class="acc-detail"><td colspan="5"><div class="acc-detail-body">
     <div class="acc-detail-meta">
