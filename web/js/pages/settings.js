@@ -47,16 +47,58 @@ function view(s) {
   const openaiBase = gatewayOpenAIBaseUrl(port);
   const showLoopbackHint = isLoopbackBaseUrl(openaiBase) && port;
 
-  return `<div class="settings-grid">
+  // 数据带（task-4 要求每页都有）：表单页的「当前配置状态」本身就是数据。
+  // 进来先看这四格，就知道鉴权开没开、面板登录开没开、日志留多久、守卫开没开。
+  const authOn = Boolean(st.gatewayApiKeySet);
+  const panelOn = Boolean(st.panelAuth?.enabled);
+  const retention = st.systemLogRetentionHours ?? 24;
+  const guardOn = st.loopGuardEnabled !== false;
+  const strip = `<div class="strip">
+    <div class="strip-cell">
+      <div class="strip-label">/v1/* 鉴权</div>
+      <div class="strip-value ${authOn ? "" : "is-bad"}" style="font-size:var(--fs-h2)">${authOn ? "已启用" : "未启用"}</div>
+      <div class="strip-sub">${st.gatewayApiKeyHint ? `<code>${esc(st.gatewayApiKeyHint)}</code>` : "Bearer API Key"}</div>
+    </div>
+    <div class="strip-cell">
+      <div class="strip-label">面板登录</div>
+      <div class="strip-value" style="font-size:var(--fs-h2)">${panelOn ? "已启用" : "未启用"}</div>
+      <div class="strip-sub">${st.panelAuth?.passwordSet ? "密码已设置" : "未设置密码"}</div>
+    </div>
+    <div class="strip-cell">
+      <div class="strip-label">日志保留</div>
+      <div class="strip-value">${retention}</div>
+      <div class="strip-sub">${Number(retention) === 0 ? "不按时间清理" : "小时"}</div>
+    </div>
+    <div class="strip-cell">
+      <div class="strip-label">循环守卫</div>
+      <div class="strip-value" style="font-size:var(--fs-h2)">${guardOn ? "开" : "关"}</div>
+      <div class="strip-sub">最多重试 ${st.loopRetryMax ?? 2} 次</div>
+    </div>
+  </div>`;
+
+  return `<div class="stack">
+    ${strip}
+    <div class="settings-grid">
     <div class="page-stack">
-      <section class="panel settings-card">
-        <h3>安全模型</h3>
-        <p>多 API Keys 保护 <code>/v1/*</code>（管理入口在左侧「Key 管理」）；启用面板登录后访问管理台还需要登录会话。服务端只保存哈希与尾号，完整 Key 只在创建时显示一次。</p>
+      <section class="pnl">
+        <div class="pnl-head">
+          <div>
+            <div class="pnl-title">安全模型</div>
+            <div class="pnl-desc">多 API Keys 保护 <code>/v1/*</code>（管理入口在左侧「Key 管理」）；启用面板登录后访问管理台还需要登录会话。服务端只保存哈希与尾号，完整 Key 只在创建时显示一次。</div>
+          </div>
+        </div>
+        <div class="pnl-body is-flush">
+      </div>
       </section>
 
-      <section class="panel settings-card">
-        <h3>面板登录</h3>
-        <p>启用后访问管理台需要用户名密码；<code>/v1/*</code> 仍使用 API Key。</p>
+      <section class="pnl">
+        <div class="pnl-head">
+          <div>
+            <div class="pnl-title">面板登录</div>
+            <div class="pnl-desc">启用后访问管理台需要用户名密码；<code>/v1/*</code> 仍使用 API Key。</div>
+          </div>
+        </div>
+        <div class="pnl-body is-flush">
         <div class="setting-row">
           <div><div class="setting-label" id="panel-username-label">用户名</div><div class="setting-hint">默认 admin。</div></div>
           <div class="setting-control"><input id="panel-username" type="text" value="${esc(st.panelAuth?.username || "admin")}" autocomplete="username" aria-labelledby="panel-username-label" aria-label="面板登录用户名"></div>
@@ -77,20 +119,32 @@ function view(s) {
             ${st.panelAuth?.enabled ? `<button type="button" class="btn btn-sm" data-act="panel-logout">退出面板登录</button>` : ""}
           </div>
         </div>
+      </div>
       </section>
 
-      <section class="panel settings-card">
-        <h3>系统日志</h3>
-        <p>系统日志只保存在内存，最多 2000 条；保存时长到期后自动删除旧条目。设为 0 表示不按时间清理，仍受条数上限约束。</p>
+      <section class="pnl">
+        <div class="pnl-head">
+          <div>
+            <div class="pnl-title">系统日志</div>
+            <div class="pnl-desc">系统日志只保存在内存，最多 2000 条；保存时长到期后自动删除旧条目。设为 0 表示不按时间清理，仍受条数上限约束。</div>
+          </div>
+        </div>
+        <div class="pnl-body is-flush">
         <div class="setting-row">
           <div><div class="setting-label" id="setting-system-log-retention-label">保存时长（小时）</div><div class="setting-hint">默认 24 小时，最长 8760 小时。</div></div>
           <div class="setting-control"><input id="setting-system-log-retention" type="number" min="0" max="8760" step="1" value="${esc(st.systemLogRetentionHours ?? 24)}" aria-labelledby="setting-system-log-retention-label" aria-label="系统日志保存时长（小时）"></div>
         </div>
+      </div>
       </section>
 
-      <section class="panel settings-card">
-        <h3>路由</h3>
-        <p>设置默认中继与默认 provider；未指定时按账号可用性自动选择。</p>
+      <section class="pnl">
+        <div class="pnl-head">
+          <div>
+            <div class="pnl-title">路由</div>
+            <div class="pnl-desc">设置默认中继与默认 provider；未指定时按账号可用性自动选择。</div>
+          </div>
+        </div>
+        <div class="pnl-body is-flush">
         <div class="setting-row">
           <div>
             <div class="setting-label">默认中继</div>
@@ -169,12 +223,15 @@ function view(s) {
             ${icon(s.saving ? "refresh" : "check", 14)} ${s.saving ? "保存中…" : "保存设置"}
           </button>
         </div>
+      </div>
       </section>
     </div>
 
     <div class="page-stack">
-      <section class="panel settings-card">
-        <h3>运行信息</h3>
+      <section class="pnl">
+        <div class="pnl-head">
+          <div>
+            <div class="pnl-title">运行信息</h3>
         <div class="kv-list" style="margin-top:14px">
           <div class="kv-row"><span>版本</span><span>v${esc(status?.service?.version || "1.0.0")}</span></div>
           <div class="kv-row"><span>端口</span><span>${esc(port)}</span></div>
@@ -182,11 +239,15 @@ function view(s) {
           <div class="kv-row"><span>数据目录</span><span>~/.codebuddy-gateway</span></div>
           <div class="kv-row"><span>中继模式</span><span>${status?.relay?.mode === "relay" ? "中继" : "直连"}</span></div>
         </div>
+      </div>
       </section>
 
-      <section class="panel settings-card">
-        <h3>API 端点</h3>
-        <p>OpenAI 兼容客户端连接地址。按你当前访问面板的地址推导（反向代理下自动跟随域名）。</p>
+      <section class="pnl">
+        <h3>API 端点</div>
+            <div class="pnl-desc">OpenAI 兼容客户端连接地址。按你当前访问面板的地址推导（反向代理下自动跟随域名）。</div>
+          </div>
+        </div>
+        <div class="pnl-body is-flush">
         <div class="kv-list" style="margin-top:14px">
           <div class="kv-row"><span>Base URL</span><span>${esc(openaiBase)}</span></div>
           <div class="kv-row"><span>Chat</span><span>POST /v1/chat/completions</span></div>
@@ -195,7 +256,9 @@ function view(s) {
         <button type="button" class="btn btn-secondary btn-block" style="margin-top:14px" data-copy-text="${esc(openaiBase)}">
           ${icon("copy", 14)} 复制 Base URL
         </button>
+      </div>
       </section>
+    </div>
     </div>
   </div>`;
 }

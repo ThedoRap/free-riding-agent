@@ -181,11 +181,37 @@ function view(s) {
       action: `<button type="button" class="btn btn-primary" data-act="reload">${icon("refresh", 14)} 重试</button>`,
     })}</div></div>`;
   }
-  return `<div class="page-stack">
-    <div class="section-head">
-      <div><h2>手动汇聚</h2><p>只允许手动汇聚；模型目录里的同名多渠道模型不会自动合并。</p></div>
-      <button type="button" class="btn btn-sm" data-group-new>${icon("plus", 13)} 新建分组</button>
+  return `<div class="stack">
+    <div class="strip">
+      <div class="strip-cell">
+        <div class="strip-label">分组</div>
+        <div class="strip-value">${s.groups.length}</div>
+        <div class="strip-sub">手动汇聚</div>
+      </div>
+      <div class="strip-cell">
+        <div class="strip-label">启用</div>
+        <div class="strip-value">${s.groups.filter((g) => g.enabled !== false).length}</div>
+        <div class="strip-sub">已禁用 ${s.groups.filter((g) => g.enabled === false).length}</div>
+      </div>
+      <div class="strip-cell">
+        <div class="strip-label">成员</div>
+        <div class="strip-value">${s.groups.reduce((n, g) => n + (g.members?.length || 0), 0)}</div>
+        <div class="strip-sub">跨渠道条目</div>
+      </div>
+      <div class="strip-cell">
+        <div class="strip-label">可选来源</div>
+        <div class="strip-value">${providerOptions(s.data).length}</div>
+        <div class="strip-sub">有可用账号的渠道</div>
+      </div>
     </div>
+
+    <div class="bar">
+      <span class="bar-label">操作</span>
+      <button type="button" class="btn-x is-sm" data-group-new>${icon("plus", 12)} 新建分组</button>
+      <span class="bar-spacer"></span>
+      <a class="btn-x is-sm" href="#/models">${icon("arrowRight", 12)} 返回模型目录</a>
+    </div>
+
     ${groupForm(s)}
     ${groupList(s)}
   </div>`;

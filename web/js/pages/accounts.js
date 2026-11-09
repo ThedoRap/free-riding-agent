@@ -392,8 +392,17 @@ const store = createStore({
   channelDraft: null,
   quotas: [],
   loading: true,
-  activeFamily: "codebuddy",
+  // 默认 `__all__`：首屏给全部账号。旧默认是 "codebuddy"，用户只接别的渠道时
+  // 首屏白屏（实测 599 个账号里全是 opencode/ollama，codebuddy 一个都没有）。
+  activeFamily: "__all__",
   activeProvider: "codebuddy-cn",
+  // 当前展开的账号 id（表格行内展开，一次只开一个；null 表示全收起）
+  expandedAccount: null,
+  // 分页：604 个账号全渲染实测 #view.scrollHeight = 27132px（30 屏），比
+  // 改造前的卡片墙还长 16 倍。分页而不是虚拟滚动 —— 虚拟滚动会让 Ctrl+F
+  // 失效、行内展开状态难管，且审计抓不到视口外元素。每页 50 行约 2200px。
+  page: 1,
+  pageSize: 50,
   flows: {},
   usages: {},
   busy: {},
@@ -560,6 +569,45 @@ function openDesignSessionRow(account) {
   </div>`;
 }
 
+/**
+ * 渠道筛选条（task-4 重构：取代原来的 28 张卡片墙）。
+ *
+ * ── 为什么换掉卡片墙 ────────────────────────────────────────
+ * 旧结构是「28 张 provider 卡片 → 点一张 → 再点渠道 tab → 才看到账号」。
+ * 用户要看「我有哪些账号」得点三次，且首屏全是空渠道卡片（大多数用户
+ * 只接了 3–5 个渠道）。改成横向 chip：一眼看全部渠道 + 各自账号数，
+ * 点一次就切过去。`data-family-tab` 保留，事件委托照旧生效。
+ */
+function providerBar(s) {
+  const visible = Object.entries(FAMILIES).filter(([, cfg]) => !cfg.hidden && (cfg.custom || s.accounts.some((a) => familyOf(a) === cfg.id) || cfg.id === s.activeFamily));
+  const total = s.accounts.length;
+  const allOn = s.activeFamily === "__all__";
+  const chips = visible.map(([id, cfg]) => {
+    const n = cfg.custom ? s.customChannels.length : s.accounts.filter((a) => familyOf(a) === id).length;
+    const on = id === s.activeFamily;
+    return `<button type="button" class="chip ${on ? "is-on" : ""}" data-family-tab="${esc(id)}" aria-pressed="${on ? "true" : "false"}">
+      ${esc(cfg.label)}<span class="chip-count">${n}</span>
+    </button>`;
+  }).join("");
+  return `<div class="bar">
+    <span class="bar-label">渠道</span>
+    <button type="button" class="chip ${allOn ? "is-on" : ""}" data-family-tab="__all__" aria-pressed="${allOn ? "true" : "false"}">全部<span class="chip-count">${total}</span></button>
+    ${chips}
+    <span class="bar-spacer"></span>
+    <span class="acc-total num">${total} 个账号</span>
+  </div>
+  ${allOn
+    ? `<p class="bar-note">${icon("info", 12)} 选择具体渠道后可配置登录方式与定时任务</p>`
+    : ""}`;
+}
+
+/**
+ * 渠道墙（旧实现，保留给「自定义渠道」等需要看全部入口的场景）。
+ *
+ * 主列表已经改用 providerBar + 表格；这张墙只在没有账号时会渲染一次，
+ * 让用户能看到「支持哪些渠道」。有账号时不再铺满首屏。
+ */
+/** 账号卡（旧实现，保留给自定义渠道的紧凑展示与兼容调用点） */
 function accountCard(a, s) {
   const family = familyOf(a);
   const meta = providerMeta(a.provider);
@@ -625,6 +673,90 @@ function accountCard(a, s) {
       </button>
     </div>
   </div>`;
+}
+
+/** 账号状态 → 徽标色调 */
+function statusBadge(status) {
+  const map = {
+    healthy: ["is-ok", "正常"],
+    credential_invalid: ["is-bad", "凭据失效"],
+    cooldown: ["is-warn", "冷却中"],
+    unknown: ["is-muted", "未知"],
+  };
+  const [tone, text] = map[status] || ["is-muted", status || "未知"];
+  return `<span class="bdg is-plain ${tone}">${esc(text)}</span>`;
+}
+
+/** 从 usage/quota 里取一个 0–100 的百分比，没有就返回 null */
+function usagePercent(a, s) {
+  const u = s.usages[a.id];
+  const q = quotaForAccount(a, s);
+  const pct = u?.usedPercent ?? q?.usedPercent ?? q?.percent;
+  return Number.isFinite(Number(pct)) ? Math.max(0, Math.min(100, Number(pct))) : null;
+}
+
+/**
+ * 账号表的一行 + 行内展开（task-4 重构）。
+ *
+ * 旧 accountCard 把「额度、任务、中继、出口 IP、7 个操作按钮」全塞进一张卡，
+ * 一屏只放得下 2 个账号。现在主行只留 4 项（名称/渠道/状态/额度），其余收进
+ * 展开区 —— 点主行展开。`data-account-row` 与所有按钮上的 data-* 全部保留，
+ * 事件委托（`off("click", "[data-edit-account]" ...)` 等）不受影响。
+ */
+function accountRow(a, s) {
+  const family = familyOf(a);
+  const meta = providerMeta(a.provider);
+  const usage = s.usages[a.id];
+  const pct = usagePercent(a, s);
+  const open = s.expandedAccount === a.id;
+  const busy = s.busy[a.id];
+  const metaBits = [];
+  if (meta?.label) metaBits.push(esc(meta.label));
+  if (a.accessTokenTail) metaBits.push(`<span class="num">${esc(a.accessTokenTail)}</span>`);
+
+  return `<tr class="is-clickable ${open ? "is-active" : ""}" data-account-row="${esc(a.id)}" data-account-toggle="${esc(a.id)}" aria-expanded="${open ? "true" : "false"}">
+    <td>
+      <div class="acc-name">${esc(a.label) || "未命名账号"}</div>
+      <div class="acc-sub">${metaBits.join(" · ") || "—"}</div>
+    </td>
+    <td class="acc-fam">${family === a.provider ? familyMeta(family).label : `${familyMeta(family).label} · ${meta?.label || a.provider}`}</td>
+    <td>${statusBadge(a.status)}</td>
+    <td class="col-num">
+      ${pct === null
+        ? `<span class="acc-none">—</span>`
+        : `<div class="meter-row"><div class="meter"><div class="meter-fill ${pct >= 90 ? "is-bad" : pct >= 70 ? "is-warn" : ""}" style="width:${pct}%"></div></div><span class="num">${Math.round(pct)}%</span></div>`}
+    </td>
+    <td class="col-num acc-exp">${open ? "▾" : "▸"}</td>
+  </tr>
+  ${open ? `<tr class="acc-detail"><td colspan="5"><div class="acc-detail-body">
+    <div class="acc-detail-meta">
+      ${tokenBadge(a.accessTokenTail)}
+      <span>${a.expiresAt ? `到期 ${esc(formatDateTime(a.expiresAt))}` : "无到期时间"}</span>
+      ${usage?.plan ? `<span>套餐 ${esc(usage.plan)}</span>` : ""}
+      ${a.refreshable ? "" : `<span class="bdg is-plain is-muted">不可续期</span>`}
+      ${a.lastRefreshError ? `<span class="error-text">续期失败：${esc(a.lastRefreshError.message)}</span>` : ""}
+    </div>
+    ${usageBlock(a, s)}
+    ${opencodePlanSelect(a) ? `<div class="acc-detail-row">${opencodePlanSelect(a)}</div>` : ""}
+    ${openDesignSessionRow(a)}
+    <div class="acc-detail-row">
+      <span class="acc-detail-k">中继</span>
+      <select data-bind-relay="${esc(a.id)}" style="width:auto;min-width:150px">
+        ${relayOptions(a.relayId)}
+      </select>
+      <span class="acc-detail-k">出口 IP</span>
+      ${relayIpSelect(a, s.relays)}
+    </div>
+    <div class="acc-detail-actions">
+      ${hasTasksForProvider(a.provider, s) ? `<button type="button" class="btn-x is-sm" data-run-tasks="${esc(a.id)}" ${busy === "tasks" ? "disabled" : ""}>${icon("sparkles", 12)} 任务</button>` : ""}
+      ${family !== "custom" ? `<button type="button" class="btn-x is-sm" data-usage="${esc(a.id)}" ${busy === "usage" ? "disabled" : ""}>${icon("activity", 12)} ${usage || quotaForAccount(a, s) ? "刷新用量" : "查询用量"}</button>` : ""}
+      <button type="button" class="btn-x is-sm" data-account-logs="${esc(a.id)}">${icon("activity", 12)} 调用记录</button>
+      <button type="button" class="btn-x is-sm" data-edit-account="${esc(a.id)}">${icon("edit", 12)} 编辑</button>
+      <button type="button" class="btn-x is-sm" data-relogin="${esc(a.id)}">${icon("key", 12)} 重登</button>
+      ${a.refreshable ? `<button type="button" class="btn-x is-sm" data-refresh="${esc(a.id)}" ${busy === "refresh" ? "disabled" : ""}>${icon("refresh", 12)} 刷新</button>` : ""}
+      <button type="button" class="btn-x is-sm is-danger" data-delete="${esc(a.id)}" ${busy === "delete" ? "disabled" : ""}>${icon("trash", 12)} 删除</button>
+    </div>
+  </div></td></tr>` : ""}`;
 }
 
 /**
@@ -1374,15 +1506,20 @@ function channelKeyRows(editing) {
 }
 
 function view(s) {
-  const cfg = activeFamilyConfig();
+  // `__all__` 不是 FAMILIES 的 key，activeFamilyConfig() 会回退到 codebuddy。
+  // 「全部账号」视图不依赖任何单个 family 的配置，因此必须在这里先分流，
+  // 否则 cfg 是 codebuddy 的配置，cfg.custom=false、cfg.channels 也无关 ——
+  // 表现出来就是「有 599 个账号却显示空表」。
+  const isAll = s.activeFamily === "__all__";
+  const cfg = isAll ? null : activeFamilyConfig();
   const family = s.activeFamily;
-  if (cfg.custom) {
+  if (!isAll && cfg.custom) {
     return `<div class="page-stack">
       ${providerWall(s)}
       ${customChannelPanel(s)}
     </div>`;
   }
-  if (cfg.qoderInfo) {
+  if (!isAll && cfg.qoderInfo) {
     return `<div class="page-stack">
       ${providerWall(s)}
       <section>
@@ -1392,40 +1529,133 @@ function view(s) {
     </div>`;
   }
   const provider = s.activeProvider;
-  const list = s.accounts.filter((a) => familyOf(a) === family && (cfg.channels.length <= 1 || a.provider === provider));
-  return `<div class="page-stack">
-    ${providerWall(s)}
-    ${channelTabs(s)}
-    <section>
-      <div class="section-head">
-        <div><h2>${esc(cfg.label)}</h2><p>${family === "codebuddy" ? "CN 与 International 已合并为一个家族；跨渠道汇聚请在「分组管理」中手动建组。" : "独立渠道，与本网关其余渠道共用鉴权、手动分组、中继和调用统计。"}</p></div>
-        <a class="btn btn-sm" href="#/groups">${icon("layers", 13)} 分组管理</a>
+  // 默认视图 = **全部账号**（task-4）。旧逻辑是「只显示 activeFamily 的账号」，
+  // 而 activeFamily 默认写死 codebuddy —— 用户只接了 OpenCode/Ollama 时首屏
+  // 永远空白，看起来像「没有账号」。现在 `__all__` 是默认态，点渠道 chip 才过滤。
+  const familyFilter = s.activeFamily === "__all__" ? null : s.activeFamily;
+  const list = familyFilter === null
+    ? s.accounts
+    : s.accounts.filter((a) => familyOf(a) === familyFilter && (!cfg?.channels?.length || cfg.channels.length <= 1 || a.provider === provider));
+  const all = s.accounts;
+  // ── 分页（task-4 修正）──────────────────────────────────────
+  // 604 个账号全渲染实测 #view.scrollHeight = 27132px（30 屏），比原来的卡片墙
+  // 还长 16 倍 —— 这是把「难找」换成了「无限长」，属于退步。改成每页 50 行：
+  // 50 行 × 44px ≈ 2200px，3 屏内。渠道筛选后通常只剩几十行，分页器自动隐藏。
+  const pageSize = s.pageSize || 50;
+  const totalPages = Math.max(1, Math.ceil(list.length / pageSize));
+  const page = Math.min(Math.max(1, s.page || 1), totalPages);
+  const pageStart = (page - 1) * pageSize;
+  const pageList = list.slice(pageStart, pageStart + pageSize);
+  const enabledN = all.filter((a) => a.enabled !== false).length;
+  const badN = all.filter((a) => a.status === "credential_invalid").length;
+  const famN = new Set(all.map((a) => familyOf(a))).size;
+  return `<div class="stack">
+    <div class="strip">
+      <div class="strip-cell">
+        <div class="strip-label">账号</div>
+        <div class="strip-value">${all.length}</div>
+        <div class="strip-sub">覆盖 ${famN} 个渠道</div>
       </div>
-      ${authSection(s)}
-    </section>
+      <div class="strip-cell">
+        <div class="strip-label">启用</div>
+        <div class="strip-value">${enabledN}</div>
+        <div class="strip-sub">已关闭 ${all.length - enabledN}</div>
+      </div>
+      <div class="strip-cell">
+        <div class="strip-label">异常</div>
+        <div class="strip-value ${badN ? "is-bad" : ""}">${badN}</div>
+        <div class="strip-sub">${badN ? "需重新登录" : "全部正常"}</div>
+      </div>
+      <div class="strip-cell">
+        <div class="strip-label">当前视图</div>
+        <div class="strip-value" style="font-size:var(--fs-h2)">${isAll ? "全部渠道" : esc(cfg.label)}</div>
+        <div class="strip-sub">${list.length} 个账号</div>
+      </div>
+    </div>
 
-    ${taskPanel(s)}
+    ${providerBar(s)}
+    ${channelTabs(s)}
 
-    <section class="panel">
-      <div class="panel-head">
-        <div><div class="panel-title">账号列表</div><div class="panel-desc">${list.length ? `当前视图共 ${list.length} 个账号` : "登录或导入后显示在这里"}</div></div>
-        <div style="display:flex;gap:7px">
-          <button type="button" class="btn btn-sm" data-refresh-statuses>${icon("activity", 13)} 刷新状态</button>
-          <button type="button" class="btn btn-sm" data-act="reload">${icon("refresh", 13)} 刷新列表</button>
+    <section class="pnl">
+      <div class="pnl-head">
+        <div>
+          <div class="pnl-title">账号列表</div>
+          <div class="pnl-desc">${list.length
+            ? `共 ${list.length} 个账号${totalPages > 1 ? ` · 第 ${pageStart + 1}–${pageStart + pageList.length} 行` : ""} · 点行展开详情`
+            : "登录或导入后显示在这里"}</div>
+        </div>
+        <div style="display:flex;gap:var(--s2)">
+          <button type="button" class="btn-x is-sm" data-refresh-statuses>${icon("activity", 12)} 刷新状态</button>
+          <button type="button" class="btn-x is-sm" data-act="reload">${icon("refresh", 12)} 刷新列表</button>
+          <a class="btn-x is-sm" href="#/groups">${icon("layers", 12)} 分组</a>
         </div>
       </div>
-      <div class="panel-body">
-        ${s.loading && s.accounts.length === 0
-          ? loadingBlock(3)
-          : list.length === 0
-            ? emptyState({
-                iconName: "users",
-                title: "还没有账号",
-                text: cfg.oauth ? "使用上方的浏览器登录，或手动导入 token。" : `导入一个 ${cfg.label} ${cfg.tokenLabel || "凭据"}。`,
-              })
-            : `<div class="account-list">${list.map((a) => accountCard(a, s)).join("")}</div>`}
-      </div>
+      ${/* 顶部也要给页码信息：50 行 = 2.8 屏，滚到中途必须知道自己在哪一页 */ ""}
+      ${list.length && totalPages > 1
+        ? `<div class="pager-top">
+             <span class="pg-total num">第 ${pageStart + 1}–${pageStart + pageList.length} / 共 ${list.length}</span>
+             <span class="bar-spacer"></span>
+             <span class="pg-total">第 <span class="num">${page}</span> / ${totalPages} 页</span>
+           </div>`
+        : ""}
+      ${s.loading && s.accounts.length === 0
+        ? `<div class="pnl-body">${loadingBlock(3)}</div>`
+        : list.length === 0
+          ? `<div class="pnl-body">${emptyState({
+              iconName: "users",
+              title: "还没有账号",
+              text: cfg?.oauth ? "使用上方的浏览器登录，或手动导入 token。" : `导入一个 ${isAll ? "渠道" : cfg.label} 凭据。`,
+            })}</div>`
+          : `<div class="tbl-wrap"><table class="tbl acc-tbl">
+              <thead><tr>
+                <th>账号</th><th>渠道</th><th>状态</th><th class="col-num">额度</th><th class="col-num"></th>
+              </tr></thead>
+              <tbody>${pageList.map((a) => accountRow(a, s)).join("")}</tbody>
+            </table></div>
+    ${pager(page, totalPages, list.length)}`}
     </section>
+
+    ${/* 「全部渠道」视图下不渲染登录卡与任务面板：
+         它们绑定的是**某个具体 provider** 的登录流程与定时任务，
+         在混合视图里既没有语义（登录哪家？）又白白占 860px（实测
+         424 + 439px，直接把页面从 2 屏撑到 4 屏）。选中具体渠道后
+         才出现 —— 这也是旧版「点进渠道才看到登录卡」的正确行为。 */ ""}
+    ${isAll ? "" : `${authSection(s)}${taskPanel(s)}`}
+  </div>`;
+}
+
+/**
+ * 分页器：页码 + 跳页 + 总数。
+ * 只有一页时整体不渲染（渠道筛选后通常就一页，多一个控件都是噪音）。
+ * 按钮全部用 data-* 委托，不改任何既有绑定。
+ */
+function pager(page, totalPages, total) {
+  if (totalPages <= 1) return "";
+  const btn = (p, label, disabled) =>
+    `<button type="button" class="pg-btn ${p === page ? "is-on" : ""}" data-page="${p}" ${disabled ? "disabled" : ""} aria-label="${label}">${
+      p === page ? `<span class="num">${p}</span>` : `<span class="num">${p}</span>`
+    }</button>`;
+  const nums = [];
+  const push = (p) => nums.push(btn(p, `第 ${p} 页`, false));
+  const ellipsis = () => nums.push(`<span class="pg-gap">…</span>`);
+  const window = 5;
+  let start = Math.max(1, page - Math.floor(window / 2));
+  let end = Math.min(totalPages, start + window - 1);
+  start = Math.max(1, end - window + 1);
+  if (start > 1) { push(1); if (start > 2) ellipsis(); }
+  for (let p = start; p <= end; p++) push(p);
+  if (end < totalPages) { if (end < totalPages - 1) ellipsis(); push(totalPages); }
+
+  // 分页器：页码 + 跳页 + 总数。样式见 §3.16。
+  return `<div class="pager">
+    <button type="button" class="pg-btn" data-page="${page - 1}" ${page <= 1 ? "disabled" : ""} aria-label="上一页">上一页</button>
+    ${nums.join("")}
+    <button type="button" class="pg-btn" data-page="${page + 1}" ${page >= totalPages ? "disabled" : ""} aria-label="下一页">下一页</button>
+    <span class="bar-spacer"></span>
+    <label class="pg-jump">
+      跳到 <input class="inp pg-input" type="number" min="1" max="${totalPages}" value="${page}" data-page-jump aria-label="跳转到指定页"> / ${totalPages} 页
+    </label>
+    <span class="pg-total num">${total} 条</span>
   </div>`;
 }
 
@@ -2593,9 +2823,37 @@ function bind() {
   const off = (type, selector, handler) => on(container, type, selector, handler, __sig);
   off("click", "[data-family-tab]", (_e, el) => {
     const family = el.dataset.familyTab;
+    // `__all__` 是「全部账号」伪视图，不是 FAMILIES 的 key，要单独放行
+    if (family === "__all__") {
+      store.set({ activeFamily: "__all__", activeProvider: null, expandedAccount: null, page: 1 });
+      return;
+    }
     const cfg = FAMILIES[family];
     if (!cfg) return;
-    store.set({ activeFamily: family, activeProvider: cfg.channels[0].provider });
+    // 切渠道要回到第 1 页，否则停在第 7 页却只剩 30 行会看到空表
+    store.set({ activeFamily: family, activeProvider: cfg.channels[0].provider, expandedAccount: null, page: 1 });
+  });
+  // 分页
+  off("click", "[data-page]", (_e, el) => {
+    const p = Number(el.dataset.page);
+    if (!Number.isFinite(p) || p < 1) return;
+    store.set({ page: p, expandedAccount: null });
+    const main = document.querySelector("#view");
+    if (main) main.scrollIntoView({ block: "start", behavior: "instant" });
+  });
+  off("change", "[data-page-jump]", (_e, el) => {
+    const p = Number(el.value);
+    const total = Number(el.max) || 1;
+    if (!Number.isFinite(p)) return;
+    store.set({ page: Math.min(Math.max(1, Math.round(p)), total), expandedAccount: null });
+  });
+  // 表格行点击展开/收起。绑定在 tr 上，但行内按钮（编辑/删除/刷新…）也会冒泡到这里，
+  // 所以先判断点击目标是否落在交互控件里 —— 落在里面就交给各自的处理函数。
+  off("click", "[data-account-toggle]", (event, el) => {
+    if (event.target.closest("button, a, select, input, textarea, label")) return;
+    const id = el.dataset.accountToggle;
+    const cur = store.get().expandedAccount;
+    store.set({ expandedAccount: cur === id ? null : id });
   });
   off("click", "[data-goto-custom]", () => {
     store.set({ activeFamily: "custom", activeProvider: "custom" });

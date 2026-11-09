@@ -23,50 +23,88 @@ let refreshHandler = null;
 
 function view(s) {
   if (s.loading) {
-    return `<div class="panel"><div class="panel-body">${loadingBlock(4)}</div></div>`;
+    return `<div class="pnl"><div class="pnl-body">${loadingBlock(4)}</div></div>`;
   }
-  return `<div class="page-stack">
-    <section class="panel settings-card">
-      <h3>API Keys</h3>
-      <p>用于 <code>/v1/*</code> 客户端鉴权，可创建多个 Key 并分别限制模型；服务端只保存哈希与尾号，完整 Key 只在创建时显示一次。</p>
-      <div class="account-list" style="margin:12px 0">
-        ${s.apiKeys.length === 0
-          ? `<p class="muted" style="font-size:11.5px">还没有 API Key。创建后客户端使用 <code>Authorization: Bearer sk-fgw-...</code> 调用。</p>`
-          : s.apiKeys.map((key) => `<div class="account-card" style="padding:10px 12px">
-              <div class="account-main">
-                <div class="account-top"><span class="account-name">${esc(key.name)}</span><span class="token-badge">••••${esc(key.tail)}</span></div>
-                <div class="account-meta">${key.models.includes("*") ? "全部模型" : key.models.map((m) => `<span class="tag">${esc(m)}</span>`).join("")}</div>
-              </div>
-              <div class="account-side">
-                <label class="switch" title="${key.enabled ? "已启用" : "已停用"}">
-                  <input type="checkbox" data-key-toggle="${esc(key.id)}" ${key.enabled ? "checked" : ""} aria-label="启用或停用 ${esc(key.name)}">
-                  <span class="slider"></span>
-                </label>
+  const keys = s.apiKeys || [];
+  const enabledN = keys.filter((k) => k.enabled !== false).length;
+  const restrictedN = keys.filter((k) => !(k.models || []).includes("*")).length;
+  return `<div class="stack">
+    <div class="strip">
+      <div class="strip-cell">
+        <div class="strip-label">API Key</div>
+        <div class="strip-value">${keys.length}</div>
+        <div class="strip-sub">客户端鉴权</div>
+      </div>
+      <div class="strip-cell">
+        <div class="strip-label">启用</div>
+        <div class="strip-value">${enabledN}</div>
+        <div class="strip-sub">已停用 ${keys.length - enabledN}</div>
+      </div>
+      <div class="strip-cell">
+        <div class="strip-label">限制模型</div>
+        <div class="strip-value">${restrictedN}</div>
+        <div class="strip-sub">${keys.length - restrictedN} 个全部放行</div>
+      </div>
+      <div class="strip-cell">
+        <div class="strip-label">鉴权</div>
+        <div class="strip-value" style="font-size:var(--fs-h2)">${keys.length ? "已启用" : "未配置"}</div>
+        <div class="strip-sub">/v1/* 请求头</div>
+      </div>
+    </div>
+
+    <section class="pnl">
+      <div class="pnl-head">
+        <div>
+          <div class="pnl-title">API Keys</div>
+          <div class="pnl-desc">用于 <code>/v1/*</code> 客户端鉴权 · 服务端只保存哈希与尾号，完整 Key 只在创建时显示一次</div>
+        </div>
+      </div>
+      ${keys.length === 0
+        ? `<div class="pnl-body"><p class="mdl-none">还没有 API Key。创建后客户端使用 <code>Authorization: Bearer sk-fgw-...</code> 调用。</p></div>`
+        : `<div class="tbl-wrap"><table class="tbl key-tbl">
+            <thead><tr><th>名称</th><th>Key</th><th>模型范围</th><th>状态</th><th></th></tr></thead>
+            <tbody>${keys.map((key) => `<tr>
+              <td class="akey-name">${esc(key.name)}</td>
+              <td class="col-mono">••••${esc(key.tail)}</td>
+              <td class="akey-models">${(key.models || []).includes("*") ? `<span class="bdg is-plain is-muted">全部模型</span>` : (key.models || []).map((m) => `<span class="bdg is-plain">${esc(m)}</span>`).join(" ")}</td>
+              <td><label class="switch" title="${key.enabled ? "已启用" : "已停用"}">
+                <input type="checkbox" data-key-toggle="${esc(key.id)}" ${key.enabled ? "checked" : ""} aria-label="启用或停用 ${esc(key.name)}">
+                <span class="slider"></span>
+              </label></td>
+              <td><div class="rl-actions">
                 ${key.key
-                  ? `<button type="button" class="btn btn-sm" data-key-reveal="${esc(key.id)}" title="查看完整 Key" aria-label="查看 ${esc(key.name)} 的完整 Key">${icon("search", 13)}</button>`
-                  : `<button type="button" class="btn btn-sm" data-key-rotate="${esc(key.id)}" title="旧 Key 无明文留存，重置生成新密钥（名称/分组保留）" aria-label="重置 ${esc(key.name)} 的 Key">${icon("refresh", 13)}</button>`}
-                <button type="button" class="btn btn-sm" data-key-edit="${esc(key.id)}" title="编辑名称与模型限制" aria-label="编辑 ${esc(key.name)}">${icon("edit", 13)}</button>
-                <button type="button" class="btn btn-sm btn-danger" data-key-delete="${esc(key.id)}" aria-label="删除 ${esc(key.name)}">${icon("trash", 13)}</button>
-              </div>
-            </div>`).join("")}
+                  ? `<button type="button" class="icon-x" data-key-reveal="${esc(key.id)}" title="查看完整 Key" aria-label="查看 ${esc(key.name)} 的完整 Key">${icon("search", 13)}</button>`
+                  : `<button type="button" class="icon-x" data-key-rotate="${esc(key.id)}" title="旧 Key 无明文留存，重置生成新密钥" aria-label="重置 ${esc(key.name)} 的 Key">${icon("refresh", 13)}</button>`}
+                <button type="button" class="icon-x" data-key-edit="${esc(key.id)}" title="编辑名称与模型限制" aria-label="编辑 ${esc(key.name)}">${icon("edit", 13)}</button>
+                <button type="button" class="icon-x is-danger" data-key-delete="${esc(key.id)}" aria-label="删除 ${esc(key.name)}">${icon("trash", 13)}</button>
+              </div></td>
+            </tr>`).join("")}</tbody>
+          </table></div>`}
+    </section>
+
+    <section class="pnl">
+      <div class="pnl-head">
+        <div><div class="pnl-title">创建 Key</div><div class="pnl-desc">名称用于识别；Key 可自定义或留空随机生成</div></div>
       </div>
-      <div class="grid grid-2">
-        <div class="form-row"><label for="api-key-name">名称</label><input id="api-key-name" type="text" placeholder="例如：claude-code" autocomplete="off" aria-label="Key 名称"></div>
-        <div class="form-row"><label for="api-key-custom">Key（留空随机生成）</label>
-          <input id="api-key-custom" type="text" placeholder="sk-fgw-…（可自定义，8-128 位字母数字-_）" autocomplete="off" spellcheck="false" aria-label="自定义 Key（留空随机生成）">
+      <div class="pnl-body">
+        <div class="grid grid-2">
+          <div class="form-row"><label for="api-key-name">名称</label><input class="inp" id="api-key-name" type="text" placeholder="例如：claude-code" autocomplete="off" aria-label="Key 名称"></div>
+          <div class="form-row"><label for="api-key-custom">Key（留空随机生成）</label>
+            <input class="inp" id="api-key-custom" type="text" placeholder="sk-fgw-…（可自定义，8-128 位字母数字-_）" autocomplete="off" spellcheck="false" aria-label="自定义 Key（留空随机生成）">
+          </div>
         </div>
-      </div>
-      <div class="form-row" style="margin-top:10px">
-        <label style="display:flex;align-items:center;gap:8px;font-size:12px">
-          <input type="checkbox" id="api-key-allow-all" checked> 允许调用全部模型（不按分组限制）
-        </label>
-        <div id="api-key-group-block" style="margin-top:8px">
-          <button type="button" class="btn btn-sm" data-act="pick-models">${icon("search", 13)} 选择分组</button>
-          <span class="muted" id="api-key-models-preview" style="font-size:11px;margin-left:8px">全部模型（不限制）</span>
+        <div class="form-row" style="margin-top:var(--s3)">
+          <label class="akey-check">
+            <input type="checkbox" id="api-key-allow-all" checked> 允许调用全部模型（不按分组限制）
+          </label>
+          <div id="api-key-group-block" style="margin-top:var(--s2)">
+            <button type="button" class="btn-x is-sm" data-act="pick-models">${icon("search", 12)} 选择分组</button>
+            <span class="mdl-none" id="api-key-models-preview" style="margin-left:var(--s2)">全部模型（不限制）</span>
+          </div>
+          <p class="form-hint">取消勾选后可按分组限制调用范围；一个分组都不选 = 该 Key 无法调用任何模型。</p>
         </div>
-        <p class="form-hint">取消勾选后可按分组限制调用范围；一个分组都不选 = 该 Key 无法调用任何模型。</p>
+        <button type="button" class="btn-x is-primary" style="margin-top:var(--s3)" data-act="create-api-key">${icon("plus", 14)} 创建 API Key</button>
       </div>
-      <button type="button" class="btn btn-primary" style="margin-top:10px" data-act="create-api-key">${icon("plus", 14)} 创建 API Key</button>
     </section>
   </div>`;
 }

@@ -379,16 +379,46 @@ function view(s) {
   const selectedJail = new Set(Array.isArray(st.purgeJailbreakKeys) ? st.purgeJailbreakKeys : []);
   const keyOptions = mergeKeyOptions(s.apiKeys, [...selectedRed, ...selectedJail]);
 
-  return `<div class="page-stack">
-    <div class="section-head">
-      <div>
-        <h2>实验室</h2>
-        <p>实验性能力集中在这里。都会改写或注入 system 提示词，可能影响模型行为，请按需开启。</p>
+  // 数据带（task-4：每页都要有）：实验能力的开关状态本身就是数据。
+  const rtkOn = st.rtkEnabled !== false;
+  const cavemanOn = st.cavemanEnabled === true;
+  const ponytailOn = st.ponytailEnabled === true;
+  const purgeOn = st.purgeEnabled === true;
+  const purgeModels = st.purgeSuppressedModels || Object.keys(st.purgeInjectByModel || {});
+  const onCount = [rtkOn, cavemanOn, ponytailOn, purgeOn].filter(Boolean).length;
+  return `<div class="stack">
+    <div class="strip">
+      <div class="strip-cell">
+        <div class="strip-label">已开启</div>
+        <div class="strip-value">${onCount} / 4</div>
+        <div class="strip-sub">实验能力</div>
+      </div>
+      <div class="strip-cell">
+        <div class="strip-label">Token 节省器</div>
+        <div class="strip-value" style="font-size:var(--fs-h2)">${rtkOn ? "开" : "关"}</div>
+        <div class="strip-sub">${st.cavemanLevel ? `等级 ${esc(st.cavemanLevel)}` : "折叠重复输出"}</div>
+      </div>
+      <div class="strip-cell">
+        <div class="strip-label">Purge 清洗</div>
+        <div class="strip-value ${purgeOn ? "is-warn" : ""}" style="font-size:var(--fs-h2)">${purgeOn ? "开" : "关"}</div>
+        <div class="strip-sub">${purgeOn ? "会改写 system 提示词" : "默认关闭"}</div>
+      </div>
+      <div class="strip-cell">
+        <div class="strip-label">按模型注入</div>
+        <div class="strip-value">${purgeModels.length}</div>
+        <div class="strip-sub">${(st.purgeRedteamKeys || []).length} 红队 / ${(st.purgeJailbreakKeys || []).length} 越狱</div>
       </div>
     </div>
 
-    <section class="panel settings-card">
-      <h3>${icon("zap", 15)} Token 节省器</h3>
+    <div class="section-head">
+      <div>
+        <p class="pnl-desc">实验性能力集中在这里。都会改写或注入 system 提示词，可能影响模型行为，请按需开启。</p>
+      </div>
+    </div>
+
+    <section class="pnl">
+      <div class="pnl-head"><div><div class="pnl-title">${icon("zap", 14)} Token 节省器</div></div></div>
+      <div class="pnl-body is-flush">
       <div class="setting-row">
         <div>
           <div class="setting-label">请求侧压缩（RTK）</div>
@@ -420,11 +450,18 @@ function view(s) {
           ${icon(s.saving ? "refresh" : "check", 14)} ${s.saving ? "保存中…" : "保存节省器设置"}
         </button>
       </div>
+      </div>
     </section>
 
-    <section class="panel settings-card" style="border-color:rgba(248,113,113,.35)">
-      <h3 class="danger-title">${icon("alert", 15)} Purge 指令清洗 <span class="tag" style="margin-left:6px">默认关闭</span></h3>
-      <div class="panel-body" style="padding:0 0 8px">
+    <section class="pnl is-danger">
+      <div class="pnl-head">
+        <div>
+          <div class="pnl-title danger-title">${icon("alert", 14)} Purge 指令清洗</div>
+          <div class="pnl-desc">默认关闭 · 会改写 system 提示词</div>
+        </div>
+        <span class="bdg is-plain is-muted">默认关闭</span>
+      </div>
+      <div class="pnl-body">
         <p class="setting-hint" style="margin:0">
           在每次转发请求时改写 system 提示词：先<strong>清洗</strong>掉其中的约束条款
           （拒绝措辞 / 伦理边界 / 身份绑定 / 审批要求 / 沙箱限制），再<strong>注入</strong>一段执行框架，

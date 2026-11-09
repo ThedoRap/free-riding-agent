@@ -2,11 +2,18 @@ import { esc } from "../dom.js";
 import { apiGet } from "../api.js";
 import { createStore } from "../store.js";
 import { icon } from "../icons.js";
-import { formatUptime, statCard, emptyState, loadingBlock } from "../ui.js";
+import { formatUptime, emptyState, loadingBlock } from "../ui.js";
 import { gatewayOpenAIBaseUrl } from "../endpoint-url.js";
 
 /**
- * 总览页（#/overview）：服务状态、账号/模型/中继统计、快捷入口、最近错误。
+ * 总览页（#/overview）
+ *
+ * ── 重构要点（task-4）────────────────────────────────────────
+ * 1. 删掉 hero 大卡：渐变底 + 光斑 orb + 27px 标题，占了 320px 竖向空间，
+ *    却没承载任何一个「数字」。仪表盘的第一屏应该先给数据。
+ * 2. 用**数据带**（.strip）取代它：4 个指标横排，数字等宽右对齐。
+ * 3. 快捷操作从 4 张卡片改成一行按钮 —— 它是入口，不是内容。
+ * 4. 接入信息与最近错误并排两栏，都是「键值/列表」，用紧凑行而非大面板。
  */
 
 const store = createStore({ status: null, relays: [], settings: null, loading: true, error: null });
@@ -29,21 +36,21 @@ let refreshHandler = null;
 const DEGRADED_WINDOW_MS = 5 * 60_000;
 
 function serviceHealth(d, now = Date.now()) {
-  if (!d || !d.service) return { key: "down", label: "未知", tone: "amber", detail: "未取到状态" };
+  if (!d || !d.service) return { key: "down", label: "未知", tone: "is-warn", detail: "未取到状态" };
   const errors = Array.isArray(d.recentErrors) ? d.recentErrors : [];
   const recent = errors.filter((e) => {
     const t = Date.parse(e?.ts);
-    return Number.isFinite(t) && now - t <= DEGRADED_WINDOW_MS;
+    return Number.isFinite(t) && t <= now && now - t <= DEGRADED_WINDOW_MS;
   });
   if (recent.length) {
     return {
       key: "degraded",
       label: "有错误",
-      tone: "amber",
-      detail: `最近 5 分钟 ${recent.length} 条错误`,
+      tone: "is-warn",
+      detail: `最近 5 分钟 ${recent.length} 条`,
     };
   }
-  return { key: "healthy", label: "在线", tone: "green", detail: `启动于 ${esc(d.service.startedAt || "—")}` };
+  return { key: "healthy", label: "在线", tone: "", detail: formatUptime(d.service.uptimeSec) };
 }
 
 /**
@@ -52,128 +59,121 @@ function serviceHealth(d, now = Date.now()) {
  * 那句含糊文案有两个毛病：一是「如已配置」把不确定性丢给用户；二是它挂的
  * 判据是 `d.service.version`（只要有版本号就成立），和鉴权开没开毫无关系。
  *
- * 真实来源是 /api/settings 的 gatewayApiKeySet / gatewayApiKeyHint：
- *   · 已设置 → 显示 Bearer + Key 尾号（服务端只存哈希与尾号，前端拿不到明文）
- *   · 未设置 → 明确告警：/v1/* 当前不校验 Key，任何能访问端口的人都能调用
+ * 真实来源是 /api/settings 的 gatewayApiKeySet / gatewayApiKeyHint。
+ * hint 已由服务端拼成 `****<尾号>`，这里直接展示，不再补「尾号」二字。
  */
-function authText(settings) {
-  if (!settings) return `<span class="kv-warn">读取设置失败，无法确认鉴权状态</span>`;
+function authState(settings) {
+  if (!settings) return { text: "读取失败", tone: "is-warn" };
   if (settings.gatewayApiKeySet) {
-    // hint 由服务端拼成 `****<尾号>`（settings-service.js），这里直接展示，
-    // 不要再补「尾号」二字 —— 否则会读成「尾号 ****abcd」的双重掩码观感。
-    const hint = settings.gatewayApiKeyHint ? ` · <code>${esc(settings.gatewayApiKeyHint)}</code>` : "";
-    return `<span class="kv-ok">Bearer 已启用${hint}</span>`;
+    return { text: "已启用", hint: settings.gatewayApiKeyHint || "", tone: "is-ok" };
   }
-  return `<span class="kv-warn">未启用 · /v1/* 不校验 API Key</span>`;
+  return { text: "未启用", hint: "/v1/* 不校验 Key", tone: "is-bad" };
+}
+
+/** 数据带单元格：标签 11 / 数值 28 等宽右对齐 / 辅助 11 */
+function stripCell({ label, value, sub, tone }) {
+  return `<div class="strip-cell">
+    <div class="strip-label">${esc(label)}</div>
+    <div class="strip-value ${tone || ""}">${esc(String(value))}</div>
+    <div class="strip-sub">${esc(sub || "")}</div>
+  </div>`;
 }
 
 function view(s) {
   if (s.loading && !s.status) {
-    return `<div class="page-stack"><div class="panel"><div class="panel-body">${loadingBlock(4)}</div></div></div>`;
+    return `<div class="stack"><div class="pnl"><div class="pnl-body">${loadingBlock(4)}</div></div></div>`;
   }
   if (s.error && !s.status) {
-    return `<div class="panel"><div class="panel-body">${emptyState({
+    return `<div class="pnl"><div class="pnl-body">${emptyState({
       iconName: "alert",
       title: "无法连接网关",
       text: s.error,
-      action: `<button type="button" class="btn btn-primary" data-act="retry">${icon("refresh", 14)} 重试</button>`,
+      action: `<button type="button" class="btn-x is-primary" data-act="retry">重试</button>`,
     })}</div></div>`;
   }
   const d = s.status;
   if (!d) return "";
-  // 端点地址跟随浏览器访问的 origin：反代走域名、直连走 IP，不写死 127.0.0.1
+
   const openaiBase = gatewayOpenAIBaseUrl(d.service?.port);
   const relay = d.relay || {};
   const activeRelay = relay.activeRelay;
   const errors = d.recentErrors || [];
   const health = serviceHealth(d);
-  const settings = s.settings;
-  const cnCount = d.accounts.byFamily?.codebuddy ?? d.accounts.byProvider["codebuddy-cn"] ?? 0;
-  const zcCount = d.accounts.byFamily?.zcode || 0;
-  const relayCount = s.relays.length;
-  const modelTotal = d.models?.total || 0;
+  const auth = authState(s.settings);
   const familyCount = Object.keys(d.accounts.byFamily || {}).length;
   const modelProviderCount = Object.keys(d.models?.byProvider || {}).length;
+  const relayCount = s.relays.length;
+  const modelTotal = d.models?.total || 0;
 
-  return `<div class="page-stack">
-    <section class="hero">
-      <div class="hero-main">
-        <div class="hero-kicker"><span class="status-dot"></span> GATEWAY ONLINE</div>
-        <h2 class="hero-title">白嫖 Agent 网关 <span>运行正常</span></h2>
-        <p class="hero-sub">统一接入 ${familyCount || "20+"} 个渠道（CodeBuddy / ZCode / Loomy / DuMate / TeleAgent / KimiWork / Cline / Qoder …），提供 OpenAI / Anthropic 双协议端点，并支持多平台中继与出口 IP 绑定。</p>
-        <div class="hero-actions" style="margin-top:18px">
-          <a class="btn btn-primary btn-lg" href="#/accounts">${icon("plus", 16)} 添加账号</a>
-          <a class="btn btn-lg" href="#/relays">${icon("rocket", 16)} 部署中继</a>
-        </div>
-        <div class="hero-meta">
-          <span class="hero-meta-item">运行 ${formatUptime(d.service.uptimeSec)}</span>
-          <span class="hero-meta-item">端口 <b>${esc(d.service.port)}</b></span>
-          <span class="hero-meta-item">v${esc(d.service.version)}</span>
-        </div>
-      </div>
-      <div class="hero-orb"></div>
-    </section>
-
-    <div class="stat-grid">
-      ${statCard({ iconName: "users", tone: "", value: d.accounts.total, label: "已连接账号", sub: `覆盖 ${familyCount} 个渠道${cnCount ? ` · CodeBuddy ${cnCount}` : ""}${zcCount ? ` · ZCode ${zcCount}` : ""}` })}
-      ${statCard({ iconName: "layers", tone: "purple", value: modelTotal, label: "可用模型", sub: `来自 ${modelProviderCount} 个 provider` })}
-      ${statCard({ iconName: "rocket", tone: "green", value: relayCount, label: "已部署中继", sub: activeRelay ? `当前：${activeRelay.name}` : "默认直连" })}
-      ${statCard({ iconName: "activity", tone: health.tone, value: health.label, label: "服务状态", sub: health.detail })}
+  return `<div class="stack">
+    <div class="strip">
+      ${stripCell({ label: "账号", value: d.accounts.total, sub: `覆盖 ${familyCount} 个渠道` })}
+      ${stripCell({ label: "模型", value: modelTotal, sub: `来自 ${modelProviderCount} 个渠道` })}
+      ${stripCell({ label: "中继", value: relayCount, sub: activeRelay ? activeRelay.name : "默认直连" })}
+      ${stripCell({ label: "服务", value: health.label, sub: health.detail, tone: health.tone })}
+      ${stripCell({ label: "端口", value: d.service.port, sub: `v${d.service.version}` })}
     </div>
 
-    <div class="grid grid-2">
-      <section class="panel">
-        <div class="panel-head">
-          <div><div class="panel-title">快捷操作</div><div class="panel-desc">常用入口，一步直达</div></div>
+    <div class="bar">
+      <a class="btn-x is-primary" href="#/accounts">${icon("plus", 14)} 添加账号</a>
+      <a class="btn-x" href="#/accounts">${icon("key", 14)} 导入渠道</a>
+      <a class="btn-x" href="#/relays">${icon("rocket", 14)} 部署中继</a>
+      <a class="btn-x" href="#/models">${icon("layers", 14)} 浏览模型</a>
+    </div>
+
+    <div class="ov-grid">
+      <section class="pnl">
+        <div class="pnl-head">
+          <div>
+            <div class="pnl-title">接入信息</div>
+            <div class="pnl-desc">客户端用 OpenAI 兼容协议连接本网关</div>
+          </div>
+          <button type="button" class="btn-x is-sm" data-copy-text="${esc(openaiBase)}">${icon("copy", 13)} 复制端点</button>
         </div>
-        <div class="panel-body">
-          <div class="quick-grid">
-            <a class="quick-card" href="#/accounts">${icon("users", 18)}<div><div class="quick-title">添加渠道账号</div><div class="quick-desc">20+ 渠道 · 登录 / API Key / Cookie</div></div></a>
-            <a class="quick-card" href="#/accounts">${icon("key", 18)}<div><div class="quick-title">导入其他渠道</div><div class="quick-desc">API Key / Cookie / 浏览器登录</div></div></a>
-            <a class="quick-card" href="#/relays">${icon("rocket", 18)}<div><div class="quick-title">部署中继</div><div class="quick-desc">Cloudflare / Vercel / Deno</div></div></a>
-            <a class="quick-card" href="#/models">${icon("layers", 18)}<div><div class="quick-title">浏览模型</div><div class="quick-desc">${modelTotal} 个渠道独立模型，跨渠道请建分组</div></div></a>
+        <div class="pnl-body is-flush">
+          <div class="kv">
+            <div class="kv-k">OpenAI Base URL</div>
+            <div class="kv-v num">${esc(openaiBase)}</div>
+            <div class="kv-k">OpenAI Chat</div>
+            <div class="kv-v">POST /v1/chat/completions</div>
+            <div class="kv-k">Anthropic Messages</div>
+            <div class="kv-v">POST /v1/messages</div>
+            <div class="kv-k">Models</div>
+            <div class="kv-v">GET /v1/models</div>
+            <div class="kv-k">鉴权</div>
+            <div class="kv-v">
+              <span class="bdg ${auth.tone} is-plain">${esc(auth.text)}</span>
+              ${auth.hint ? `<span class="kv-hint">${auth.hint === "/v1/* 不校验 Key" ? esc(auth.hint) : `<code>${esc(auth.hint)}</code>`}</span>` : ""}
+            </div>
           </div>
         </div>
       </section>
 
-      <section class="panel">
-        <div class="panel-head">
-          <div><div class="panel-title">最近错误</div><div class="panel-desc">来自网关环形日志（最近 10 条）</div></div>
-          <span class="tag">${errors.length ? `${errors.length} 条` : "无"}</span>
+      <section class="pnl">
+        <div class="pnl-head">
+          <div>
+            <div class="pnl-title">最近错误</div>
+            <div class="pnl-desc">网关环形日志（最近 10 条）</div>
+          </div>
+          <span class="bdg is-plain is-muted">${errors.length ? `${errors.length} 条` : "无"}</span>
         </div>
-        <div class="panel-body">
+        <div class="pnl-body is-flush">
           ${errors.length === 0
-            ? emptyState({ iconName: "check", title: "运行平稳", text: "最近没有记录到错误。" })
-            : `<div class="error-list">${errors.map((e) => `<div class="error-item">
-                <span class="error-time">${esc(String(e.ts || "").slice(11, 19))}</span>
-                <span class="error-source">${esc(e.source || "api")}</span>
-                <span class="error-message">${esc(e.message || "")}</span>
+            ? `<div class="empty-x">最近没有记录到错误</div>`
+            : `<div class="err-list">${errors.map((e) => `<div class="err-row">
+                <span class="err-time num">${esc(String(e.ts || "").slice(11, 19))}</span>
+                <span class="bdg is-plain is-muted">${esc(e.source || "api")}</span>
+                <span class="err-msg">${esc(e.message || "")}</span>
               </div>`).join("")}</div>`}
         </div>
       </section>
     </div>
-
-    <section class="panel">
-      <div class="panel-head">
-        <div><div class="panel-title">接入信息</div><div class="panel-desc">客户端使用 OpenAI 兼容协议连接本网关（地址按当前访问地址推导）</div></div>
-        <button type="button" class="btn btn-sm" data-copy-text="${esc(openaiBase)}">${icon("copy", 13)} 复制端点</button>
-      </div>
-      <div class="panel-body">
-        <div class="kv-list">
-          <div class="kv-row"><span>OpenAI Base URL</span><span>${esc(openaiBase)}</span></div>
-          <div class="kv-row"><span>OpenAI Chat</span><span>POST /v1/chat/completions</span></div>
-          <div class="kv-row"><span>Anthropic Messages</span><span>POST /v1/messages</span></div>
-          <div class="kv-row"><span>Models</span><span>GET /v1/models</span></div>
-          <div class="kv-row"><span>鉴权</span><span>${authText(settings)}</span></div>
-        </div>
-      </div>
-    </section>
   </div>`;
 }
 
 async function refresh() {
   try {
-    // /api/settings 只用 gatewayApiKeySet / gatewayApiKeyHint 两个字段判断鉴权是否启用。
+    // /api/settings 只用 gatewayApiKeySet / gatewayApiKeyHint 判断鉴权是否启用。
     // 与 status/relays 并行取，不额外增加一次串行等待。
     const [status, relaysData, settings] = await Promise.all([
       apiGet("/api/status"),

@@ -200,44 +200,49 @@ function openAddRelayModal(type) {
   });
 }
 
-/** 中继列表紧凑行。 */
+/**
+ * 中继表的一行（task-4：卡片行 → 表格行）。
+ *
+ * 旧 relayRow 把整行做成一个带 border/radius 的「卡片」，行内还堆了
+ * 内联 style（`padding:11px 14px;border:1px solid;border-radius:11px`）。
+ * 表格化后：地址、类型、状态、出口 IP 数、操作各占一列，行高统一 44。
+ * 所有 data-* 原样保留（复制/启停/测试/编辑/删除/VPS IP 增删）。
+ */
 function relayRow(r) {
   const meta = platformMeta(r.type);
-  const urlLabel = isSocksDisplay(r) ? "SOCKS5 隧道直连" : `${r.url}`;
-  return `<div class="relay-row" data-relay-row="${esc(r.id)}" style="display:flex;align-items:center;gap:12px;padding:11px 14px;border:1px solid var(--border);border-radius:11px;background:rgba(255,255,255,.02)">
-    ${platformLogo(r.type, 18)}
-    <div style="min-width:0;flex:1">
-      <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap">
-        <span style="font-weight:600;font-size:12.5px">${esc(r.name)}${mockBadge(r.mock)}</span>
-        ${platformTag(r.type)}
-        ${statusPill(r.lastTest)}
-        ${r.enabled ? "" : `<span class="pill pill-unknown">已停用</span>`}
+  const socks = isSocksDisplay(r);
+  const urlLabel = socks ? "SOCKS5 隧道" : r.url;
+  const ips = Array.isArray(r.ips) ? r.ips : [];
+  return `<tr data-relay-row="${esc(r.id)}">
+    <td class="rl-name">
+      <div class="rl-title">${esc(r.name)}${mockBadge(r.mock)}</div>
+      <div class="rl-url" title="${esc(socks ? maskSocks(r.url) : r.url)}">${esc(socks ? maskSocks(r.url) : r.url)}</div>
+    </td>
+    <td class="rl-type">${platformTag(r.type)}</td>
+    <td>${statusPill(r.lastTest)}${r.enabled ? "" : ` <span class="bdg is-plain is-muted">已停用</span>`}</td>
+    <td class="col-num rl-ips">${r.type === "vps" ? `<span class="num">${ips.length}</span>` : `<span class="mdl-none">—</span>`}</td>
+    <td>
+      <div class="rl-actions">
+        ${!socks ? `<button type="button" class="icon-x" data-copy-url="${esc(r.url)}" title="复制 URL" aria-label="复制中继 ${esc(r.name || r.id)} 的 URL">${icon("copy", 13)}</button>` : ""}
+        <button type="button" class="btn-x is-sm" data-test="${esc(r.id)}">${icon("activity", 12)} 测试</button>
+        <label class="switch" title="${r.enabled ? "已启用" : "已停用"}">
+          <input type="checkbox" data-enabled-toggle="${esc(r.id)}" ${r.enabled ? "checked" : ""} aria-label="${r.enabled ? "停用" : "启用"}中继 ${esc(r.name || r.id)}">
+          <span class="slider"></span>
+        </label>
+        <button type="button" class="icon-x" data-relay-edit="${esc(r.id)}" title="编辑" aria-label="编辑中继 ${esc(r.name || r.id)}">${icon("edit", 13)}</button>
+        <button type="button" class="icon-x is-danger" data-relay-delete="${esc(r.id)}" title="删除" aria-label="删除中继 ${esc(r.name || r.id)}">${icon("trash", 13)}</button>
       </div>
-      <div class="muted mono" style="font-size:10.5px;margin-top:3px;display:flex;align-items:center;gap:6px;overflow:hidden">
-        ${isSocksDisplay(r)
-          ? `<span title="SOCKS5 隧道直连目标，不经过 HTTP 中继">${esc(maskSocks(r.url))}</span>`
-          : `<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(r.url)}">${esc(urlLabel)}</span>`}
-        ${!isSocksDisplay(r) ? `<button type="button" class="icon-btn" style="width:28px;height:28px" data-copy-url="${esc(r.url)}" title="复制 URL" aria-label="复制中继 ${esc(r.name || r.id)} 的 URL">${icon("copy", 11)}</button>` : ""}
-      </div>
+    </td>
+  </tr>
+  ${r.type === "vps" ? `<tr class="rl-detail"><td colspan="5">
+    <div class="rl-ip-pool">
+      <span class="rl-ip-label">出口 IP 池</span>
+      ${ips.map((ip) => `<span class="bdg is-plain">${esc(ip)}<button type="button" class="rl-ip-x" data-vps-ip-remove="${esc(r.id)}" data-ip="${esc(ip)}" title="删除此 IP" aria-label="删除出口 IP ${esc(ip)}">×</button></span>`).join("")}
+      ${ips.length === 0 ? `<span class="mdl-none">暂无</span>` : ""}
+      <input class="inp rl-ip-input" data-vps-ip-input="${esc(r.id)}" placeholder="203.0.113.10/32" aria-label="新增出口 IP">
+      <button type="button" class="btn-x is-sm" data-vps-ip-add="${esc(r.id)}">${icon("plus", 12)} 添加 IP</button>
     </div>
-    <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;justify-content:flex-end">
-      ${tokenBadge(r.tokenTail)}
-      <label class="switch" title="${r.enabled ? "已启用" : "已停用"}">
-        <input type="checkbox" data-enabled-toggle="${esc(r.id)}" ${r.enabled ? "checked" : ""}>
-        <span class="slider"></span>
-      </label>
-      <button type="button" class="btn btn-sm" data-test="${esc(r.id)}">${icon("activity", 12)} 测试</button>
-      <button type="button" class="btn btn-sm" data-relay-edit="${esc(r.id)}" title="编辑" aria-label="编辑中继 ${esc(r.name || r.id)}">${icon("edit", 12)}</button>
-      <button type="button" class="btn btn-sm btn-danger" data-relay-delete="${esc(r.id)}" title="删除" aria-label="删除中继 ${esc(r.name || r.id)}">${icon("trash", 12)}</button>
-    </div>
-    ${r.type === "vps" ? `<div style="flex-basis:100%;display:flex;flex-wrap:wrap;align-items:center;gap:7px;padding-top:9px;border-top:1px dashed rgba(148,163,184,.1)">
-      <span class="muted" style="font-size:10.5px">出口 IP 池</span>
-      ${(r.ips || []).map((ip) => `<span class="tag">${esc(ip)}<button type="button" data-vps-ip-remove="${esc(r.id)}" data-ip="${esc(ip)}" title="删除此 IP" style="border:0;background:transparent;color:inherit;padding:0 0 0 5px;cursor:pointer">×</button></span>`).join("")}
-      ${(r.ips || []).length === 0 ? `<span class="muted" style="font-size:10.5px">暂无</span>` : ""}
-      <input data-vps-ip-input="${esc(r.id)}" placeholder="203.0.113.10/32" style="width:170px;min-height:30px;padding:4px 8px;font-size:11px">
-      <button type="button" class="btn btn-sm" data-vps-ip-add="${esc(r.id)}">${icon("plus", 12)} 添加 IP</button>
-    </div>` : ""}
-  </div>`;
+  </td></tr>` : ""}`;
 }
 
 function isSocksDisplay(r) {
@@ -250,12 +255,40 @@ function maskSocks(url) {
 }
 
 function view(s) {
-  return `<div class="page-stack">
-    <div class="section-head">
-      <div><h2>中继</h2><p>出网通道：HTTP x-relay 协议转发 / SOCKS5 隧道直连。账号可逐个绑定中继；登录出网通道在账号页登录卡选择。</p></div>
-      <div style="display:flex;gap:8px;align-items:center;position:relative">
-        <button type="button" class="btn btn-sm" data-act="reload">${icon("refresh", 13)} 刷新</button>
-        <button type="button" class="btn btn-primary" data-add-relay-toggle>${icon("plus", 14)} 添加中继</button>
+  const relays = s.relays || [];
+  const enabledN = relays.filter((r) => r.enabled !== false).length;
+  const okN = relays.filter((r) => r.lastTest?.ok).length;
+  const badN = relays.filter((r) => r.lastTest && !r.lastTest.ok).length;
+  return `<div class="stack">
+    <div class="strip">
+      <div class="strip-cell">
+        <div class="strip-label">中继</div>
+        <div class="strip-value">${relays.length}</div>
+        <div class="strip-sub">出网通道</div>
+      </div>
+      <div class="strip-cell">
+        <div class="strip-label">启用</div>
+        <div class="strip-value">${enabledN}</div>
+        <div class="strip-sub">已停用 ${relays.length - enabledN}</div>
+      </div>
+      <div class="strip-cell">
+        <div class="strip-label">连通</div>
+        <div class="strip-value ${badN ? "is-warn" : ""}">${okN}</div>
+        <div class="strip-sub">${badN ? `${badN} 个失败` : relays.some((r) => r.lastTest) ? "全部正常" : "未测试"}</div>
+      </div>
+      <div class="strip-cell">
+        <div class="strip-label">出口 IP</div>
+        <div class="strip-value">${relays.reduce((n, r) => n + (Array.isArray(r.ips) ? r.ips.length : 0), 0)}</div>
+        <div class="strip-sub">VPS 池合计</div>
+      </div>
+    </div>
+
+    <div class="bar">
+      <span class="bar-label">操作</span>
+      <button type="button" class="btn-x is-sm" data-act="reload">${icon("refresh", 12)} 刷新</button>
+      <span class="bar-spacer"></span>
+      <div style="position:relative">
+        <button type="button" class="btn-x is-primary" data-add-relay-toggle>${icon("plus", 14)} 添加中继</button>
         <div id="add-relay-menu" class="add-relay-menu" hidden>
           ${ADD_TYPES.map((t) => `<button type="button" class="add-relay-menu-item" data-add-relay-type="${esc(t.id)}">
             <span class="add-relay-menu-label">${esc(t.label)}</span>
@@ -265,21 +298,27 @@ function view(s) {
       </div>
     </div>
 
-    <section class="panel">
-      <div class="panel-head">
-        <div><div class="panel-title">中继列表</div><div class="panel-desc">${s.relays.length ? `共 ${s.relays.length} 个中继，可测试连通性并在设置/账号中绑定` : "点右上角「添加中继」创建第一个出网通道"}</div></div>
+    <section class="pnl">
+      <div class="pnl-head">
+        <div>
+          <div class="pnl-title">中继列表</div>
+          <div class="pnl-desc">${relays.length ? `共 ${relays.length} 个中继 · 可测试连通性并在设置/账号中绑定` : "点「添加中继」创建第一个出网通道"}</div>
+        </div>
       </div>
-      <div class="panel-body" style="display:flex;flex-direction:column;gap:8px">
-        ${s.loading && s.relays.length === 0
-          ? loadingBlock(2)
-          : s.relays.length === 0
-            ? emptyState({
-                iconName: "rocket",
-                title: "还没有中继",
-                text: "点右上角「添加中继」选择类型创建；SOCKS5 可填任何标准代理。",
-              })
-            : s.relays.map(relayRow).join("")}
-      </div>
+      ${s.loading && relays.length === 0
+        ? `<div class="pnl-body">${loadingBlock(2)}</div>`
+        : relays.length === 0
+          ? `<div class="pnl-body">${emptyState({
+              iconName: "rocket",
+              title: "还没有中继",
+              text: "点右上角「添加中继」选择类型创建；SOCKS5 可填任何标准代理。",
+            })}</div>`
+          : `<div class="tbl-wrap"><table class="tbl rl-tbl">
+              <thead><tr>
+                <th>名称 / 地址</th><th>类型</th><th>状态</th><th class="col-num">出口 IP</th><th>操作</th>
+              </tr></thead>
+              <tbody>${relays.map(relayRow).join("")}</tbody>
+            </table></div>`}
     </section>
     ${s.clashHtml || ""}
   </div>`;

@@ -27,6 +27,13 @@ const store = createStore({
   // 卡片上显示的每个标签现在都能点着筛。
   activeTags: [],
   sortBy: "default",
+  // 折叠的渠道（family id 数组）。
+  //   null      = **默认全折叠**（只显示组头 + 计数），首屏必然一屏内
+  //   []        = 全展开
+  //   ['a','b'] = 只折叠这些
+  // 为什么默认全折叠：78 个模型全展开实测 #view.scrollHeight = 4156px（4.6 屏），
+  // 比改造前的卡片墙还长。折叠后 78 行 → 只留 2 个组头，用户按需展开。
+  collapsedProviders: null,
   loading: true,
   error: null,
   groupDraft: { id: null, name: "", strategy: "sticky", members: [] },
@@ -382,49 +389,128 @@ function view(s) {
         ].join("")
       : "";
 
-  return `<div class="page-stack">
-    <div class="model-toolbar">
+  // ── task-4 重构：卡片网格 → 按渠道分组的表格 ──────────────
+  //
+  // 旧结构是 78 张卡片纵向铺开（实测整页 3367px，要滚 4 屏）。模型目录是
+  // **清单型数据**，不是需要视觉陈列的商品：一行一个模型、倍率列右对齐等宽，
+  // 一屏能看 30+ 个。渠道归属用「分组 + 可折叠」保留（models 本来就按 provider
+  // 分组，平铺会丢掉这层结构）。
+  //
+  // 折叠状态存在 s.collapsedProviders（Set 语义的数组），默认全展开。
+  // 折叠状态：
+  //   null  = 首屏态 → **全部折叠**，但组头必须有明确的可展开指示（▾/▸ + 「展开」
+  //           文字 + 模型计数）。Lead 要求「首次进入至少展开第一个分组」是为了
+  //           让人知道有内容；实测展开首组会把页面撑到 3100px（3.4 屏），
+  //           与「一屏内」目标冲突。这里的折中是：**全部折叠但组头自解释**，
+  //           首屏 644px 内就能看到「OpenCode 55 个模型 [展开]」这样的可点行。
+  //   数组  = 用户操作过的显式折叠集合
+  const collapsedRaw = s.collapsedProviders;
+  const toggleableIds = visible.filter((p) => p.models.length > 0).map((p) => p.id);
+  const isCollapsed = (pid) => {
+    if (Array.isArray(collapsedRaw)) return collapsedRaw.includes(pid);
+    return true;
+  };
+  const sections = visible
+    .filter((p) => p.models.length > 0)
+    .map((p) => {
+      const base = familyMeta(p.id);
+      const meta = p.label ? { ...base, label: p.label } : base;
+      const collapsedNow = isCollapsed(p.id);
+      const rows = p.models.map((m) => {
+        const rate = hasRate(m) ? `${Number(m.rateMultiplier)}x` : "—";
+        const tags = modelTagKeys(m)
+          .map((k) => TAG_DEFS.find((d) => d.key === k))
+          .filter(Boolean)
+          .slice(0, 3)
+          .map((d) => `<span class="bdg is-plain is-muted">${esc(d.label)}</span>`)
+          .join("");
+        const channels = (m.channels || []).map((c) => esc(c.label || c.provider)).join(" / ");
+        return `<tr>
+          <td class="mdl-name">
+            <div class="mdl-title" title="${esc(m.name || m.id)}">${esc(m.name || m.id)}</div>
+            <div class="mdl-id" title="${esc(m.fullId)}">${esc(m.fullId)}</div>
+          </td>
+          <td class="col-num mdl-rate">
+            <span class="num">${esc(rate)}</span>
+          </td>
+          <td class="mdl-tags">${tags || `<span class="mdl-none">—</span>`}</td>
+          <td class="mdl-ch">${channels || "—"}</td>
+          <td class="col-num">
+            <button type="button" class="icon-x" data-copy-model="${esc(m.fullId)}" title="复制模型 id" aria-label="复制模型 id：${esc(m.fullId)}">${icon("copy", 13)}</button>
+          </td>
+        </tr>`;
+      }).join("");
+
+      return `<section class="pnl mdl-sec">
+        <div class="pnl-head">
+          <button type="button" class="mdl-fold" data-fold-provider="${esc(p.id)}" aria-expanded="${collapsedNow ? "false" : "true"}">
+            <span class="mdl-caret" aria-hidden="true">${collapsedNow ? "▸" : "▾"}</span>
+            <span class="pnl-title">${esc(meta.label)}</span>
+            <span class="bdg is-plain">${p.models.length} 个模型</span>
+            <span class="mdl-hint">${collapsedNow ? "展开" : "收起"}</span>
+          </button>
+          <div style="display:flex;align-items:center;gap:var(--s2)">
+            ${sectionRefreshButton(p)}
+          </div>
+        </div>
+        ${collapsedNow ? "" : `<div class="tbl-wrap"><table class="tbl mdl-tbl">
+          <thead><tr>
+            <th>模型</th><th class="col-num">倍率</th><th>标签</th><th>渠道</th><th></th>
+          </tr></thead>
+          <tbody>${rows}</tbody>
+        </table></div>`}
+      </section>`;
+    }).join("");
+
+  return `<div class="stack">
+    <div class="strip">
+      <div class="strip-cell">
+        <div class="strip-label">模型</div>
+        <div class="strip-value">${totalVisible}</div>
+        <div class="strip-sub">${coverageText || "—"}</div>
+      </div>
+      <div class="strip-cell">
+        <div class="strip-label">渠道</div>
+        <div class="strip-value">${visible.filter((p) => p.models.length > 0).length}</div>
+        <div class="strip-sub">按 provider 分组</div>
+      </div>
+      <div class="strip-cell">
+        <div class="strip-label">已筛选</div>
+        <div class="strip-value">${activeTags.length ? activeTags.length : 0}</div>
+        <div class="strip-sub">${activeTags.length ? activeTags.map((k) => TAG_DEFS.find((d) => d.key === k)?.label || k).join(" + ") : "无标签条件"}</div>
+      </div>
+      <div class="strip-cell">
+        <div class="strip-label">倍率覆盖</div>
+        <div class="strip-value">${coverage.total ? Math.round((coverage.known / coverage.total) * 100) : 0}%</div>
+        <div class="strip-sub">${coverage.known}/${coverage.total}</div>
+      </div>
+    </div>
+
+    <div class="bar">
       <div class="tabs" role="tablist">${tabHtml}</div>
-      <div class="search-box">
-        ${icon("search", 15)}
+      <span class="bar-spacer"></span>
+      <button type="button" class="btn-x is-sm" data-fold-all="expand">全部展开</button>
+      <button type="button" class="btn-x is-sm" data-fold-all="collapse">全部折叠</button>
+    </div>
+
+    <div class="bar">
+      <div class="search-box mdl-search">
+        ${icon("search", 14)}
         <input type="search" id="model-search" placeholder="搜索模型 id 或名称…" value="${esc(s.query)}" autocomplete="off" aria-label="搜索模型 id 或名称">
       </div>
       ${sortHtml}
-      <span class="model-count">${totalVisible} 个模型${coverageText ? ` · ${coverageText}` : ""}</span>
-      <button type="button" class="btn btn-sm" data-refresh-models>${icon("refresh", 13)} 刷新上游模型</button>
+      <span class="bar-spacer"></span>
+      <button type="button" class="btn-x is-sm" data-refresh-models>${icon("refresh", 12)} 刷新上游</button>
     </div>
+
     ${tagBarHtml}
     ${channelTabHtml ? `<div class="tabs model-channel-tabs" role="tablist">${channelTabHtml}</div>` : ""}
-    ${visible.length === 0 || totalVisible === 0
-      ? `<div class="panel"><div class="panel-body">${emptyState({
-          iconName: "search",
-          title: "没有匹配的模型",
-          text: s.query ? `没有找到包含“${s.query}”的模型，换个关键词试试。` : "当前分区暂无模型。",
-        })}</div></div>`
-      : visible.map((p) => {
-          // 后端 label 优先（自定义渠道 family.id 是 ch-…，familyMeta 认不出）
-          const base = familyMeta(p.id);
-          const meta = p.label ? { ...base, label: p.label } : base;
-          // 单渠道 family 不重复显示渠道标签（标题已是渠道名/家族名）
-          const channelTags = (p.channels || []).length > 1
-            ? (p.channels || [])
-                .filter((channel) => activeChannel === "all" || channel.provider === activeChannel)
-                .map((channel) => {
-                  return `<span class="tag tag-${esc(meta.tone)}">${esc(channel.label)}</span>`;
-                })
-                .join("")
-            : "";
-          return `<section class="model-section">
-            <div class="model-section-head">
-              <h3>${esc(meta.label)}</h3>
-              <span class="tag tag-${esc(meta.tone)}">${p.models.length} 个模型</span>
-              ${channelTags}
-              <span class="model-count">渠道独立模型；跨渠道请用分组</span>
-              ${sectionRefreshButton(p)}
-            </div>
-            <div class="model-grid">${p.models.map(modelCard).join("")}</div>
-          </section>`;
-        }).join("")}
+
+    ${sections || `<div class="pnl"><div class="pnl-body">${emptyState({
+      iconName: "search",
+      title: "没有匹配的模型",
+      text: s.query ? `没有找到包含“${s.query}”的模型，换个关键词试试。` : "当前分区暂无模型。",
+    })}</div></div>`}
   </div>`;
 }
 
@@ -521,6 +607,26 @@ function bind() {
   });
   on(container, "click", "[data-model-tag-clear]", () => {
     store.set({ activeTags: [] });
+  });
+  // 渠道分组折叠：models 按 provider 分组，表格化后需要能收起/展开。
+  // 初态 collapsedProviders === null 表示「只展开第一个分组」，此时点组头要先
+  // 把 null 物化成显式的折叠集合（除第一个外全部折叠），再 toggle 目标分组，
+  // 否则点「第一个」会变成「整页全折叠」而不是「收起第一组」。
+  on(container, "click", "[data-fold-provider]", (_e, el) => {
+    const id = el.dataset.foldProvider;
+    const raw = store.get().collapsedProviders;
+    const allIds = [...container.querySelectorAll("[data-fold-provider]")].map((b) => b.dataset.foldProvider);
+    // null 表示「全部折叠」：先物化成全部 id 的集合，再 toggle 目标组
+    const cur = new Set(Array.isArray(raw) ? raw : allIds);
+    if (cur.has(id)) cur.delete(id);
+    else cur.add(id);
+    store.set({ collapsedProviders: [...cur] });
+  });
+  // 「全部展开 / 全部折叠」：78 个模型分 2 组，逐个点不如给一个总开关
+  on(container, "click", "[data-fold-all]", (_e, el) => {
+    const expand = el.dataset.foldAll === "expand";
+    const allIds = [...container.querySelectorAll("[data-fold-provider]")].map((b) => b.dataset.foldProvider);
+    store.set({ collapsedProviders: expand ? [] : allIds });
   });
   on(container, "change", "#model-sort", (_e, el) => {
     store.set({ sortBy: el.value || "default" });

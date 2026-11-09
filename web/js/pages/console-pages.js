@@ -127,57 +127,88 @@ function scheduleRow(task) {
 
 function scheduleSection(s) {
   const enabledCount = s.schedule.filter((task) => task.enabled).length;
-  return `<div class="page-stack">
-    <section class="panel">
-      <div class="panel-head">
-        <div>
-          <div class="panel-title">批量设置</div>
-          <div class="panel-desc">一次改完所有任务的时间；也可以直接在下面表格里单独改某一个。</div>
-        </div>
-        <span class="tag">${enabledCount} / ${s.schedule.length} 已开启</span>
+  const arrivalCount = s.schedule.filter((task) => task.arrivalDriven || task.key === "workbuddyTravel").length;
+  const providers = new Set(s.schedule.flatMap((t) => t.providers || []));
+  const ranToday = s.schedule.filter((t) => t.lastRun).length;
+  return `<div class="stack">
+    <div class="strip">
+      <div class="strip-cell">
+        <div class="strip-label">任务</div>
+        <div class="strip-value">${s.schedule.length}</div>
+        <div class="strip-sub">覆盖 ${providers.size} 个渠道</div>
       </div>
-      <div class="panel-body">
+      <div class="strip-cell">
+        <div class="strip-label">已开启</div>
+        <div class="strip-value">${enabledCount}</div>
+        <div class="strip-sub">未开启 ${s.schedule.length - enabledCount}</div>
+      </div>
+      <div class="strip-cell">
+        <div class="strip-label">按序执行</div>
+        <div class="strip-value">${s.schedule.length - arrivalCount}</div>
+        <div class="strip-sub">每天固定时间</div>
+      </div>
+      <div class="strip-cell">
+        <div class="strip-label">到家驱动</div>
+        <div class="strip-value">${arrivalCount}</div>
+        <div class="strip-sub">按上游返回时间</div>
+      </div>
+      <div class="strip-cell">
+        <div class="strip-label">有执行记录</div>
+        <div class="strip-value">${ranToday}</div>
+        <div class="strip-sub">最近一次已运行</div>
+      </div>
+    </div>
+
+    <section class="pnl">
+      <div class="pnl-head">
+        <div>
+          <div class="pnl-title">批量设置</div>
+          <div class="pnl-desc">一次改完所有任务的时间；也可以直接在下面表格里单独改某一个。</div>
+        </div>
+        <span class="bdg is-plain num">${enabledCount} / ${s.schedule.length}</span>
+      </div>
+      <div class="pnl-body">
         <div class="schedule-bulk">
           <div class="schedule-bulk-group">
             <span class="schedule-bulk-title">按序填充</span>
             <label for="bulk-start">起始</label>
-            <input type="time" id="bulk-start" value="${esc(s.schedule[0]?.time || "00:10")}" aria-label="按序填充的起始时间">
+            <input class="inp" type="time" id="bulk-start" value="${esc(s.schedule[0]?.time || "00:10")}" aria-label="按序填充的起始时间">
             <label for="bulk-step">间隔</label>
-            <input type="number" id="bulk-step" value="5" min="0" max="180" step="1" aria-label="按序填充的间隔分钟数" style="width:74px">
+            <input class="inp" type="number" id="bulk-step" value="5" min="0" max="180" step="1" aria-label="按序填充的间隔分钟数" style="width:74px">
             <span class="schedule-bulk-unit">分钟</span>
-            <button type="button" class="btn btn-sm btn-primary" data-act="bulk-fill">${icon("clock", 13)} 按顺序铺开</button>
+            <button type="button" class="btn-x is-sm is-primary" data-act="bulk-fill">${icon("clock", 12)} 按顺序铺开</button>
           </div>
           <div class="schedule-bulk-group">
             <span class="schedule-bulk-title">统一时间</span>
             <!-- 这一组原来只有一个空 <label> 包着 time 控件，读写全靠 id：
                  既没有可见文案也没有可访问名。补了 label 关联与 aria-label。 -->
             <label for="bulk-same">目标时间</label>
-            <input type="time" id="bulk-same" value="00:10" aria-label="统一设置为该时间">
-            <button type="button" class="btn btn-sm" data-act="bulk-same">${icon("check", 13)} 全部设为该时间</button>
+            <input class="inp" type="time" id="bulk-same" value="00:10" aria-label="统一设置为该时间">
+            <button type="button" class="btn-x is-sm" data-act="bulk-same">${icon("check", 12)} 全部设为该时间</button>
           </div>
           <div class="schedule-bulk-group">
             <span class="schedule-bulk-title">开关</span>
-            <button type="button" class="btn btn-sm" data-act="bulk-enable">全部开启</button>
-            <button type="button" class="btn btn-sm" data-act="bulk-disable">全部关闭</button>
+            <button type="button" class="btn-x is-sm" data-act="bulk-enable">全部开启</button>
+            <button type="button" class="btn-x is-sm" data-act="bulk-disable">全部关闭</button>
           </div>
         </div>
-        <p class="form-hint" style="margin-top:10px">「按序填充」按上表顺序，从起始时间开始每隔 N 分钟排一个；时间按 TASK_TIMEZONE（默认 Asia/Shanghai）判定。</p>
+        <p class="form-hint" style="margin-top:var(--s3)">「按序填充」按上表顺序，从起始时间开始每隔 N 分钟排一个；时间按 TASK_TIMEZONE（默认 Asia/Shanghai）判定。</p>
       </div>
     </section>
 
-    <section class="panel">
-      <div class="panel-head">
-        <div><div class="panel-title">任务计划</div><div class="panel-desc">普通任务每天在设定时间执行；猫猫旅行按各账号的上游到家时间自动执行。</div></div>
-        <button type="button" class="btn btn-sm" data-act="reload">${icon("refresh", 13)} 刷新</button>
+    <section class="pnl">
+      <div class="pnl-head">
+        <div><div class="pnl-title">任务计划</div><div class="pnl-desc">普通任务每天在设定时间执行；猫猫旅行按各账号的上游到家时间自动执行。</div></div>
+        <button type="button" class="btn-x is-sm" data-act="reload">${icon("refresh", 12)} 刷新</button>
       </div>
-      <div class="panel-body">
-        ${s.schedule.length === 0
-          ? emptyState({ iconName: "clock", title: "暂无任务计划", text: "后端没有可展示的任务定义。" })
-          : `<div style="overflow-x:auto"><table class="table">
-              <thead><tr><th>任务</th><th>目标渠道</th><th>启用</th><th>执行方式 / 每天时间</th><th>最近自动执行</th><th></th></tr></thead>
-              <tbody>${s.schedule.map(scheduleRow).join("")}</tbody>
-            </table></div>`}
-        <p class="form-hint" style="margin-top:10px">开关与时间改动即时保存。隐藏任务（未在列表中的）保持原有配置不变。</p>
+      ${s.schedule.length === 0
+        ? `<div class="pnl-body">${emptyState({ iconName: "clock", title: "暂无任务计划", text: "后端没有可展示的任务定义。" })}</div>`
+        : `<div class="tbl-wrap"><table class="tbl sch-tbl">
+            <thead><tr><th>任务</th><th>目标渠道</th><th>启用</th><th>执行方式 / 每天时间</th><th class="col-num">最近自动执行</th><th></th></tr></thead>
+            <tbody>${s.schedule.map(scheduleRow).join("")}</tbody>
+          </table></div>`}
+      <div class="pnl-body" style="border-top:1px solid var(--line-color)">
+        <p class="form-hint">开关与时间改动即时保存。隐藏任务（未在列表中的）保持原有配置不变。</p>
       </div>
     </section>
   </div>`;
@@ -209,41 +240,67 @@ function logsSection(s) {
     `<option value="${value}" ${s.status === value ? "selected" : ""}>${label}</option>`
   ).join("");
 
-  return `<div class="page-stack">
-    <div class="model-toolbar">
-      <select id="console-provider" style="width:auto;min-width:140px">${providerOptions}</select>
-      <select id="console-task" style="width:auto;min-width:160px">${taskOptions}</select>
-      <select id="console-status" style="width:auto;min-width:140px">${statusSelect}</select>
-      <select id="console-trigger" style="width:auto;min-width:120px">
+  const okN = allLogs.filter((r) => ["ok", "success", "checked-in", "already", "claimed", "scheduled"].includes(r.status)).length;
+  const failN = allLogs.filter((r) => r.status === "failed").length;
+  const totalMs = allLogs.reduce((n, r) => n + (Number(r.elapsedMs) || 0), 0);
+
+  return `<div class="stack">
+    <div class="strip">
+      <div class="strip-cell">
+        <div class="strip-label">记录</div>
+        <div class="strip-value">${allLogs.length}</div>
+        <div class="strip-sub">最近 ${s.logs.length} 条已载入</div>
+      </div>
+      <div class="strip-cell">
+        <div class="strip-label">成功</div>
+        <div class="strip-value">${okN}</div>
+        <div class="strip-sub">当前筛选</div>
+      </div>
+      <div class="strip-cell">
+        <div class="strip-label">失败</div>
+        <div class="strip-value ${failN ? "is-bad" : ""}">${failN}</div>
+        <div class="strip-sub">${failN ? "需排查" : "无失败"}</div>
+      </div>
+      <div class="strip-cell">
+        <div class="strip-label">累计耗时</div>
+        <div class="strip-value">${(totalMs / 1000).toFixed(1)}s</div>
+        <div class="strip-sub">${allLogs.length ? `均 ${Math.round(totalMs / allLogs.length)}ms` : "—"}</div>
+      </div>
+    </div>
+
+    <div class="bar">
+      <select class="inp bar-select" id="console-provider">${providerOptions}</select>
+      <select class="inp bar-select" id="console-task">${taskOptions}</select>
+      <select class="inp bar-select" id="console-status">${statusSelect}</select>
+      <select class="inp bar-select" id="console-trigger">
         <option value="all" ${s.trigger === "all" ? "selected" : ""}>全部触发</option>
         <option value="scheduled" ${s.trigger === "scheduled" ? "selected" : ""}>定时任务</option>
         <option value="manual" ${s.trigger === "manual" ? "selected" : ""}>手动执行</option>
       </select>
-      <label class="muted" style="display:flex;align-items:center;gap:6px;font-size:11.5px;white-space:nowrap">
-        <input type="checkbox" data-console-auto ${s.auto ? "checked" : ""}> 自动刷新
+      <label class="bar-field">
+        <input type="checkbox" data-console-auto ${s.auto ? "checked" : ""} aria-label="自动刷新任务日志"> 自动刷新
       </label>
-      <button type="button" class="btn btn-sm" data-act="reload">${icon("refresh", 13)} 刷新</button>
-      <span class="muted" style="font-size:10.5px;margin-left:auto">更新于 ${esc(String(s.updatedAt || "").slice(11, 19) || "—")}</span>
+      <button type="button" class="btn-x is-sm" data-act="reload">${icon("refresh", 12)} 刷新</button>
+      <span class="bar-spacer"></span>
+      <span class="pg-total">更新于 <span class="num">${esc(String(s.updatedAt || "").slice(11, 19) || "—")}</span></span>
     </div>
 
-    <section class="panel">
-      <div class="panel-head">
-        <div><div class="panel-title">任务执行日志</div><div class="panel-desc">记录定时与手动任务的渠道、账号、状态与耗时 · 最近 ${s.logs.length} 条 · 每页 ${s.pageSize} 条</div></div>
-        <span class="tag">${logs.length} 条</span>
+    <section class="pnl">
+      <div class="pnl-head">
+        <div><div class="pnl-title">任务执行日志</div><div class="pnl-desc">记录定时与手动任务的渠道、账号、状态与耗时 · 每页 ${s.pageSize} 条</div></div>
+        <span class="bdg is-plain num">${logs.length} 条</span>
       </div>
-      <div class="panel-body">
-        ${logs.length === 0
-          ? emptyState({ iconName: "activity", title: "暂无任务记录", text: "在账号页点击「任务」或等待定时任务执行后，这里会显示每个渠道的结果。" })
-          : `<div style="overflow-x:auto"><table class="table">
-              <thead><tr><th>时间</th><th>触发</th><th>任务 / 渠道</th><th>账号</th><th>状态</th><th>积分</th><th>耗时</th><th>信息</th></tr></thead>
-              <tbody>${logs.map((row) => logRow(row, s.schedule)).join("")}</tbody>
-            </table></div>`}
-        ${allLogs.length > s.pageSize ? `<div class="pager" style="display:flex;align-items:center;gap:10px;justify-content:flex-end;margin-top:10px;font-size:11.5px">
-          <button type="button" class="btn btn-sm" data-console-page="prev" ${page <= 1 ? "disabled" : ""}>上一页</button>
-          <span class="muted">第 ${page} / ${totalPages} 页 · 共 ${allLogs.length} 条</span>
-          <button type="button" class="btn btn-sm" data-console-page="next" ${page >= totalPages ? "disabled" : ""}>下一页</button>
-        </div>` : ""}
-      </div>
+      ${logs.length === 0
+        ? `<div class="pnl-body">${emptyState({ iconName: "activity", title: "暂无任务记录", text: "在账号页点击「任务」或等待定时任务执行后，这里会显示每个渠道的结果。" })}</div>`
+        : `<div class="tbl-wrap"><table class="tbl tlog-tbl">
+            <thead><tr><th>时间</th><th>触发</th><th>任务 / 渠道</th><th>账号</th><th>状态</th><th class="col-num">积分</th><th class="col-num">耗时</th><th>信息</th></tr></thead>
+            <tbody>${logs.map((row) => logRow(row, s.schedule)).join("")}</tbody>
+          </table></div>`}
+      ${allLogs.length > s.pageSize ? `<div class="pager">
+        <button type="button" class="pg-btn" data-console-page="prev" ${page <= 1 ? "disabled" : ""} aria-label="上一页">上一页</button>
+        <span class="pg-total">第 <span class="num">${page}</span> / ${totalPages} 页 · 共 <span class="num">${allLogs.length}</span> 条</span>
+        <button type="button" class="pg-btn" data-console-page="next" ${page >= totalPages ? "disabled" : ""} aria-label="下一页">下一页</button>
+      </div>` : ""}
     </section>
   </div>`;
 }
@@ -251,25 +308,53 @@ function logsSection(s) {
 /* ───────────────────── 系统日志（终端窗口） ───────────────────── */
 
 function systemShell() {
-  return `<div class="page-stack">
-    <div class="model-toolbar">
-      <select id="term-level" style="width:auto;min-width:150px">
+  // 系统日志是 SSE 实时流，数据带的计数由 termAppend / termClear 在运行时更新
+  // （见 updateTermStats），初始值均为 0。这里给 4 个指标：总行数、可见行数、
+  // 警告数、错误数 —— 都是「这个页面现在什么状态」的直接读数。
+  return `<div class="stack">
+    <div class="strip">
+      <div class="strip-cell">
+        <div class="strip-label">总行数</div>
+        <div class="strip-value" data-stat-total>0</div>
+        <div class="strip-sub">本会话累计</div>
+      </div>
+      <div class="strip-cell">
+        <div class="strip-label">当前可见</div>
+        <div class="strip-value" data-stat-visible>0</div>
+        <div class="strip-sub">受级别筛选</div>
+      </div>
+      <div class="strip-cell">
+        <div class="strip-label">警告</div>
+        <div class="strip-value" data-stat-warn>0</div>
+        <div class="strip-sub">level=warn</div>
+      </div>
+      <div class="strip-cell">
+        <div class="strip-label">错误</div>
+        <div class="strip-value" data-stat-error>0</div>
+        <div class="strip-sub">level=error</div>
+      </div>
+    </div>
+
+    <div class="bar">
+      <select class="inp bar-select" id="term-level">
         <option value="all">全部级别</option>
         <option value="warn">警告 + 错误</option>
         <option value="error">仅错误</option>
       </select>
-      <label class="muted" style="display:flex;align-items:center;gap:6px;font-size:11.5px;white-space:nowrap">
-        <input type="checkbox" id="term-follow" checked> 自动滚动
+      <label class="bar-field">
+        <input type="checkbox" id="term-follow" checked aria-label="自动滚动到最新日志"> 自动滚动
       </label>
-      <button type="button" class="btn btn-sm" data-term-pause>${icon("activity", 13)} <span data-term-pause-text>暂停</span></button>
-      <button type="button" class="btn btn-sm" data-term-clear>${icon("trash", 13)} 清屏</button>
-      <span class="muted" style="font-size:10.5px;margin-left:auto"><span data-term-count>0</span> 行 · 共 <span data-term-total>0</span> 行</span>
+      <button type="button" class="btn-x is-sm" data-term-pause>${icon("activity", 12)} <span data-term-pause-text>暂停</span></button>
+      <button type="button" class="btn-x is-sm" data-term-clear>${icon("trash", 12)} 清屏</button>
+      <span class="bar-spacer"></span>
+      <span class="pg-total"><span class="num" data-term-count>0</span> 行可见 · 共 <span class="num" data-term-total>0</span> 行</span>
     </div>
-    <section class="panel">
-      <div class="panel-head">
-        <div><div class="panel-title">系统日志</div><div class="panel-desc">进程内网关、任务、OAuth、部署与 API 事件；实时追加，可向上滚动查看历史。</div></div>
+
+    <section class="pnl">
+      <div class="pnl-head">
+        <div><div class="pnl-title">系统日志</div><div class="pnl-desc">进程内网关、任务、OAuth、部署与 API 事件；实时追加，可向上滚动查看历史。</div></div>
       </div>
-      <div class="panel-body">
+      <div class="pnl-body">
         <div class="term">
           <div class="term-bar">
             <span class="term-dots"><span></span><span></span><span></span></span>
@@ -545,11 +630,25 @@ export function createConsolePage(mode) {
     if (els.statusText) els.statusText.textContent = text;
   }
 
-  /** 更新「N 行 / 共 M 行」计数。N 必须数 DOM —— 缓冲会被 flush 清空。 */
+  /**
+   * 更新「N 行 / 共 M 行」计数与数据带。
+   * N 必须数 DOM —— 缓冲会被 flush 清空。
+   * 数据带的 4 个格子也从同一处统计，避免两套口径漂移。
+   */
   function updateTermCounters() {
     const els = termEls();
-    if (els?.count) els.count.textContent = String(els.body?.querySelectorAll(".term-line").length || 0);
+    const lines = els?.body ? [...els.body.querySelectorAll(".term-line")] : [];
+    const visible = lines.length;
+    if (els?.count) els.count.textContent = String(visible);
     if (els?.total) els.total.textContent = String(termTotalSeen);
+    const setStat = (sel, n) => {
+      const el = container?.querySelector(sel);
+      if (el) el.textContent = String(n);
+    };
+    setStat("[data-stat-total]", termTotalSeen);
+    setStat("[data-stat-visible]", visible);
+    setStat("[data-stat-warn]", lines.filter((l) => l.dataset.level === "warn").length);
+    setStat("[data-stat-error]", lines.filter((l) => l.dataset.level === "error").length);
   }
 
   /**

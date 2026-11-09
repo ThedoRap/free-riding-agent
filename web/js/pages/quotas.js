@@ -35,7 +35,7 @@ const store = createStore({
   loading: true,
   error: null,
   source: "all",
-  collapsed: {},
+  collapsed: null,
 });
 let container = null;
 let unsubscribe = null;
@@ -343,6 +343,15 @@ function view(s) {
     agg.tokenAccounts > 0 ? `永久词元 ${fmtToken(agg.tokenOnly)}` : null,
     agg.minPct !== null ? `最紧 ${agg.minPct.toFixed(0)}%` : null,
   ].filter(Boolean).join(" · ") || "—";
+  // 空值态（Lead 要求）：`—` 孤零零挂着看不出是「没数据」「加载中」还是「查询失败」。
+  // 这里明确区分三种：
+  //   · 全部账号都查询失败 → 短横线用 --ink-4 + 「查询失败」小字
+  //   · 有账号但没有任何额度轴 → 短横线用 --ink-4 + 「无额度数据」
+  //   · 正常有值 → 显示数值
+  const allFailed = filtered.length > 0 && agg.errors >= filtered.length;
+  const noAxes = agg.total <= 0 && agg.minPct === null && agg.balanceAccounts === 0 && agg.tokenAccounts === 0;
+  const remainEmpty = remainLabel === "—";
+  const emptyKind = remainEmpty ? (allFailed ? "查询失败" : noAxes ? "无额度数据" : "未返回") : null;
   // 汇总进度条：只有存在真分母（额度轴）时才画。
   // 只有余额 / 只有百分比时用最紧窗口比例；两者都没有就不画空条。
   const overallPct = agg.total > 0
@@ -361,50 +370,61 @@ function view(s) {
       return `<option value="${esc(family)}" ${s.source === family ? "selected" : ""}>${esc(meta.label)}（${count}）</option>`;
     }),
   ].join("");
-  return `<div class="page-stack">
-    <div class="section-head">
-      <div><h2>积分 / 额度</h2><p>每个渠道合并为一张卡：积分类渠道求和，只有百分比的渠道按最紧窗口展示剩余比例。</p></div>
-      <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
-        <label class="muted" style="display:flex;align-items:center;gap:6px;font-size:11.5px">来源
-          <select id="quota-source" style="width:auto;min-width:150px;min-height:32px;padding:4px 28px 4px 8px;font-size:11.5px">${sourceOptions}</select>
-        </label>
-        <button type="button" class="btn btn-sm" data-act="refresh-quotas">${icon("refresh", 13)} 刷新全部</button>
+  return `<div class="stack">
+    <div class="strip">
+      <div class="strip-cell">
+        <div class="strip-label">账号</div>
+        <div class="strip-value">${filtered.length}</div>
+        <div class="strip-sub">当前来源</div>
+      </div>
+      <div class="strip-cell">
+        <div class="strip-label">剩余总额</div>
+        ${remainEmpty
+          ? `<div class="strip-value is-empty" title="${esc(emptyKind)}">—</div>`
+          : `<div class="strip-value" style="color:${pctColor}">${esc(remainLabel)}</div>`}
+        <div class="strip-sub">${remainEmpty ? esc(emptyKind) : `${families.length} 个渠道${overallPct !== null ? ` · ${overallPct.toFixed(0)}%` : ""}`}</div>
+      </div>
+      <div class="strip-cell">
+        <div class="strip-label">渠道</div>
+        <div class="strip-value">${families.length}</div>
+        <div class="strip-sub">${agg.percentAccounts ? `${agg.percentAccounts} 个按最紧窗口` : agg.balanceAccounts ? `${agg.balanceAccounts} 个仅余额` : "积分类"}</div>
+      </div>
+      <div class="strip-cell">
+        <div class="strip-label">查询失败</div>
+        <div class="strip-value ${agg.errors ? "is-bad" : ""}">${agg.errors}</div>
+        <div class="strip-sub">${agg.errors ? (allFailed ? "全部失败 · 请检查凭据" : "需重试") : "全部成功"}</div>
       </div>
     </div>
-    <div class="stat-grid">
-      <div class="stat-card"><div class="stat-icon">${icon("database", 19)}</div><div class="stat-value">${filtered.length}</div><div class="stat-label">账号数</div></div>
-      <div class="stat-card" style="align-items:stretch">
-        <div class="stat-icon purple">${icon("zap", 19)}</div>
-        <div style="flex:1;min-width:0;text-align:left">
-          <div style="display:flex;justify-content:space-between;gap:10px;font-size:12px;font-weight:620">
-            <span>剩余总额 · ${families.length} 个渠道</span>
-            <span class="mono" style="font-weight:500;color:${pctColor}">${esc(remainLabel)}</span>
-          </div>
-          ${overallPct !== null ? `<div class="quota-progress" style="margin-top:8px" title="剩余 ${overallPct.toFixed(1)}%">
-            <div class="quota-progress-fill" style="width:${overallPct.toFixed(1)}%;background:${pctColor}"></div>
-          </div>` : ""}
-          ${agg.percentAccounts > 0 ? `<div class="muted" style="font-size:10.5px;margin-top:6px">${agg.percentAccounts} 个比例口径账号按最紧窗口计</div>` : ""}
-          ${agg.balanceAccounts > 0 ? `<div class="muted" style="font-size:10.5px;margin-top:${agg.percentAccounts > 0 ? "2px" : "6px"}">${agg.balanceAccounts} 个仅余额渠道无总额度，只汇总金额不计比例</div>` : ""}
-        </div>
-      </div>
-      <div class="stat-card"><div class="stat-icon green">${icon("activity", 19)}</div><div class="stat-value">${families.length}</div><div class="stat-label">来源数</div></div>
-      <div class="stat-card"><div class="stat-icon amber">${icon("alert", 19)}</div><div class="stat-value">${agg.errors}</div><div class="stat-label">查询失败</div></div>
+
+    <div class="bar">
+      <label class="bar-field">来源
+        <select id="quota-source" class="inp bar-select">${sourceOptions}</select>
+      </label>
+      <span class="bar-spacer"></span>
+      <button type="button" class="btn-x is-sm" data-act="refresh-quotas">${icon("refresh", 12)} 刷新全部</button>
     </div>
+
     ${filtered.length === 0
-      ? `<div class="panel"><div class="panel-body">${emptyState({ iconName: "database", title: "该来源暂无账号", text: "切换来源或添加账号后，这里会显示积分、套餐与额度窗口。" })}</div></div>`
+      ? `<div class="pnl"><div class="pnl-body">${emptyState({ iconName: "database", title: "该来源暂无账号", text: "切换来源或添加账号后，这里会显示积分、套餐与额度窗口。" })}</div></div>`
       : [...groups.entries()].map(([family, items]) => {
           const meta = familyMeta(family);
-          return `<section class="panel quota-group">
-            <div class="panel-head">
-              <div>
-                <div class="panel-title">${esc(meta.label)}</div>
-                <div class="panel-desc">${items.length} 个账号</div>
-              </div>
-              <button type="button" class="btn btn-sm" data-quota-collapse="${esc(family)}" aria-expanded="true">
-                ${s.collapsed?.[family] ? "展开" : "收起"}
+          // collapsed 为 null = 首屏态：只展开第一个分组。
+          // 609 个账号的额度卡全展开实测 #view.scrollHeight = 13866px（15 屏），
+          // 与 models 同样的问题；只展开首组保证首屏有内容且不无限长。
+          const firstFamily = groups.keys().next().value;
+          const isCollapsed = s.collapsed === null || s.collapsed === undefined
+            ? family !== firstFamily
+            : Boolean(s.collapsed?.[family]);
+          return `<section class="pnl quota-group">
+            <div class="pnl-head">
+              <button type="button" class="mdl-fold" data-quota-collapse="${esc(family)}" aria-expanded="${isCollapsed ? "false" : "true"}">
+                <span class="mdl-caret" aria-hidden="true">${isCollapsed ? "▸" : "▾"}</span>
+                <span class="pnl-title">${esc(meta.label)}</span>
+                <span class="bdg is-plain">${items.length} 个账号</span>
+                <span class="mdl-hint">${isCollapsed ? "展开" : "收起"}</span>
               </button>
             </div>
-            <div class="panel-body" ${s.collapsed?.[family] ? "hidden" : ""}>
+            <div ${isCollapsed ? "hidden" : ""}>
               ${familyCard(family, items)}
             </div>
           </section>`;
@@ -434,7 +454,15 @@ function bind() {
   on(container, "click", "[data-quota-collapse]", (_e, el) => {
     const family = el.dataset.quotaCollapse;
     const s = store.get();
-    store.set({ collapsed: { ...(s.collapsed || {}), [family]: !s.collapsed?.[family] } });
+    // collapsed 为 null 表示「只展开首组」，点任意组头时先物化成显式集合
+    // （除首组外全部折叠），再 toggle 目标组，否则点首组会变成全折叠。
+    const groups = [...container.querySelectorAll("[data-quota-collapse]")].map((b) => b.dataset.quotaCollapse);
+    const first = groups[0];
+    const base = s.collapsed && typeof s.collapsed === "object"
+      ? { ...s.collapsed }
+      : Object.fromEntries(groups.filter((g) => g !== first).map((g) => [g, true]));
+    base[family] = !base[family];
+    store.set({ collapsed: base });
   });
   on(container, "change", "#quota-source", (_e, el) => {
     store.set({ source: el.value || "all" });

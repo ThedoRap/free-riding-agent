@@ -275,29 +275,47 @@ function usageSection(s) {
     </section>`;
   }
 
-  return `<section class="panel">
-    <div class="panel-head">
+  return `<section class="pnl">
+    <div class="pnl-head">
       <div>
-        <div class="panel-title">用量统计</div>
-        <div class="panel-desc">统计 / 请求记录 / 历史趋势共用同一筛选与时间轴 · 历史来自按日聚合（明细清理后仍在）</div>
+        <div class="pnl-title">用量统计</div>
+        <div class="pnl-desc">统计 / 请求记录 / 历史趋势共用同一筛选与时间轴 · 历史来自按日聚合（明细清理后仍在）</div>
       </div>
-      ${stats?.recordsWithoutUsage ? `<span class="tag" title="部分上游 SSE 不返回 usage（如 loomy），这些请求不计 token">${esc(stats.recordsWithoutUsage)} 条无 usage</span>` : ""}
+      ${stats?.recordsWithoutUsage ? `<span class="bdg is-plain is-muted" title="部分上游 SSE 不返回 usage（如 loomy），这些请求不计 token">${esc(stats.recordsWithoutUsage)} 条无 usage</span>` : ""}
     </div>
-    <div class="panel-body">
+    <div class="pnl-body">
       ${logsFilterBar(s)}
-      <div class="scope-divider" style="margin:12px 0"></div>
-      <div class="scope-head">
-        <span class="scope-badge">当前筛选</span>
-        <span class="muted" style="font-size:11px">明细日志命中 ${fmtNum(t.requests)} 条，不受分页影响</span>
+    </div>
+    ${/* 数据带（task-4 签名元素）：6 张 stat-card → 一条横排指标。
+         数字等宽右对齐，跨页切换时基线不动。 */ ""}
+    <div class="strip">
+      <div class="strip-cell">
+        <div class="strip-label">请求</div>
+        <div class="strip-value">${fmtNum(t.requests)}</div>
+        <div class="strip-sub">成功 ${fmtNum(t.success)} · 失败 ${fmtNum(t.failed)}</div>
       </div>
-      <div class="stat-grid stat-grid-auto">
-        ${statsCard("请求数", fmtNum(t.requests), `成功 ${fmtNum(t.success)} · 失败 ${fmtNum(t.failed)}`)}
-        ${statsCard("成功率", `${successRate}%`)}
-        ${statsCard("输入 tokens", fmtNum(t.promptTokens), t.cachedTokens ? `其中缓存命中 ${fmtNum(t.cachedTokens)}` : "")}
-        ${statsCard("输出 tokens", fmtNum(t.completionTokens))}
-        ${statsCard("缓存命中率", fmtRate(t.cacheHitRate), stats.recordsWithCache ? `${stats.recordsWithCache} 条有命中` : "上游未报缓存")}
-        ${statsCard("总 tokens", fmtNum(t.totalTokens))}
+      <div class="strip-cell">
+        <div class="strip-label">成功率</div>
+        <div class="strip-value ${Number(successRate) < 95 && t.requests ? "is-warn" : ""}">${successRate}%</div>
+        <div class="strip-sub">${t.requests ? "当前筛选" : "无请求"}</div>
       </div>
+      <div class="strip-cell">
+        <div class="strip-label">输入 tokens</div>
+        <div class="strip-value">${fmtNum(t.promptTokens)}</div>
+        <div class="strip-sub">${t.cachedTokens ? `缓存命中 ${fmtNum(t.cachedTokens)}` : "无缓存数据"}</div>
+      </div>
+      <div class="strip-cell">
+        <div class="strip-label">输出 tokens</div>
+        <div class="strip-value">${fmtNum(t.completionTokens)}</div>
+        <div class="strip-sub">${stats?.recordsWithCache ? `${stats.recordsWithCache} 条有命中` : "上游未报缓存"}</div>
+      </div>
+      <div class="strip-cell">
+        <div class="strip-label">总 tokens</div>
+        <div class="strip-value">${fmtNum(t.totalTokens)}</div>
+        <div class="strip-sub">缓存命中率 ${fmtRate(t.cacheHitRate)}</div>
+      </div>
+    </div>
+    <div class="pnl-body">
       ${providerPie || groupPie || keyPie
         ? `<div class="pie-grid">
             ${providerPie ? `<div class="stats-block"><div class="stats-block-title">按渠道（token 占比）</div>${providerPie}</div>` : ""}
@@ -620,23 +638,21 @@ function view(s) {
 
     ${usageSection(s)}
 
-    <section class="panel">
-      <div class="panel-head">
-        <div><div class="panel-title">请求记录</div><div class="panel-desc">与上方统计共用同一筛选 · 只记录元数据，不保存提示词、响应正文或凭据 · 保留最近 30 天</div></div>
-        <span class="tag">${s.total} 条</span>
+    <section class="pnl">
+      <div class="pnl-head">
+        <div><div class="pnl-title">请求记录</div><div class="pnl-desc">与上方统计共用同一筛选 · 只记录元数据，不保存提示词、响应正文或凭据 · 保留最近 30 天</div></div>
+        <span class="bdg is-plain num">${s.total} 条</span>
       </div>
-      <div class="panel-body">
-        ${s.logs.length === 0
-          ? emptyState({ iconName: "activity", title: "暂无记录", text: "发起一次 /v1/chat/completions 或 /v1/messages 请求后，这里会出现耗时、状态和账号信息。" })
-          : `<div style="overflow-x:auto"><table class="table logs-table">
-              <thead><tr>
-                <th>时间</th><th>协议</th><th>模型 / 渠道</th><th>API Key</th><th>账号</th><th>中继</th>
-                <th>状态</th><th>耗时</th><th>首字节</th><th>tokens 入/出</th><th>错误</th>
-              </tr></thead>
-              <tbody>${s.logs.map(rowHtml).join("")}</tbody>
-            </table></div>
-            ${pagerHtml(s)}`}
-      </div>
+      ${s.logs.length === 0
+        ? `<div class="pnl-body">${emptyState({ iconName: "activity", title: "暂无记录", text: "发起一次 /v1/chat/completions 或 /v1/messages 请求后，这里会出现耗时、状态和账号信息。" })}</div>`
+        : `<div class="tbl-wrap"><table class="tbl logs-tbl">
+            <thead><tr>
+              <th>时间</th><th>协议</th><th>模型 / 渠道</th><th>API Key</th><th>账号</th><th>中继</th>
+              <th>状态</th><th class="col-num">耗时</th><th class="col-num">首字节</th><th class="col-num">tokens 入/出</th><th>错误</th>
+            </tr></thead>
+            <tbody>${s.logs.map(rowHtml).join("")}</tbody>
+          </table></div>
+          ${pagerHtml(s)}`}
     </section>
   </div>`;
 }
