@@ -4936,3 +4936,58 @@ html[data-route="lab"] .shell-content {
     content: "▾";
   }
 }
+
+/* ============================================================
+   加载骨架屏（task-9 阶段 1）
+   ── 修什么问题 ──────────────────────────────────────────────
+   router.js 的 navigate() 是：
+     view.innerHTML = "";
+     await route.render(view);      ← 这里视口完全空白
+   实测（Playwright 拦截所有 /api/** 使其挂起）：
+     100ms / 300 / 600 / 1200 / 2500 / 4000ms
+     #view 全部 viewH=88、innerHTML.length=0、children=0
+   线上 /api/quotas 要 8.8s、accounts 899 账号要 9.4s ——
+   用户点进去就是几秒纯空白，最容易被当成「页面坏了」。
+
+   ── 骨架形状来自实测，不是估算 ────────────────────────────
+   量了 13 页有数据时的块位置（1440×900）：
+     · 数据带 13/13 页都是 h=108、top=24
+     · 块间 gap 绝大多数 24px
+     · 少数页在工具条与面板之间还有中间块（tabs 44 / model-tagbar 52 /
+       ov-grid 231 / section-head 22），logs 的 bar→strip gap 是 40px
+   每页的 [marginTop, height] 序列写在 router.js 的 SKELETON 常量里，
+   数值全部来自实测，所以数据到达后关键块 top 位移为 0。
+
+   ── 为什么面板位只做「首屏剩余」 ──────────────────────────
+   accounts 真实面板 2206px（899 账号）。做 2206px 骨架没有意义 ——
+   用户看到骨架时只需要知道「内容快来了」，不需要知道总共有多少。
+   面板位 = 视口高 - 顶栏 - 面板 top，精确填满首屏。
+
+   ── 注意 ────────────────────────────────────────────────────
+   · 不套 .pnl / .panel 类，避免 ui-audit 的 panelSparse 把它判成「空面板」
+   · 骨架只挂 #view 内，不覆盖顶栏侧栏（那些是静态的）
+   ============================================================ */
+.sk {
+  display: flex;
+  flex-direction: column;
+  /* gap 不用，靠每块的 margin-top（各页 gap 不一致，见 SKELETON 常量） */
+}
+.sk > div {
+  border-radius: var(--r-md);
+  background: linear-gradient(
+    90deg,
+    var(--bg-soft) 25%,
+    color-mix(in srgb, var(--line-color) 55%, var(--bg-soft)) 50%,
+    var(--bg-soft) 75%
+  );
+  background-size: 200% 100%;
+  animation: sk-shimmer 1.4s ease-in-out infinite;
+}
+@keyframes sk-shimmer {
+  from { background-position: 200% 0; }
+  to { background-position: -200% 0; }
+}
+/* 尊重系统的「减少动态效果」偏好 */
+@media (prefers-reduced-motion: reduce) {
+  .sk > div { animation: none; }
+}

@@ -1,4 +1,4 @@
-import { start, refreshCurrent } from "./router.js";
+import { start, refreshCurrent, buildSkeleton, parseHash } from "./router.js";
 import { apiGet, apiPost, setGatewayKey } from "./api.js";
 import { openModal, closeModal } from "./components/modal.js";
 import { icon } from "./icons.js";
@@ -121,6 +121,16 @@ function promptPanelLogin() {
 }
 
 async function boot() {
+  // 最先挂骨架。
+  // 为什么不在 router.navigate() 里就够了：navigate() 要等 boot() 跑完
+  // （见下方 start()），而 boot() 头两个 await 是 /api/auth/status 与
+  // authProbe()。API 慢或挂起时这两个 await 会卡住，navigate() 根本不执行，
+  // #view 从 HTML 初始的空标签一直空着 —— 实测挂起 4 秒仍
+  // innerHTML.length=0、children=0、viewH=88。
+  const bootView = document.getElementById("view");
+  if (bootView && !bootView.firstElementChild) {
+    bootView.innerHTML = buildSkeleton(parseHash());
+  }
   try {
     const panel = await apiGet("/api/auth/status");
     if (panel.enabled && !panel.authenticated) {
