@@ -2029,6 +2029,13 @@ html[data-theme="light"] .remote-login-status.is-warn { color: #b45309; }
 /* 弹窗宽度覆盖：远程登录需要 1180px 级别的画面 */
 .modal:has(.remote-login) { width: min(1240px, 100%); }
 
+/* 渠道目录弹层（task-10）：32 张声明卡，默认 580px 只能放 3 列 × 11 行，
+ * 实测 modalH 1390px 需要滚动 1452px。
+ * 800px 放下 4 列 × 8 行 ≈ 1000px，滚动量少三分之一。
+ * 卡宽实测 170px：4×170 + 3×12(gap) = 716px < 800 有余量；
+ * 5 列是 5×170 + 4×12 = 898 > 800，所以正好 4 列。 */
+.modal:has(.provider-catalog) { width: min(800px, 100%); }
+
 /* ---------- 天翼滑块弹窗 ----------
  * 滑块页面经网关同源代理后嵌在 iframe 里（跨域 iframe 无效：
  * 滑块结果按会话绑定，见 gateway/teleagent-login-proxy.js）。
