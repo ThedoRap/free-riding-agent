@@ -72,7 +72,11 @@ function view(s) {
         </div>
       </div>
       ${keys.length === 0
-        ? `<div class="pnl-body"><p class="mdl-none">还没有 API Key。创建后客户端使用 <code>Authorization: Bearer sk-fgw-...</code> 调用。</p></div>`
+        ? `<div class="pnl-body">${emptyState({
+          iconName: "key",
+          title: "还没有 API Key",
+          text: "创建后客户端使用 Authorization: Bearer sk-fgw-… 调用 /v1/* 接口。",
+        })}</div>`
         : `<div class="tbl-wrap"><table class="tbl key-tbl">
             <thead><tr><th>名称</th><th>Key</th><th>模型范围</th><th>状态</th><th></th></tr></thead>
             <tbody>${keys.map((key) => `<tr>

@@ -655,6 +655,24 @@ export function createConsolePage(mode) {
     els.status.classList.toggle("is-live", state === "live");
     els.status.classList.toggle("is-offline", state === "offline");
     if (els.statusText) els.statusText.textContent = text;
+    // 连接状态变了，空态文案也要跟着变 ——
+    // 「连接中」和「已连接但还没有日志」是两件事，用同一句「等待日志…」会让用户
+    // 分不清是「连不上」还是「真的没有日志」（实测截图确认过这个歧义）。
+    updateTermEmpty(state);
+  }
+
+  /**
+   * 终端空态文案随连接状态变化。
+   *   connecting / offline → 「等待日志…」（还没连上或断了，不能说「暂无」）
+   *   live 且 0 行          → 「暂无系统日志」（连上了，就是没有）
+   */
+  function updateTermEmpty(state) {
+    const els = termEls();
+    if (!els?.body) return;
+    const empty = els.body.querySelector(".term-empty");
+    if (!empty) return; // 已有日志行，不干预
+    const connecting = state === "connecting" || state === "offline" || state === undefined;
+    empty.textContent = connecting ? "等待日志…" : "暂无系统日志";
   }
 
   /**

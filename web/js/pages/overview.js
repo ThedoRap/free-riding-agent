@@ -164,8 +164,15 @@ function view(s) {
           <span class="bdg is-plain is-muted">${errors.length ? `${errors.length} 条` : "无"}</span>
         </div>
         <div class="pnl-body is-flush">
+          ${/* 空态用统一的 emptyState 组件（原来是一行 .empty-x 裸文案）。
+                 与 accounts/logs 等页的空态表达保持一致：
+                 图标 + 标题 + 一句说明，用户一眼能认出「这里是空的，不是坏了」。 */ ""}
           ${errors.length === 0
-            ? `<div class="empty-x">最近没有记录到错误</div>`
+            ? emptyState({
+              iconName: "check",
+              title: "最近没有记录到错误",
+              text: "网关环形日志里最近 10 条都是空的，说明这段时间没有报错。",
+            })
             : `<div class="err-list">${errors.map((e) => `<div class="err-row">
                 <span class="err-time num">${esc(String(e.ts || "").slice(11, 19))}</span>
                 <span class="bdg is-plain is-muted">${esc(e.source || "api")}</span>
