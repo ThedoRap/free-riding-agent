@@ -428,6 +428,11 @@ function bind() {
     }
     syncApiKeyPreview();
   });
+  // 错误态的「重试」按钮。
+  // 少这一个监听器时：错误态渲染出了 data-act="reload" 的按钮，
+  // 但点击后没有任何请求发出（实测点后请求数 = 0），
+  // 用户只能刷新整页。其它 11 页的状态视图都有这条绑定，唯独这里漏了。
+  on(container, "click", "[data-act='reload']", () => refresh());
   on(container, "click", "[data-act='pick-models']", () => {
     if (apiKeyCreate.allowAll) return;
     openModelPicker({
