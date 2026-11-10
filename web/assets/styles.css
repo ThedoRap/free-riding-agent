@@ -87,7 +87,13 @@
   --ink-2: #98a3b8;
   --ink-3: #7d8798;
   --ink-4: #2a3140;
-  --line-color: #232a37;
+  /* 分割线。原值 #232a37 对 bg(#0b0e14) 只有 1.34、对 bg-elev(#11151d) 1.27，
+     低于 GitHub(1.45)/Material(1.32)/Tailwind(1.24) 三家的常见基准，
+     用户反馈「分割线跟没有一样」。
+     改为 #2f3849：vs bg 1.64、vs bg-elev 1.55，略高于 GitHub 基准。
+     这个 token 被 60+ 处引用（表格行线、面板框、数据带、侧栏、顶栏），
+     改一处即全站生效。 */
+  --line-color: #2f3849;
 
   /* ---- 语义色（深色主题）---- */
   --accent: #5b9bff;
@@ -146,7 +152,11 @@ html[data-theme="light"] {
   --ink-2: #475569;
   --ink-3: #5b6b80;
   --ink-4: #d7dde7;
-  --line-color: #e2e7ee;
+  /* 分割线。原值 #e2e7ee 对 bg(#f6f7f9) 只有 1.16、对 bg-elev(#fff) 1.24，
+     用户反馈「分割线跟没有一样」——
+     1.16 低于 GitHub(1.45)/Material(1.32)/Tailwind(1.24) 全部三家。
+     改为 #cbd4e0：vs bg 1.40、vs 白 1.50。 */
+  --line-color: #cbd4e0;
 
   --accent: #2563eb;
   --accent-soft: rgba(37, 99, 235, 0.10);
@@ -3893,6 +3903,8 @@ html[data-route="lab"] .shell-content {
   line-height: 1.3;
 }
 .acc-fam { font-size: var(--fs-sm); color: var(--ink-2); white-space: nowrap; }
+
+
 /* 到期时间文本（span.acc-exp，用在账号展开区）。
    原来这里还带 width:32px —— 那是给「展开箭头列」的，两者共用一条规则的后果是：
    到期时间文本被限宽 32px，140px 的内容折成 5 行、85px 高（实测），
