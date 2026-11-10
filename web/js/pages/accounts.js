@@ -586,7 +586,18 @@ function openDesignSessionRow(account) {
  * 点一次就切过去。`data-family-tab` 保留，事件委托照旧生效。
  */
 function providerBar(s) {
-  const visible = Object.entries(FAMILIES).filter(([, cfg]) => !cfg.hidden && (cfg.custom || s.accounts.some((a) => familyOf(a) === cfg.id) || cfg.id === s.activeFamily));
+  // ── 这里曾经有 bug：第二项解构出来的 cfg 上并没有 id 字段 ──────────
+  // FILTER 原本写的是 `([, cfg]) => !cfg.hidden && (cfg.custom || ...)`，
+  // 然后用 `cfg.id` 去和账号的 family 比对。但 FAMILIES 的 16 个条目
+  // 全部没有定义 id —— 渠道标识就是 Object.entries 的第一项（map key）。
+  // 于是 `familyOf(a) === cfg.id` 恒等于 `familyOf(a) === undefined` → 恒 false，
+  // 所有非自定义渠道都进不了 chip 条。
+  // 实测后果（2924px 真实点击）：992 个账号（opencode 200 / ollama 792）
+  // 时 chip 只有「全部」+「自定义渠道」两个，两个真实渠道一个都不显示。
+  // 修复：解构第一项为 id，用它比对。
+  const visible = Object.entries(FAMILIES).filter(
+    ([id, cfg]) => !cfg.hidden && (cfg.custom || s.accounts.some((a) => familyOf(a) === id) || id === s.activeFamily)
+  );
   const total = s.accounts.length;
   const allOn = s.activeFamily === "__all__";
   const chips = visible.map(([id, cfg]) => {
