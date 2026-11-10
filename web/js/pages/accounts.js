@@ -588,7 +588,7 @@ function openDesignSessionRow(account) {
 function providerBar(s) {
   // ── 这里曾经有 bug：第二项解构出来的 cfg 上并没有 id 字段 ──────────
   // FILTER 原本写的是 `([, cfg]) => !cfg.hidden && (cfg.custom || ...)`，
-  // 然后用 `cfg.id` 去和账号的 family 比对。但 FAMILIES 的 16 个条目
+  // 然后用 `cfg.id` 去和账号的 family 比对。但 FAMILIES 的 32 个条目
   // 全部没有定义 id —— 渠道标识就是 Object.entries 的第一项（map key）。
   // 于是 `familyOf(a) === cfg.id` 恒等于 `familyOf(a) === undefined` → 恒 false，
   // 所有非自定义渠道都进不了 chip 条。
@@ -612,6 +612,14 @@ function providerBar(s) {
     <button type="button" class="chip ${allOn ? "is-on" : ""}" data-family-tab="__all__" aria-pressed="${allOn ? "true" : "false"}">全部<span class="chip-count">${total}</span></button>
     ${chips}
     <span class="bar-spacer"></span>
+    ${allOn
+      ? /* 「添加账号」入口。
+           改前没有这个按钮：添加入口藏在各渠道卡内部（展开后的登录卡），
+           用户在「全部」视图里找不到「怎么加一个新渠道的账号」。
+           只在「全部」视图出现 —— 选中具体渠道时，那个渠道的登录入口
+           已经在下方 authSection 里，不需要这个总入口。 */
+        `<button type="button" class="btn-x is-sm is-primary" data-act="open-catalog">${icon("plus", 12)} 添加账号</button>`
+      : ""}
     <span class="acc-total num">${total} 个账号</span>
   </div>
   ${/* 说明行紧贴筛选条：原来它是 .stack 的独立子项，父级 gap(s4=16)
@@ -843,6 +851,39 @@ function accountRow(a, s) {
  *
  * 计数为 0 时不显示数字：一排「0」没有信息量，反而把 logo 挤到视觉次位。
  */
+/**
+ * 渠道目录墙（弹层专用）：只有「声明卡」形态，不含登录表单。
+ *
+ * ── 为什么和 providerWall 分开 ──────────────────────────────
+ * providerWall() 在「账号数为 0 的新手引导」场景里用，卡片里除了 logo/名称
+ * 还可能带渠道专属的说明。而弹层只需要「有哪些渠道可选」这一个信息，
+ * 每张卡统一 180×112（实测尺寸）。
+ *
+ * 关键：弹层里**不放**已有账号的完整功能卡 —— 实测那种卡高 740px
+ * （含登录表单、操作按钮），32 张放进弹层会变成需要滚动的大块，
+ * 而且「选渠道」这个动作不需要看到该渠道的账号详情。
+ * 登录表单留在主页的渠道视图里（选中渠道后下方 authSection 会出现）。
+ */
+function catalogWallHtml(s) {
+  const visible = Object.entries(FAMILIES).filter(([, cfg]) => !cfg.hidden);
+  return `<div class="provider-catalog"><div class="provider-wall">${visible.map(([id, cfg]) => {
+    const items = s.accounts.filter((a) => familyOf(a) === id);
+    const count = cfg.custom ? s.customChannels.length : items.length;
+    let detail;
+    if (cfg.custom) detail = `${s.customChannels.length} 个自定义渠道`;
+    else if (items.length === 0) detail = "未添加账号";
+    else detail = `${items.length} 个账号`;
+    return `<button type="button" class="provider-card" data-family-tab="${esc(id)}">
+      <div class="provider-card-top">
+        ${channelLogo(id, 24)}
+        ${count ? `<span class="provider-card-count">${count}</span>` : ""}
+      </div>
+      <div class="provider-card-name">${esc(cfg.label)}</div>
+      <div class="provider-card-meta">${esc(detail)}</div>
+    </button>`;
+  }).join("")}</div></div>`;
+}
+
 function providerWall(s) {
   // hidden: true 的渠道（未充分测试）不在渠道墙展示；已有账号仍可通过隐藏前的 tab 配置保留
   const visible = Object.entries(FAMILIES).filter(([, cfg]) => !cfg.hidden);
@@ -1417,55 +1458,74 @@ function taskPanel(s) {
  * 并把已有配置回填进字段（已保存密钥以明文只读框展示，保存时沿用原值）。
  * 这与上游的 Add/Edit Compatible 弹窗是同一套交互，只是这里内嵌在页面里。
  */
-function customChannelPanel(s) {
+/**
+ * 自定义渠道管理面板（只含「已接入的渠道」）。
+ *
+ * ── 为什么拆成两个函数（task-10 阶段 2）──────────────────────
+ * 原来 customChannelPanel() 一次返回「列表 + 新增表单」两块。
+ * 切到「自定义渠道」chip 时整个视图是「32 张渠道卡墙 + 一堆 .account-card」，
+ * 与账号表视图完全不像同一个应用。
+ *
+ * 拆开后：
+ *   customChannelsPanel(s)  只有「已接入的自定义渠道」—— 空态或表格
+ *   customChannelForm(s)    新增 / 编辑表单
+ *
+ * 列表用 .tbl 表格（与 .acc-tbl 同构），不再用 .account-card 卡片堆。
+ * 这样「自定义渠道」视图与「全部账号」视图是同一套视觉语言。
+ */
+function customChannelsPanel(s) {
+  const table = s.customChannels.length === 0
+    ? `<div class="pnl-body">${emptyState({
+      iconName: "plug",
+      title: "还没有自定义渠道",
+      text: "接入任意 OpenAI / Anthropic 兼容的第三方网关，填 Base URL 即可。",
+    })}</div>`
+    : `<div class="tbl-wrap"><table class="tbl">
+        <thead><tr><th>渠道名</th><th>类型</th><th>Base URL</th><th class="col-num">模型</th><th class="col-num"></th></tr></thead>
+        <tbody>${s.customChannels.map((ch) => {
+      const kindLabel = ch.kind === "image" ? "生图" : ch.kind === "search" ? "搜索" : (ch.protocol === "anthropic" ? "Anthropic 兼容" : "OpenAI 兼容");
+      return `<tr>
+            <td>${esc(ch.name)}${ch.apiKeySet ? ` <span class="token-badge">${ch.apiKeyCount > 1 ? `${ch.apiKeyCount} 把密钥` : `••••${esc(ch.apiKeyTail)}`}</span>` : ` <span class="tag">无密钥</span>`}</td>
+            <td>${esc(kindLabel)}</td>
+            <td class="col-mono">${esc(ch.baseUrl)}</td>
+            <td class="col-num">${(ch.models || []).length || "—"}</td>
+            <td class="col-num"><div class="rl-actions">
+              <button type="button" class="btn btn-sm" data-edit-channel="${esc(ch.id)}">${icon("edit", 13)} 编辑</button>
+              <button type="button" class="btn btn-sm btn-danger" data-delete-channel="${esc(ch.id)}">${icon("trash", 13)} 删除</button>
+            </div></td>
+          </tr>`;
+    }).join("")}</tbody>
+      </table></div>`;
+
+  return `<section class="pnl">
+    <div class="pnl-head">
+      <div>
+        <div class="pnl-title">已接入的自定义渠道（${s.customChannels.length}）</div>
+        <div class="pnl-desc">对话：custom/&lt;渠道id&gt;/&lt;模型id&gt; · 生图：POST /v1/images/generations · 搜索：POST/GET /v1/search</div>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button type="button" class="btn btn-sm" data-new-channel="anthropic">${icon("plus", 13)} 添加 Anthropic 兼容</button>
+        <button type="button" class="btn btn-sm" data-new-channel="openai">${icon("plus", 13)} 添加 OpenAI 兼容</button>
+        <button type="button" class="btn btn-sm" data-new-channel="openai" data-new-kind="image">${icon("plus", 13)} 添加生图渠道</button>
+        <button type="button" class="btn btn-sm" data-new-channel="openai" data-new-kind="search">${icon("plus", 13)} 添加搜索渠道</button>
+      </div>
+    </div>
+    ${table}
+  </section>`;
+}
+
+/**
+ * 自定义渠道新增 / 编辑表单（原来内联在 customChannelPanel 的第二个面板里）。
+ */
+function customChannelForm(s) {
+  // 这几个变量原来定义在 customChannelPanel 的开头，拆分后必须在这里重新声明，
+  // 否则是隐式全局（严格模式下直接 ReferenceError）。
   const draft = s.channelDraft || null;
-  // 编辑态的唯一判据是草稿带 id：新增时草稿也存在（用于携带所选协议），但没有 id
   const isEdit = Boolean(draft?.id);
   const editing = isEdit ? draft : null;
   const kind = draft?.kind || "chat";
   const protocol = draft?.protocol || "openai";
   const auth = draft?.auth || "bearer";
-
-  const KIND_LABEL = { chat: "对话", image: "生图", search: "搜索" };
-  const kindTagOf = (value) => {
-    const k = value === "image" || value === "search" ? value : "chat";
-    if (k === "chat") return "";
-    return `<span class="tag tag-cu">${KIND_LABEL[k]}</span>`;
-  };
-  const callHintOf = (channel) => {
-    const k = channel.kind === "image" || channel.kind === "search" ? channel.kind : "chat";
-    if (k === "image") return "POST /v1/images/generations（编辑图走 /v1/images/edits）";
-    if (k === "search") return "POST 或 GET /v1/search";
-    return `custom/${channel.id}/<model>`;
-  };
-
-  const rows = s.customChannels.length === 0
-    ? `<p class="muted" style="font-size:11.5px">还没有自定义渠道。点上方按钮即可接入对话（OpenAI / Anthropic 兼容）、生图或搜索 API。</p>`
-    : s.customChannels.map((ch) => `<div class="account-card" style="padding:12px 14px">
-        <div class="account-main">
-          <div class="account-top">
-            <span class="account-name">${esc(ch.name)}</span>
-            ${kindTagOf(ch.kind)}
-            ${(ch.kind === "image" || ch.kind === "search")
-              ? `<span class="tag">${esc(ch.endpoint || (ch.kind === "image" ? "/images/generations" : "/search"))}</span>`
-              : `<span class="tag">${ch.protocol === "anthropic" ? "Anthropic" : "OpenAI"} 兼容</span>`}
-            <span class="tag">${esc(ch.auth)}${ch.auth === "custom" && ch.authHeader ? `: ${esc(ch.authHeader)}` : ""}</span>
-            ${ch.apiKeySet
-              ? `<span class="token-badge">${ch.apiKeyCount > 1 ? `${ch.apiKeyCount} 把密钥` : `••••${esc(ch.apiKeyTail)}`}</span>`
-              : `<span class="tag">无密钥</span>`}
-          </div>
-          <div class="account-meta"><span class="mono">${esc(ch.baseUrl)}</span></div>
-          <div class="account-meta">${(ch.models || []).length
-            ? ch.models.map((m) => `<span class="tag">${esc(m)}</span>`).join("")
-            : `<span class="muted">未填模型 id（按第一个启用的同类渠道兜底）</span>`}</div>
-          <div class="account-meta"><span class="muted">调用：</span><code>${esc(callHintOf(ch))}</code></div>
-        </div>
-        <div class="account-side">
-          <button type="button" class="btn btn-sm" data-edit-channel="${esc(ch.id)}">${icon("edit", 13)} 编辑</button>
-          <button type="button" class="btn btn-sm btn-danger" data-delete-channel="${esc(ch.id)}">${icon("trash", 13)} 删除</button>
-        </div>
-      </div>`).join("");
-
   const isAnthropic = protocol === "anthropic";
   const title = editing ? `编辑自定义渠道 · ${editing.name}` : "新增自定义渠道";
   const descByKind = {
@@ -1477,21 +1537,8 @@ function customChannelPanel(s) {
   };
   const desc = descByKind[kind] || descByKind.chat;
   const endpointPlaceholder = kind === "image" ? "/images/generations（可留空）" : kind === "search" ? "/search（可留空）" : "留空按协议自动追加";
-
-  return `<div class="stack">
-    <section class="panel">
-      <div class="panel-head">
-        <div><div class="panel-title">已接入的自定义渠道（${s.customChannels.length}）</div><div class="panel-desc">对话：custom/&lt;渠道id&gt;/&lt;模型id&gt; · 生图：POST /v1/images/generations · 搜索：POST/GET /v1/search</div></div>
-        <div style="display:flex;gap:8px;flex-wrap:wrap">
-          <button type="button" class="btn btn-sm" data-new-channel="anthropic">${icon("plus", 13)} 添加 Anthropic 兼容</button>
-          <button type="button" class="btn btn-sm" data-new-channel="openai">${icon("plus", 13)} 添加 OpenAI 兼容</button>
-          <button type="button" class="btn btn-sm" data-new-channel="openai" data-new-kind="image">${icon("plus", 13)} 添加生图渠道</button>
-          <button type="button" class="btn btn-sm" data-new-channel="openai" data-new-kind="search">${icon("plus", 13)} 添加搜索渠道</button>
-        </div>
-      </div>
-      <div class="panel-body"><div class="account-list">${rows}</div></div>
-    </section>
-    <section class="panel">
+  
+  return `
       <div class="panel-head"><div><div class="panel-title">${esc(title)}</div><div class="panel-desc">${esc(desc)}</div></div></div>
       <div class="panel-body">
         <div class="grid grid-2">
@@ -1534,7 +1581,7 @@ function customChannelPanel(s) {
         </div>
       </div>
     </section>
-  </div>`;
+  `;
 }
 
 /**
@@ -1578,10 +1625,78 @@ function channelKeyRows(editing) {
   return rows + blank;
 }
 
+/**
+ * 数据带（7 格）。
+ *
+ * ── 为什么单独抽出来（task-10 阶段 2/3）──────────────────────
+ * 改前这 7 格内联在 view() 的默认分支里，所以只有「全部 / 单渠道」视图有，
+ * 自定义渠道与 qoder 两个分支各自 return，整个顶部结构都不渲染。
+ *
+ * 计数口径也改了：改前 7 格全部用全局 s.accounts 算，
+ * 于是选中一个 0 账号的渠道时，数据带「账号 997」而列表「0 行」——
+ * 同一屏两个互相矛盾的数字，用户无法判断「我是筛出了一批，还是这个渠道真没账号」。
+ * 现在 base 是**当前筛选后**的集合，7 格全部跟随筛选；
+ * 全局总数只在副行出现（「筛选后 · 共 997」），两个数字永远对得上。
+ */
+function dataStrip(base, { total, isAll }) {
+  const famN = new Set(base.map((a) => familyOf(a))).size;
+  const enabledN = base.filter((a) => a.enabled !== false).length;
+  const badN = base.filter((a) => a.status === "credential_invalid").length;
+  const refreshableN = base.filter((a) => a.refreshable).length;
+  const soonExpireN = base.filter((a) => {
+    if (!a.expiresAt) return false;
+    const ms = new Date(a.expiresAt).getTime() - Date.now();
+    return ms > 0 && ms < 7 * 24 * 3600 * 1000;
+  }).length;
+  const probeFailN = base.filter((a) => a.lastProbe && a.lastProbe.ok === false).length;
+  const unknownN = base.filter((a) => a.status === "unknown").length;
+  // 副行交代「这一格的数字是什么范围」：
+  //   全部视图 → 覆盖几个渠道
+  //   筛选视图 → 筛选后 N 个 / 全部共 M 个
+  const scope = isAll ? `覆盖 ${famN} 个渠道` : `筛选后 · 共 ${total}`;
+
+  return `<div class="strip">
+    <div class="strip-cell">
+      <div class="strip-label">账号</div>
+      <div class="strip-value">${base.length}</div>
+      <div class="strip-sub">${scope}</div>
+    </div>
+    <div class="strip-cell">
+      <div class="strip-label">启用</div>
+      <div class="strip-value">${enabledN}</div>
+      <div class="strip-sub">已关闭 ${base.length - enabledN}</div>
+    </div>
+    <div class="strip-cell">
+      <div class="strip-label">异常</div>
+      <div class="strip-value ${badN ? "is-bad" : ""}">${badN}</div>
+      <div class="strip-sub">${badN ? "需重新登录" : "全部正常"}</div>
+    </div>
+    <div class="strip-cell">
+      <div class="strip-label">可刷新</div>
+      <div class="strip-value">${refreshableN}</div>
+      <div class="strip-sub">支持自动续期</div>
+    </div>
+    <div class="strip-cell">
+      <div class="strip-label">即将过期</div>
+      <div class="strip-value ${soonExpireN ? "is-warn" : ""}">${soonExpireN}</div>
+      <div class="strip-sub">7 天内</div>
+    </div>
+    <div class="strip-cell">
+      <div class="strip-label">已拒绝</div>
+      <div class="strip-value ${probeFailN ? "is-bad" : ""}">${probeFailN}</div>
+      <div class="strip-sub">${probeFailN ? "上游明确拒绝" : "无拒绝"}</div>
+    </div>
+    <div class="strip-cell">
+      <div class="strip-label">待确认</div>
+      <div class="strip-value ${unknownN ? "is-warn" : ""}">${unknownN}</div>
+      <div class="strip-sub">未探测过</div>
+    </div>
+  </div>`;
+}
+
+
 function view(s) {
   // 请求失败且没有任何数据时，显示错误框架而不是「还没有账号」。
-  // 改前 refresh() 的 catch 不设 error，view() 拿空数组渲染成空态，
-  // 用户看到「还没有账号 / 导入一个渠道凭据」会以为账号真的没了。
   if (s.error && !s.accounts.length) {
     return errorFrameHtml("accounts", emptyState({
       iconName: "alert",
@@ -1590,33 +1705,14 @@ function view(s) {
       action: `<button type="button" class="btn btn-primary" data-act="reload">${icon("refresh", 14)} 重试</button>`,
     }));
   }
-  // `__all__` 不是 FAMILIES 的 key，activeFamilyConfig() 会回退到 codebuddy。
-  // 「全部账号」视图不依赖任何单个 family 的配置，因此必须在这里先分流，
-  // 否则 cfg 是 codebuddy 的配置，cfg.custom=false、cfg.channels 也无关 ——
-  // 表现出来就是「有 599 个账号却显示空表」。
   const isAll = s.activeFamily === "__all__";
   const cfg = isAll ? null : activeFamilyConfig();
   const family = s.activeFamily;
-  if (!isAll && cfg.custom) {
-    return `<div class="stack">
-      ${providerWall(s)}
-      ${customChannelPanel(s)}
-    </div>`;
-  }
-  if (!isAll && cfg.qoderInfo) {
-    return `<div class="stack">
-      ${providerWall(s)}
-      <section>
-        <div class="section-head"><div><h2>Qoder</h2><p>${esc(cfg.note)}</p></div></div>
-        ${authSection(s)}
-      </section>
-    </div>`;
-  }
   const provider = s.activeProvider;
   // 默认视图 = **全部账号**（task-4）。旧逻辑是「只显示 activeFamily 的账号」，
   // 而 activeFamily 默认写死 codebuddy —— 用户只接了 OpenCode/Ollama 时首屏
   // 永远空白，看起来像「没有账号」。现在 `__all__` 是默认态，点渠道 chip 才过滤。
-  const familyFilter = s.activeFamily === "__all__" ? null : s.activeFamily;
+  const familyFilter = isAll ? null : s.activeFamily;
   const list = familyFilter === null
     ? s.accounts
     : s.accounts.filter((a) => familyOf(a) === familyFilter && (!cfg?.channels?.length || cfg.channels.length <= 1 || a.provider === provider));
@@ -1630,71 +1726,19 @@ function view(s) {
   const page = Math.min(Math.max(1, s.page || 1), totalPages);
   const pageStart = (page - 1) * pageSize;
   const pageList = list.slice(pageStart, pageStart + pageSize);
-  const enabledN = all.filter((a) => a.enabled !== false).length;
-  const badN = all.filter((a) => a.status === "credential_invalid").length;
-  const famN = new Set(all.map((a) => familyOf(a))).size;
-  // 数据带的 7 个指标：每个都要能回答「用户看到它做什么决定」。
-  //   可刷新 → 有多少号能自动续期（不用手动重新登录）
-  //   即将过期 → 7 天内要续期的量（提前处理，别等断）
-  //   探测失败 → lastProbe.ok === false 的量（提示用户点「探测凭据」）
-  // 全部来自 /api/accounts 已有字段，不新增请求。
-  const refreshableN = all.filter((a) => a.refreshable).length;
-  const soonExpireN = all.filter((a) => {
-    if (!a.expiresAt) return false;
-    const ms = new Date(a.expiresAt).getTime() - Date.now();
-    return ms > 0 && ms < 7 * 24 * 3600 * 1000;
-  }).length;
-  const probeFailN = all.filter((a) => a.lastProbe && a.lastProbe.ok === false).length;
-  // 续期失败：自动刷新 token 失败过的号 —— 这些比「即将过期」更紧急，
-  // 因为已经尝试过续期但失败了，只能手动重新登录。
-  const refreshFailN = all.filter((a) => a.lastRefreshError).length;
-  // 未知状态：status === "unknown" 的号，凭据没探测过或探测结果不明。
-  // 对用户的意义：这批号到底能不能用没人知道，应该去点「探测凭据」确认。
-  // 实测当前 734 个号里有 48 个未知 —— 比「续期失败 0」有决策价值。
-  const unknownN = all.filter((a) => a.status === "unknown").length;
-  return `<div class="stack">
-    <div class="strip">
-      <div class="strip-cell">
-        <div class="strip-label">账号</div>
-        <div class="strip-value">${all.length}</div>
-        <div class="strip-sub">覆盖 ${famN} 个渠道</div>
-      </div>
-      <div class="strip-cell">
-        <div class="strip-label">启用</div>
-        <div class="strip-value">${enabledN}</div>
-        <div class="strip-sub">已关闭 ${all.length - enabledN}</div>
-      </div>
-      <div class="strip-cell">
-        <div class="strip-label">异常</div>
-        <div class="strip-value ${badN ? "is-bad" : ""}">${badN}</div>
-        <div class="strip-sub">${badN ? "需重新登录" : "全部正常"}</div>
-      </div>
-      <div class="strip-cell">
-        <div class="strip-label">可刷新</div>
-        <div class="strip-value">${refreshableN}</div>
-        <div class="strip-sub">支持自动续期</div>
-      </div>
-      <div class="strip-cell">
-        <div class="strip-label">即将过期</div>
-        <div class="strip-value ${soonExpireN ? "is-warn" : ""}">${soonExpireN}</div>
-        <div class="strip-sub">7 天内</div>
-      </div>
-      <div class="strip-cell">
-        <div class="strip-label">已拒绝</div>
-        <div class="strip-value ${probeFailN ? "is-bad" : ""}">${probeFailN}</div>
-        <div class="strip-sub">${probeFailN ? "上游明确拒绝" : "无拒绝"}</div>
-      </div>
-      <div class="strip-cell">
-        <div class="strip-label">待确认</div>
-        <div class="strip-value ${unknownN ? "is-warn" : ""}">${unknownN}</div>
-        <div class="strip-sub">未探测过</div>
-      </div>
-    </div>
 
-    ${providerBar(s)}
-    ${channelTabs(s)}
+  // ══ 统一顶部：所有视图（全部 / 单渠道 / 自定义 / qoder）共用 ══
+  // 改前这四条是四个独立的 return，每条自带完整页面结构（含自己的顶部）。
+  // 实测后果（task-10）：点「自定义渠道」后 chip 条 0 个、数据带 0 格，
+  // 用户失去「我在哪 / 有多少账号」的锚点。
+  // 现在只有 main 不同，header 恒定。
+  //
+  // 数据带的 base 是**筛选后**的 list（不是全局 all），
+  // 所以「账号 N」永远等于列表里的账号数 —— 同一屏不会出现两个矛盾数字。
+  const header = `${dataStrip(list, { total: all.length, isAll })}${providerBar(s)}${channelTabs(s)}`;
 
-    <section class="pnl">
+  // ══ 主内容区：账号表（全部 / 单渠道共用）══
+  const accountTablePanel = `<section class="pnl">
       <div class="pnl-head">
         <div>
           <div class="pnl-title">账号列表</div>
@@ -1704,7 +1748,7 @@ function view(s) {
         </div>
         <div style="display:flex;gap:var(--s2)">
           <button type="button" class="btn-x is-sm" data-probe-accounts title="拉一次上游模型列表，按有没有返回内容判断凭据是否还有效">${icon("search", 12)} 探测凭据</button>
-        <button type="button" class="btn-x is-sm" data-refresh-statuses>${icon("activity", 12)} 刷新状态</button>
+          <button type="button" class="btn-x is-sm" data-refresh-statuses>${icon("activity", 12)} 刷新状态</button>
           <button type="button" class="btn-x is-sm" data-act="reload">${icon("refresh", 12)} 刷新列表</button>
           <a class="btn-x is-sm" href="#/groups">${icon("layers", 12)} 分组</a>
         </div>
@@ -1732,15 +1776,28 @@ function view(s) {
               <tbody>${pageList.map((a) => accountRow(a, s)).join("")}</tbody>
             </table></div>
     ${pager(page, totalPages, list.length)}`}
-    </section>
+    </section>`;
 
-    ${/* 「全部渠道」视图下不渲染登录卡与任务面板：
-         它们绑定的是**某个具体 provider** 的登录流程与定时任务，
-         在混合视图里既没有语义（登录哪家？）又白白占 860px（实测
-         424 + 439px，直接把页面从 2 屏撑到 4 屏）。选中具体渠道后
-         才出现 —— 这也是旧版「点进渠道才看到登录卡」的正确行为。 */ ""}
-    ${isAll ? "" : `${authSection(s)}${taskPanel(s)}`}
-  </div>`;
+  let main;
+  if (isAll) {
+    // 全部渠道：只放账号表。
+    // 不渲染登录卡与任务面板 —— 它们绑定某个具体 provider 的登录流程，
+    // 混合视图里既没有语义（登录哪家？）又白占 860px（实测 424 + 439px）。
+    main = accountTablePanel;
+  } else if (cfg?.custom) {
+    // 自定义渠道：渠道管理（空态 / 表格两态）+ 新增编辑表单
+    main = `${customChannelsPanel(s)}${customChannelForm(s)}`;
+  } else if (cfg?.qoderInfo) {
+    main = `<section class="pnl">
+      <div class="pnl-head"><div><div class="pnl-title">Qoder</div><div class="pnl-desc">${esc(cfg.note || "")}</div></div></div>
+      <div class="pnl-body">${authSection(s)}</div>
+    </section>`;
+  } else {
+    // 单渠道：账号表 + 登录卡 + 任务面板
+    main = `${accountTablePanel}${authSection(s)}${taskPanel(s)}`;
+  }
+
+  return `<div class="stack">${header}${main}</div>`;
 }
 
 /**
@@ -2958,9 +3015,38 @@ function bind() {
     // 切渠道要回到第 1 页，否则停在第 7 页却只剩 30 行会看到空表
     store.set({ activeFamily: family, activeProvider: cfg.channels[0].provider, expandedAccount: null, page: 1 });
   });
+  // 「添加账号」→ 渠道目录弹层。
+  // 改前没有这个入口：添加账号要先进某个渠道、再在下方展开登录卡，
+  // 用户在「全部」视图里找不到「怎么加新渠道的账号」。
+  //
+  // 弹层里只放「声明卡」形态（180×112，provider-card 的目录版），
+  // 不放完整功能卡 —— 实测已有账号的渠道卡高 740px（含登录表单/操作按钮），
+  // 32 张放进弹层会变成滚动大块。登录表单留在主页的渠道视图里。
+  off("click", "[data-act='open-catalog']", () => {
+    openModal(catalogWallHtml(store.get()), {
+      title: "添加账号",
+      subtitle: "选择一个渠道，进入对应的登录 / 导入流程",
+    });
+    // 弹层里点渠道 → 关弹层 + 切到该渠道视图
+    const root = document.getElementById("modal-root");
+    const lastOverlay = root?.lastElementChild;
+    if (lastOverlay) {
+      lastOverlay.addEventListener("click", (ev) => {
+        const card = ev.target.closest("[data-family-tab]");
+        if (!card) return;
+        const family = card.dataset.familyTab;
+        const cfg = FAMILIES[family];
+        closeModal();
+        if (family === "__all__") {
+          store.set({ activeFamily: "__all__", activeProvider: null, expandedAccount: null, page: 1 });
+        } else if (cfg) {
+          store.set({ activeFamily: family, activeProvider: cfg.channels?.[0]?.provider ?? null, expandedAccount: null, page: 1 });
+        }
+      });
+    }
+  });
   // 分页
-  off("click", "[data-page]", (_e, el) => {
-    const p = Number(el.dataset.page);
+  off("click", "[data-page]", (_e, el) => {    const p = Number(el.dataset.page);
     if (!Number.isFinite(p) || p < 1) return;
     store.set({ page: p, expandedAccount: null });
     const main = document.querySelector("#view");
