@@ -603,13 +603,28 @@ function providerBar(s) {
   const chips = visible.map(([id, cfg]) => {
     const n = cfg.custom ? s.customChannels.length : s.accounts.filter((a) => familyOf(a) === id).length;
     const on = id === s.activeFamily;
+    // chip 里加渠道 logo。
+    // 改前 chip 只有文字「Ollama / OpenCode」，用户原话「根本不知道那个是那个」——
+    // 渠道名是英文缩写（Ollama / OpenCode / ZCode）时尤其难分辨，
+    // 而同一批渠道在下面的 .provider-card 里是有 logo 的（channelLogo(id, 24)），
+    // 只有 chip 条漏了。
+    // 尺寸 14：.chip 高度 32px（≤720px 时 44px）、padding 左右各 12px，
+    // 14px logo + gap 8px + 文字，实测宽度增幅约 22px/chip，4 个 chip 不换行。
     return `<button type="button" class="chip ${on ? "is-on" : ""}" data-family-tab="${esc(id)}" aria-pressed="${on ? "true" : "false"}">
-      ${esc(cfg.label)}<span class="chip-count">${n}</span>
+      ${channelLogo(id, 14)}<span class="chip-label">${esc(cfg.label)}</span><span class="chip-count">${n}</span>
     </button>`;
   }).join("");
   return `<div class="bar">
     <span class="bar-label">渠道</span>
-    <button type="button" class="chip ${allOn ? "is-on" : ""}" data-family-tab="__all__" aria-pressed="${allOn ? "true" : "false"}">全部<span class="chip-count">${total}</span></button>
+    <button type="button" class="chip ${allOn ? "is-on" : ""}" data-family-tab="__all__" aria-pressed="${allOn ? "true" : "false"}">
+      ${/* 「全部」不是某个渠道，没有专属 logo，用 layers（叠层）表达「汇总」语义，
+             与侧栏「分组」入口的图标同源，用户不会误读成某个具体渠道。
+             尺寸 18：渠道 chip 用的是 channelLogo(id, 14)，它返回的 .channel-logo
+             盒子是 size+14=28px（内含 5px padding，可见图形 18px）。
+             这里如果只给 14px，视觉上会比渠道 logo 小一半 —— 实测就是这样，
+             所以取 18px 对齐「可见图形」的尺寸。 */ ""}
+      ${icon("layers", 18)}<span class="chip-label">全部</span><span class="chip-count">${total}</span>
+    </button>
     ${chips}
     <span class="bar-spacer"></span>
     ${allOn
