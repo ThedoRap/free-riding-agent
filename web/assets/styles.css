@@ -2245,6 +2245,57 @@ html[data-theme="light"] .baidu-qr-status.is-warn { color: #b45309; }
   gap: 9px;
   pointer-events: none;
 }
+/* 单条通知本体。
+   ── 为什么补这条 ──────────────────────────────────────────
+   web/js/toast.js 创建的结构是：
+     div.toast.toast-{kind} > span.toast-icon + span.toast-text
+   但 CSS 里只定义了 #toast-root（定位容器）和 .toast-out（退出动画），
+   .toast / .toast-icon / .toast-text / .toast-success|error|info 全都没定义。
+   实测改前：background=rgba(0,0,0,0)、padding=0px、border-width=0px、
+            border-radius=0px、box-shadow=none、animation-name=none
+   —— 渲染成一个裸 div，每次操作成功/失败弹出的就是这个。
+   同时 @keyframes toast-in 早就定义了却没有任何规则引用（死代码），
+   这里把它接上。
+
+   ── 视觉语言 ──────────────────────────────────────────────
+   与 .bdg / .chip 一致：不用彩色底块，用左侧 3px 实线表达语义，
+   正文保持 --ink-1。浮起感用 --sh-2（本项目已有，不是大模糊）。 */
+.toast {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  max-width: 360px;
+  padding: var(--s3) var(--s4);
+  border: 1px solid var(--line-color);
+  border-radius: var(--r-md);
+  background: var(--bg-elev);
+  box-shadow: var(--sh-2);
+  font-size: var(--fs-sm);
+  color: var(--ink-1);
+  animation: toast-in 0.2s ease;
+  /* #toast-root 是 pointer-events:none（不挡页面点击），
+     单条 toast 恢复 auto，让内部的关闭/链接类元素可点 */
+  pointer-events: auto;
+}
+.toast-icon {
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  width: 16px;
+  height: 16px;
+}
+.toast-text {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+/* 语义色只落在左线 + 图标，不染底色（与 .bdg 的表达方式一致） */
+.toast-success { border-left: 3px solid var(--success); }
+.toast-error { border-left: 3px solid var(--danger); }
+.toast-info { border-left: 3px solid var(--accent); }
+.toast-success .toast-icon { color: var(--success); }
+.toast-error .toast-icon { color: var(--danger); }
+.toast-info .toast-icon { color: var(--accent); }
+
 .toast-out { opacity: 0; transform: translateX(10px); transition: opacity 0.25s ease, transform 0.25s ease; }
 
 /* ---------- Tables (fallback) ---------- */
