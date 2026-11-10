@@ -772,7 +772,12 @@ function accountRow(a, s) {
       <div class="acc-name">${esc(a.label) || "未命名账号"}</div>
       <div class="acc-sub">${metaBits.join(" · ") || "—"}</div>
     </td>
-    <td class="acc-fam">${family === a.provider ? familyMeta(family).label : `${familyMeta(family).label} · ${meta?.label || a.provider}`}</td>
+    ${/* 渠道列只显示 family（如 OpenCode）。
+          原来这里渲染 `family · provider`（OpenCode · OpenCode Zen），
+          但 provider 名已经出现在左侧账号列的副行（metaBits 里的 meta.label），
+          两列在说同一件事。实测渠道列因此需要 183px，简化后约 90px。
+          完整 provider 仍可从账号列副行和展开区看到。 */ ""}
+    <td class="acc-fam">${familyMeta(family).label}</td>
     <td>${statusBadge(a.status, { locallyExpired: a.locallyExpired, probe: a.lastProbe })}</td>
     <td class="col-num acc-quota">
       ${pct === null

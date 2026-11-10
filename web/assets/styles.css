@@ -3892,7 +3892,17 @@ html[data-route="lab"] .shell-content {
 /* 账号行：两行内容（名称 + 副行），行高 52 太松。
    压到 44 并让副行贴紧，50 行 = 2200px + 表头，整页 3 屏内。 */
 .acc-tbl td { height: 44px; padding-top: var(--s1); padding-bottom: var(--s1); }
-.acc-name { font-size: var(--fs-body); font-weight: 500; color: var(--ink-1); line-height: 1.3; }
+.acc-name {
+  font-size: var(--fs-body);
+  font-weight: 500;
+  color: var(--ink-1);
+  line-height: 1.3;
+  /* table-layout:fixed 下列宽由百分比决定，内容超长不会把列撑开，
+     必须自己截断，否则会溢出到相邻列上。 */
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .acc-sub {
   margin-top: 0;
   font-size: var(--fs-xs);
@@ -3902,9 +3912,47 @@ html[data-route="lab"] .shell-content {
   align-items: center;
   line-height: 1.3;
 }
-.acc-fam { font-size: var(--fs-sm); color: var(--ink-2); white-space: nowrap; }
+.acc-fam {
+  font-size: var(--fs-sm);
+  color: var(--ink-2);
+  white-space: nowrap;
+  /* 同 .acc-name：fixed 布局下超长内容要自己截断 */
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 
+/* 账号表的列宽策略。
+   ── 为什么账号列吃大头 ──────────────────────────────────
+   实测内容需求（50 行样本）：账号 110 / 渠道 86 / 状态 69 / 额度 38 / 箭头 33
+   = 336px，而容器 1130px —— 富余 794px（70%），无论怎么分都消不掉。
+   这页的数据本身就稀疏：899 个账号全部没有 label，名称列永远显示
+   「未命名账号」（5 字），副行最长 19 字，渠道列 6.5 字。
 
+   选择：让「主标识列」吸收剩余宽度。这是 GitHub / Linear / Vercel
+   后台的惯例 —— 第一列是「这一行是什么」的锚点，宽一点符合
+   「账号 → 状态」的扫读顺序；渠道列（6.5 字）反而应该窄，它宽了才是浪费。
+
+   ── 三次失败尝试（都实测过）─────────────────────────────
+   ① 只给后三列 width:1%   → 富余全流向账号列 784px（更糟）
+   ② th 加 max-width       → table-layout:auto 下 max-width 被忽略（规范行为）
+   ③ .acc-tbl { width:auto } → 493px，与 1132px 数据带断层（像没做完）
+
+   ── 关键：table-layout: fixed ────────────────────────────
+   auto 布局会按内容重新分配，只有 fixed 才真正尊重 width。
+   代价：内容超宽不自动撑开，所以截断必须由内容侧处理
+   （.acc-name / .acc-fam 已有 overflow 处理，见下）。
+   移动端 ≤720px 恢复 auto —— 那时只有 3 列可见，百分比会算错。 */
+.acc-tbl { table-layout: fixed; }
+.acc-tbl thead th:nth-child(1),
+.acc-tbl tbody td:nth-child(1) { width: 50%; }
+.acc-tbl thead th:nth-child(2),
+.acc-tbl tbody td:nth-child(2) { width: 18%; }
+.acc-tbl thead th:nth-child(3),
+.acc-tbl tbody td:nth-child(3) { width: 13%; }
+.acc-tbl thead th:nth-child(4),
+.acc-tbl tbody td:nth-child(4) { width: 13%; }
+.acc-tbl thead th:nth-child(5),
+.acc-tbl tbody td:nth-child(5) { width: 4%; }
 /* 到期时间文本（span.acc-exp，用在账号展开区）。
    原来这里还带 width:32px —— 那是给「展开箭头列」的，两者共用一条规则的后果是：
    到期时间文本被限宽 32px，140px 的内容折成 5 行、85px 高（实测），
@@ -4040,6 +4088,16 @@ html[data-route="lab"] .shell-content {
   .acc-tbl tbody td:nth-child(2),
   .acc-tbl thead th:nth-child(5),
   .acc-tbl tbody td:nth-child(5) { display: none; }
+  /* 桌面端的 table-layout:fixed + 百分比在这里不成立：
+     第 2、5 列已 display:none，剩余 3 列按 50/13/13（合计 76%）分，
+     剩下 24% 会变成无名空白。恢复 auto 让三列按内容+剩余自然分配。 */
+  .acc-tbl { table-layout: auto; }
+  .acc-tbl thead th:nth-child(1),
+  .acc-tbl tbody td:nth-child(1),
+  .acc-tbl thead th:nth-child(3),
+  .acc-tbl tbody td:nth-child(3),
+  .acc-tbl thead th:nth-child(4),
+  .acc-tbl tbody td:nth-child(4) { width: auto; }
   .acc-tbl td { height: 56px; }
   .meter-row { justify-content: flex-start; }
 }
