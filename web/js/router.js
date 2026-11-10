@@ -1,4 +1,8 @@
 import { $ } from "./dom.js";
+// 骨架 / 错误态框架的块序列放在 frame.js：
+// 既给这里的加载骨架用，也给各页的错误态用。放 router.js 会形成循环依赖
+// （router 已 import pages，pages 再 import router 就成环）。
+import { skeletonHtml } from "./frame.js";
 import { render as renderOverview, destroy as destroyOverview } from "./pages/overview.js";
 import { render as renderAccounts, destroy as destroyAccounts } from "./pages/accounts.js";
 import { render as renderRelays, destroy as destroyRelays } from "./pages/relays.js";
@@ -10,66 +14,6 @@ import { render as renderApiKeys, destroy as destroyApiKeys } from "./pages/apik
 import { render as renderQuotas, destroy as destroyQuotas } from "./pages/quotas.js";
 import { render as renderSettings, destroy as destroySettings } from "./pages/settings.js";
 import { render as renderLab, destroy as destroyLab } from "./pages/lab.js";
-
-/**
- * 加载骨架的块序列：[marginTop, height]（单位 px）。
- *
- * 为什么是这些数字：全部来自 13 页「有数据时」的实测块位置（1440×900），
- * 不是估算。数据带 13/13 页都是 h=108 / top=24；块间 gap 绝大多数 24px；
- * 少数页在工具条与面板之间还有中间块（accounts 的 tabs 44、
- * models 的 model-tagbar 52、overview 的 ov-grid 231、lab 的 section-head 22），
- * logs 的 bar→strip gap 是 40px 而不是 24。
- *
- * 面板位（最后一块）的 height 由 buildSkeleton() 动态算：
- * 视口高 - 顶栏 64 - 面板 top，精确填满首屏。
- * 不按真实面板高度做 —— accounts 真实面板 2206px（899 账号），
- * 做 2206px 骨架没有意义，用户看到骨架时只需要知道「内容快来了」。
- */
-const SKELETON = {
-  overview: [[24, 108], [24, 41], [24, 231], [24, null]],
-  accounts: [[24, 108], [24, 41], [8, 35], [18, 44], [24, null]],
-  relays: [[24, 108], [24, 41], [24, null]],
-  models: [[24, 108], [24, 53], [24, 47], [24, 52], [24, null]],
-  groups: [[24, 108], [24, 37], [24, null]],
-  logs: [[24, 44], [40, 108], [24, null]],
-  "tasks-schedule": [[24, 108], [24, null]],
-  "tasks-logs": [[24, 108], [24, 47], [24, null]],
-  "system-logs": [[24, 108], [24, 47], [24, null]],
-  apikeys: [[24, 108], [24, null]],
-  quotas: [[24, 108], [24, 47], [24, null]],
-  lab: [[24, 108], [24, 22], [37, null]],
-  settings: [[24, 108], [24, null]],
-};
-
-/** 生成骨架 HTML。面板位（height 为 null 的那块）按首屏剩余空间算。 */
-export function buildSkeleton(name) {
-  const spec = SKELETON[name];
-  if (!spec) return "";
-  // #view（.shell-content）自带 padding-top: 24px，所以第一块不能再吃
-  // margin-top —— 否则 24(padding) + 24(margin) = 48，整条骨架向下偏 24px。
-  // 实测过这个偏差：真实 strip top=24，而骨架首块 top=48。
-  // SKELETON 里的第一个 24 表示「距 view 内容区顶 24px」，由 padding 提供，
-  // 因此渲染时首块 margin-top 取 0，其余块按 spec 里的 gap 值走。
-  const VIEW_PAD_TOP = 24;
-  let top = 0; // 相对 .sk 顶部的累积偏移（不含 view 的 padding）
-  const parts = [];
-  spec.forEach(([mt, h], i) => {
-    const actualMt = i === 0 ? 0 : mt;
-    top += actualMt;
-    const blockTopInView = VIEW_PAD_TOP + top;
-    if (h === null) {
-      // 面板位：填满首屏（顶栏 64px）
-      const vh = window.innerHeight || 900;
-      const panelH = Math.max(280, vh - 64 - blockTopInView);
-      parts.push(`<div style="margin-top:${actualMt}px;height:${panelH}px"></div>`);
-    } else {
-      parts.push(`<div style="margin-top:${actualMt}px;height:${h}px"></div>`);
-      top += h;
-    }
-  });
-  return `<div class="sk" data-sk="${name}">${parts.join("")}</div>`;
-}
-
 
 /**
  * hash 路由：页面静态注册；切页先 destroy 再挂载。
@@ -220,7 +164,7 @@ export async function navigate() {
   // 实测：API 挂起时 #view 在 100..4000ms 全程 innerHTML.length=0、children=0
   // —— 因为各页 render 都是 async 且首个 await 之前不写 DOM。
   // 所以骨架会一直显示到数据回来，不会被提前覆盖。
-  view.innerHTML = buildSkeleton(name);
+  view.innerHTML = skeletonHtml(name);
   await route.render(view);
 }
 

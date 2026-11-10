@@ -1,3 +1,4 @@
+import { errorFrameHtml } from "../frame.js";
 import { esc, on } from "../dom.js";
 import { apiGet, apiPost, apiPut, apiDelete } from "../api.js";
 import { toast } from "../toast.js";
@@ -174,12 +175,13 @@ function view(s) {
     return `<div class="panel"><div class="panel-body">${loadingBlock(4)}</div></div>`;
   }
   if (s.error && !s.data) {
-    return `<div class="panel"><div class="panel-body">${emptyState({
+    // 错误态保留页面框架（改前裸 panel 让整页塌到 347px）
+    return errorFrameHtml("groups", emptyState({
       iconName: "alert",
       title: "分组数据加载失败",
       text: s.error,
       action: `<button type="button" class="btn btn-primary" data-act="reload">${icon("refresh", 14)} 重试</button>`,
-    })}</div></div>`;
+    }));
   }
   return `<div class="stack">
     <div class="strip">

@@ -1,3 +1,4 @@
+import { errorFrameHtml } from "../frame.js";
 import { esc, on, copyText } from "../dom.js";
 import { apiGet, apiPost, apiPut } from "../api.js";
 import { toast } from "../toast.js";
@@ -28,12 +29,13 @@ function view(s) {
     return `<div class="panel"><div class="panel-body">${loadingBlock(4)}</div></div>`;
   }
   if (!s.settings) {
-    return `<div class="panel"><div class="panel-body">${emptyState({
+    // 错误态保留页面框架（改前裸 panel 让整页塌到 347px）
+    return errorFrameHtml("settings", emptyState({
       iconName: "alert",
       title: "设置加载失败",
       text: "无法读取网关设置，请确认服务仍在运行。",
       action: `<button type="button" class="btn btn-primary" data-act="reload">${icon("refresh", 14)} 重试</button>`,
-    })}</div></div>`;
+    }));
   }
   const st = s.settings;
   const relayOptions = s.relays

@@ -1,3 +1,4 @@
+import { errorFrameHtml } from "../frame.js";
 import { esc } from "../dom.js";
 import { apiGet } from "../api.js";
 import { createStore } from "../store.js";
@@ -84,12 +85,14 @@ function view(s) {
     return `<div class="stack"><div class="pnl"><div class="pnl-body">${loadingBlock(4)}</div></div></div>`;
   }
   if (s.error && !s.status) {
-    return `<div class="pnl"><div class="pnl-body">${emptyState({
+    // 错误态保留页面框架（改前裸 pnl 让整页塌到 333px）。
+    // overview 的框架含数据带位 + 工具条位 + ov-grid 位，与正常态一致。
+    return errorFrameHtml("overview", emptyState({
       iconName: "alert",
       title: "无法连接网关",
       text: s.error,
       action: `<button type="button" class="btn-x is-primary" data-act="retry">重试</button>`,
-    })}</div></div>`;
+    }));
   }
   const d = s.status;
   if (!d) return "";

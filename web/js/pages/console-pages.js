@@ -1,3 +1,4 @@
+import { errorFrameHtml } from "../frame.js";
 import { esc, on } from "../dom.js";
 import { apiGet, apiPut, apiPost, subscribeSse } from "../api.js";
 import { toast } from "../toast.js";
@@ -434,12 +435,16 @@ export function createConsolePage(mode) {
       return `<div class="panel"><div class="panel-body">${loadingBlock(5)}</div></div>`;
     }
     if (s.error && s.logs.length === 0 && s.schedule.length === 0) {
-      return `<div class="panel"><div class="panel-body">${emptyState({
+      // 错误态保留页面框架（改前裸 panel 让三页都塌到 347px）。
+      // mode 与路由名一一对应：schedule → tasks-schedule，
+      // logs → tasks-logs，system → system-logs。
+      const frameName = mode === "schedule" ? "tasks-schedule" : mode === "logs" ? "tasks-logs" : "system-logs";
+      return errorFrameHtml(frameName, emptyState({
         iconName: "alert",
         title: "加载失败",
         text: s.error,
         action: `<button type="button" class="btn btn-primary" data-act="reload">${icon("refresh", 14)} 重试</button>`,
-      })}</div></div>`;
+      }));
     }
     if (mode === "schedule") return scheduleSection(s);
     return logsSection(s);

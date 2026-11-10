@@ -1,3 +1,4 @@
+import { errorFrameHtml } from "../frame.js";
 import { esc, on, copyText, safeOpenUrl } from "../dom.js";
 import { apiGet, apiPost, apiPut, apiDelete, subscribeSse } from "../api.js";
 import { toast } from "../toast.js";
@@ -16,7 +17,7 @@ import { clashPanelHtml, handleClashClick } from "../components/clash-panel.js";
  *     Cloudflare / Vercel / Deno），不再把四套表单平铺在页面上
  */
 
-const store = createStore({ relays: [], loading: true, clashHtml: "" });
+const store = createStore({ relays: [], loading: true, clashHtml: "", error: null });
 
 let container = null;
 let unsubscribe = null;
@@ -255,6 +256,15 @@ function maskSocks(url) {
 }
 
 function view(s) {
+  // 请求失败且没有任何中继时显示错误框架，而不是「还没有中继」。
+  if (s.error && !(s.relays || []).length) {
+    return errorFrameHtml("relays", emptyState({
+      iconName: "alert",
+      title: "中继数据加载失败",
+      text: s.error,
+      action: `<button type="button" class="btn btn-primary" data-act="reload">${icon("refresh", 14)} 重试</button>`,
+    }));
+  }
   const relays = s.relays || [];
   const enabledN = relays.filter((r) => r.enabled !== false).length;
   const okN = relays.filter((r) => r.lastTest?.ok).length;
@@ -327,9 +337,11 @@ function view(s) {
 async function refresh() {
   try {
     const data = await apiGet("/api/relays");
-    store.set({ relays: data.relays || [], loading: false });
+    store.set({ relays: data.relays || [], loading: false, error: null });
   } catch (err) {
-    store.set({ loading: false });
+    // 必须把错误写进 state：改前只 set({ loading:false })，view() 拿空数组
+    // 渲染成「还没有中继」，用户会以为真没有中继而不是请求失败。
+    store.set({ loading: false, error: errorMessage(err) });
     toast.error(errorMessage(err));
   }
 }

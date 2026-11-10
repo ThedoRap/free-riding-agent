@@ -1,3 +1,4 @@
+import { errorFrameHtml } from "../frame.js";
 import { esc, on } from "../dom.js";
 import { apiGet, apiPut } from "../api.js";
 import { toast } from "../toast.js";
@@ -366,12 +367,13 @@ function view(s) {
     return `<div class="panel"><div class="panel-body">${loadingBlock(4)}</div></div>`;
   }
   if (!s.settings) {
-    return `<div class="panel"><div class="panel-body">${emptyState({
+    // 错误态保留页面框架（改前裸 panel 让整页塌到 347px）
+    return errorFrameHtml("lab", emptyState({
       iconName: "alert",
       title: "实验室加载失败",
       text: "无法读取配置，请确认服务仍在运行。",
       action: `<button type="button" class="btn btn-primary" data-act="reload">${icon("refresh", 14)} 重试</button>`,
-    })}</div></div>`;
+    }));
   }
   const st = s.settings;
   // 白名单里已不存在（或已停用）的 Key 也要保留：否则保存时会被静默移出名单

@@ -1,3 +1,4 @@
+import { errorFrameHtml } from "../frame.js";
 import { esc, on, copyText } from "../dom.js";
 import { apiGet, apiPost, apiPut, apiDelete } from "../api.js";
 import { toast } from "../toast.js";
@@ -15,6 +16,8 @@ const store = createStore({
   apiKeys: [],
   groups: [],
   loading: true,
+  // 最近一次 refresh() 的失败原因；成功时清回 null
+  error: null,
 });
 
 let container = null;
@@ -24,6 +27,15 @@ let refreshHandler = null;
 function view(s) {
   if (s.loading) {
     return `<div class="pnl"><div class="pnl-body">${loadingBlock(4)}</div></div>`;
+  }
+  // 请求失败且没有任何 Key 时显示错误框架，而不是「还没有 API Key」。
+  if (s.error && !(s.apiKeys || []).length) {
+    return errorFrameHtml("apikeys", emptyState({
+      iconName: "alert",
+      title: "API Key 加载失败",
+      text: s.error,
+      action: `<button type="button" class="btn btn-primary" data-act="reload">${icon("refresh", 14)} 重试</button>`,
+    }));
   }
   const keys = s.apiKeys || [];
   const enabledN = keys.filter((k) => k.enabled !== false).length;
@@ -111,17 +123,21 @@ function view(s) {
 
 async function refresh() {
   try {
+    // 不能给每个请求单独 .catch(() => 空结构) —— 那样 Promise.all 永远不抛错，
+    // 下面的 catch 分支形同虚设，API 500 时会静默渲染成「还没有 API Key」。
+    // groups 是辅助数据，它失败不该让整页报错，所以只给它兜底。
     const [keysData, groupsData] = await Promise.all([
-      apiGet("/api/api-keys").catch(() => ({ keys: [] })),
+      apiGet("/api/api-keys"),
       apiGet("/api/groups").catch(() => ({ groups: [] })),
     ]);
     store.set({
       apiKeys: keysData.keys || [],
       groups: groupsData.groups || [],
       loading: false,
+      error: null,
     });
   } catch (err) {
-    store.set({ loading: false });
+    store.set({ loading: false, error: errorMessage(err) });
     toast.error(errorMessage(err));
   }
 }

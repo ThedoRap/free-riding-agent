@@ -1,3 +1,4 @@
+import { errorFrameHtml } from "../frame.js";
 import { esc, on } from "../dom.js";
 import { apiGet } from "../api.js";
 import { toast } from "../toast.js";
@@ -330,12 +331,13 @@ function view(s) {
     return `<div class="stack"><div class="panel"><div class="panel-body">${loadingBlock(4)}</div></div></div>`;
   }
   if (s.error && s.quotas.length === 0) {
-    return `<div class="panel"><div class="panel-body">${emptyState({
+    // 错误态保留页面框架（改前裸 panel 让整页塌到 347px）
+    return errorFrameHtml("quotas", emptyState({
       iconName: "alert",
       title: "积分数据加载失败",
       text: s.error,
       action: `<button type="button" class="btn btn-primary" data-act="reload">${icon("refresh", 14)} 重试</button>`,
-    })}</div></div>`;
+    }));
   }
   const families = [...new Set(s.quotas.map((item) => item.family))];
   const filtered = s.source === "all" ? s.quotas : s.quotas.filter((item) => item.family === s.source);

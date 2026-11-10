@@ -1,3 +1,4 @@
+import { errorFrameHtml } from "../frame.js";
 import { esc, on, copyText, safeOpenUrl } from "../dom.js";
 import { apiGet, apiPost, apiPut, apiDelete, subscribeSse } from "../api.js";
 import { toast } from "../toast.js";
@@ -392,6 +393,9 @@ const store = createStore({
   channelDraft: null,
   quotas: [],
   loading: true,
+  // 最近一次 refresh() 的失败原因；null 表示没有错误。
+  // refresh 成功时会被清成 null，否则「刷新前失败、刷新后成功」会一直显示错误框架。
+  error: null,
   // 默认 `__all__`：首屏给全部账号。旧默认是 "codebuddy"，用户只接别的渠道时
   // 首屏白屏（实测 599 个账号里全是 opencode/ollama，codebuddy 一个都没有）。
   activeFamily: "__all__",
@@ -1564,6 +1568,17 @@ function channelKeyRows(editing) {
 }
 
 function view(s) {
+  // 请求失败且没有任何数据时，显示错误框架而不是「还没有账号」。
+  // 改前 refresh() 的 catch 不设 error，view() 拿空数组渲染成空态，
+  // 用户看到「还没有账号 / 导入一个渠道凭据」会以为账号真的没了。
+  if (s.error && !s.accounts.length) {
+    return errorFrameHtml("accounts", emptyState({
+      iconName: "alert",
+      title: "账号数据加载失败",
+      text: s.error,
+      action: `<button type="button" class="btn btn-primary" data-act="reload">${icon("refresh", 14)} 重试</button>`,
+    }));
+  }
   // `__all__` 不是 FAMILIES 的 key，activeFamilyConfig() 会回退到 codebuddy。
   // 「全部账号」视图不依赖任何单个 family 的配置，因此必须在这里先分流，
   // 否则 cfg 是 codebuddy 的配置，cfg.custom=false、cfg.channels 也无关 ——
@@ -1768,9 +1783,15 @@ async function refresh() {
       customChannels: channelsData.channels || [],
       quotas: quotasData.quotas || [],
       loading: false,
+      // 成功后必须清掉上一次的错误，否则「先失败后成功」会一直挂着错误框架
+      error: null,
     });
   } catch (err) {
-    store.set({ loading: false });
+    // 必须把错误写进 state。
+    // 改前只 set({ loading: false })，view() 拿到的还是空 accounts 数组，
+    // 于是渲染成「还没有账号 / 导入一个渠道凭据」—— 用户会以为真的没有账号，
+    // 而不是「请求失败了」。实测 API 全 500 时就是这个表现。
+    store.set({ loading: false, error: errorMessage(err) });
     toast.error(errorMessage(err));
   }
 }

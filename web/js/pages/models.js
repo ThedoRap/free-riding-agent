@@ -1,3 +1,4 @@
+import { errorFrameHtml } from "../frame.js";
 import { esc, on, copyText } from "../dom.js";
 import { apiGet, apiPost, apiPut, apiDelete } from "../api.js";
 import { toast } from "../toast.js";
@@ -297,12 +298,15 @@ function view(s) {
     return `<div class="panel"><div class="panel-body">${loadingBlock(5)}</div></div>`;
   }
   if (s.error && !s.data) {
-    return `<div class="panel"><div class="panel-body">${emptyState({
+    // 错误态保留页面框架（数据带位 + 工具条位 + 面板块）。
+    // 改前这里只返回一个裸 panel，实测整页塌到 347px
+    // （= 顶栏 64 + padding 40 + 一条错误文字），用户看不出「这页本来有什么」。
+    return errorFrameHtml("models", emptyState({
       iconName: "alert",
       title: "模型目录加载失败",
       text: s.error,
       action: `<button type="button" class="btn btn-primary" data-act="reload">${icon("refresh", 14)} 重试</button>`,
-    })}</div></div>`;
+    }));
   }
   const data = s.data;
   if (!data) return "";

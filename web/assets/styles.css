@@ -4991,3 +4991,50 @@ html[data-route="lab"] .shell-content {
 @media (prefers-reduced-motion: reduce) {
   .sk > div { animation: none; }
 }
+
+/* ============================================================
+   错误态页面框架（task-9 阶段 2）
+   ── 修什么问题 ──────────────────────────────────────────────
+   实测（Playwright 让所有 /api/** 返回 500）9 页塌陷：
+     overview 333 / models 347 / groups 347 / logs 347
+     tasks-schedule 347 / tasks-logs 347 / quotas 347 / lab 347 / settings 347
+   347px = 顶栏 64 + 内容区 padding 40 + 一条错误文字。
+   这些页的错误分支都只 return 了一个裸 panel，把数据带和工具条整个丢掉了，
+   用户看到「一条错误 + 大片空白」，连「这页本来有什么」都看不出来。
+   对照：accounts 664 / relays 906 / system-logs 970 / apikeys 685
+   —— 它们保留了数据带和工具条，那才是正确行为。
+
+   ── 做法 ────────────────────────────────────────────────────
+   用与加载骨架同一套块序列（web/js/frame.js 的 FRAME 常量，
+   数值来自 13 页实测），只是把最后的「面板位」换成装错误提示的容器。
+   这样错误态与正常态的数据带 / 工具条 / 面板块位置完全一致，页面不塌。
+
+   ── 与骨架的区别 ────────────────────────────────────────────
+   骨架块（.sk > div）是 shimmer 灰块；
+   错误态块是「留白占位 + 最后一块真正显示错误」，所以不加背景动画 ——
+   否则用户会以为还在加载。
+   ============================================================ */
+.frame {
+  display: flex;
+  flex-direction: column;
+}
+/* 除最后一块（错误面板）外，其余块是「位置占位」。
+   不能 visibility:hidden —— 那样页面上只剩一块孤零零的错误面板浮在中段，
+   看不出「这里本该有数据带和工具条」。
+   也不能用骨架的 shimmer 动画 —— 用户会以为还在加载。
+   折中：画一个静态的淡框，明确「这块区域存在，只是没有数据」。 */
+.frame > div:not(.frame-panel) {
+  border: 1px dashed var(--line-color);
+  border-radius: var(--r-md);
+  background: color-mix(in srgb, var(--line-color) 12%, transparent);
+}
+/* 错误面板：与正常面板同样的外框语言（边框 + 圆角 + 底色），
+   让「这页有一块内容区，只是加载失败了」这件事成立 */
+.frame-panel {
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--line-color);
+  border-radius: var(--r-md);
+  background: var(--bg-elev);
+  padding: var(--s5);
+}

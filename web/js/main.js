@@ -1,8 +1,9 @@
-import { start, refreshCurrent, buildSkeleton, parseHash } from "./router.js";
+import { start, refreshCurrent, parseHash } from "./router.js";
+import { skeletonHtml, errorFrameHtml } from "./frame.js";
 import { apiGet, apiPost, setGatewayKey } from "./api.js";
 import { openModal, closeModal } from "./components/modal.js";
 import { icon } from "./icons.js";
-import { formatUptime, errorMessage } from "./ui.js";
+import { formatUptime, errorMessage, emptyState } from "./ui.js";
 import { esc } from "./dom.js";
 import { toast } from "./toast.js";
 
@@ -129,7 +130,7 @@ async function boot() {
   // innerHTML.length=0、children=0、viewH=88。
   const bootView = document.getElementById("view");
   if (bootView && !bootView.firstElementChild) {
-    bootView.innerHTML = buildSkeleton(parseHash());
+    bootView.innerHTML = skeletonHtml(parseHash());
   }
   try {
     const panel = await apiGet("/api/auth/status");
@@ -160,6 +161,38 @@ async function boot() {
     const text = String(event?.detail?.message || "页面渲染失败");
     console.error("[render]", text);
     if (typeof toast?.error === "function") toast.error(`页面渲染失败：${text}`);
+  });
+}
+
+/**
+ * boot() 抛异常时把残留的骨架换成错误态。
+ *
+ * ── 为什么要区分两种「提前退出」 ────────────────────────────
+ * ① 用户主动取消（面板登录取消 / 未填网关密钥）→ 骨架留着
+ *    这是「等待中」语义，比一片空白合理，用户知道还没登录。
+ * ② boot() 抛异常（网关完全不可达等）→ 骨架必须换成错误提示
+ *    否则用户会一直看着 shimmer，以为在加载，实际早就失败了。
+ *
+ * 只处理 ②：把 #view 里还在的骨架替换成带「重试」的错误面板。
+ * 用 errorFrameHtml 保留页面框架，而不是塌成一条错误文字。
+ */
+function showBootError(err) {
+  const view = document.getElementById("view");
+  if (!view) return;
+  const text = String(err?.message || "无法连接网关");
+  console.error("[boot]", text);
+  view.innerHTML = errorFrameHtml(
+    parseHash(),
+    `<div class="frame-error">${emptyState({
+      iconName: "alert",
+      title: "无法连接网关",
+      text,
+      action: `<button type="button" class="btn-x is-primary" data-act="boot-retry">重试</button>`,
+    })}</div>`
+  );
+  view.querySelector('[data-act="boot-retry"]')?.addEventListener("click", () => {
+    view.innerHTML = skeletonHtml(parseHash());
+    boot().catch(showBootError);
   });
 }
 
@@ -230,11 +263,5 @@ document.addEventListener("DOMContentLoaded", () => {
     if (event.matches) setNavOpen(false);
   });
 
-  boot().catch((err) => {
-    const view = document.getElementById("view");
-    if (view) {
-      // 错误文案可能含上游返回的文本，直插 innerHTML 前必须转义（XSS 防线）
-      view.innerHTML = `<div class="panel"><div class="panel-body"><p class="error-text">${esc(errorMessage(err))}</p></div></div>`;
-    }
-  });
+  boot().catch(showBootError);
 });
