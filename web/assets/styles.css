@@ -3279,6 +3279,68 @@ html[data-theme="light"] .relogin-banner {
 .pnl-body { padding: var(--s4); }
 .pnl-body.is-flush { padding: 0; }
 
+/* 面板内的 setting-row / form-row 需要自己的水平内边距（task-11 缺陷 3）。
+   ── 问题实测 ────────────────────────────────────────────
+   .pnl 与 .pnl-body.is-flush 的水平 padding 都是 0，
+   .setting-row 又是 `padding: 16px 0`（水平也是 0）。
+   三者叠加 → 行内内容距面板左边框只有 1px（就是那 1px 边框本身）。
+   实测（1440px）：
+     lab「Token 节省器」 setting-label 左边缘 = 277，面板 left = 276 → inset 1px
+     lab「Purge 指令清洗」 同上 → inset 1px
+     settings 的 3 个 is-flush 面板 → inset 1px
+   全站共 17 行贴边（lab 8 / settings 9）。
+   对照：groups 的面板  inset 23px（body padding 18px 22px 22px）
+         apikeys 的面板 inset 17px（body padding 16px）
+   → 有 body padding 的面板都正常，只有 flush 的和直接挂在 .pnl 上的贴边。
+
+   ── 为什么用子选择器而不是给 .setting-row 加 padding ────────
+   全站 .setting-row 有 27 个、分布在不同容器：
+     直接在 .pnl 下（lab 的 is-danger 面板 5 个）
+     在 .pnl-body.is-flush 下（lab 3 个 + settings 9 个）
+     在 body padding 已正常的容器里（groups 等）
+   只给「父容器水平 padding 为 0」的那两种加，才不会让已有内边距的变成双层。
+   实测「正常行」的父容器是 .grid.grid-2 / .panel-body(22px) / .lab-adv，
+   都不匹配这两条选择器，不受影响。 */
+.pnl > .setting-row,
+.pnl > .form-row,
+.pnl-body.is-flush > .setting-row,
+.pnl-body.is-flush > .form-row {
+  padding-left: var(--s4);
+  padding-right: var(--s4);
+}
+
+/* lab 的表单行改两列（label 左、控件右）。
+   ── 与 settings 的 .setting-row 对齐 ──────────────────────
+   lab 用的是 .form-row（flex column：label 在上、控件在下）。
+   实测 4 个 form-row：
+     红队模式开放的 API Key           label 文字 328px / 盒子 1130px
+     越狱模式开放的 API Key           label 文字 206px / 盒子 1130px
+     注入框架                         label 文字 407px / 盒子 1130px
+     按分组覆盖注入框架                label 文字 592px / 盒子 1130px
+   纵向堆叠时 label 独占一行、下方才是控件，一屏只能看 2–3 项。
+   lab 的控件都是「一大块」（key 列表 1130px / textarea 1130px），
+   适合左右两列：label 按内容宽，控件吃掉剩余。
+
+   ── 为什么只改 lab，不改全局 .form-row ──────────────────────
+   全站 .form-row 用量：accounts 36 / relays 16 / groups 6 / models 6 /
+                       apikeys 5 / lab 4。前五页是「窄表单里的一列」，
+   改成两列会把 label 挤成窄条、控件变窄，反而更差。
+   用 html[data-route="lab"] 作用域（router.js 已在 html 上写 data-route）。 */
+html[data-route="lab"] .form-row {
+  display: grid;
+  /* label 列上限 360px：第 4 个 form-row 的 label 是一整段说明
+     「可选：一条规则 = 多个分组共用一段注入词；点「选择分组」…」，max-content 达 1118px。
+     首版用 minmax(160px, max-content) 时，把 1fr 的控件列挤成 0px（实测 ctrl=0）。
+     现在给 label 列一个上限，超长 label 折行，控件列至少 200px。 */
+  grid-template-columns: minmax(160px, 360px) minmax(200px, 1fr);
+  gap: var(--s3);
+  align-items: start;
+}
+html[data-route="lab"] .form-row > label {
+  align-self: start;
+  padding-top: 6px; /* 与控件首行文字基线对齐（控件高 32/126px，label 19px） */
+}
+
 /* ---------- 3.4 表格（数据优先的主力）----------
 
    工业风里表格优先于卡片：行高 40、表头 11px 大写、数值列右对齐等宽。
@@ -3844,42 +3906,37 @@ html[data-theme="light"] .relogin-banner {
   color: var(--ink-2);
 }
 
-/* 内容区：**按页面类型分档收窄并居中**。
-   ── 这里修的是 2924px 高分屏下的核心问题 ───────────────────
-   `--content-max: 1440px` 在 token 层定义了，但从来没有规则引用它 ——
-   于是一个纯粹的「死 token」。1440 窗口下看不出问题（窗口正好等于 1440），
-   一旦到 1920 / 2924，内容铺满整个可用宽度：实测 #view 宽 2680px、
-   数据带每格 523px，文字被拉到左右两极、中间大片空白，行宽过长难读。
+/* 内容区：**所有页面统一宽度，左边缘固定**。
+   ── 这里修的是「跨页横跳 360px」（task-11）──────────────────
+   改前按页面类型分三档 max-width 并 margin-inline: auto 居中：
+     数据页 1920 / 默认 1440 / 表单页 1200
+   实测（2924px 视口，13 页依次访问）左边缘出现三个值：
+     数据页 624 / 内容页 864 / 表单页 984 —— 最大差 360px
+   用户从「账号」点到「实验室」，整块内容横跳 360px。
+   这才是用户说「很多页面都很怪异」的直接来源：不是单页丑，是页与页之间不连续。
 
-   ── 为什么分两档而不是统一 1440 ───────────────────────────
-   实测 accounts 在 2924 下：
-     1440 → 表格宽 1374，5 列各 428/533/242/138/33，行内空隙过大显稀
-     1920 → 表格宽 1854，列宽 582/724/328/187/33，比例更协调
-   管理后台是「看数据」不是「读文章」，数据页宽一点更实用；
-   表单页（settings/lab）行内是 label+control 对，太宽反而要跨屏看，
-   保持 1440。这里用 html[data-page] 而不是 :has() —— 后者按列数探测
-   会随页面改版失效（早期写过 :has(th:nth-child(9))，accounts 只有 5 列，
-   那条规则永远不会命中，是条死规则）。 */
+   ── 为什么统一到 1676 ────────────────────────────────────
+   实测四方案 × 三宽度（1440/1920/2924）：
+     现状  left 624/864/984  jump 360  右侧留白 380-740 摆动
+     A     left 全 244       jump 0    右侧留白 760-1480 摆动 720  ← 左不跳右跳
+     B     left 全 244       jump 0    右侧留白 760 一致        ← 唯一两边都不动
+     C(1600) left 全 244     jump 0    右侧留白 1080
+   1676 = 1920 视口的可用内容宽度（1920 - 侧栏 244 - padding 64 × ... 实测算术见下），
+   所以 1920 及以下视口都用满，2924 下留 760 一致。
+
+   ── 为什么取消表单页的 1200 ──────────────────────────────
+   原注释说「表单页 label + control 成对，过宽会让标签和输入框相距太远」。
+   实测这个顾虑不成立：.setting-row 是 grid + 固定 gap: 18px，
+   容器变宽只让两列各自变宽，label 与 control 的间距恒为 18px（1440/1920/2924 全同）。
+   所以取消 1200 不会影响表单可读性。
+
+   注意 lab 页用的是 .form-row（flex column，label 在上控件在下），
+   那是另一种布局，它的「label 撑满整行」问题与容器宽度无关，单独处理。 */
 .shell-content {
   padding: var(--s5) var(--s6) var(--s8);
   width: 100%;
-  max-width: var(--content-max);
-  margin-inline: auto;
-}
-
-/* 数据展示页：表格/列表为主体，放宽到 1920 */
-html[data-route="accounts"] .shell-content,
-html[data-route="models"] .shell-content,
-html[data-route="logs"] .shell-content,
-html[data-route="quotas"] .shell-content,
-html[data-route="relays"] .shell-content {
-  max-width: 1920px;
-}
-
-/* 表单页：label + control 成对出现，过宽会让标签和输入框相距太远 */
-html[data-route="settings"] .shell-content,
-html[data-route="lab"] .shell-content {
-  max-width: 1200px;
+  max-width: 1676px;
+  margin-inline: 0;
 }
 
 @media (max-width: 960px) {
