@@ -3304,7 +3304,20 @@ html[data-theme="light"] .relogin-banner {
 .pnl > .setting-row,
 .pnl > .form-row,
 .pnl-body.is-flush > .setting-row,
-.pnl-body.is-flush > .form-row {
+.pnl-body.is-flush > .form-row,
+/* save-bar 与 kv-list / kv 也是 is-flush body 的直接子元素，同理要补。
+   实测（1440）改后仍贴边 4 处，全是这三类：
+     overview「接入信息」 .kv           叶子 inset 1px
+     settings「路由」    .save-bar      叶子 inset 1px
+     settings「运行信息」 .kv-list       叶子 inset 1px
+     settings「API 端点」 .kv-list       叶子 inset 1px
+   它们自身 padding-left 是 0，父容器（is-flush body）也是 0。 */
+.pnl-body.is-flush > .save-bar,
+.pnl-body.is-flush > .kv-list,
+.pnl-body.is-flush > .kv,
+.panel-body.is-flush > .save-bar,
+.panel-body.is-flush > .kv-list,
+.panel-body.is-flush > .kv {
   padding-left: var(--s4);
   padding-right: var(--s4);
 }
