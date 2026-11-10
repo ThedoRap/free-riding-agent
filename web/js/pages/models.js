@@ -307,9 +307,14 @@ function view(s) {
   const data = s.data;
   if (!data) return "";
   const tabs = filters(data);
-  const activeFamily = data.providers.find((p) => p.id === s.activeProvider) || null;
+  // data.providers 可能缺失（例如 /api/models 只返回 { models: [] }，
+  // 或某个渠道没有可用模型时后端省略该字段）。原写法直接 .find 会抛
+  // TypeError: Cannot read properties of undefined (reading 'find')，
+  // 整页渲染中断，只剩一个空面板、连错误提示都没有。
+  const providerList = data.providers || [];
+  const activeFamily = providerList.find((p) => p.id === s.activeProvider) || null;
   const activeChannel = activeFamily && s.activeChannel !== "all" ? s.activeChannel : "all";
-  const providers = data.providers.filter((p) => s.activeProvider === "all" || p.id === s.activeProvider);
+  const providers = providerList.filter((p) => s.activeProvider === "all" || p.id === s.activeProvider);
   const activeTags = s.activeTags || [];
   const visible = providers.map((p) => {
     const kept = p.models.filter((m) => {
@@ -373,7 +378,9 @@ function view(s) {
     .join("")}</select></label>`;
 
   const tabHtml = tabs.map((t) => {
-    const count = t.id === "all" ? data.total : data.byProvider[t.id] || 0;
+    // data.total / data.byProvider 可能缺失（后端在空结果时省略字段），
+    // 原写法会让 tab 计数渲染成字符串 "undefined"（实测「全部undefined」）。
+    const count = t.id === "all" ? (data.total ?? 0) : (data.byProvider?.[t.id] ?? 0);
     return `<button type="button" class="tab ${s.activeProvider === t.id ? "active" : ""}" data-model-tab="${esc(t.id)}">${esc(t.label)}<span class="tab-count">${count}</span></button>`;
   }).join("");
   const channelTabHtml =

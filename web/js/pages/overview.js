@@ -50,7 +50,7 @@ function serviceHealth(d, now = Date.now()) {
       detail: `最近 5 分钟 ${recent.length} 条`,
     };
   }
-  return { key: "healthy", label: "在线", tone: "", detail: formatUptime(d.service.uptimeSec) };
+  return { key: "healthy", label: "在线", tone: "", detail: formatUptime(d.service?.uptimeSec) };
 }
 
 /**
@@ -100,18 +100,21 @@ function view(s) {
   const errors = d.recentErrors || [];
   const health = serviceHealth(d);
   const auth = authState(s.settings);
-  const familyCount = Object.keys(d.accounts.byFamily || {}).length;
+  const familyCount = Object.keys(d.accounts?.byFamily || {}).length;
   const modelProviderCount = Object.keys(d.models?.byProvider || {}).length;
   const relayCount = s.relays.length;
   const modelTotal = d.models?.total || 0;
 
   return `<div class="stack">
     <div class="strip">
-      ${stripCell({ label: "账号", value: d.accounts.total, sub: `覆盖 ${familyCount} 个渠道` })}
+      ${/* 全部字段加兜底：/api/status 返回 data 缺字段时，
+             可选链能防崩溃但会让 undefined 直接渲染到界面
+             （实测会出现「账号 undefined」「端口 undefined」「vundefined」）。 */ ""}
+      ${stripCell({ label: "账号", value: d.accounts?.total ?? "—", sub: `覆盖 ${familyCount} 个渠道` })}
       ${stripCell({ label: "模型", value: modelTotal, sub: `来自 ${modelProviderCount} 个渠道` })}
       ${stripCell({ label: "中继", value: relayCount, sub: activeRelay ? activeRelay.name : "默认直连" })}
       ${stripCell({ label: "服务", value: health.label, sub: health.detail, tone: health.tone })}
-      ${stripCell({ label: "端口", value: d.service.port, sub: `v${d.service.version}` })}
+      ${stripCell({ label: "端口", value: d.service?.port ?? "—", sub: d.service?.version ? `v${d.service.version}` : "—" })}
     </div>
 
     <div class="bar">
