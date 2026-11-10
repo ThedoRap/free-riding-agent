@@ -51,13 +51,20 @@
   --fs-xs: 11px;
   --fs-mono: 12.5px;
 
-  /* ---- 层级（6 档）---- */
+  /* ---- 层级（6 档）----
+     实测值必须与实际使用一致：改前 token 是 0/20/40/60/70/80，
+     而 .nav-backdrop 硬编码 170、.shell-side 硬编码 180、#toast-root 硬编码 200
+     —— token 与实际脱节，照 token 写弹层会被侧栏盖住。
+     这里按实测重排，并把那三处硬编码改为引用 token（见各处注释）。
+     弹层高于 toast：弹层是阻断式交互，toast 只是提示，不能让提示浮在模态之上。 */
   --z-base: 0;
   --z-sticky: 20;
   --z-dropdown: 40;
-  --z-overlay: 60;
-  --z-modal: 70;
-  --z-toast: 80;
+  --z-nav-backdrop: 170;
+  --z-sidebar: 180;   /* 侧栏抽屉：高于导航遮罩 */
+  --z-toast: 200;
+  --z-overlay: 210;   /* 弹层遮罩：高于侧栏与 toast */
+  --z-modal: 220;     /* 弹层本体：高于遮罩 */
 
   /* ---- 字体 ---- */
   --font: ui-sans-serif, system-ui, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
@@ -1872,7 +1879,44 @@ html[data-theme="light"] .add-relay-menu-item:hover { background: #f1f5f9; }
 .empty-title { font-size: var(--fs-body); font-weight: 600; color: var(--text-soft); }
 .empty-text { max-width: 420px; font-size: var(--fs-sm); color: var(--muted); line-height: 1.55; }
 
+/* 弹层遮罩 + 定位容器。
+   ── 为什么必须补回这条规则 ────────────────────────────────
+   这条规则在 task-4 视觉重构（6d24809）中被误删，但使用它的代码还在：
+     web/js/main.js:87           面板登录
+     web/js/components/modal.js:16  所有 openModal 弹层
+   删规则后 overlay 退化成普通文档流 div：
+     实测 overlay position=static / z-index=auto / background=transparent
+     rect y=900（视口高 900）—— 落在页面最底部，不是视口中央
+   用户看到的「登录框贴在页面左下角、上面一大片空白」就是这个。
+
+   ── 为什么 z-index 用 210/220 而不是 token 原来的 60/70 ─────
+   实测层级：.nav-backdrop=170、.shell-side=180、#toast-root=200。
+   token 原来是 60/70/80，照它写会让弹层被侧栏和 toast 盖住。
+   已把 token 重排为实测值，弹层取 210（遮罩）/ 220（本体）。
+
+   ── 工业风：无 backdrop-filter 大模糊、无渐变 ────────────── */
+.modal-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-overlay);
+  display: grid;
+  place-items: center;
+  padding: var(--s5);
+  background: rgba(3, 5, 9, 0.66);
+  animation: fade-in 0.16s ease;
+}
+html[data-theme="light"] .modal-overlay {
+  background: rgba(15, 23, 42, 0.32);
+}
+@media (max-width: 640px) {
+  .modal-overlay { padding: var(--s2); }
+}
+
 .modal {
+  /* 弹层本体要盖在遮罩之上（同一 overlay 内的 grid 子项，
+     但 z-index 让它在叠层弹窗时也能正确排序） */
+  z-index: var(--z-modal);
+  position: relative;
   width: min(580px, 100%);
   max-height: calc(100vh - 44px);
   overflow: auto;
@@ -2195,7 +2239,7 @@ html[data-theme="light"] .baidu-qr-status.is-warn { color: #b45309; }
   position: fixed;
   top: 18px;
   right: 18px;
-  z-index: 200;
+  z-index: var(--z-toast);
   display: flex;
   flex-direction: column;
   gap: 9px;
@@ -2909,7 +2953,7 @@ html[data-theme="light"] .relogin-banner {
     display: block;
     position: fixed;
     inset: 0;
-    z-index: 170;
+    z-index: var(--z-nav-backdrop);
     border: 0;
     background: rgba(0, 0, 0, 0.48);
     opacity: 0;
@@ -4396,7 +4440,7 @@ html[data-route="lab"] .shell-content {
     bottom: 0;
     width: var(--sidebar-w);
     height: 100vh;
-    z-index: 180; /* 高于 .nav-backdrop(170)，低于 #toast-root(200) */
+    z-index: var(--z-sidebar); /* 高于 .nav-backdrop，低于 #toast-root 与弹层 */
     transform: translateX(-100%);
     transition: transform 0.2s ease;
     /* 覆盖 sticky 时代遗留的定位约束 */
