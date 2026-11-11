@@ -1,0 +1,7 @@
+{
+  "r1-no-bindAbort.js": "①",
+  "r2a-no-abort-old.js": "②a",
+  "r3-destroy-no-abort.js": "③",
+  "r4-bound-guard.js": "④",
+  "r5-no-signal.js": "⑤"
+}
