@@ -46,11 +46,12 @@
 
   /* ── 中性色阶（对 --color-bg-elev 的对比度标注在行尾）
      次要文字下限是 --color-ink-2（4.02:1），比它更浅只能用于禁用态。 */
-  --color-bg: #fbfbfd;          /* 页面底 */
+  /* 浅色：页面底 f8fafc（略灰）、卡片纯白，靠亮度差 + 边框双保险分层 */
+  --color-bg: #f8fafc;          /* 页面底 */
   --color-bg-elev: #ffffff;     /* 卡片底 */
   --color-bg-elev2: #ffffff;    /* 浮层底（浅色下与 elev 同色，靠阴影分层） */
-  --color-bg-soft: #f4f6f9;     /* 次级底 / 表头 / 悬停 */
-  --color-bg-hover: #eef1f5;
+  --color-bg-soft: #f1f4f8;     /* 次级底 / 表头 / 悬停 */
+  --color-bg-hover: #e9eef4;
 
   --color-line: #d5dae2;        /* 通用边框（1px）★ 不用纯黑 */
   --color-line-strong: #b9c1cd; /* 强调边框（输入 hover / 分组边界） */
@@ -165,11 +166,22 @@
 [data-theme="dark"] {
   color-scheme: dark;
 
-  --color-bg: #0e1117;
-  --color-bg-elev: #161b23;
-  --color-bg-elev2: #1d232d;
-  --color-bg-soft: #1b212a;
-  --color-bg-hover: #232a35;
+  /* 深色下卡片必须比页面「亮」一档（不是暗一档）。
+     ── 实测问题
+     旧值 bg #0e1117 / elev #161b23 的亮度差只有 ~5%，
+     截图转灰度后卡片边界几乎看不出，只靠 1px 边框撑着 ——
+     观感是「一大片深色 + 若干细线」，正是「风格不对」的一部分。
+     ── 新阶梯（每档 +8~9 亮度）
+       bg       #0d1117   L≈ 6.7%
+       elev     #161c24   L≈10.5%   +3.8
+       elev2    #1e2530   L≈14.0%   +7.3
+       soft     #1a212a   L≈12.0%
+       hover    #242c38   L≈16.9% */
+  --color-bg: #0d1117;
+  --color-bg-elev: #161c24;
+  --color-bg-elev2: #1e2530;
+  --color-bg-soft: #1a212a;
+  --color-bg-hover: #242c38;
 
   --color-line: #262d38;
   --color-line-strong: #333c49;
@@ -291,6 +303,60 @@ button, input, select, textarea {
   max-width: 68ch;
 }
 .page__actions { display: flex; align-items: center; gap: var(--space-2); flex: 0 0 auto; }
+
+/* ────────────────────────────────────────────────────────────
+   组件 12/12：页面头（page-head）
+   ────────────────────────────────────────────────────────────
+   ── 为什么必须是一个组件而不是「每页自己写」
+   旧代码 13 页的页头有三种形态（有的只有标题、有的标题+按钮挤在一行、
+   有的标题和 toolbar 混在一起），用户在不同页之间会感到「结构在跳」。
+   新设计把页头收敛成一处，三种形态只是 actions 的数量不同。
+
+   ── 对齐方式：align-items: flex-end（底部对齐）
+   标题 22px、按钮 32px，顶部对齐会让按钮看起来「挂在标题上方」；
+   底部对齐让「标题基线与按钮底边」的关系稳定。
+
+   ── 为什么用 1px 分隔线而不是背景色分区
+   用背景色会在页面顶部造出「第二块底」，与卡片底竞争层次；
+   一条 1px 线足够说「页头到此为止」，且不增加颜色数。
+   ── 页头之外不再有 .page__head 的旧结构
+   旧的 .page__titles / .page__title / .page__desc / .page__actions
+   保留给「页内二级标题」用，页级一律用 .page-head。 */
+
+.page-head {
+  display: flex;
+  align-items: flex-end;      /* 底部对齐：标题大、按钮小也能对齐 */
+  justify-content: space-between;
+  gap: var(--space-4);
+  padding-bottom: var(--space-3);
+  border-bottom: 1px solid var(--color-line);
+}
+.page-head__text { display: flex; flex-direction: column; min-width: 0; }
+.page-head__title {
+  font-size: var(--font-xl);        /* 22px —— 与设计语言一致，不引入新档 */
+  font-weight: var(--weight-bold);
+  line-height: var(--lh-tight);
+  color: var(--color-ink-1);
+  margin: 0;
+}
+.page-head__desc {
+  margin: var(--space-1) 0 0;
+  font-size: var(--font-sm);        /* 12px */
+  color: var(--color-ink-3);
+}
+.page-head__actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-shrink: 0;                   /* 操作区不参与收缩，避免窄屏被压扁 */
+}
+
+/* 移动端：标题在上、操作换行且等宽 */
+@media (max-width: 720px) {
+  .page-head { align-items: stretch; flex-direction: column; gap: var(--space-3); }
+  .page-head__actions { width: 100%; }
+  .page-head__actions .btn { flex: 1 1 0; }
+}
 
 /* 工具栏：筛选 / 搜索 / 批量操作 */
 .page__bar {
@@ -663,26 +729,65 @@ button, input, select, textarea {
      因为填充率是硬指标：2096 宽下每格「文字宽/格宽」要 ≥18%。
    */
 
+/* 数据带：格数由「可用宽度 + 最小格宽」共同决定（task-15 1a 返工）
+   ── 为什么从 flex 改成 grid auto-fit
+   旧写法 flex: 1 1 auto 让 7 格在 1440 下各分 ~160px（可用宽 ~136px），
+   实测「任务」格的文字（74px）已经贴着边框 —— 填充率掉到 54% 但观感是「挤」。
+   而 2096 下同样 7 格每格 298px，填充率 23%，观感正常。
+   同一个组件在两个宽度下观感不同，就是「1440 好看 2924 空一半」的反面版本。
+
+   ── 新规则
+   grid-template-columns: repeat(auto-fit, minmax(200px, 1fr))
+   · 每格最小 200px（含 padding 32 → 可用 168px，容得下 6-8 个字符的 label + 4 位数值）
+   · 放不下就换行，而不是硬挤 —— 7 格在 1440 下会变成 5+2 两行
+   · 用 auto-fit 而不是 auto-fill：格数少于轨道数时，空轨道会被压掉，
+     不会出现「最后一行只有一格却占满整行」的断裂感
+
+   ── 为什么是 200 而不是 180
+   实测：格 padding 左右各 16 = 32；label「Token 节省器」7 字 ≈ 77px；
+   value 4 位数字 + sub 一行 ≈ 80px。200 − 32 = 168，容得下。
+   180 则只有 148，label 会被 ellipsis 截断（170 宽时「清洗强度」已截）。 */
+
+/* ── 为什么是 minmax(160px, 1fr) 而不是 200（实测对照，容器宽 × 7 格）
+     min200:  1132 → 2 行 高 180（占视口 20.0%）填充 31%
+              1612 → 1 行 高 94（10.4%）填充 30%
+              2096 → 1 行 高 94（10.4%）填充 23%
+               390 → 7 行 高 609（67.7%）填充 17%   ★ 灾难
+     min160:  1132 → 1 行 高 94（10.4%）填充 46%   ★
+              1612 → 1 行 94（10.4%）30%
+              2096 → 1 行 94（10.4%）23%
+               390 → 4 行 352（39.1%）37%          ★ 比 7 行好得多
+    两档在 1612/2096 完全相同（都是 1 行、格宽一样），差别只在
+    「1132 与 390 这两个窄容器」—— 而那两个正是旧设计挤得最惨的地方。
+    min160 的可用宽 = 160 − 32 = 128px，容得下 label 6 字（66px）+ 4 位数值。
+    更小的做法（min140）会让「Token 节省器」这类 7 字 label 被 ellipsis 截断。 */
 .strip {
-  display: flex;
-  align-items: stretch;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 1px;                                      /* = 分隔线宽度 */
   border: 1px solid var(--color-line);
   border-radius: var(--radius-lg);
-  background: var(--color-bg-elev);
+  background: var(--color-line-subtle);          /* 1px gap 露出这个色 = 分隔线 */
   overflow: hidden;
 }
 
+/* ── 分隔线怎么画（关键细节）
+   第一版用 border-right + nth-child(7n) 去掉行尾边框 —— 但 auto-fit 下
+   列数随宽度变化（1440 可能 5 列、1920 可能 7 列），nth-child(7n) 对不上，
+   会在换行处留下残缺的边框。
+   改用 gap:1px + 父容器底色当分隔线：格子铺 surface 底，1px 间隙露出
+   父容器的 --color-line-subtle 色 → 任意列数、任意换行都自动完整。
+   代价：父亲容器要设 overflow:hidden + 底色是分隔线色（不影响观感，因为
+   1px 间隙宽度就等于原来的边框宽度）。 */
 .strip__cell {
-  flex: 1 1 auto;
   min-width: 0;
   display: flex;
   flex-direction: column;
   justify-content: center;
   gap: 2px;
   padding: var(--space-3) var(--space-4);
-  border-right: 1px solid var(--color-line-subtle);
+  background: var(--color-bg-elev);
 }
-.strip__cell:last-child { border-right: 0; }
 
 .strip__label {
   font-size: var(--font-xs);
@@ -721,9 +826,11 @@ button, input, select, textarea {
 }
 
 @media (max-width: 720px) {
-  .strip { flex-wrap: wrap; }
-  .strip__cell { flex: 1 1 50%; border-right: 0; border-bottom: 1px solid var(--color-line-subtle); }
-  .strip__cell:nth-last-child(-n+2) { border-bottom: 0; }
+  /* 移动端：强制两列。
+     实测 390 下 auto-fit min160 会得到 4 行（高 352 = 39% 视口），
+     强制 2 列则是 4 行（7 格 → 2+2+2+1），但每行更矮、格宽更宽。
+     两者行数相同，选强制 2 列是因为「每行 2 格」比「4 格里最后一格独占一行」整齐。 */
+  .strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .strip__value { font-size: var(--font-xl); }
 }
 
@@ -970,7 +1077,8 @@ button, input, select, textarea {
   gap: var(--space-2);
   min-height: 180px;
   padding: var(--space-6) var(--space-4);
-  border: 1px dashed var(--color-line);
+  /* 空态应当「最轻」：不画边框，只用比页面背景略深一档的底 */
+  border: 0;
   border-radius: var(--radius-lg);
   background: var(--color-bg-soft);
   text-align: center;

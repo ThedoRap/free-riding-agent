@@ -78,6 +78,56 @@
     </div>
   </div>
 
+  <!-- ══════════ 0. 页面头（page-head，三种形态）══════════ -->
+  <section class="pv-section">
+    <h2><span class="pv-idx">00</span>页面头（page-head）· 三种形态</h2>
+    <p>13 页每页都有这个结构。旧代码里 13 页的页头有三种形态（有的只有标题、有的标题和工具栏混在一起），用户在不同页之间会感到「结构在跳」。新设计收敛成一个组件，差异只是 actions 的数量与类型。</p>
+    <div class="pv-stack">
+
+      <div>
+        <div class="tiny muted" style="margin-bottom:var(--space-2)">A · 只有标题（如 system-logs）</div>
+        <header class="page-head">
+          <div class="page-head__text">
+            <h1 class="page-head__title">系统日志</h1>
+            <p class="page-head__desc">实时推送 · 最多保留 2000 条</p>
+          </div>
+          <div class="page-head__actions">
+            <button class="btn btn--md btn--ghost" type="button">暂停</button>
+          </div>
+        </header>
+      </div>
+
+      <div>
+        <div class="tiny muted" style="margin-bottom:var(--space-2)">B · 标题 + 一个主操作（如 settings）</div>
+        <header class="page-head">
+          <div class="page-head__text">
+            <h1 class="page-head__title">设置</h1>
+            <p class="page-head__desc">安全模型 · 面板登录 · 路由 · 运行信息</p>
+          </div>
+          <div class="page-head__actions">
+            <button class="btn btn--lg btn--primary" type="button">保存设置</button>
+          </div>
+        </header>
+      </div>
+
+      <div>
+        <div class="tiny muted" style="margin-bottom:var(--space-2)">C · 标题 + 多个次级操作（如 accounts）</div>
+        <header class="page-head">
+          <div class="page-head__text">
+            <h1 class="page-head__title">账号</h1>
+            <p class="page-head__desc">共 1108 个账号 · 覆盖 3 个渠道</p>
+          </div>
+          <div class="page-head__actions">
+            <button class="btn btn--md btn--ghost" type="button">刷新状态</button>
+            <button class="btn btn--md btn--ghost" type="button">探测凭据</button>
+            <button class="btn btn--md btn--primary" type="button">添加账号</button>
+          </div>
+        </header>
+      </div>
+
+    </div>
+  </section>
+
   <!-- ══════════ 1. 色彩 ══════════ -->
   <section class="pv-section">
     <h2><span class="pv-idx">01</span>色彩 token</h2>
