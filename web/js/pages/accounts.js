@@ -423,6 +423,16 @@ let loginTimers = new Map();
 let loginTabs = new Map();
 let refreshHandler = null;
 /**
+ * 「添加账号」弹层 B（该渠道的登录 / 导入表单）。
+ * { overlay, close, family, provider }
+ *
+ * 为什么需要它（task-12）：登录流程会轮询更新 store.flows / store.logins，
+ * 页面通过 store.subscribe 重渲染 #view，但弹层 B 的 DOM 在 #modal-root 里、
+ * 是独立子树，不会跟着更新 —— 扫码状态/设备码/登录结果都会「卡住不动」。
+ * 所以 subscribe 里要同时刷新它（见 rerenderAuthModal）。
+ */
+let authModal = null;
+/**
  * 事件监听回收器。
  *
  * #view 是复用的同一个 DOM 节点，而 bind() 每次进页面都会往 container 上挂一批
@@ -437,8 +447,22 @@ function familyOf(account) {
   return account.family || (account.provider?.startsWith("codebuddy") ? "codebuddy" : account.provider);
 }
 
+/**
+ * 取某个渠道（family）的配置。
+ *
+ * ── 为什么要能显式指定 family（task-12）──────────────────────
+ * 原来只有 activeFamilyConfig()，永远读 store 里当前选中的渠道。
+ * task-12 要把「添加账号」全流程放进弹层：用户在弹层里点 Ollama 时，
+ * 页面本身不切到 Ollama（不点 chip），但弹层里要渲染「Ollama 的登录/导入表单」。
+ * 如果表单仍然读 activeFamilyConfig()，它会渲染成「当前页面渠道」的表单，
+ * 而不是用户点选的那个 —— 所以 loginCard / authSection 都要能接收显式 family。
+ */
+function familyConfig(name) {
+  return FAMILIES[name] || FAMILIES.codebuddy;
+}
+
 function activeFamilyConfig() {
-  return FAMILIES[store.get().activeFamily] || FAMILIES.codebuddy;
+  return familyConfig(store.get().activeFamily);
 }
 
 function activeProvider() {
@@ -898,6 +922,127 @@ function catalogWallHtml(s) {
     </button>`;
   }).join("")}</div></div>`;
 }
+/**
+ * 「添加账号」弹层 A：渠道目录。
+ *
+ * task-12：点完渠道后不再「关弹层 + 页面切渠道」，而是直接开弹层 B。
+ * 页面 activeFamily / activeProvider 保持不动 —— 用户没点 chip 就不该被切走。
+ */
+function openCatalogModal() {
+  const modal = openModal(catalogWallHtml(store.get()), {
+    title: "添加账号",
+    subtitle: "选择一个渠道，下一步在该渠道的弹层里登录或导入凭据",
+  });
+  // 弹层内的点击用 modal.overlay 上的监听（不进 off() 的委托：
+  // 这里要读 event.target 找最近的渠道卡，且只作用于本弹层实例）
+  modal.overlay.addEventListener("click", (ev) => {
+    const card = ev.target.closest("[data-family-tab]");
+    if (!card) return;
+    const family = card.dataset.familyTab;
+    const cfg = FAMILIES[family];
+    if (!cfg) return;
+    closeModal(); // 关弹层 A
+    openAuthModal(family, cfg.channels?.[0]?.provider ?? null);
+  });
+}
+
+/**
+ * 「添加账号」弹层 B：该渠道的登录 / 导入表单。
+ *
+ * ── 为什么必须单独维护 authModal 引用 ───────────────────────
+ * 登录流程（扫码 / 设备码 / SMS）会轮询写 store.logins / store.flows，
+ * 页面靠 store.subscribe 重渲染 #view。但弹层 B 的 DOM 在 #modal-root 里，
+ * 是独立子树，不会跟着重渲染 —— 用户会看到「二维码一直不动 / 状态卡在等待」。
+ * 所以 render() 的 subscribe 里要调 rerenderAuthModal() 同步刷新它。
+ *
+ * ── 页面不切 activeFamily ────────────────────────────────
+ * 弹层 B 渲染的是「用户点选的那个渠道」（显式传 family/provider 给 authSection），
+ * 页面本身仍停在原视图。用户想看该渠道的账号列表，自己点 chip 即可。
+ */
+function openAuthModal(family, provider) {
+  const cfg = FAMILIES[family];
+  if (!cfg) return;
+  const pv = provider || cfg.channels?.[0]?.provider || null;
+  const label = cfg.label || family;
+  const modal = openModal(
+    '<div class="auth-modal-body" data-auth-modal-body>' + authSection(store.get(), family, pv) + "</div>",
+    {
+      title: "添加 " + label + " 账号",
+      subtitle: "登录或手动导入凭据；关闭弹层后本页账号列表不受影响",
+      onClose: () => {
+        if (authModal && authModal.overlay === modal.overlay) authModal = null;
+      },
+    }
+  );
+  authModal = { overlay: modal.overlay, close: modal.close, family, provider: pv };
+}
+
+/**
+ * 弹层 B 随 store 状态刷新，并保留用户已输入的内容。
+ *
+ * ── 保存 / 恢复输入是必须的 ─────────────────────────────────
+ * 登录轮询大约每 2 秒 set 一次 store。如果直接 innerHTML 重渲染，
+ * 用户刚粘贴进去的 token / 手机号 / 验证码会被清空 —— 每 2 秒清一次，
+ * 表单根本没法填。所以按「id 或 data-import-field」做键保存再写回。
+ *
+ * 键的取值规则与 import 提交处理保持一致（那里也是按 data-import-field 读值），
+ * 所以恢复后提交仍然能取到用户输入。
+ *
+ * ── 焦点也要恢复 ─────────────────────────────────────────
+ * 只恢复 value 不恢复焦点的话，用户输入到一半会突然失焦，
+ * 后续按键落到 body 上。这里记住 activeElement 的键并重新聚焦到末尾。
+ */
+function rerenderAuthModal() {
+  if (!authModal) return;
+  const ov = authModal.overlay;
+  // 弹层已被关掉（DOM 不在文档里）→ 清理引用
+  if (!ov || !document.body.contains(ov)) {
+    authModal = null;
+    return;
+  }
+  const body = ov.querySelector("[data-auth-modal-body]");
+  if (!body) return;
+
+  const saved = new Map();
+  body.querySelectorAll("input, textarea, select").forEach((el) => {
+    const key = el.id || el.dataset.importField || el.name;
+    if (!key) return;
+    saved.set(key, el.type === "checkbox" || el.type === "radio" ? el.checked : el.value);
+  });
+  const activeKey = (() => {
+    const a = document.activeElement;
+    if (!a || !body.contains(a)) return null;
+    return a.id || a.dataset?.importField || a.name || null;
+  })();
+
+  body.innerHTML = authSection(store.get(), authModal.family, authModal.provider);
+
+  body.querySelectorAll("input, textarea, select").forEach((el) => {
+    const key = el.id || el.dataset.importField || el.name;
+    if (!key || !saved.has(key)) return;
+    const v = saved.get(key);
+    if (el.type === "checkbox" || el.type === "radio") el.checked = v;
+    else el.value = v;
+  });
+
+  if (activeKey) {
+    const esc = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(activeKey) : activeKey.replace(/["\\]/g, "\\$&");
+    const el = body.querySelector(
+      '#' + esc + ', [data-import-field="' + esc + '"], [name="' + esc + '"]'
+    );
+    if (el && typeof el.focus === "function") {
+      const len = el.value ? el.value.length : 0;
+      el.focus({ preventScroll: true });
+      if (len > 0 && typeof el.setSelectionRange === "function") {
+        try {
+          el.setSelectionRange(len, len);
+        } catch {
+          /* number / email 等类型不支持 setSelectionRange */
+        }
+      }
+    }
+  }
+}
 
 function providerWall(s) {
   // hidden: true 的渠道（未充分测试）不在渠道墙展示；已有账号仍可通过隐藏前的 tab 配置保留
@@ -952,9 +1097,20 @@ function loginToneOf(status) {
   }
 }
 
-function loginCard(s, provider) {
-  const family = s.activeFamily;
-  const cfg = activeFamilyConfig();
+/**
+ * 登录卡（按 family 分支渲染 20+ 种不同登录方式）。
+ *
+ * ── task-12：family 可显式传入 ───────────────────────────────
+ * 原实现第一行是 `const family = s.activeFamily`，只能渲染当前页面渠道的登录卡。
+ * task-12 弹层 B 需要渲染「用户点选的渠道」，而页面 activeFamily 不变，
+ * 所以加了第三个参数 familyOverride。不传时行为完全不变。
+ */
+function loginCard(s, provider, familyOverride) {
+  const family = familyOverride || s.activeFamily;
+  // cfg 用于取渠道的 channels 表（如 zcode 的 provider 中文名）。
+  // 这里必须按 family 取，不能按 store 的 activeFamily —— 否则弹层里
+  // 点 Ollama 却按当前页面的 codebuddy 配置渲染。
+  const cfg = familyConfig(family);
   const login = s.logins[provider] || {};
   const statusText = login.status === "pending"
     ? (login.message || "等待浏览器授权…")
@@ -1371,11 +1527,28 @@ function reloginBanner(s, provider) {
   </div>`;
 }
 
-function authSection(s) {
-  const cfg = activeFamilyConfig();
-  const provider = activeProvider();
+/**
+ * 登录 + 导入区（登录卡 / OAuth 卡 / 导入卡）。
+ *
+ * ── task-12：支持显式指定 family/provider ────────────────────
+ * 原来只能按 store 里当前选中的渠道渲染。task-12 把「添加账号」全流程移进弹层后，
+ * 弹层 B 渲染的是「用户点选的那个渠道」，而页面 activeFamily 不跟着变
+ * （除非用户自己点 chip）。所以这里必须接收显式的 family / provider。
+ *
+ * 不传参时行为完全不变（默认读 store），页面内调用（单渠道视图）不受影响。
+ *
+ * @param {object} s         store 状态
+ * @param {string} [familyOverride]   渠道 key（如 "ollama"）；不传则用 s.activeFamily
+ * @param {string} [providerOverride] provider id；不传则用 s.activeProvider
+ */
+function authSection(s, familyOverride, providerOverride) {
+  const family = familyOverride || s.activeFamily;
+  const cfg = familyConfig(family);
+  const provider = providerOverride || activeProvider();
   const providerInfo = providerMeta(provider);
   const flow = s.flows[provider];
+  // loginCard 内部按 family 分支渲染不同登录方式（zcode/minimax/qoder/codex… 共 20+ 处），
+  // 原来它自己读 s.activeFamily。改为把 family 显式传进去，避免弹层场景渲染错渠道的卡。
   const banner = reloginBanner(s, provider);
   // OpenDesign：导入时就可一并填控制台 Cookie / workspaceId（额度查询用），
   // 否则用户得先导入再回账号卡补填。都是可选项，不影响聊天。
@@ -1400,7 +1573,7 @@ function authSection(s) {
     </div>`;
   }
   return `${banner}<div class="auth-grid">
-    ${loginCard(s, provider)}
+    ${loginCard(s, provider, family)}
     ${renderImportCard(provider, providerInfo.label, importCfg)}
   </div>`;
 }
@@ -3017,7 +3190,22 @@ function bind() {
   bindController = new AbortController();
   const __sig = { signal: bindController.signal };
   // 局部包装：本函数内所有绑定都自动挂到页面级 signal 上，destroy() 一并断开。
-  const off = (type, selector, handler) => on(container, type, selector, handler, __sig);
+  //
+  // ── task-12：委托根同时扩到 #modal-root ──────────────────
+  // 「添加账号」全流程移进弹层后，登录/导入表单在 #modal-root 里。
+  // #modal-root 是 body 的直接子节点，而 #view 在 .app > .main 里 ——
+  // 两者不是父子关系（实测 view.contains(modalRoot) === false），
+  // 而 dom.js 的 on() 有 `container.contains(target)` 守卫，
+  // 所以挂在 #view 上的委托收不到弹层里的点击 —— 所有按钮都会失效。
+  // 这里对每个绑定同时挂一份到 #modal-root，100+ 个调用点不用改。
+  // 不绑 document：会和其他页面的选择器互相干扰，绑 modal-root 精确。
+  const modalRoot = () => document.getElementById("modal-root");
+  const off = (type, selector, handler) => {
+    const dispose = on(container, type, selector, handler, __sig);
+    const mr = modalRoot();
+    if (mr) on(mr, type, selector, handler, __sig);
+    return dispose;
+  };
   off("click", "[data-family-tab]", (_e, el) => {
     const family = el.dataset.familyTab;
     // `__all__` 是「全部账号」伪视图，不是 FAMILIES 的 key，要单独放行
@@ -3030,35 +3218,19 @@ function bind() {
     // 切渠道要回到第 1 页，否则停在第 7 页却只剩 30 行会看到空表
     store.set({ activeFamily: family, activeProvider: cfg.channels[0].provider, expandedAccount: null, page: 1 });
   });
-  // 「添加账号」→ 渠道目录弹层。
-  // 改前没有这个入口：添加账号要先进某个渠道、再在下方展开登录卡，
-  // 用户在「全部」视图里找不到「怎么加新渠道的账号」。
+  // 「添加账号」→ 渠道目录弹层 A → 点渠道 → 弹层 B（该渠道的登录/导入表单）。
   //
-  // 弹层里只放「声明卡」形态（180×112，provider-card 的目录版），
-  // 不放完整功能卡 —— 实测已有账号的渠道卡高 740px（含登录表单/操作按钮），
-  // 32 张放进弹层会变成滚动大块。登录表单留在主页的渠道视图里。
+  // ── task-12：全流程走弹层 ─────────────────────────────────
+  // 改前：点「添加账号」→ 弹层 A 选渠道 → 关弹层 + 页面切到该渠道视图，
+  //       登录表单在页面底部（实测距页面顶 2515px，视口 900 → 要滚 2415px）。
+  //       用户原话「添加账号都弹窗了 就别只弹一半了」指的就是这个。
+  // 改后：弹层 A 选渠道 → 关弹层 A → 直接开弹层 B，内容是该渠道的 authSection。
+  //       页面 activeFamily / activeProvider 不变（除非用户自己点 chip）。
+  //
+  // 弹层 A 里只放「声明卡」形态（180×112），不放完整功能卡 ——
+  // 实测已有账号的渠道卡高 740px（含登录表单/操作按钮），32 张放进弹层会变成滚动大块。
   off("click", "[data-act='open-catalog']", () => {
-    openModal(catalogWallHtml(store.get()), {
-      title: "添加账号",
-      subtitle: "选择一个渠道，进入对应的登录 / 导入流程",
-    });
-    // 弹层里点渠道 → 关弹层 + 切到该渠道视图
-    const root = document.getElementById("modal-root");
-    const lastOverlay = root?.lastElementChild;
-    if (lastOverlay) {
-      lastOverlay.addEventListener("click", (ev) => {
-        const card = ev.target.closest("[data-family-tab]");
-        if (!card) return;
-        const family = card.dataset.familyTab;
-        const cfg = FAMILIES[family];
-        closeModal();
-        if (family === "__all__") {
-          store.set({ activeFamily: "__all__", activeProvider: null, expandedAccount: null, page: 1 });
-        } else if (cfg) {
-          store.set({ activeFamily: family, activeProvider: cfg.channels?.[0]?.provider ?? null, expandedAccount: null, page: 1 });
-        }
-      });
-    }
+    openCatalogModal();
   });
   // 分页
   off("click", "[data-page]", (_e, el) => {    const p = Number(el.dataset.page);
@@ -3669,6 +3841,10 @@ export async function render(target) {
     // 登录出网通道选项随中继状态刷新；loginShell 渲染每张登录卡时读取
     setLoginRelayOptions(relayOptions(null));
     if (container) container.innerHTML = view(store.get());
+    // task-12：「添加账号」弹层 B 在 #modal-root 里，是 #view 的独立子树，
+    // 上面的 container.innerHTML 刷不到它。登录轮询（扫码/设备码/SMS）
+    // 靠 store 更新推进状态，不跟着刷新的话用户会看到「二维码不动、状态卡住」。
+    rerenderAuthModal();
   });
   setLoginRelayOptions(relayOptions(null));
   bind();
@@ -3683,6 +3859,13 @@ export function destroy() {
   // 远程登录弹窗持有服务器的浏览器会话：离开页面必须收掉轮询，
   // 否则画面会继续拉、窗口会一直挂在服务器上。
   closeRemotePanel({ cancel: true });
+  // task-12：离开账号页时把「添加账号」弹层关掉。
+  // 弹层 DOM 在 #modal-root（不在 #view 里），切页不会自动清掉它；
+  // 而它引用的是本页闭包里的 store，留着就是悬空 UI。
+  if (authModal) {
+    try { authModal.close(); } catch { /* 弹层可能已被手动关闭 */ }
+    authModal = null;
+  }
   stopBaiduQr();
   stopHuaweiQr();
   stopBaiduSms();
