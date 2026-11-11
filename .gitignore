@@ -122,3 +122,7 @@ protocol/xiaohuanxiong-desktop/
 !scripts/check-frontend-contract.mjs
 # 41 provider 可达性检查是仓库源码（第四类验证：路径可达性），不是临时探针。
 !scripts/check-provider-cards.mjs
+# 新前端的渠道元数据是源码（task-15 步骤 3 的单一数据源），
+# 不受上面 `data/`（运行数据目录）那条规则影响。
+!web/js/data/
+!web/js/data/**
