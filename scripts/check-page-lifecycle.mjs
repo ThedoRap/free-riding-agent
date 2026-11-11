@@ -41,7 +41,8 @@
  *   0 = 自检通过且工作区全部合规
  *   1 = 自检失败 或 工作区有违规
  */
-import { readFileSync, readdirSync, existsSync } from "node:fs";
+import { readFileSync, readdirSync, existsSync, statSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -52,6 +53,7 @@ const PAGES_V2 = process.env.PAGES_V2_DIR
 
 const FIXTURES = join(ROOT, "scripts", "guards", "fixtures", "lifecycle");
 const GOOD_DIR = join(FIXTURES, "good");
+const EDGE_DIR = join(FIXTURES, "edge");
 const BAD_DIR = join(FIXTURES, "bad");
 // 文件名不带前导下划线：.gitignore 有 `_*` 规则（挡临时/备份文件），
 // 带下划线会被静默忽略 → fixtures 缺文件 → 自检反而报「夹具缺失」。
@@ -184,8 +186,56 @@ function ruleIdOf(rule) {
 // ════════════════════════════════════════════════════════════
 // 自检（无条件执行）
 // ════════════════════════════════════════════════════════════
+/**
+ * fixtures 必须全部被 git 跟踪。
+ * ★ 为什么单独查这个：.gitignore 已静默挡掉 4 次运行时必需文件
+ *   （data/、check-*.mjs、protocol/*、_expected.json）。
+ *   本地开发时文件在磁盘上、自检通过；别人克隆后文件不在 →
+ *   自检报「夹具缺失」——而那个报错会被读成「护栏坏了」，不是「gitignore 挡了文件」。
+ */
+function checkFixturesTracked() {
+  try {
+    const tracked = execFileSync("git", ["ls-files", "scripts/guards/fixtures"], {
+      encoding: "utf8",
+      cwd: ROOT,
+    }).split("\n").filter(Boolean);
+
+    const onDisk = [];
+    const walk = (dir, prefix) => {
+      for (const e of readdirSync(dir)) {
+        const p = join(dir, e);
+        const rel = `${prefix}/${e}`.replace(/\\/g, "/");
+        if (statSync(p).isDirectory()) walk(p, rel);
+        else onDisk.push(rel);
+      }
+    };
+    // prefix 必须与 FIXTURES 的真实相对路径一致，否则报错里会丢一段目录
+    const FIXTURES_REL = relative(ROOT, FIXTURES).replace(/\\/g, "/");
+    walk(FIXTURES, FIXTURES_REL);
+
+    return onDisk.filter((f) => !tracked.includes(f));
+  } catch {
+    // git 不可用（浅克隆 / 无 git）→ 跳过这条检查，不阻断
+    return null;
+  }
+}
+
 function selfTest() {
   const problems = [];
+
+  // ── fixtures 必须被 git 跟踪（.gitignore 已静默挡过 4 次运行时必需文件）
+  const untracked = checkFixturesTracked();
+  if (untracked && untracked.length) {
+    problems.push({
+      type: "fixtures 未被 git 跟踪",
+      detail: `以下文件在磁盘上存在，但不在 git 里（克隆后自检会报「夹具缺失」）：\n` +
+        untracked.map((f) => `        ${f}`).join("\n"),
+      hint: "两种原因：\n" +
+        "        ① 刚新增的 fixture 还没 git add —— 先暂存再跑（ls-files 看的是索引）；\n" +
+        "        ② .gitignore 匹配了它们（常见：`_*` 挡下划线开头的文件、\n" +
+        "           `tests/` 挡 fixtures 里的测试样本）—— 加 `!路径` 豁免。",
+    });
+  }
 
   // ── good：必须 0 违规
   if (!existsSync(GOOD_DIR)) {
@@ -203,10 +253,27 @@ function selfTest() {
     });
   }
 
+  // ── edge：容易误报的正确样本，必须 0 报错
+  let edgeCount = 0;
+  if (existsSync(EDGE_DIR)) {
+    const edge = readDir(EDGE_DIR);
+    edgeCount = edge.length;
+    const edgeViolations = checkSources(edge);
+    if (edgeViolations.length) {
+      problems.push({
+        type: "护栏误报（边界情况）",
+        detail: `在 ${edge.length} 个边界样本上报告了 ${edgeViolations.length} 处违规：\n` +
+          edgeViolations.map((v) => `        [${v.rule}] ${v.file} — ${v.detail}`).join("\n"),
+        hint: "这些样本是「容易误报的正确代码」（如多行 addEventListener、注释里提及被禁字面量）。\n" +
+          "       护栏判据在边界上过宽 —— 这是护栏的问题，不是产品的问题。",
+      });
+    }
+  }
+
   // ── bad：每条规则必须报
   if (!existsSync(BAD_DIR) || !existsSync(EXPECTED)) {
     problems.push({ type: "夹具缺失", detail: "bad/ 或 expected.json 不存在" });
-    return { problems, goodCount: good.length, badCount: 0 };
+    return { problems, goodCount: good.length, edgeCount, badCount: 0 };
   }
   const expected = JSON.parse(readFileSync(EXPECTED, "utf8"));
   const badFiles = Object.keys(expected);
@@ -234,7 +301,7 @@ function selfTest() {
     });
   }
 
-  return { problems, goodCount: good.length, badCount: caught };
+  return { problems, goodCount: good.length, edgeCount, badCount: caught };
 }
 
 // ════════════════════════════════════════════════════════════
@@ -257,7 +324,7 @@ if (st.problems.length) {
   process.exit(1);
 }
 
-console.log(`自检：good ${st.goodCount}/${st.goodCount} 通过   bad ${st.badCount}/${st.badCount} 抓到`);
+console.log(`自检：good ${st.goodCount}/${st.goodCount} 通过   edge ${st.edgeCount}/${st.edgeCount} 通过   bad ${st.badCount}/${st.badCount} 抓到`);
 console.log("");
 
 if (SELF_ONLY) {
