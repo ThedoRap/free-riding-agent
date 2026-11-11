@@ -38,12 +38,20 @@ export function catalogHtml() {
   return `<div class="channel-wall">${rows}</div>`;
 }
 
-/** provider tab（仅多 provider 渠道显示） */
+/**
+ * provider tab（仅多 provider 渠道显示）
+ *
+ * ★ 必须有中性标签「渠道」—— 用户看到两个 pill 不知道在切换什么。
+ *   不用「选择版本」：zcode 的两个是**平台**（BigModel / Z.AI）、
+ *   opencode 的是**子品牌**（Zen / Go），「版本」只对 6 个区域类渠道成立。
+ *   「渠道」是唯一对所有 9 个多 provider 渠道都成立的中性词。
+ */
 export function providerTabsHtml(family, activeProvider) {
   const providers = providersOf(family);
   if (providers.length <= 1) return "";
   const cfg = FAMILIES[family];
-  return `<div class="provider-strip" role="tablist" aria-label="选择通道">
+  return `<div class="provider-strip" role="tablist" aria-label="选择渠道">
+    <span class="provider-strip__label">渠道</span>
     ${providers.map((p) => {
       const label = cfg.channels.find((c) => c.provider === p)?.label || p;
       const on = p === activeProvider;
@@ -103,9 +111,10 @@ export function authModalHtml(family, provider, flow = {}) {
     })
     : "";
 
+  const cardCount = fallbackImport ? 2 : 1;
   return `<div class="auth-modal" data-auth-modal data-family="${esc(family)}" data-provider="${esc(active)}">
   ${tabs}
-  <div class="auth-grid">
+  <div class="auth-grid" data-cards="${cardCount}">
     ${card}
     ${fallbackImport}
   </div>

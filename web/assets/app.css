@@ -981,6 +981,21 @@ button, input, select, textarea {
 }
 .modal--sm { width: min(560px, 100%); }
 .modal--lg { width: min(1240px, 100%); }
+/* 登录/导入弹层：宽度随内容走（不固定档位）
+   ── 为什么不用固定 lg
+   单 provider 渠道只有「1 张登录卡 + 1 张导入兜底卡」，
+   固定 1240 会让两张 400px 的卡之间出现 440px 空隙 —— 又回到「右侧一片空」。
+   fit-content + auth-grid 的 auto-fit(minmax(320px,400px)) 让宽度自然收紧：
+     1 张卡  → 约 440px
+     2 张卡  → 约 840px
+     3 张以上 → 换行，上限 1240
+   ── 为什么 max-width 用 92vw 而不是 100%
+   留出 overlay 的 padding，避免在窄屏贴边。 */
+.modal--auth { width: fit-content; max-width: min(1240px, 92vw); }
+/* fit-content 在「列数由 data-cards 固定」后能算出正确宽度：
+   1 卡 → 400 + 左右 padding 32 = 432
+   2 卡 → 400×2 + gap 16 + padding 32 = 848 */
+.modal--auth .modal__body { width: 100%; }
 
 .modal__head {
   display: flex;
@@ -1149,6 +1164,30 @@ button, input, select, textarea {
    */
 
 .card--auth { border-radius: var(--radius-lg); }
+
+/* 弹层 B 内的卡栅格
+   ── 为什么列数要由 JS 显式给出（data-cards）
+   想用 auto-fit 自动排，但配 width:fit-content 会**循环依赖**：
+   fit-content 依赖内容宽，auto-fit 的列数又依赖可用宽 → Chrome 解成 1 列，
+   实测 2 张 400px 的卡排成了 2 行（modal 只有 432px 宽）。
+   所以列数由 authModalHtml 输出的 data-cards 决定，fit-content 才有确定解。 */
+.auth-grid {
+  display: grid;
+  gap: var(--space-4);
+  align-items: start;
+  justify-content: center;
+}
+.auth-grid[data-cards="1"] { grid-template-columns: minmax(0, 400px); }
+.auth-grid[data-cards="2"] { grid-template-columns: repeat(2, minmax(0, 400px)); }
+/* 窄屏：一律单列（400px 的两列需要 832px，390 视口放不下） */
+@media (max-width: 720px) {
+  .auth-grid[data-cards="1"],
+  .auth-grid[data-cards="2"] { grid-template-columns: minmax(0, 1fr); }
+}
+
+/* provider tab 前的「渠道」标签 */
+.provider-strip { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; margin-bottom: var(--space-3); }
+.provider-strip__label { font-size: var(--font-xs); color: var(--color-ink-3); white-space: nowrap; }
 
 .card__foot--auth {
   display: flex;

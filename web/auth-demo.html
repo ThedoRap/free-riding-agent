@@ -20,7 +20,7 @@
   .channel-card__name { font-size: var(--font-md); font-weight: var(--weight-medium); color: var(--color-ink-1); }
   .channel-card__meta { font-size: var(--font-xs); color: var(--color-ink-3); }
   .provider-strip { display: flex; gap: var(--space-2); flex-wrap: wrap; margin-bottom: var(--space-3); }
-  .auth-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: var(--space-4); }
+  /* .auth-grid 与 .provider-strip 已移入 app.css（组件规范），这里不再重复定义 */
   .overlay[hidden] { display: none; }
 </style>
 </head>
@@ -66,7 +66,7 @@
 
 <!-- 弹层 B：登录卡 -->
 <div class="overlay" id="auth-overlay" hidden>
-  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="auth-title">
+  <div class="modal modal--auth" role="dialog" aria-modal="true" aria-labelledby="auth-title">
     <header class="modal__head">
       <div>
         <div class="modal__title" id="auth-title">添加账号</div>
