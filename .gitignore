@@ -118,3 +118,5 @@ protocol/xiaohuanxiong-desktop/
 
 # 提交守卫是仓库源码，不属于临时 check-*.mjs 探针。
 !scripts/check-staged.mjs
+# 前端契约校验是仓库源码（task-15 阶段 1 的重写护栏），同样不属于临时探针。
+!scripts/check-frontend-contract.mjs
