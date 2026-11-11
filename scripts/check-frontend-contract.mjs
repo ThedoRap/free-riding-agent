@@ -27,6 +27,16 @@
  * 静态解析无法知道 ${status} 会变成什么，硬转义会得到永不匹配的正则 →
  * 假失败。这种情况标 SKIP 并在汇总里如实报「N 条无法静态校验」。
  *
+ * ── 关键设计 4：动态值用白名单逐个值校验（修掉的第三个 bug）
+ * 上一步只是「不报假失败」，但那 3 个状态字符串**是真契约**：
+ * console-pages.js 漏掉任何一个，用户会看到「配置异常」色。停在 SKIP 等于没检。
+ * 所以加 KNOWN_DYNAMIC 白名单：把测试里那个循环的字面量数组照抄过来，
+ * 逐值用 includes() 校验。SKIP 因此归零。
+ *
+ * ⚠ 白名单和测试里的数组会不同步 —— 这是已知的、可接受的代价：
+ * 如果测试改了数组，这里会漏检（但不会假失败）。所以白名单每条都注明
+ * 「抄自 tests/xxx.test.js 的哪个变量」，改测试时能顺着找到这里。
+ *
  * ── 用法
  *   node scripts/check-frontend-contract.mjs
  *   node scripts/check-frontend-contract.mjs --verbose
@@ -45,6 +55,36 @@ import { fileURLToPath } from "node:url";
 // pathname 返回的是 URL 编码串，不是文件系统路径。
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const TESTS_DIR = join(ROOT, "tests");
+
+/**
+ * 动态值的显式白名单。
+ *
+ * ── 为什么需要它
+ * 测试里用循环变量断言字符串时（`includes(`"${status}"`)`），静态解析无法
+ * 得到具体值。停在 SKIP 等于「知道有契约但没检」，所以这里把循环的字面量
+ * 数组照抄过来，逐值校验。
+ *
+ * ── 每条的 values 从哪来（改测试时顺着这里找）
+ *   zcode-borrow.test.js:87
+ *     for (const status of ["quota-exhausted", "inactive", "unconfirmed"]) {
+ *       assert.ok(consoleSrc.includes(`"${status}"`), …)
+ * 语义：console-pages.js 必须认识这三个状态，否则界面显示成「配置异常」色。
+ *
+ * ── 为什么没有 "${p}" 那条
+ * 那是 zcode-plans.test.js:87 的 `poller.includes(`"${p}"`)`，其中 poller 读的是
+ * server/services/login-poller.js —— **后端文件，不是前端契约**，本脚本不管。
+ * （第一版把它也记成 SKIP，虚增了 SKIP 数量；见 collectContracts 里的注释。）
+ */
+const KNOWN_DYNAMIC = [
+  {
+    source: "zcode-borrow.test.js:87",
+    webFile: "web/js/pages/console-pages.js",
+    // 断言形态是 includes(`"${status}"`)，即「文件里出现 "值"（带双引号）」
+    wrap: (v) => `"${v}"`,
+    values: ["quota-exhausted", "inactive", "unconfirmed"],
+    note: "三个任务状态必须被 console-pages.js 认识，否则显示成「配置异常」色",
+  },
+];
 
 const argv = process.argv.slice(2);
 const VERBOSE = argv.includes("--verbose") || argv.includes("-v");
@@ -265,7 +305,18 @@ function collectContracts() {
         }
 
         if (info.skipReason) {
-          contracts.push({ file, at: idx, path: null, varName: testedVar, status: "SKIP", detail: info.skipReason, regex: "（动态）", negative: false });
+          // ⚠ 顺序很重要：先确认「这个变量是不是 web 文件」，再记 SKIP。
+          // 反过来会怎样：zcode-plans.test.js 里 `poller` 读的是
+          //   server/services/login-poller.js —— 那是后端文件，不是前端契约。
+          // 但我第一版在这里无条件 push SKIP（path: null），于是它被算成
+          // 「一条无法静态校验的前端契约」，虚增了 SKIP 数量。
+          // 正确做法：解析不到 web 绑定就直接忽略，连 SKIP 都不记。
+          const bindingSkip = resolveBinding(bindings, info.testedVar, idx);
+          if (!bindingSkip) continue;
+          contracts.push({
+            file, at: idx, path: bindingSkip.path, varName: info.testedVar,
+            status: "SKIP", detail: info.skipReason, regex: "（动态，见白名单）", negative: false,
+          });
           continue;
         }
 
@@ -309,19 +360,49 @@ function run() {
   }
 
   const contracts = collectContracts();
+
+  // ── 把白名单里的动态值展开成普通契约（逐值校验），并移除同一文件的 SKIP
+  const whitelisted = [];
+  for (const w of KNOWN_DYNAMIC) {
+    for (const v of w.values) {
+      const needle = w.wrap(v);
+      whitelisted.push({
+        file: w.source,
+        path: w.webFile,
+        varName: "(白名单)",
+        regex: `"${needle}"（字面量 contains）`,
+        kind: "contains",       // 用 includes 而不是 RegExp，避免转义问题
+        needle,
+        negative: false,
+        status: undefined,
+        detail: w.note,
+      });
+    }
+  }
+  // 白名单覆盖了某文件的动态断言后，该文件的 SKIP 不再展示（已变成真检查）
+  const whitelistedFiles = new Set(KNOWN_DYNAMIC.map((w) => w.webFile));
+  const skipped = contracts.filter((c) => c.status === "SKIP" && !whitelistedFiles.has(c.path));
+  const normal = contracts.filter((c) => c.status !== "SKIP");
+
   const results = [];
   const cache = new Map();
 
-  for (const c of contracts) {
-    if (c.status === "SKIP") { results.push(c); continue; }
+  const readWeb = (path) => {
+    if (!cache.has(path)) {
+      const abs = join(ROOT, path);
+      cache.set(path, existsSync(abs) ? readFileSync(abs, "utf8").replace(/\r\n/g, "\n") : null);
+    }
+    return cache.get(path);
+  };
 
+  // ① 常规契约（正则）
+  for (const c of normal) {
     const abs = join(ROOT, c.path);
     if (!existsSync(abs)) {
       results.push({ ...c, status: "MISSING_FILE", detail: `文件不存在: ${c.path}` });
       continue;
     }
-    if (!cache.has(c.path)) cache.set(c.path, readFileSync(abs, "utf8").replace(/\r\n/g, "\n"));
-    const content = cache.get(c.path);
+    const content = readWeb(c.path);
 
     let re;
     try { re = new RegExp(c.source, c.flags); } catch (e) {
@@ -340,6 +421,25 @@ function run() {
         : (c.negative ? "源码中出现了不该出现的写法" : "源码中缺少该字符串"),
     });
   }
+
+  // ② 白名单展开的逐值契约（contains）
+  for (const c of whitelisted) {
+    const content = readWeb(c.path);
+    if (content === null) {
+      results.push({ ...c, status: "MISSING_FILE", detail: `文件不存在: ${c.path}` });
+      continue;
+    }
+    const ok = content.includes(c.needle);
+    results.push({
+      ...c,
+      status: ok ? "PASS" : "FAIL",
+      detail: ok ? "源码中存在" : `源码中缺少 ${c.needle}`,
+    });
+  }
+
+  // ③ 未被白名单覆盖的 SKIP（保留展示，需人工确认）
+  for (const c of skipped) results.push(c);
+
 
   const pass = results.filter((r) => r.status === "PASS").length;
   const fail = results.filter((r) => r.status === "FAIL").length;
