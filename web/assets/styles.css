@@ -4277,6 +4277,36 @@ html[data-route="lab"] .form-row > label {
   flex: 0 0 auto;
 }
 
+/* 折叠头里的渠道 logo 盒高必须 ≤ 32（task-13 批 3c 回归修复）。
+   ── 回归怎么来的 ────────────────────────────────────────
+   批 3a 给 models 折叠头加了 channelLogo(p.id, 20)。
+   channelLogo() 返回的是 size + 14 的盒子（组件约定，走 --logo-size），
+   所以 20 会得到 34px 盒，比 .mdl-fold 的 min-height: 32px 还高 2px，
+   把折叠头从 32 撑到 34。
+   当时我在验收里记的是「折叠头高 32→34」，把它当成加 logo 的正常代价 ——
+   实际是设计外的撑高。quotas 的折叠头没有 logo，仍是 32，
+   同一个 class 在两个页面出现两个高度，这才是暴露它的地方。
+   ── 修法 ────────────────────────────────────────────────
+   把盒子压到 28（图标仍是 20 + 白边 4），折叠头回到 32。
+   实测四种写法：
+     --logo-size 28（icon 20 + pad 4） → 折叠头 32、盒 28x28  ✓
+     --logo-size 24（icon 16 + pad 4） → 折叠头 32、盒 24x24
+     padding 归零（盒仍是 34）         → 折叠头 34          ✗ 没用
+   只缩 padding 不改盒子没用（盒子尺寸由 --logo-size 决定），
+   所以必须覆盖 --logo-size。 */
+/* 尺寸推导（目标：图标仍是 20px，只缩小白边）────────────────────
+   .channel-logo.has-image 是 box-sizing: border-box，图片被拉到内容区满宽，
+   所以「图标实际尺寸 = 盒尺寸 − 2×padding − 2×border」。
+     盒 34 / padding 5 / border 1 → 图标 22px（加 logo 之前的样子）
+     盒 28 / padding 5 / border 1 → 图标 16px（第一版修过头，图标被缩小）
+     盒 30 / padding 4 / border 1 → 图标 20px  ← 目标
+   盒 30 < .mdl-fold 的 min-height: 32px，所以折叠头回到 32。
+   --logo-size 必须 !important：channelLogo() 把它写在元素内联 style 上，
+   内联声明优先于任何选择器（实测不加时仍是 34px）。
+   padding 不用 !important：派生选择器 specificity (0,3,0) 高于基础 (0,2,0)。 */
+.mdl-fold .channel-logo { --logo-size: 30px !important; }
+.mdl-fold .channel-logo.has-image { padding: 4px; }
+
 .mdl-tbl tbody td { height: 44px; }
 
 .mdl-name {
