@@ -15,7 +15,9 @@
     "start": "node bin/cli.js serve",
     "test": "node --test",
     "check:staged": "node scripts/check-staged.mjs",
-    "prepare": "node scripts/install-git-hooks.mjs"
+    "prepare": "node scripts/install-git-hooks.mjs",
+    "check:frontend": "node scripts/check-frontend-contract.mjs",
+    "check": "node --test && node scripts/check-frontend-contract.mjs"
   },
   "keywords": [
     "llm-gateway",
