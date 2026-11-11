@@ -131,6 +131,8 @@ protocol/kimi-desktop/evidence-bundle.json
 !scripts/check-provider-cards.mjs
 # demo 页样式归属检查是仓库源码（拦「组件样式只写在 demo 页」这个已复现 5 次的坑）。
 !scripts/check-demo-css.mjs
+# 页面生命周期护栏是仓库源码（拦「listener 跨页累积」这个已复现 3 次的坑）。
+!scripts/check-page-lifecycle.mjs
 # 新前端的渠道元数据是源码（task-15 步骤 3 的单一数据源），
 # 不受上面 `data/`（运行数据目录）那条规则影响。
 !web/js/data/
