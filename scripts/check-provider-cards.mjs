@@ -197,6 +197,29 @@ async function measureProviderInModal(page, family, provider) {
   return { tabFound: tabs, ...m };
 }
 
+/**
+ * ══════════════════════════════════════════════════════════════
+ * 基线 —— 显式声明，不从「上次跑的值」推断。
+ * ══════════════════════════════════════════════════════════════
+ *
+ * 为什么写死：这个脚本的失效模式是「整体崩了」（41 → 0），不是「单条误报」。
+ * 造静态 HTML 快照 fixtures 会过期（channels.js 加 provider 后快照不更新 → 假失败），
+ * 所以用基线：provider 总数减少 / 可达数减少时必须手动改这个常量。
+ *
+ * provider 正常增长时（channels.js 新增渠道）→ 手动改这里的数字，
+ * commit message 写明「provider 41 → N」，并说明为什么增长。
+ * ══════════════════════════════════════════════════════════════
+ */
+const BASELINE = Object.freeze({
+  providers: 41,     // FAMILIES 展开后的 provider 总数（不含 hidden）
+  reachable: 41,     // 其中能走通入口的条数
+});
+
+/** 退出码语义 */
+const EXIT_OK = 0;          // 全部达标
+const EXIT_PRODUCT = 1;     // 产品有缺陷
+const EXIT_TOOL = 2;        // 工具失败（不是产品问题）
+
 // ══════ 主流程 ══════
 async function run() {
   const browser = await chromium.launch({ executablePath: CHROME, headless: true });
@@ -207,15 +230,47 @@ async function run() {
   await page.addInitScript(() => { try { localStorage.setItem("fwg-theme", "light"); } catch {} });
 
   const url = MODE === "demo" ? `${BASE}/auth-demo.html?theme=light` : `${BASE}/#/accounts`;
-  await page.goto(url, { waitUntil: "domcontentloaded" });
-  if (MODE === "old") {
-    await page.waitForSelector("#view .acc-tbl, #view .provider-wall, #view .empty", { timeout: 90000 }).catch(() => {});
-    await page.waitForTimeout(3000);
-  } else {
-    // demo 页用 window.__demo 直接切渠道，避免点击时序问题
-    await page.waitForFunction(() => typeof window.__demo?.pickFamily === "function", { timeout: 20000 }).catch(() => {});
-    await page.waitForTimeout(400);
+
+  // ── 加载阶段：两段都要能失败并被区分，不能静默吞掉
+  //   ① 导航（page.goto）—— 连不上 / 超时
+  //   ② 内容就绪（waitForSelector / waitForFunction）—— 连上了但页面没渲染好
+  //   ★ 原代码只在 ② 处 `.catch(() => {})` 把超时吞掉后继续执行 →
+  //     每个 family 的 pickFamily 都 picked.clicked = false
+  //     → 41 行全「✗ 无任何入口」→ exit 1 → **误诊为产品缺陷**。
+  //     这是假阳性：人看到 41 个 ✗ 会去改好的代码。
+  const loadTimeout = MODE === "old" ? 90000 : 20000;
+  let navErr = null;
+  let waitErr = null;
+
+  try {
+    await page.goto(url, { waitUntil: "domcontentloaded", timeout: Math.max(30000, loadTimeout) });
+  } catch (e) {
+    navErr = e.message.split("\n")[0];
   }
+
+  let loadOk = false;
+  if (!navErr) {
+    loadOk = MODE === "old"
+      ? await page.waitForSelector("#view .acc-tbl, #view .provider-wall, #view .empty", { timeout: loadTimeout })
+          .then(() => true).catch((e) => { waitErr = e.message.split("\n")[0]; return false; })
+      : await page.waitForFunction(() => typeof window.__demo?.pickFamily === "function", { timeout: loadTimeout })
+          .then(() => true).catch((e) => { waitErr = e.message.split("\n")[0]; return false; });
+  }
+
+  if (!loadOk) {
+    console.error("★ 工具失败 —— 页面未能加载（这不是产品缺陷）");
+    console.error(`   阶段: ${navErr ? "① 导航失败" : "② 内容就绪失败"}`);
+    console.error(`   模式=${MODE}  地址=${url}  超时=${loadTimeout}ms`);
+    if (navErr) console.error(`   导航错误: ${navErr}`);
+    if (waitErr) console.error(`   内容错误: ${waitErr}`);
+    if (pageErrs.length) console.error(`   页面错误 ${pageErrs.length} 条: ${pageErrs.slice(0, 3).join(" | ")}`);
+    console.error("   请先确认：① BASE 服务在跑  ② 页面能打开  ③ CHROME 路径正确  ④ MODE 选对");
+    console.error("   ★ 这是工具失败，退出码 2；产品缺陷才是退出码 1。不要据此改产品代码。");
+    await ctx.close();
+    await browser.close();
+    process.exit(EXIT_TOOL);
+  }
+  await page.waitForTimeout(MODE === "old" ? 3000 : 400);
 
   const rows = [];
   for (const f of FAMILIES) {
@@ -287,8 +342,48 @@ async function run() {
   const notExposed = rows.filter((r) => r.verdict === "✗ 多provider未暴露").length;
   const mismatched = rows.filter((r) => r.verdict === "⚠ 标记与事实不一致").length;
 
+  // ── 假阳性兜底：全部 ✗ 不可能是真实产品状态
+  //   ★ 即使加载阶段那条漏了，这条也能兜住。
+  if (total > 0 && ok === 0) {
+    console.error("★ 疑似工具失败 —— " + total + " 个 provider 全部不达标");
+    console.error("   41 个渠道同时缺入口不是真实的产品状态。这是假阳性。");
+    console.error("   请检查：MODE 选对了吗？页面加载完成了吗？页面错误见上。");
+    if (pageErrs.length) console.error(`   页面错误 ${pageErrs.length} 条: ${pageErrs.slice(0, 3).join(" | ")}`);
+    await ctx.close();
+    await browser.close();
+    process.exit(EXIT_TOOL);
+  }
+
+  // ── 基线自检（两条判据）
+  const baselineProblems = [];
+  if (total < BASELINE.providers) {
+    baselineProblems.push({
+      type: "provider 总数下降",
+      detail: `基线 ${BASELINE.providers} 个 → 当前 ${total} 个（少 ${BASELINE.providers - total} 个）`,
+      hint: "两种原因：\n" +
+        "        ① channels.js 的 FAMILIES 被改（渠道被删或 hidden 变多）\n" +
+        "        ② 解析逻辑写坏（FAMILIES 展开不对）\n" +
+        "        若确认是「渠道真的减少了」，需要**手动改 BASELINE 常量**并写进 commit message。",
+    });
+  }
+  if (ok < BASELINE.reachable) {
+    const notOk = rows.filter((r) => r.verdict !== "✓ 达标");
+    baselineProblems.push({
+      type: "可达数下降",
+      detail: `基线 ${BASELINE.reachable} 个 → 当前 ${ok} 个（少 ${BASELINE.reachable - ok} 个）`,
+      hint: "未达标的 provider：\n" +
+        notOk.map((r) => `          ${String(r.provider).padEnd(22)} ${r.verdict}  ${r.err || r.note || ""}`).join("\n"),
+    });
+  }
+
   if (JSON_OUT) {
-    console.log(JSON.stringify({ mode: MODE, base: BASE, total, ok, noEntry, notExposed, mismatched, rows, pageErrs }, null, 1));
+    console.log(JSON.stringify({
+      mode: MODE, base: BASE,
+      baseline: { providers: BASELINE.providers, reachable: BASELINE.reachable },
+      total, ok, noEntry, notExposed, mismatched,
+      baselineOk: baselineProblems.length === 0,
+      rows, pageErrs,
+    }, null, 1));
   } else {
     console.log(`provider 卡片可达性检查  mode=${MODE}  base=${BASE}`);
     console.log("─".repeat(104));
@@ -301,6 +396,16 @@ async function run() {
     }
     console.log("─".repeat(104));
     console.log(`provider ${total} 个：✓ ${ok}   ✗ 无入口 ${noEntry}   ✗ 多provider未暴露 ${notExposed}   ⚠ 标记不一致 ${mismatched}`);
+    if (baselineProblems.length) {
+      for (const p of baselineProblems) {
+        console.log("");
+        console.log(`★ 基线自检失败 —— ${p.type}`);
+        console.log(`  ${p.detail}`);
+        console.log(`  ★ ${p.hint}`);
+      }
+    } else {
+      console.log(`基线自检：provider ${total}/${BASELINE.providers} · 可达 ${ok}/${BASELINE.reachable} ✓`);
+    }
     if (pageErrs.length) console.log(`页面错误 ${pageErrs.length} 条: ${pageErrs.slice(0, 3).join(" | ")}`);
 
     const bad = rows.filter((r) => r.verdict.startsWith("✗"));
@@ -317,10 +422,12 @@ async function run() {
 
   if (OUT) writeFileSync(OUT, JSON.stringify({ mode: MODE, base: BASE, total, ok, noEntry, notExposed, mismatched, rows }, null, 1), "utf8");
 
-  process.exit(noEntry > 0 || notExposed > 0 ? 1 : 0);
+  process.exit(
+    noEntry > 0 || notExposed > 0 || baselineProblems.length > 0 ? EXIT_PRODUCT : EXIT_OK
+  );
 }
 
 run().catch((e) => {
-  console.error(`脚本失败: ${e.message}`);
-  process.exit(2);
+  console.error(`★ 工具失败（不是产品缺陷）: ${e.message}`);
+  process.exit(EXIT_TOOL);
 });
