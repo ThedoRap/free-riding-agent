@@ -52,6 +52,16 @@
   .pv-density-inner { padding: var(--space-5) var(--space-6); }
   .pv-density-inner .card { margin-top: var(--space-5); }
 
+  /* kv 列表（1b 会移进 app.css 成为正式组件；这里先内联验证结构） */
+  .kv {
+    display: grid;
+    grid-template-columns: minmax(120px, 200px) minmax(0, 1fr);
+    gap: var(--space-2) var(--space-4);
+    font-size: var(--font-sm);
+  }
+  .kv__k { color: var(--color-ink-3); }
+  .kv__v { color: var(--color-ink-1); word-break: break-all; }
+
   /* 颜色样本 */
   .pv-swatches { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: var(--space-2); }
   .pv-swatch {
@@ -425,6 +435,107 @@
         <div class="error__title">日志加载失败</div>
         <div class="error__text">/api/logs 返回 500：上游网关超时，请稍后重试。</div>
         <button class="btn btn--sm" type="button">重试</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- ══════════ 12. overview 整页结构（1132px = 1440 视口真实内容宽）══════════ -->
+  <section class="pv-section">
+    <h2><span class="pv-idx">12</span>overview 整页结构（1440 视口真实宽度 1132px）</h2>
+    <p>不是组件陈列，是**一整页**：page-head + 5 格数据带 + 2 张卡片。这是 1b 的第一页，用来验证「组件组合起来是否还成立」。</p>
+
+    <div class="pv-density-shell" style="width:1132px">
+      <div class="pv-density-note">1132px 宽（1440 视口下 .page 的真实内容宽），无缩放</div>
+
+      <div style="padding:var(--space-5) var(--space-6) var(--space-8)">
+        <div style="display:flex;flex-direction:column;gap:var(--space-5)">
+
+          <!-- page-head -->
+          <header class="page-head" id="ov-head">
+            <div class="page-head__text">
+              <h1 class="page-head__title">总览</h1>
+              <p class="page-head__desc">服务运行中 · 1133 个账号 · 2 个渠道</p>
+            </div>
+            <div class="page-head__actions">
+              <button class="btn btn--md btn--ghost" type="button" id="ov-refresh">刷新</button>
+            </div>
+          </header>
+
+          <!-- 5 格数据带 -->
+          <div class="strip" id="ov-strip">
+            <div class="strip__cell">
+              <div class="strip__label">请求数</div>
+              <div class="strip__value">1,204</div>
+              <div class="strip__sub" title="近 24 小时">近 24 小时</div>
+            </div>
+            <div class="strip__cell">
+              <div class="strip__label">成功率</div>
+              <div class="strip__value strip__value--secondary">99.2%</div>
+              <div class="strip__sub" title="失败 10 次">失败 10 次</div>
+            </div>
+            <div class="strip__cell">
+              <div class="strip__label">账号</div>
+              <div class="strip__value strip__value--secondary">1133</div>
+              <div class="strip__sub" title="覆盖 2 个渠道">覆盖 2 个渠道</div>
+            </div>
+            <div class="strip__cell">
+              <div class="strip__label">中继</div>
+              <div class="strip__value strip__value--secondary">0</div>
+              <div class="strip__sub" title="默认直连">默认直连</div>
+            </div>
+            <div class="strip__cell">
+              <div class="strip__label">运行时长</div>
+              <div class="strip__value strip__value--text">1 天 15 时</div>
+              <div class="strip__sub" title="启动于 11-09">启动于 11-09</div>
+            </div>
+          </div>
+
+          <!-- 卡片 1：接入信息（kv 列表，两列） -->
+          <section class="card" id="ov-card1">
+            <header class="card__head">
+              <div class="card__titles">
+                <div class="card__title">接入信息</div>
+                <div class="card__desc">客户端用 OpenAI 兼容协议连接本网关</div>
+              </div>
+              <div class="card__actions">
+                <button class="btn btn--sm btn--ghost" type="button">复制端点</button>
+              </div>
+            </header>
+            <div class="card__body">
+              <div class="kv">
+                <div class="kv__k">OpenAI Base URL</div>
+                <div class="kv__v mono">http://127.0.0.1:8799/v1</div>
+                <div class="kv__k">OpenAI Chat</div>
+                <div class="kv__v mono">POST /v1/chat/completions</div>
+                <div class="kv__k">Anthropic Messages</div>
+                <div class="kv__v mono">POST /v1/messages</div>
+                <div class="kv__k">Models</div>
+                <div class="kv__v mono">GET /v1/models</div>
+                <div class="kv__k">鉴权</div>
+                <div class="kv__v"><span class="badge badge--danger">未启用</span></div>
+              </div>
+            </div>
+          </section>
+
+          <!-- 卡片 2：最近错误（空态） -->
+          <section class="card" id="ov-card2">
+            <header class="card__head">
+              <div class="card__titles">
+                <div class="card__title">最近错误</div>
+                <div class="card__desc">网关环形日志（最近 10 条）</div>
+              </div>
+              <div class="card__actions"><span class="badge">无</span></div>
+            </header>
+            <div class="card__body">
+              <div class="empty">
+                <div class="empty__icon" aria-hidden="true">✓</div>
+                <div class="empty__title">最近没有记录到错误</div>
+                <div class="empty__text">环形日志里最近 10 条都是空的，说明这段时间没有报错。</div>
+              </div>
+            </div>
+          </section>
+
+        </div>
       </div>
     </div>
   </section>
