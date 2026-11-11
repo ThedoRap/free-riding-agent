@@ -1135,3 +1135,104 @@ button, input, select, textarea {
 .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--space-4); }
 .muted { color: var(--color-ink-3); }
 .tiny { font-size: var(--font-xs); }
+
+/* ────────────────────────────────────────────────────────────
+   组件 13/13：登录卡（card--auth）+ 6 个 primitives
+   ────────────────────────────────────────────────────────────
+   这 13 个卡由 web/js/ui/auth-card.js（模板 + primitives）与
+   auth-builders.js（9 类构造器）生成，共享同一套视觉。
+   换设计语言时改这里 + auth-card.js，9 张卡一起变。
+
+   ★ 卡的类型由 data-card-kind 表达（login / import / custom），
+     不靠 class —— 旧代码 renderImportCard 也带 login-card class，
+     导致「登录卡数出来是 2」，那是「用 class 区分类型」失效的实例。
+   */
+
+.card--auth { border-radius: var(--radius-lg); }
+
+.card__foot--auth {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+  border-top: 1px solid var(--color-line-subtle);
+  background: var(--color-bg-soft);
+}
+
+/* ── primitive 1/6：二维码框（尺寸由 box 保证，与有没有图无关） */
+.qr-frame { display: flex; flex-direction: column; align-items: center; gap: var(--space-2); }
+.qr-frame__box {
+  width: 160px; height: 160px;
+  display: grid; place-items: center;
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-elev);
+  overflow: hidden;
+}
+.qr-frame__img { width: 100%; height: 100%; object-fit: contain; display: block; }
+.qr-frame__placeholder { font-size: var(--font-xs); color: var(--color-ink-3); }
+.qr-frame__hint { font-size: var(--font-xs); color: var(--color-ink-3); margin: 0; text-align: center; }
+
+/* ── primitive 2/6：设备码 / 授权码 */
+.code-display {
+  display: flex; align-items: center; gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-sm);
+  background: var(--color-bg-soft);
+}
+.code-display__label { font-size: var(--font-xs); color: var(--color-ink-3); white-space: nowrap; }
+.code-display__code {
+  flex: 1 1 auto; min-width: 0;
+  font-family: var(--font-mono); font-size: var(--font-md);
+  font-weight: var(--weight-semibold); color: var(--color-ink-1);
+  letter-spacing: 0.08em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+
+/* ── primitive 3/6：单行输入（label + input + 错误位） */
+.input-row { display: flex; flex-direction: column; gap: var(--space-1); }
+.input-row__label { font-size: var(--font-xs); font-weight: var(--weight-medium); color: var(--color-ink-2); }
+.input-row__error { font-size: var(--font-xs); color: var(--color-danger); margin: 0; }
+
+/* ── primitive 4/6：多步指示 */
+.step-list { display: flex; gap: var(--space-2); margin: 0; padding: 0; list-style: none; flex-wrap: wrap; }
+.step-list__item {
+  display: inline-flex; align-items: center; gap: var(--space-1);
+  font-size: var(--font-xs); color: var(--color-ink-3);
+}
+.step-list__idx {
+  display: inline-grid; place-items: center;
+  width: 16px; height: 16px; border-radius: var(--radius-pill);
+  background: var(--color-bg-soft); color: var(--color-ink-3);
+  font-size: var(--font-xs); font-weight: var(--weight-semibold);
+}
+.step-list__item.is-current { color: var(--color-ink-1); }
+.step-list__item.is-current .step-list__idx { background: var(--color-accent); color: var(--color-accent-ink); }
+.step-list__item.is-done .step-list__idx { background: var(--color-success-soft); color: var(--color-success); }
+
+/* ── primitive 5/6：状态行 */
+.status-line {
+  display: flex; align-items: center; gap: var(--space-2);
+  font-size: var(--font-xs); margin: 0;
+}
+.status-line__dot { width: 6px; height: 6px; border-radius: var(--radius-pill); background: var(--color-ink-3); flex: 0 0 auto; }
+.status-line--pending { color: var(--color-ink-2); }
+.status-line--pending .status-line__dot { background: var(--color-accent); }
+.status-line--success { color: var(--color-success); }
+.status-line--success .status-line__dot { background: var(--color-success); }
+.status-line--danger { color: var(--color-danger); }
+.status-line--danger .status-line__dot { background: var(--color-danger); }
+
+/* ── primitive 6/6：长说明 */
+.hint-box {
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  background: var(--color-bg-soft);
+}
+.hint-box__list { margin: 0; padding-left: var(--space-4); font-size: var(--font-xs); color: var(--color-ink-3); line-height: var(--lh-normal); }
+.hint-box__more summary { font-size: var(--font-xs); color: var(--color-ink-3); cursor: pointer; }
+.hint-box__more summary:hover { color: var(--color-ink-2); }
+
+/* 卡内模式切换（登录卡内部的 tab，不是弹层 B 的 provider tab） */
+.mode-strip { display: flex; gap: var(--space-2); flex-wrap: wrap; }
