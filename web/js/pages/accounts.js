@@ -1955,7 +1955,10 @@ function view(s) {
           ? `<div class="pnl-body">${emptyState({
               iconName: "users",
               title: "还没有账号",
-              text: cfg?.oauth ? "使用上方的浏览器登录，或手动导入 token。" : `导入一个 ${isAll ? "渠道" : cfg.label} 凭据。`,
+              // task-12：登录/导入表单已全部移进「添加账号」弹层，
+              // 页面上不再有「上方的浏览器登录」区域 —— 文案必须指向那个按钮。
+              text: `点上方「添加账号」，选 ${isAll ? "渠道" : cfg.label} 后登录或导入凭据。`,
+              action: `<button type="button" class="btn btn-primary" data-act="open-catalog">${icon("plus", 14)} 添加账号</button>`,
             })}</div>`
           : `<div class="tbl-wrap"><table class="tbl acc-tbl">
               <thead><tr>
@@ -1973,16 +1976,23 @@ function view(s) {
     // 混合视图里既没有语义（登录哪家？）又白占 860px（实测 424 + 439px）。
     main = accountTablePanel;
   } else if (cfg?.custom) {
-    // 自定义渠道：渠道管理（空态 / 表格两态）+ 新增编辑表单
+    // 自定义渠道：渠道管理（空态 / 表格两态）+ 新增编辑表单。
+    // 注意：这 ≠「添加账号」。这里是「新增一个自定义渠道（填 Base URL）」的管理面，
+    // 不是登录/导入某个渠道的账号，所以留在页面上、不进弹层。
     main = `${customChannelsPanel(s)}${customChannelForm(s)}`;
   } else if (cfg?.qoderInfo) {
+    // Qoder：说明 + 账号表。
+    // task-12：原 main 里嵌了 authSection，登录表单也移进「添加账号」弹层；
+    // 这里只留说明和列表，与单渠道视图保持一致。
     main = `<section class="pnl">
       <div class="pnl-head"><div><div class="pnl-title">Qoder</div><div class="pnl-desc">${esc(cfg.note || "")}</div></div></div>
-      <div class="pnl-body">${authSection(s)}</div>
-    </section>`;
+    </section>${accountTablePanel}`;
   } else {
-    // 单渠道：账号表 + 登录卡 + 任务面板
-    main = `${accountTablePanel}${authSection(s)}${taskPanel(s)}`;
+    // 单渠道：账号表 + 任务面板。
+    // task-12：**不再拼 authSection** —— 用户原话「账号选择那个的时候只展示账号列表」。
+    // 登录/导入表单已全部搬进「添加账号」弹层（openAuthModal）。
+    // taskPanel 保留：它属于「这个渠道的配置」（自动任务），不是「添加账号」的一环。
+    main = `${accountTablePanel}${taskPanel(s)}`;
   }
 
   return `<div class="stack">${header}${main}</div>`;
