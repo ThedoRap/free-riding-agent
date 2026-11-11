@@ -64,6 +64,44 @@
   .pv-density-inner { padding: var(--space-5) var(--space-6); }
   .pv-density-inner .card { margin-top: var(--space-5); }
 
+  /* accounts 步骤 1 需要的补充样式（正式版会进 app.css） */
+  .acc-name { font-size: var(--font-sm); font-weight: var(--weight-medium); color: var(--color-ink-1); }
+  .acc-sub { font-size: var(--font-xs); color: var(--color-ink-3); line-height: 1.3; }
+  .acc-fam { color: var(--color-ink-2); white-space: nowrap; }
+  /* 额度条：宽度 56px，与百分比数字并排 */
+  .meter-row { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-2); }
+  .meter { width: 56px; height: 6px; border-radius: var(--radius-pill); background: var(--color-bg-soft); overflow: hidden; }
+  .meter-fill { height: 100%; border-radius: var(--radius-pill); background: var(--color-accent); }
+  .meter-fill.is-warn { background: var(--color-warning); }
+  .meter-fill.is-bad { background: var(--color-danger); }
+  .chip-logo {
+    display: inline-grid; place-items: center;
+    width: 20px; height: 20px; flex: 0 0 auto;
+    border-radius: 4px; background: var(--color-bg-soft);
+    /* 11px = --font-xs，设计语言最小档。第一版写 9px（不在 6 档之内），
+       实测字号统计因此多出一档 —— 预览 demo 也不能引入规范外的档位。 */
+    font-size: var(--font-xs); font-weight: var(--weight-semibold); color: var(--color-ink-2);
+    line-height: 1;
+  }
+  .chip.is-on .chip-logo { background: var(--color-accent-soft); color: var(--color-accent); }
+  .chip-label { font-size: var(--font-sm); }
+  /* 分页器 */
+  .pager { display: flex; align-items: center; gap: var(--space-1); flex-wrap: wrap; }
+  .pg-btn {
+    min-width: var(--size-control-sm); height: var(--size-control-sm);
+    padding: 0 var(--space-2);
+    border: 1px solid var(--color-line); border-radius: var(--radius-md);
+    background: var(--color-bg-elev); color: var(--color-ink-2);
+    font-size: var(--font-xs); cursor: pointer;
+  }
+  .pg-btn.is-on { border-color: var(--color-accent); background: var(--color-accent-soft); color: var(--color-accent); font-weight: var(--weight-medium); }
+  .pg-btn:disabled { color: var(--color-ink-4); cursor: not-allowed; }
+  .pg-gap { color: var(--color-ink-3); font-size: var(--font-xs); }
+  .pg-jump { display: inline-flex; align-items: center; gap: var(--space-1); font-size: var(--font-xs); color: var(--color-ink-3); }
+  .pg-input { width: 56px; min-height: var(--size-control-sm); padding: 0 var(--space-2); font-size: var(--font-xs); }
+  .pg-total { font-size: var(--font-xs); color: var(--color-ink-3); }
+  .bar-spacer { flex: 1 1 auto; }
+
   /* settings 两列语义分组（方案 A）。1b 会移进 app.css */
   .settings-two {
     display: grid;
@@ -457,6 +495,702 @@
         <div class="error__title">日志加载失败</div>
         <div class="error__text">/api/logs 返回 500：上游网关超时，请稍后重试。</div>
         <button class="btn btn--sm" type="button">重试</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- ══════════ 14. accounts 步骤 1：账号表 + 分页 + 渠道筛选 ══════════ -->
+  <section class="pv-section">
+    <h2><span class="pv-idx">14</span>accounts 步骤 1：账号表 + 分页 + 渠道筛选</h2>
+    <p>只有 page-head + 数据带 + 渠道 chip 条 + 账号表 + 分页器。不含登录卡、不含展开行（步骤 2/3 才做）。
+      50 行/页，与旧页一致（旧页 604 个账号全渲染实测 27132px = 30 屏，改成 50 行后 3 屏内）。</p>
+
+    <div class="pv-density-shell" style="width:1196px">
+      <div class="pv-density-note">外壳 1196px（含左右 32px 内边距）→ 内容宽 1132px = 1440 视口下 .page 的真实内容宽 · 50 行假数据</div>
+      <div style="padding:var(--space-5) var(--space-6) var(--space-8)">
+        <div style="display:flex;flex-direction:column;gap:var(--space-5)">
+
+          <header class="page-head" id="ac-head">
+            <div class="page-head__text">
+              <h1 class="page-head__title">账号</h1>
+              <p class="page-head__desc">共 1133 个账号 · 覆盖 2 个渠道</p>
+            </div>
+            <div class="page-head__actions">
+              <button class="btn btn--md btn--ghost" type="button">刷新状态</button>
+              <button class="btn btn--md btn--ghost" type="button">探测凭据</button>
+              <button class="btn btn--md btn--primary" type="button">添加账号</button>
+            </div>
+          </header>
+
+          <div class="strip" id="ac-strip">
+            <div class="strip__cell"><div class="strip__label">账号</div><div class="strip__value">1133</div><div class="strip__sub" title="覆盖 2 个渠道">覆盖 2 个渠道</div></div>
+            <div class="strip__cell"><div class="strip__label">启用</div><div class="strip__value strip__value--secondary">1133</div><div class="strip__sub" title="已关闭 0">已关闭 0</div></div>
+            <div class="strip__cell"><div class="strip__label">异常</div><div class="strip__value strip__value--secondary is-bad">0</div><div class="strip__sub" title="全部正常">全部正常</div></div>
+            <div class="strip__cell"><div class="strip__label">可刷新</div><div class="strip__value strip__value--secondary">0</div><div class="strip__sub" title="支持自动续期">支持自动续期</div></div>
+            <div class="strip__cell"><div class="strip__label">即将过期</div><div class="strip__value strip__value--secondary">0</div><div class="strip__sub" title="7 天内">7 天内</div></div>
+            <div class="strip__cell"><div class="strip__label">已拒绝</div><div class="strip__value strip__value--secondary">0</div><div class="strip__sub" title="无拒绝">无拒绝</div></div>
+            <div class="strip__cell"><div class="strip__label">待确认</div><div class="strip__value strip__value--secondary">0</div><div class="strip__sub" title="未探测过">未探测过</div></div>
+          </div>
+
+          <div class="row" id="ac-chips">
+            <span class="tiny muted" style="margin-right:var(--space-1)">渠道</span>
+            <button class="chip is-on" type="button" aria-pressed="true">
+        <span class="chip-logo" aria-hidden="true">▣</span><span class="chip-label">全部</span><span class="chip__count">1133</span>
+      </button><button class="chip " type="button" aria-pressed="false">
+        <span class="chip-logo" aria-hidden="true">OL</span><span class="chip-label">Ollama</span><span class="chip__count">906</span>
+      </button><button class="chip " type="button" aria-pressed="false">
+        <span class="chip-logo" aria-hidden="true">OC</span><span class="chip-label">OpenCode</span><span class="chip__count">227</span>
+      </button><button class="chip " type="button" aria-pressed="false">
+        <span class="chip-logo" aria-hidden="true">✎</span><span class="chip-label">自定义渠道</span><span class="chip__count">0</span>
+      </button>
+            <span class="bar-spacer"></span>
+            <span class="tiny muted num">1133 个账号</span>
+          </div>
+
+          <section class="card" id="ac-table-card">
+            <header class="card__head">
+              <div class="card__titles">
+                <div class="card__title">账号列表</div>
+                <div class="card__desc">共 1133 个账号 · 第 1–50 行 · 点行展开详情</div>
+              </div>
+              <div class="card__actions">
+                <span class="tiny muted num">第 <strong>1</strong> / 23 页</span>
+              </div>
+            </header>
+            <div class="card__body--table">
+              <div class="dt-wrap" style="border:0;border-radius:0">
+                <table class="dt acc-dt" id="ac-table">
+                  <thead>
+                    <tr>
+                      <th>账号</th>
+                      <th>渠道</th>
+                      <th>状态</th>
+                      <th class="col-num">额度</th>
+                      <th class="col-num"></th>
+                    </tr>
+                  </thead>
+                  <tbody>
+<tr class="is-clickable" data-account-row="acc-1">
+      <td>
+        <div class="acc-name">主账号</div>
+        <div class="acc-sub"><span>Ollama</span> · <span class="num">sk-…1000</span></div>
+      </td>
+      <td class="acc-fam">Ollama</td>
+      <td><span class="badge badge--warning">即将过期</span></td>
+      <td class="col-num">
+        <div class="meter-row"><div class="meter"><div class="meter-fill" style="width:60%"></div></div><span class="num">60%</span></div>
+      </td>
+      <td class="col-num muted">▸</td>
+    </tr>
+<tr class="is-clickable" data-account-row="acc-2">
+      <td>
+        <div class="acc-name">备用 1</div>
+        <div class="acc-sub"><span>OpenCode</span> · <span class="num">sk-…1001</span></div>
+      </td>
+      <td class="acc-fam">OpenCode</td>
+      <td><span class="badge ">待确认</span></td>
+      <td class="col-num">
+        <div class="meter-row"><div class="meter"><div class="meter-fill is-warn" style="width:78%"></div></div><span class="num">78%</span></div>
+      </td>
+      <td class="col-num muted">▸</td>
+    </tr>
+<tr class="is-clickable" data-account-row="acc-3">
+      <td>
+        <div class="acc-name">备用 2</div>
+        <div class="acc-sub"><span>Ollama</span> · <span class="num">sk-…1002</span></div>
+      </td>
+      <td class="acc-fam">Ollama</td>
+      <td><span class="badge badge--danger">凭据失效</span></td>
+      <td class="col-num">
+        <div class="meter-row"><div class="meter"><div class="meter-fill is-warn" style="width:78%"></div></div><span class="num">78%</span></div>
+      </td>
+      <td class="col-num muted">▸</td>
+    </tr>
+<tr class="is-clickable" data-account-row="acc-4">
+      <td>
+        <div class="acc-name">小号 A</div>
+        <div class="acc-sub"><span>OpenCode</span> · <span class="num">sk-…1003</span></div>
+      </td>
+      <td class="acc-fam">OpenCode</td>
+      <td><span class="badge badge--warning">即将过期</span></td>
+      <td class="col-num">
+        <div class="meter-row"><div class="meter"><div class="meter-fill" style="width:28%"></div></div><span class="num">28%</span></div>
+      </td>
+      <td class="col-num muted">▸</td>
+    </tr>
+<tr class="is-clickable" data-account-row="acc-5">
+      <td>
+        <div class="acc-name">小号 B</div>
+        <div class="acc-sub"><span>Ollama</span> · <span class="num">sk-…1004</span></div>
+      </td>
+      <td class="acc-fam">Ollama</td>
+      <td><span class="badge badge--success">正常</span></td>
+      <td class="col-num">
+        <div class="meter-row"><div class="meter"><div class="meter-fill" style="width:28%"></div></div><span class="num">28%</span></div>
+      </td>
+      <td class="col-num muted">▸</td>
+    </tr>
+<tr class="is-clickable" data-account-row="acc-6">
+      <td>
+        <div class="acc-name">免费额度 1</div>
+        <div class="acc-sub"><span>OpenCode</span> · <span class="num">sk-…1005</span></div>
+      </td>
+      <td class="acc-fam">OpenCode</td>
+      <td><span class="badge badge--success">正常</span></td>
+      <td class="col-num">
+        <span class="muted">—</span>
+      </td>
+      <td class="col-num muted">▸</td>
+    </tr>
+<tr class="is-clickable" data-account-row="acc-7">
+      <td>
+        <div class="acc-name">免费额度 2</div>
+        <div class="acc-sub"><span>Ollama</span> · <span class="num">sk-…1006</span></div>
+      </td>
+      <td class="acc-fam">Ollama</td>
+      <td><span class="badge badge--danger">凭据失效</span></td>
+      <td class="col-num">
+        <div class="meter-row"><div class="meter"><div class="meter-fill is-warn" style="width:78%"></div></div><span class="num">78%</span></div>
+      </td>
+      <td class="col-num muted">▸</td>
+    </tr>
+<tr class="is-clickable" data-account-row="acc-8">
+      <td>
+        <div class="acc-name">测试号</div>
+        <div class="acc-sub"><span>OpenCode</span> · <span class="num">sk-…1007</span></div>
+      </td>
+      <td class="acc-fam">OpenCode</td>
+      <td><span class="badge badge--success">正常</span></td>
+      <td class="col-num">
+        <div class="meter-row"><div class="meter"><div class="meter-fill" style="width:28%"></div></div><span class="num">28%</span></div>
+      </td>
+      <td class="col-num muted">▸</td>
+    </tr>
+<tr class="is-clickable" data-account-row="acc-9">
+      <td>
+        <div class="acc-name">国际版</div>
+        <div class="acc-sub"><span>Ollama</span> · <span class="num">sk-…1008</span></div>
+      </td>
+      <td class="acc-fam">Ollama</td>
+      <td><span class="badge badge--success">正常</span></td>
+      <td class="col-num">
+        <span class="muted">—</span>
+      </td>
+      <td class="col-num muted">▸</td>
+    </tr>
+<tr class="is-clickable" data-account-row="acc-10">
+      <td>
+        <div class="acc-name">国内版</div>
+        <div class="acc-sub"><span>OpenCode</span> · <span class="num">sk-…1009</span></div>
+      </td>
+      <td class="acc-fam">OpenCode</td>
+      <td><span class="badge ">待确认</span></td>
+      <td class="col-num">
+        <div class="meter-row"><div class="meter"><div class="meter-fill is-bad" style="width:91%"></div></div><span class="num">91%</span></div>
+      </td>
+      <td class="col-num muted">▸</td>
+    </tr>
+<tr class="is-clickable" data-account-row="acc-11">
+      <td>
+        <div class="acc-name">团队共用</div>
+        <div class="acc-sub"><span>Ollama</span> · <span class="num">sk-…1010</span></div>
+      </td>
+      <td class="acc-fam">Ollama</td>
+      <td><span class="badge badge--success">正常</span></td>
+      <td class="col-num">
+        <div class="meter-row"><div class="meter"><div class="meter-fill" style="width:28%"></div></div><span class="num">28%</span></div>
+      </td>
+      <td class="col-num muted">▸</td>
+    </tr>
+<tr class="is-clickable" data-account-row="acc-12">
+      <td>
+        <div class="acc-name">临时验证</div>
+        <div class="acc-sub"><span>OpenCode</span> · <span class="num">sk-…1011</span></div>
+      </td>
+      <td class="acc-fam">OpenCode</td>
+      <td><span class="badge ">待确认</span></td>
+      <td class="col-num">
+        <div class="meter-row"><div class="meter"><div class="meter-fill" style="width:12%"></div></div><span class="num">12%</span></div>
+      </td>
+      <td class="col-num muted">▸</td>
+    </tr>
+<tr class="is-clickable" data-account-row="acc-13">
+      <td>
+        <div class="acc-name">主账号 13</div>
+        <div class="acc-sub"><span>Ollama</span> · <span class="num">sk-…1012</span></div>
+      </td>
+      <td class="acc-fam">Ollama</td>
+      <td><span class="badge badge--danger">凭据失效</span></td>
+      <td class="col-num">
+        <span class="muted">—</span>
+      </td>
+      <td class="col-num muted">▸</td>
+    </tr>
+<tr class="is-clickable" data-account-row="acc-14">
+      <td>
+        <div class="acc-name">备用 1 14</div>
+        <div class="acc-sub"><span>OpenCode</span> · <span class="num">sk-…1013</span></div>
+      </td>
+      <td class="acc-fam">OpenCode</td>
+      <td><span class="badge badge--danger">凭据失效</span></td>
+      <td class="col-num">
+        <div class="meter-row"><div class="meter"><div class="meter-fill" style="width:12%"></div></div><span class="num">12%</span></div>
+      </td>
+      <td class="col-num muted">▸</td>
+    </tr>
+<tr class="is-clickable" data-account-row="acc-15">
+      <td>
+        <div class="acc-name">备用 2 15</div>
+        <div class="acc-sub"><span>Ollama</span> · <span class="num">sk-…1014</span></div>
+      </td>
+      <td class="acc-fam">Ollama</td>
+      <td><span class="badge badge--success">正常</span></td>
+      <td class="col-num">
+        <div class="meter-row"><div class="meter"><div class="meter-fill is-warn" style="width:78%"></div></div><span class="num">78%</span></div>
+      </td>
+      <td class="col-num muted">▸</td>
+    </tr>
+<tr class="is-clickable" data-account-row="acc-16">
+      <td>
+        <div class="acc-name">小号 A 16</div>
+        <div class="acc-sub"><span>OpenCode</span> · <span class="num">sk-…1015</span></div>
+      </td>
+      <td class="acc-fam">OpenCode</td>
+      <td><span class="badge badge--success">正常</span></td>
+      <td class="col-num">
+        <div class="meter-row"><div class="meter"><div class="meter-fill" style="width:28%"></div></div><span class="num">28%</span></div>
+      </td>
+      <td class="col-num muted">▸</td>
+    </tr>
+<tr class="is-clickable" data-account-row="acc-17">
+      <td>
+        <div class="acc-name">小号 B 17</div>
+        <div class="acc-sub"><span>Ollama</span> · <span class="num">sk-…1016</span></div>
+      </td>
+      <td class="acc-fam">Ollama</td>
+      <td><span class="badge badge--warning">即将过期</span></td>
+      <td class="col-num">
+        <div class="meter-row"><div class="meter"><div class="meter-fill is-bad" style="width:91%"></div></div><span class="num">91%</span></div>
+      </td>
+      <td class="col-num muted">▸</td>
+    </tr>
+<tr class="is-clickable" data-account-row="acc-18">
+      <td>
+        <div class="acc-name">免费额度 1 18</div>
+        <div class="acc-sub"><span>OpenCode</span> · <span class="num">sk-…1017</span></div>
+      </td>
+      <td class="acc-fam">OpenCode</td>
+      <td><span class="badge badge--success">正常</span></td>
+      <td class="col-num">
+        <div class="meter-row"><div class="meter"><div class="meter-fill" style="width:60%"></div></div><span class="num">60%</span></div>
+      </td>
+      <td class="col-num muted">▸</td>
+    </tr>
+<tr class="is-clickable" data-account-row="acc-19">
+      <td>
+        <div class="acc-name">免费额度 2 19</div>
+        <div class="acc-sub"><span>Ollama</span> · <span class="num">sk-…1018</span></div>
+      </td>
+      <td class="acc-fam">Ollama</td>
+      <td><span class="badge badge--success">正常</span></td>
+      <td class="col-num">
+        <div class="meter-row"><div class="meter"><div class="meter-fill is-warn" style="width:78%"></div></div><span class="num">78%</span></div>
+      </td>
+      <td class="col-num muted">▸</td>
+    </tr>
+<tr class="is-clickable" data-account-row="acc-20">
+      <td>
+        <div class="acc-name">测试号 20</div>
+        <div class="acc-sub"><span>OpenCode</span> · <span class="num">sk-…1019</span></div>
+      </td>
+      <td class="acc-fam">OpenCode</td>
+      <td><span class="badge badge--warning">即将过期</span></td>
+      <td class="col-num">
+        <div class="meter-row"><div class="meter"><div class="meter-fill is-warn" style="width:78%"></div></div><span class="num">78%</span></div>
+      </td>
+      <td class="col-num muted">▸</td>
+    </tr>
+<tr class="is-clickable" data-account-row="acc-21">
+      <td>
+        <div class="acc-name">国际版 21</div>
+        <div class="acc-sub"><span>Ollama</span> · <span class="num">sk-…1020</span></div>
+      </td>
+      <td class="acc-fam">Ollama</td>
+      <td><span class="badge badge--danger">凭据失效</span></td>
+      <td class="col-num">
+        <div class="meter-row"><div class="meter"><div class="meter-fill is-bad" style="width:91%"></div></div><span class="num">91%</span></div>
+      </td>
+      <td class="col-num muted">▸</td>
+    </tr>
+<tr class="is-clickable" data-account-row="acc-22">
+      <td>
+        <div class="acc-name">国内版 22</div>
+        <div class="acc-sub"><span>OpenCode</span> · <span class="num">sk-…1021</span></div>
+      </td>
+      <td class="acc-fam">OpenCode</td>
+      <td><span class="badge badge--danger">凭据失效</span></td>
+      <td class="col-num">
+        <div class="meter-row"><div class="meter"><div class="meter-fill" style="width:28%"></div></div><span class="num">28%</span></div>
+      </td>
+      <td class="col-num muted">▸</td>
+    </tr>
+<tr class="is-clickable" data-account-row="acc-23">
+      <td>
+        <div class="acc-name">团队共用 23</div>
+        <div class="acc-sub"><span>Ollama</span> · <span class="num">sk-…1022</span></div>
+      </td>
+      <td class="acc-fam">Ollama</td>
+      <td><span class="badge ">待确认</span></td>
+      <td class="col-num">
+        <div class="meter-row"><div class="meter"><div class="meter-fill" style="width:45%"></div></div><span class="num">45%</span></div>
+      </td>
+      <td class="col-num muted">▸</td>
+    </tr>
+<tr class="is-clickable" data-account-row="acc-24">
+      <td>
+        <div class="acc-name">临时验证 24</div>
+        <div class="acc-sub"><span>OpenCode</span> · <span class="num">sk-…1023</span></div>
+      </td>
+      <td class="acc-fam">OpenCode</td>
+      <td><span class="badge ">待确认</span></td>
+      <td class="col-num">
+        <div class="meter-row"><div class="meter"><div class="meter-fill" style="width:12%"></div></div><span class="num">12%</span></div>
+      </td>
+      <td class="col-num muted">▸</td>
+    </tr>
+<tr class="is-clickable" data-account-row="acc-25">
+      <td>
+        <div class="acc-name">主账号 25</div>
+        <div class="acc-sub"><span>Ollama</span> · <span class="num">sk-…1024</span></div>
+      </td>
+      <td class="acc-fam">Ollama</td>
+      <td><span class="badge ">待确认</span></td>
+      <td class="col-num">
+        <div class="meter-row"><div class="meter"><div class="meter-fill" style="width:45%"></div></div><span class="num">45%</span></div>
+      </td>
+      <td class="col-num muted">▸</td>
+    </tr>
+<tr class="is-clickable" data-account-row="acc-26">
+      <td>
+        <div class="acc-name">备用 1 26</div>
+        <div class="acc-sub"><span>OpenCode</span> · <span class="num">sk-…1025</span></div>
+      </td>
+      <td class="acc-fam">OpenCode</td>
+      <td><span class="badge badge--success">正常</span></td>
+      <td class="col-num">
+        <div class="meter-row"><div class="meter"><div class="meter-fill" style="width:60%"></div></div><span class="num">60%</span></div>
+      </td>
+      <td class="col-num muted">▸</td>
+    </tr>
+<tr class="is-clickable" data-account-row="acc-27">
+      <td>
+        <div class="acc-name">备用 2 27</div>
+        <div class="acc-sub"><span>Ollama</span> · <span class="num">sk-…1026</span></div>
+      </td>
+      <td class="acc-fam">Ollama</td>
+      <td><span class="badge badge--success">正常</span></td>
+      <td class="col-num">
+        <div class="meter-row"><div class="meter"><div class="meter-fill" style="width:28%"></div></div><span class="num">28%</span></div>
+      </td>
+      <td class="col-num muted">▸</td>
+    </tr>
+<tr class="is-clickable" data-account-row="acc-28">
+      <td>
+        <div class="acc-name">小号 A 28</div>
+        <div class="acc-sub"><span>OpenCode</span> · <span class="num">sk-…1027</span></div>
+      </td>
+      <td class="acc-fam">OpenCode</td>
+      <td><span class="badge ">待确认</span></td>
+      <td class="col-num">
+        <div class="meter-row"><div class="meter"><div class="meter-fill" style="width:28%"></div></div><span class="num">28%</span></div>
+      </td>
+      <td class="col-num muted">▸</td>
+    </tr>
+<tr class="is-clickable" data-account-row="acc-29">
+      <td>
+        <div class="acc-name">小号 B 29</div>
+        <div class="acc-sub"><span>Ollama</span> · <span class="num">sk-…1028</span></div>
+      </td>
+      <td class="acc-fam">Ollama</td>
+      <td><span class="badge badge--success">正常</span></td>
+      <td class="col-num">
+        <div class="meter-row"><div class="meter"><div class="meter-fill is-warn" style="width:78%"></div></div><span class="num">78%</span></div>
+      </td>
+      <td class="col-num muted">▸</td>
+    </tr>
+<tr class="is-clickable" data-account-row="acc-30">
+      <td>
+        <div class="acc-name">免费额度 1 30</div>
+        <div class="acc-sub"><span>OpenCode</span> · <span class="num">sk-…1029</span></div>
+      </td>
+      <td class="acc-fam">OpenCode</td>
+      <td><span class="badge badge--danger">凭据失效</span></td>
+      <td class="col-num">
+        <div class="meter-row"><div class="meter"><div class="meter-fill is-warn" style="width:78%"></div></div><span class="num">78%</span></div>
+      </td>
+      <td class="col-num muted">▸</td>
+    </tr>
+<tr class="is-clickable" data-account-row="acc-31">
+      <td>
+        <div class="acc-name">免费额度 2 31</div>
+        <div class="acc-sub"><span>Ollama</span> · <span class="num">sk-…1030</span></div>
+      </td>
+      <td class="acc-fam">Ollama</td>
+      <td><span class="badge badge--danger">凭据失效</span></td>
+      <td class="col-num">
+        <div class="meter-row"><div class="meter"><div class="meter-fill is-warn" style="width:78%"></div></div><span class="num">78%</span></div>
+      </td>
+      <td class="col-num muted">▸</td>
+    </tr>
+<tr class="is-clickable" data-account-row="acc-32">
+      <td>
+        <div class="acc-name">测试号 32</div>
+        <div class="acc-sub"><span>OpenCode</span> · <span class="num">sk-…1031</span></div>
+      </td>
+      <td class="acc-fam">OpenCode</td>
+      <td><span class="badge badge--warning">即将过期</span></td>
+      <td class="col-num">
+        <div class="meter-row"><div class="meter"><div class="meter-fill" style="width:12%"></div></div><span class="num">12%</span></div>
+      </td>
+      <td class="col-num muted">▸</td>
+    </tr>
+<tr class="is-clickable" data-account-row="acc-33">
+      <td>
+        <div class="acc-name">国际版 33</div>
+        <div class="acc-sub"><span>Ollama</span> · <span class="num">sk-…1032</span></div>
+      </td>
+      <td class="acc-fam">Ollama</td>
+      <td><span class="badge badge--success">正常</span></td>
+      <td class="col-num">
+        <div class="meter-row"><div class="meter"><div class="meter-fill" style="width:12%"></div></div><span class="num">12%</span></div>
+      </td>
+      <td class="col-num muted">▸</td>
+    </tr>
+<tr class="is-clickable" data-account-row="acc-34">
+      <td>
+        <div class="acc-name">国内版 34</div>
+        <div class="acc-sub"><span>OpenCode</span> · <span class="num">sk-…1033</span></div>
+      </td>
+      <td class="acc-fam">OpenCode</td>
+      <td><span class="badge ">待确认</span></td>
+      <td class="col-num">
+        <span class="muted">—</span>
+      </td>
+      <td class="col-num muted">▸</td>
+    </tr>
+<tr class="is-clickable" data-account-row="acc-35">
+      <td>
+        <div class="acc-name">团队共用 35</div>
+        <div class="acc-sub"><span>Ollama</span> · <span class="num">sk-…1034</span></div>
+      </td>
+      <td class="acc-fam">Ollama</td>
+      <td><span class="badge badge--success">正常</span></td>
+      <td class="col-num">
+        <div class="meter-row"><div class="meter"><div class="meter-fill is-bad" style="width:91%"></div></div><span class="num">91%</span></div>
+      </td>
+      <td class="col-num muted">▸</td>
+    </tr>
+<tr class="is-clickable" data-account-row="acc-36">
+      <td>
+        <div class="acc-name">临时验证 36</div>
+        <div class="acc-sub"><span>OpenCode</span> · <span class="num">sk-…1035</span></div>
+      </td>
+      <td class="acc-fam">OpenCode</td>
+      <td><span class="badge badge--success">正常</span></td>
+      <td class="col-num">
+        <div class="meter-row"><div class="meter"><div class="meter-fill" style="width:45%"></div></div><span class="num">45%</span></div>
+      </td>
+      <td class="col-num muted">▸</td>
+    </tr>
+<tr class="is-clickable" data-account-row="acc-37">
+      <td>
+        <div class="acc-name">主账号 37</div>
+        <div class="acc-sub"><span>Ollama</span> · <span class="num">sk-…1036</span></div>
+      </td>
+      <td class="acc-fam">Ollama</td>
+      <td><span class="badge badge--success">正常</span></td>
+      <td class="col-num">
+        <div class="meter-row"><div class="meter"><div class="meter-fill" style="width:12%"></div></div><span class="num">12%</span></div>
+      </td>
+      <td class="col-num muted">▸</td>
+    </tr>
+<tr class="is-clickable" data-account-row="acc-38">
+      <td>
+        <div class="acc-name">备用 1 38</div>
+        <div class="acc-sub"><span>OpenCode</span> · <span class="num">sk-…1037</span></div>
+      </td>
+      <td class="acc-fam">OpenCode</td>
+      <td><span class="badge badge--success">正常</span></td>
+      <td class="col-num">
+        <div class="meter-row"><div class="meter"><div class="meter-fill" style="width:45%"></div></div><span class="num">45%</span></div>
+      </td>
+      <td class="col-num muted">▸</td>
+    </tr>
+<tr class="is-clickable" data-account-row="acc-39">
+      <td>
+        <div class="acc-name">备用 2 39</div>
+        <div class="acc-sub"><span>Ollama</span> · <span class="num">sk-…1038</span></div>
+      </td>
+      <td class="acc-fam">Ollama</td>
+      <td><span class="badge badge--warning">即将过期</span></td>
+      <td class="col-num">
+        <span class="muted">—</span>
+      </td>
+      <td class="col-num muted">▸</td>
+    </tr>
+<tr class="is-clickable" data-account-row="acc-40">
+      <td>
+        <div class="acc-name">小号 A 40</div>
+        <div class="acc-sub"><span>OpenCode</span> · <span class="num">sk-…1039</span></div>
+      </td>
+      <td class="acc-fam">OpenCode</td>
+      <td><span class="badge badge--success">正常</span></td>
+      <td class="col-num">
+        <div class="meter-row"><div class="meter"><div class="meter-fill" style="width:45%"></div></div><span class="num">45%</span></div>
+      </td>
+      <td class="col-num muted">▸</td>
+    </tr>
+<tr class="is-clickable" data-account-row="acc-41">
+      <td>
+        <div class="acc-name">小号 B 41</div>
+        <div class="acc-sub"><span>Ollama</span> · <span class="num">sk-…1040</span></div>
+      </td>
+      <td class="acc-fam">Ollama</td>
+      <td><span class="badge badge--success">正常</span></td>
+      <td class="col-num">
+        <div class="meter-row"><div class="meter"><div class="meter-fill is-warn" style="width:78%"></div></div><span class="num">78%</span></div>
+      </td>
+      <td class="col-num muted">▸</td>
+    </tr>
+<tr class="is-clickable" data-account-row="acc-42">
+      <td>
+        <div class="acc-name">免费额度 1 42</div>
+        <div class="acc-sub"><span>OpenCode</span> · <span class="num">sk-…1041</span></div>
+      </td>
+      <td class="acc-fam">OpenCode</td>
+      <td><span class="badge badge--success">正常</span></td>
+      <td class="col-num">
+        <div class="meter-row"><div class="meter"><div class="meter-fill" style="width:12%"></div></div><span class="num">12%</span></div>
+      </td>
+      <td class="col-num muted">▸</td>
+    </tr>
+<tr class="is-clickable" data-account-row="acc-43">
+      <td>
+        <div class="acc-name">免费额度 2 43</div>
+        <div class="acc-sub"><span>Ollama</span> · <span class="num">sk-…1042</span></div>
+      </td>
+      <td class="acc-fam">Ollama</td>
+      <td><span class="badge badge--danger">凭据失效</span></td>
+      <td class="col-num">
+        <div class="meter-row"><div class="meter"><div class="meter-fill" style="width:60%"></div></div><span class="num">60%</span></div>
+      </td>
+      <td class="col-num muted">▸</td>
+    </tr>
+<tr class="is-clickable" data-account-row="acc-44">
+      <td>
+        <div class="acc-name">测试号 44</div>
+        <div class="acc-sub"><span>OpenCode</span> · <span class="num">sk-…1043</span></div>
+      </td>
+      <td class="acc-fam">OpenCode</td>
+      <td><span class="badge badge--danger">凭据失效</span></td>
+      <td class="col-num">
+        <div class="meter-row"><div class="meter"><div class="meter-fill" style="width:28%"></div></div><span class="num">28%</span></div>
+      </td>
+      <td class="col-num muted">▸</td>
+    </tr>
+<tr class="is-clickable" data-account-row="acc-45">
+      <td>
+        <div class="acc-name">国际版 45</div>
+        <div class="acc-sub"><span>Ollama</span> · <span class="num">sk-…1044</span></div>
+      </td>
+      <td class="acc-fam">Ollama</td>
+      <td><span class="badge badge--danger">凭据失效</span></td>
+      <td class="col-num">
+        <div class="meter-row"><div class="meter"><div class="meter-fill" style="width:60%"></div></div><span class="num">60%</span></div>
+      </td>
+      <td class="col-num muted">▸</td>
+    </tr>
+<tr class="is-clickable" data-account-row="acc-46">
+      <td>
+        <div class="acc-name">国内版 46</div>
+        <div class="acc-sub"><span>OpenCode</span> · <span class="num">sk-…1045</span></div>
+      </td>
+      <td class="acc-fam">OpenCode</td>
+      <td><span class="badge badge--danger">凭据失效</span></td>
+      <td class="col-num">
+        <div class="meter-row"><div class="meter"><div class="meter-fill is-warn" style="width:78%"></div></div><span class="num">78%</span></div>
+      </td>
+      <td class="col-num muted">▸</td>
+    </tr>
+<tr class="is-clickable" data-account-row="acc-47">
+      <td>
+        <div class="acc-name">团队共用 47</div>
+        <div class="acc-sub"><span>Ollama</span> · <span class="num">sk-…1046</span></div>
+      </td>
+      <td class="acc-fam">Ollama</td>
+      <td><span class="badge badge--success">正常</span></td>
+      <td class="col-num">
+        <div class="meter-row"><div class="meter"><div class="meter-fill" style="width:45%"></div></div><span class="num">45%</span></div>
+      </td>
+      <td class="col-num muted">▸</td>
+    </tr>
+<tr class="is-clickable" data-account-row="acc-48">
+      <td>
+        <div class="acc-name">临时验证 48</div>
+        <div class="acc-sub"><span>OpenCode</span> · <span class="num">sk-…1047</span></div>
+      </td>
+      <td class="acc-fam">OpenCode</td>
+      <td><span class="badge badge--success">正常</span></td>
+      <td class="col-num">
+        <div class="meter-row"><div class="meter"><div class="meter-fill" style="width:12%"></div></div><span class="num">12%</span></div>
+      </td>
+      <td class="col-num muted">▸</td>
+    </tr>
+<tr class="is-clickable" data-account-row="acc-49">
+      <td>
+        <div class="acc-name">主账号 49</div>
+        <div class="acc-sub"><span>Ollama</span> · <span class="num">sk-…1048</span></div>
+      </td>
+      <td class="acc-fam">Ollama</td>
+      <td><span class="badge badge--success">正常</span></td>
+      <td class="col-num">
+        <div class="meter-row"><div class="meter"><div class="meter-fill" style="width:60%"></div></div><span class="num">60%</span></div>
+      </td>
+      <td class="col-num muted">▸</td>
+    </tr>
+<tr class="is-clickable" data-account-row="acc-50">
+      <td>
+        <div class="acc-name">备用 1 50</div>
+        <div class="acc-sub"><span>OpenCode</span> · <span class="num">sk-…1049</span></div>
+      </td>
+      <td class="acc-fam">OpenCode</td>
+      <td><span class="badge badge--success">正常</span></td>
+      <td class="col-num">
+        <span class="muted">—</span>
+      </td>
+      <td class="col-num muted">▸</td>
+    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+            <footer class="card__foot" style="justify-content:center">
+              <div class="pager">
+      <button class="pg-btn" type="button" disabled>上一页</button>
+      <button class="pg-btn is-on" type="button"><span class="num">1</span></button>
+      <button class="pg-btn" type="button"><span class="num">2</span></button>
+      <button class="pg-btn" type="button"><span class="num">3</span></button>
+      <span class="pg-gap">…</span>
+      <button class="pg-btn" type="button"><span class="num">23</span></button>
+      <button class="pg-btn" type="button">下一页</button>
+      <span class="bar-spacer"></span>
+      <label class="pg-jump">跳到 <input class="input pg-input" type="number" min="1" max="23" value="1" aria-label="跳转到指定页"> / 23 页</label>
+      <span class="pg-total num">1133 条</span>
+    </div>
+            </footer>
+          </section>
+
+        </div>
       </div>
     </div>
   </section>
