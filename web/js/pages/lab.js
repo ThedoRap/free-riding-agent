@@ -389,17 +389,59 @@ function view(s) {
   const purgeOn = purge.enabled;
   const purgeModels = st.purgeSuppressedModels || Object.keys(st.purgeInjectByModel || {});
   const onCount = [rtkOn, cavemanOn, ponytailOn, purgeOn].filter(Boolean).length;
+
+  // ── 数据带四格的语义修正（task-13 批 3d）──────────────────────────
+  // 改前两处问题（实测 6 种组合得出）：
+  //   ① 「已开启 1 / 4」的分母 4 是 4 个开关（RTK / Caveman / Ponytail / Purge），
+  //      但数据带里只有 2 个能在格子里看到（rtk 藏在「Token 节省器」、purge 有独立格），
+  //      Caveman / Ponytail 完全没有格子 —— 用户看到「2 / 4」却找不到第二个开关。
+  //      → 分母改成直接说「几项」，sub 列出是哪几项。
+  //   ② 「Token 节省器」格只反映 rtkOn 一个布尔，
+  //      且 sub 的「等级 full」在 Caveman 关着时也显示（cavemanLevel 默认就有值）。
+  //      → 改成「开 M/3」把三个子开关聚合成一个数，sub 列出开着的项名。
+  // ── 宽度约束（实测，.strip-sub 是 11px / nowrap / overflow:hidden / ellipsis）──
+  //   「已开启」格可用宽：1440 → 231px、1920 → 351px、2924 → 472px、390 → 157px
+  //   实测「RTK · Cave · Pony」= 90px，全档位都不截断；
+  //   四项全名「RTK / Caveman / Ponytail / Purge」= 175px，390 下会截断。
+  //   所以 ≥3 项时用「N 项已开启」而不是列全名。
+  const LAB_ITEMS = [
+    { on: rtkOn, short: "RTK", full: "Token 节省器" },
+    { on: cavemanOn, short: "Cave", full: "Caveman" },
+    { on: ponytailOn, short: "Pony", full: "Ponytail" },
+    { on: purgeOn, short: "Purge", full: "Purge" },
+  ];
+  const onNames = LAB_ITEMS.filter((x) => x.on).map((x) => x.short);
+  // ≤2 项时列名字（最直观）；≥3 项时换成一个短句，避免 390 下被 ellipsis 截掉后半截
+  const onSub = onCount === 0 ? "无" : onNames.length <= 2 ? onNames.join(" · ") : `${onCount} 项已开启`;
+
+  // Token 节省器的三个子开关（不含 Purge —— Purge 有独立格）
+  const TOKEN_ITEMS = [
+    { on: rtkOn, short: "RTK" },
+    { on: cavemanOn, short: "Cave" },
+    { on: ponytailOn, short: "Pony" },
+  ];
+  const tokenOnCount = TOKEN_ITEMS.filter((x) => x.on).length;
+  const tokenOnNames = TOKEN_ITEMS.filter((x) => x.on).map((x) => x.short);
   return `<div class="stack">
     <div class="strip">
       <div class="strip-cell">
         <div class="strip-label">已开启</div>
-        <div class="strip-value">${onCount} / 4</div>
-        <div class="strip-sub">实验能力</div>
+        <div class="strip-value">${onCount} 项</div>
+        <div class="strip-sub">${onSub}</div>
       </div>
       <div class="strip-cell">
         <div class="strip-label">Token 节省器</div>
-        <div class="strip-value" style="font-size:var(--fs-h2)">${rtkOn ? "开" : "关"}</div>
-        <div class="strip-sub">${st.cavemanLevel ? `等级 ${esc(st.cavemanLevel)}` : "折叠重复输出"}</div>
+        ${/* value 从「开 / 关」改成「开 M/3」：原来只反映 rtkOn，
+              导致 Caveman / Ponytail 开了在数据带上完全看不出来（实测 2/4 时格2 仍显示「开」）。
+              M/3 让三个子开关的聚合第一次可见，不用再加第五个格子。 */ ""}
+        <div class="strip-value" style="font-size:var(--fs-h2)">${tokenOnCount === 0 ? "关" : `开 ${tokenOnCount}/3`}</div>
+        ${/* sub 只在 Caveman 真开着时才显示等级。
+              改前是 `st.cavemanLevel ? "等级 " + level : ...` —— 而 cavemanLevel 默认就是 "full"，
+              所以 Caveman 关着时也会显示「等级 full」，与 value「关」自相矛盾（实测确认）。
+              Caveman 开时把等级追加到项名后面，不额外占一行。 */ ""}
+        <div class="strip-sub">${tokenOnCount === 0
+          ? "3 项均关闭"
+          : `${tokenOnNames.join(" · ")}${cavemanOn && st.cavemanLevel ? ` · 等级 ${esc(st.cavemanLevel)}` : ""}`}</div>
       </div>
       <div class="strip-cell">
         <div class="strip-label">Purge 清洗</div>
