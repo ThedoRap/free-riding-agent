@@ -1,0 +1,223 @@
+V3YXkuYWNjb3VudC52MS5VcGRhdGVQcm9maWxlUmVxdWVzdBouLmtpbWkuZ2F0ZXdheS5hY2NvdW50LnYxLlVwZGF0ZVByb2ZpbGVSZXNwb25zZRKVAQoMVXBsb2FkQXZhdGFyEiwua2ltaS5nYXRld2F5LmFjY291bnQudjEuVXBsb2FkQXZhdGFyUmVxdWVzdBotLmtpbWkuZ2F0ZXdheS5hY2NvdW50LnYxLlVwbG9hZEF2YXRhclJlc3BvbnNlIiaC0+STAiA6BGZvcm0iGC91c2VyL2ZpbGUvdXBsb2FkL2F2YXRhcigBEm4KDUpvaW5Xb3Jrc3BhY2USLS5raW1pLmdhdGV3YXkuYWNjb3VudC52MS5Kb2luV29ya3NwYWNlUmVxdWVzdBouLmtpbWkuZ2F0ZXdheS5hY2NvdW50LnYxLkpvaW5Xb3Jrc3BhY2VSZXNwb25zZRJ0Cg9Td2l0Y2hXb3Jrc3BhY2USLy5raW1pLmdhdGV3YXkuYWNjb3VudC52MS5Td2l0Y2hXb3Jrc3BhY2VSZXF1ZXN0GjAua2ltaS5nYXRld2F5LmFjY291bnQudjEuU3dpdGNoV29ya3NwYWNlUmVzcG9uc2UScQoOTGlzdFdvcmtzcGFjZXMSLi5raW1pLmdhdGV3YXkuYWNjb3VudC52MS5MaXN0V29ya3NwYWNlc1JlcXVlc3QaLy5raW1pLmdhdGV3YXkuYWNjb3VudC52MS5MaXN0V29ya3NwYWNlc1Jlc3BvbnNlYgZwcm90bzM", [_0x35b010, _0x24d97b, _0x16ddcc, _0x3ad728, _0x250a92]), _0x124339 = _0x416dd9(_0x4d3a14, 0), _0x445387 = "AccountV2Transport";
+let _0x278a18 = null;
+function _0x5c7d97() {
+  const _0x206b17 = _0x407d9e;
+  if (!_0x278a18) throw new Error("[AccountV2Transport] setupAccountV2Service() must be called before any request");
+  return _0x278a18;
+}
+function _0x3f3919(_0x359264, _0xadf6d4, _0x1194aa) {
+  const _0x523319 = _0x407d9e;
+  _0x359264["set"]("x-msh-device-id", _0x1194aa["webId"]), _0x1194aa["ssid"] ? _0x359264["set"]("x-msh-session-id", _0x1194aa["ssid"]) : _0x359264["delete"]("x-msh-session-id"), _0xadf6d4["x-msh-device-id"] = _0x1194aa["webId"], _0xadf6d4["x-msh-session-id"] = _0x1194aa["ssid"] || null;
+}
+function _0x5cbf56(_0x186187) {
+  const _0x27fe7f = _0x407d9e;
+  return _0x186187 ? "present" : "absent";
+}
+function _0x490a40(_0x5d43a0, _0x2c0bd2) {
+  const _0x1b25a9 = _0x35669c(_0x5d43a0);
+  _0x1b25a9 !== null && _0x436bb2(_0x1b25a9, _0x411e44(_0x2c0bd2));
+}
+async function _0x13223f(_0xfce00, _0xe3aa91, _0x55ac2f, _0x27d0b2, _0x4321bf, _0x2d61fa, _0x41e501) {
+  const _0x43fa6c = _0x407d9e;
+  if (_0x2d61fa !== "access" || _0x41e501?.["explicitAccessToken"]) return void 0;
+  try {
+    return await _0x40e6e2(_0xfce00, _0xe3aa91, _0x55ac2f, _0x27d0b2, _0x4321bf);
+  } catch (_0x22c456) {
+    _0x490a40(_0x22c456, _0x27d0b2["Authorization"]);
+    throw _0x22c456;
+  }
+}
+function _0x399f62(_0x106571, _0x727768) {
+  return [(_0x5af11b) => async (_0x264e01) => {
+    const _0x266ed1 = _0x20b7, { tokenStore: _0x3d9b63, cookieWatcher: _0x3f847c } = _0x5c7d97(), _0x33dee9 = { "requestLogId": _0x221f6c(), "startedAt": Date["now"](), "Authorization": null };
+    if (_0x727768?.["explicitAccessToken"]) _0x33dee9[_0x266ed1(19844)] = _0x266ed1(6347) + _0x727768[_0x266ed1(20088)], _0x264e01[_0x266ed1(12296)][_0x266ed1(2652)](_0x266ed1(19844), _0x33dee9[_0x266ed1(19844)]);
+    else {
+      if (_0x106571 === _0x266ed1(21790)) {
+        const _0x4f09f3 = await _0x3d9b63[_0x266ed1(10958)]();
+        _0x4f09f3 && (_0x33dee9[_0x266ed1(19844)] = "Bearer " + _0x4f09f3, _0x264e01[_0x266ed1(12296)]["set"](_0x266ed1(19844), _0x33dee9[_0x266ed1(19844)]));
+      } else {
+        if (_0x106571 === "anonymous") {
+          const _0x3b7a0e = _0x3d9b63["get"]("anonymous_access_token");
+          _0x3b7a0e && (_0x33dee9[_0x266ed1(19844)] = _0x266ed1(6347) + _0x3b7a0e, _0x264e01[_0x266ed1(12296)][_0x266ed1(2652)]("Authorization", _0x33dee9[_0x266ed1(19844)]));
+        }
+      }
+    }
+    Object[_0x266ed1(19571)](_0x33dee9, await _0x2e1162(_0x264e01, _0x3f847c, _0x3d9b63["get"]("msh_user_id")));
+    _0x727768?.["deviceIdentity"] && _0x3f3919(_0x264e01["header"], _0x33dee9, _0x727768["deviceIdentity"]);
+    _0x4087a3["info"](_0x445387, _0x266ed1(11368) + String(_0x33dee9[_0x266ed1(9842)]) + _0x266ed1(6333) + _0x106571 + _0x266ed1(11063) + _0x5a587b(_0x264e01[_0x266ed1(3138)]) + " authPresent=" + _0x5cbf56(_0x33dee9[_0x266ed1(19844)]));
+    try {
+      const _0x42788c = await _0x5af11b(_0x264e01);
+      return _0x4087a3[_0x266ed1(13220)](_0x445387, _0x266ed1(11368) + String(_0x33dee9[_0x266ed1(9842)]) + _0x266ed1(13645) + (Date["now"]() - _0x33dee9[_0x266ed1(5084)]) + _0x266ed1(17438) + _0x106571 + " url=" + _0x5a587b(_0x264e01[_0x266ed1(3138)]) + _0x266ed1(15559)), _0x42788c;
+    } catch (_0x3df7a6) {
+      _0x490a40(_0x3df7a6, _0x33dee9[_0x266ed1(19844)]);
+      const _0x82b533 = await _0x13223f(_0x5af11b, _0x264e01, _0x3d9b63, _0x33dee9, _0x3df7a6, _0x106571, _0x727768);
+      if (_0x82b533) return _0x82b533;
+      _0x4087a3[_0x266ed1(3133)](_0x445387, _0x266ed1(11368) + String(_0x33dee9[_0x266ed1(9842)]) + _0x266ed1(5576) + (Date[_0x266ed1(8122)]() - _0x33dee9["startedAt"]) + _0x266ed1(17438) + _0x106571 + _0x266ed1(11063) + _0x5a587b(_0x264e01[_0x266ed1(3138)]) + _0x266ed1(623) + _0xfede2f(_0x3df7a6) + " net=" + (_0x2a102a(_0x3df7a6) ?? "-") + _0x266ed1(19985));
+      throw _0x3df7a6;
+    }
+  }];
+}
+function _0x2a1c47(_0x405ab7, _0x564c6f, _0x4429c5) {
+  const _0x454a0b = _0x407d9e;
+  return _0x40d0cd({ "baseUrl": _0x564c6f, "fetch": _0x2e737d, "useBinaryFormat": _0x34782a("KIMI_CAPTURE") !== "1", "jsonOptions": { "useProtoFieldName": !![] }, "interceptors": _0x399f62(_0x405ab7, _0x4429c5) });
+}
+const _0x38c723 = "https://auth.kimi.com/api", _0xb1ad29 = "https://auth.dev.kimi.team/api", _0x199782 = /* @__PURE__ */ new Set(["auth.kimi.com", "auth.dev.kimi.team", "auth-oversea.dev.kimi.team", "auth.kimi.ai"]), _0xd3f6c8 = /^kdm-[a-z0-9-]+-account-gateway\.dev\.kimi\.team$/u;
+function _0x1fa06c(_0x1b8a93) {
+  const _0x48aaff = _0x407d9e;
+  let _0x2291e4;
+  try {
+    _0x2291e4 = new URL(_0x1b8a93);
+  } catch {
+    throw new Error("KIMI_ACCOUNT_GATEWAY_URL must be an absolute HTTPS URL");
+  }
+  if (_0x2291e4["protocol"] !== "https:") throw new Error("KIMI_ACCOUNT_GATEWAY_URL must use HTTPS");
+  const _0x8f4774 = _0x199782["has"](_0x2291e4["hostname"]) || _0xd3f6c8["test"](_0x2291e4["hostname"]);
+  if (!_0x8f4774) throw new Error("KIMI_ACCOUNT_GATEWAY_URL must use an approved account-gateway host");
+  if (_0x2291e4["username"] || _0x2291e4["password"] || _0x2291e4["port"] || _0x2291e4["pathname"] !== "" && _0x2291e4["pathname"] !== "/" || _0x2291e4["search"] || _0x2291e4["hash"]) throw new Error("KIMI_ACCOUNT_GATEWAY_URL must contain only an approved HTTPS origin");
+  return _0x2291e4["origin"] + "/api";
+}
+function _0x27c0ac(_0x21b065) {
+  const _0x256b8b = _0x407d9e;
+  return _0x21b065 === "kimi.kimi.team" || _0x21b065["endsWith"](".dev.kimi.team") || _0x21b065["endsWith"](".agent.kimi.team");
+}
+function _0x4e40f0() {
+  const _0x30dc4e = _0x407d9e, _0x232b5a = _0x34782a(_0x30dc4e(17505))?.["trim"]();
+  if (_0x232b5a) return _0x1fa06c(_0x232b5a);
+  try {
+    const _0x5c87dc = new URL(_0x4e12e8())[_0x30dc4e(16122)];
+    if (_0x42e091(_0x5c87dc)) {
+      const _0x5a4ba8 = _0x3efb15(_0x5c87dc);
+      if (_0x5a4ba8) return _0x5a4ba8;
+    }
+    if (_0x27c0ac(_0x5c87dc)) return _0xb1ad29;
+  } catch {
+  }
+  return _0x38c723;
+}
+function _0xbb79fc(_0x2189fc) {
+  const _0x5949de = _0x407d9e;
+  _0x34782a("KIMI_ACCOUNT_GATEWAY_URL")?.["trim"]() && _0x4e40f0(), _0x278a18 = _0x2189fc, _0x4087a3["info"](_0x445387, "Initialized");
+}
+function _0x1d15ea(_0x30fbad) {
+  const _0x25b5ce = _0x407d9e;
+  return _0x30fbad["typeName"]["startsWith"]("account.gateway.") ? _0x4e40f0() : _0x5cba61("kimi");
+}
+function _0x30716c(_0x142c31, _0x511b97, _0x25077e) {
+  return _0x47a1dc(_0x142c31, _0x2a1c47(_0x511b97, _0x1d15ea(_0x142c31), _0x25077e));
+}
+const _0x33e903 = 15e3;
+let _0x4641ab = null;
+function _0x1c26a5(_0x2a0217) {
+  _0x4641ab = _0x2a0217, _0xbb79fc(_0x2a0217);
+}
+function _0x48d606() {
+  const _0x2f0e4e = _0x407d9e;
+  if (!_0x4641ab) throw new Error("[AccountV2Service] setupAccountV2Service() must be called before any request");
+  return _0x4641ab;
+}
+function _0x3d432d() {
+  const _0x4978a2 = _0x407d9e;
+  return { "signal": AbortSignal["timeout"](_0x33e903) };
+}
+function _0x533917(_0x3ad01b) {
+  const _0x1e91fa = _0x407d9e;
+  return _0x3ad01b["replace"](/^\+/u, "");
+}
+function _0x3402c2(_0x5e0012) {
+  return _0x30716c(_0x4986fe, _0x5e0012);
+}
+function _0x2d7163(_0x341d59) {
+  return _0x30716c(_0x3d71a2, _0x341d59);
+}
+function _0x36bd95(_0x33b20d) {
+  return _0x30716c(_0x2e9c57, _0x33b20d);
+}
+async function _0x4810b7(_0x2053a2) {
+  const _0x567761 = _0x407d9e;
+  await _0x2d7163("none")["sendVerifyCode"]({ "scene": _0x2053a2["scene"] === "login" ? _0x292fde["LOGIN"] : _0x292fde["BIND_PHONE"], "phone": { "countryCode": _0x533917(_0x2053a2["countryCode"]), "number": _0x2053a2["phone"] }, "captcha": _0x2053a2["captcha"] }, _0x3d432d());
+}
+async function _0x44be88() {
+  const _0x476d60 = _0x407d9e, _0x24f739 = await _0x2d7163(_0x476d60(10906))[_0x476d60(11318)]({}, _0x3d432d());
+  return _0x24f739["countries"]["map"]((_0x527837) => ({ "name": _0x527837[_0x476d60(13842)], "countryCode": _0x527837["countryCode"], "locale": _0x527837["locale"] }));
+}
+async function _0x32a70b(_0x1b7866) {
+  const _0x399266 = _0x407d9e, _0x1b09a5 = await _0x3402c2(_0x399266(10906))[_0x399266(2634)]({ "phone": { "countryCode": _0x533917(_0x1b7866[_0x399266(11562)]), "number": _0x1b7866[_0x399266(18004)] }, "verifyCode": _0x1b7866[_0x399266(20676)] }, _0x3d432d());
+  return { "accessToken": _0x1b09a5[_0x399266(3149)], "refreshToken": _0x1b09a5[_0x399266(1869)], "newUser": _0x1b09a5["newUser"], "userId": _0x1b09a5["userId"] };
+}
+async function _0x23139c(_0x3df11e) {
+  const _0x55f988 = _0x407d9e, _0x175b4b = await _0x3402c2(_0x55f988(10906))[_0x55f988(8954)]({ "credential": { "thirdParty": _0x3df11e[_0x55f988(11950)], "code": _0x3df11e[_0x55f988(6828)] } }, _0x3d432d());
+  return { "accessToken": _0x175b4b[_0x55f988(3149)], "refreshToken": _0x175b4b[_0x55f988(1869)], "newUser": _0x175b4b[_0x55f988(21760)], "userId": _0x175b4b[_0x55f988(14512)] };
+}
+async function _0x2b93b3() {
+  const _0x36d44e = _0x407d9e, _0x4631d1 = await _0x3402c2(_0x36d44e(10906))[_0x36d44e(5114)]({}, _0x3d432d());
+  return { "code": _0x4631d1["code"] };
+}
+const _0x38954e = { [_0x3003e6["UNSPECIFIED"]]: "pending", [_0x3003e6["PENDING"]]: "pending", [_0x3003e6["SCANNED"]]: "scanned", [_0x3003e6["EXPIRED"]]: "expired", [_0x3003e6["SUCCESS"]]: "success" };
+async function _0x3714a2(_0xf94716) {
+  const _0x43ae5d = _0x407d9e, _0x48f604 = await _0x3402c2(_0x43ae5d(10906))[_0x43ae5d(6525)]({ "code": _0xf94716 }, _0x3d432d());
+  return { "status": _0x38954e[_0x48f604["status"]], "accessToken": _0x48f604[_0x43ae5d(3149)], "refreshToken": _0x48f604[_0x43ae5d(1869)], "userId": _0x48f604[_0x43ae5d(14512)] };
+}
+async function _0x1e2d6d(_0x43c50b) {
+  const _0x3a6be2 = _0x407d9e, _0x22cdc3 = await _0x3402c2(_0x3a6be2(2501))[_0x3a6be2(1869)]({ "refreshToken": _0x43c50b }, _0x3d432d());
+  return { "accessToken": _0x22cdc3[_0x3a6be2(3149)], "refreshToken": _0x22cdc3[_0x3a6be2(1869)] };
+}
+async function _0xfd334d() {
+  const _0x24bbf5 = _0x407d9e, { tokenStore: _0x381037 } = _0x48d606(), _0x124f3d = await _0x381037[_0x24bbf5(10958)](!![]), _0x11e76a = _0x381037["get"](_0x24bbf5(11128));
+  if (!_0x124f3d || !_0x11e76a) return null;
+  return { "accessToken": _0x124f3d, "refreshToken": _0x11e76a };
+}
+async function _0x250402() {
+  const _0x43395c = _0x407d9e;
+  await _0x3402c2("access")["logout"]({}, _0x3d432d());
+}
+const _0x27b1d9 = { "bind_phone": _0x48d17e["BIND_PHONE"], "verify_current_phone": _0x48d17e["VERIFY_CURRENT_PHONE"], "rebind_phone": _0x48d17e["REBIND_PHONE"], "deactivate_account": _0x48d17e["DEACTIVATE_ACCOUNT"] };
+async function _0x4060c1(_0x39493a) {
+  const _0x2738a6 = _0x407d9e;
+  await _0x36bd95("access")["sendVerifyCode"]({ "scene": _0x27b1d9[_0x39493a["scene"]], ..._0x39493a["phone"] ? { "phone": { "countryCode": _0x533917(_0x39493a["phone"]["countryCode"]), "number": _0x39493a["phone"]["number"] } } : {}, ..._0x39493a["captcha"] ? { "captcha": _0x39493a["captcha"] } : {} }, _0x3d432d());
+}
+const _0x3660d9 = { [_0x4099d3["UNSPECIFIED"]]: void 0, [_0x4099d3["WECHAT"]]: "wechat", [_0x4099d3["GOOGLE"]]: "google", [_0x4099d3["APPLE"]]: "apple", [_0x4099d3["HUAWEI"]]: "huawei", [_0x4099d3["EMAIL"]]: "email", [_0x4099d3["WORKOS"]]: void 0 };
+async function _0x9c9b91() {
+  const _0x4d04e0 = _0x407d9e, _0x410077 = await _0x36bd95("access")[_0x4d04e0(21694)]({}, _0x3d432d());
+  return _0x410077[_0x4d04e0(7740)][_0x4d04e0(18045)]((_0x19f55e) => {
+    const _0x1d38ea = _0x4d04e0, _0x528bfa = _0x3660d9[_0x19f55e["thirdParty"]];
+    if (_0x528bfa === void 0) return [];
+    return [{ "thirdParty": _0x528bfa, "unionId": _0x19f55e[_0x1d38ea(20611)], "nickname": _0x19f55e[_0x1d38ea(4855)], "avatar": _0x19f55e[_0x1d38ea(13168)], "email": _0x19f55e["email"], "bindTime": _0x19f55e[_0x1d38ea(17935)] ? _0x3247f8(_0x19f55e["bindTime"])[_0x1d38ea(21331)]() : void 0 }];
+  });
+}
+async function _0x2a90a4() {
+  const _0x11ca58 = _0x407d9e;
+  await _0x36bd95("access")["deactivateAccount"]({}, _0x3d432d());
+}
+async function _0xb4357(_0x5ab563) {
+  const _0x131367 = _0x407d9e;
+  await _0x30716c(_0x2aef6b, "access", { "deviceIdentity": _0x5ab563 })["registerDevice"]({}, _0x3d432d());
+}
+function _0x52c356(_0x4a19b7) {
+  const _0x4af7ed = _0x407d9e;
+  switch (_0x4a19b7) {
+    case _0x532419["CN"]:
+      return "china";
+    case _0x532419["OVERSEA"]:
+      return "overseas";
+    default:
+      return null;
+  }
+}
+async function _0x1a38fa(_0x1178bf) {
+  const _0xe21028 = _0x407d9e, _0x3301d0 = await _0x30716c(_0x124339, _0xe21028(21790), { "explicitAccessToken": _0x1178bf })[_0xe21028(9785)]({}, _0x3d432d()), _0x28567f = _0x3301d0["user"]?.["id"] ?? "";
+  if (!_0x28567f) throw new Error(_0xe21028(4207));
+  return { "id": _0x28567f, "globalId": _0x3301d0[_0xe21028(1140)]?.["globalId"] ?? "", "region": _0x52c356(_0x3301d0[_0xe21028(1140)]?.["region"]) };
+}
+async function _0xb50183(_0x5a6c06) {
+  const _0x42c291 = _0x407d9e;
+  await _0x30716c(_0x124339, "access", { "explicitAccessToken": _0x5a6c06 })["listWorkspaces"]({}, _0x3d432d());
+}
+const _0x4ae632 = _0x1781e9(app["getPath"]("userData"), "bridge-store"), _0x377275 = _0x1781e9(_0x4ae632, "token-store.json");
+function _0x24dfa7(_0x2ae7bb) {
+  const _0x549e7f = _0x407d9e;
+  return typeof _0x2ae7bb?.["userId"] === "string" && _0x50e00d(_0x2ae7bb["region"]) ? { "userId": _0x2ae7bb["userId"], "region": _0x2ae7bb["region"] } : null;
+}
+const _0x127b07 = "fallthrough_to_rest";
+class _0x248020 {
+  ["cache"] = /* @__PURE__ */ new Map();
+  ["accountRegion"] = null

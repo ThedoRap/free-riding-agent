@@ -55,21 +55,28 @@ deploy-*.mjs
 verify-*.mjs
 *.live.mjs
 
-# ── 逆向分析产物（保留在本地，不进仓库）──────────────────
-protocol/kimi-desktop/evidence-bundle.json
-protocol/kimi-desktop/REVERSE.md
-protocol/kimi-desktop/proto-descriptors.txt
-protocol/kimi-desktop/accountv2-transport.excerpt.txt
-templates/qoder-baseprompt.json
+# ── 逆向协议知识（必须提交，不是"产物"）────────────────────
+# 判据是「删掉会不会让系统不可用 / 会不会让后续维护退化成从零逆向」：
+#
+# ① 运行时硬依赖：gateway/qoder.js:57 用 readFileSync 读它。
+#    缺了 Qoder 渠道的 basePrompt 直接崩 —— 不是"复现困难"，是"不能用"。
+# ② 协议知识：gateway/kimiwork.js 的 883 个字段映射、gateway/baidu-sig.js 的
+#    sig 算法复刻，注释里逐条写着「逐字核对自 protocol/*/REVERSE.md」。
+#    删掉代码仍能跑，但上游协议一变就只能从零逆向。
+#
+# gitignore 的限制：父目录被忽略时，`!` 无法救回子文件。
+# 所以先放行目录（!protocol/*/），再按需忽略具体大文件（见本节末尾）。
+!templates/qoder-baseprompt.json
+!protocol/*/
+!protocol/*/REVERSE.md
+!protocol/baidu-passport/moonshad-reference.js
+!protocol/kimi-desktop/proto-descriptors.txt
+!protocol/kimi-desktop/accountv2-transport.excerpt.txt
 
-# ── 逆向分析产物（保留在本地，不进仓库）──────────────────
-# protocol/ 下只有 anthropic.js 是源码，其余是逆向笔记与抓包
-protocol/*/
-protocol/baidu-passport/
-protocol/dumate-desktop/
-protocol/kimi-coding/
-protocol/kimi-desktop/
-protocol/xiaohuanxiong-desktop/
+# ── 逆向抓包大数据（137MB，本地保留，不入库）────────────────
+# 这是「原始证据包」，不是「可读的协议知识」。137MB 进 git 会拖垮 clone。
+# ⚠ 本地必须保留 —— 它是重新导出 proto-descriptors.txt 的唯一来源。
+protocol/kimi-desktop/evidence-bundle.json
 
 # ── 永久排除：工程产物 / IDE / 缓存 ─────────────────────────
 # 只保留源码与部署所需清单，本机工程状态不进仓库。
