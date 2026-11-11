@@ -4322,6 +4322,24 @@ html[data-route="lab"] .form-row > label {
   white-space: nowrap;
 }
 .mdl-ch .channel-logo { vertical-align: middle; margin-right: 6px; }
+
+/* ── logs 明细表的错误列（task-13 批 3b）──────────────────────────
+   改前该格是内联样式：max-width:220px + word-break:break-word，
+   overflow / white-space / text-overflow 都是默认值（visible / normal / clip）。
+   但 .logs-tbl 的行内单元格在窄视口下会继承 nowrap，
+   实测（1440）列宽 239px、scrollWidth 776px、text-overflow=clip：
+   长错误被硬裁且无省略号，也没有 title，用户拿不到完整错误。
+   这里统一用单行 + ellipsis + title（title 由 JSX 那边给），
+   两个主题同一个规则，不依赖内联样式。
+   为什么是单行而不是多行：日志一行一个请求，多行会把 50 行撑成上百行。 */
+.logs-tbl .logs-err {
+  font-size: 10.5px;
+  color: var(--ink-3);
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .mdl-ch-name { vertical-align: middle; }
 .mdl-none { color: var(--ink-3); }
 

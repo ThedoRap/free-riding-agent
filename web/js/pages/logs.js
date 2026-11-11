@@ -142,7 +142,16 @@ function rowHtml(row) {
           Number(row.cachedTokens) > 0 ? `<div class="muted" style="font-size:9.5px">缓存 ${esc(fmtNum(row.cachedTokens))}</div>` : ""
         }`
       : "—"}</td>
-    <td class="muted" style="font-size:10.5px;max-width:220px;word-break:break-word">${esc(row.error || "")}</td>
+    ${/* 错误列（task-13 批 3b）：
+          改前 overflow:visible + white-space:nowrap —— 文本比列宽时不换行也不省略，
+          实测列宽 239px / scrollWidth 776px / title=null：
+          内容直接被单元格边界硬裁（overflow:visible 会溢出到相邻列上方），
+          而且没有 title，用户看不到完整错误 —— 「找一条失败请求想看原因」这条路径是断的。
+          改后：hover 有 title 全文 + 超宽显示省略号（ellipsis）。
+          为什么不改成多行：错误列表里一行一个请求，多行会把 50 行撑成上百行。
+          为什么不加「点击展开」：logs 表格没有行展开机制，要新增 rowspan 逻辑，
+          收益（看到全文）与 title 重叠，先做最小改动。 */ ""}
+    <td class="logs-err" title="${esc(row.error || "")}">${esc(row.error || "")}</td>
   </tr>`;
 }
 
