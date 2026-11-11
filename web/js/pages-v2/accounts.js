@@ -52,7 +52,8 @@ const state = {
 };
 
 let container = null;
-let bound = false;
+/** 本页所有监听挂在这个 controller 上，destroy 时一次 abort 全清。 */
+let bindAbort = null;
 
 // ════════════════════════════════════════════════════════════
 // 工具
@@ -610,10 +611,17 @@ export async function render(target) {
   state.error = null;
   paint();
 
-  if (!bound) {
-    bound = true;
+  // ── 事件委托：每次 render 重建，destroy 时一次 abort 全清
+  //   ★ 原来的 `let bound = false` + `if (!bound)` 有两个问题：
+  //     ① 模块级布尔不随页面生命周期清 → 上一页的 listener 永不移除
+  //        （#view 是跨页复用的共享 DOM 元素）→ 跨页累积
+  //     ② bound 置 true 后永远不再重新绑定 → 第二次 render 页面点了没反应
+  //   改成「每次 render 先 abort 旧的、再建新的」，幂等。
+  bindAbort?.abort();
+  bindAbort = new AbortController();
+  const sig = { signal: bindAbort.signal };
 
-    target.addEventListener("click", async (e) => {
+  target.addEventListener("click", async (e) => {
       // 行展开：行内交互控件不触发
       const toggle = e.target.closest("[data-account-toggle]");
       if (toggle && !e.target.closest("button, a, select, input, textarea, label")) {
@@ -650,9 +658,9 @@ export async function render(target) {
       if (el.dataset.accountLogs) { toast.info("调用记录：C2 接入"); return; }
       if (el.dataset.editAccount) { toast.info("编辑：C2 接入"); return; }
       if (el.dataset.relogin) { toast.info("重登：C2 接入"); return; }
-    });
+  }, sig);
 
-    target.addEventListener("change", async (e) => {
+  target.addEventListener("change", async (e) => {
       const plan = e.target.closest("[data-opencode-plan]");
       if (plan) { await saveOpencodePlan(plan.dataset.opencodePlan, plan.value, plan); return; }
       const relay = e.target.closest("[data-bind-relay]");
@@ -668,12 +676,13 @@ export async function render(target) {
       if (ipText) { await bindIp(ipText.dataset.bindIp, ipText.value); return; }
       const jump = e.target.closest("[data-page-jump]");
       if (jump) { state.page = Math.min(Math.max(1, Number(jump.value) || 1), 99999); paint(); return; }
-    });
-  }
+  }, sig);
 
   await load();
 }
 
 export function destroy() {
+  // 一次 abort 清掉 click / change 等所有挂在该 signal 上的监听
+  if (bindAbort) { bindAbort.abort(); bindAbort = null; }
   container = null;
 }
