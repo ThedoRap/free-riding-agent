@@ -17,7 +17,8 @@
     "check:staged": "node scripts/check-staged.mjs",
     "prepare": "node scripts/install-git-hooks.mjs",
     "check:frontend": "node scripts/check-frontend-contract.mjs",
-    "check": "node --test && node scripts/check-frontend-contract.mjs"
+    "check": "node --test && node scripts/check-frontend-contract.mjs && node scripts/check-demo-css.mjs",
+    "check:demo-css": "node scripts/check-demo-css.mjs"
   },
   "keywords": [
     "llm-gateway",

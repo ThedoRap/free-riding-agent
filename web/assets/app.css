@@ -1604,3 +1604,129 @@ body.nav-open { overflow: hidden; }
   margin-top: var(--space-3);
   flex-wrap: wrap;
 }
+
+/* ────────────────────────────────────────────────────────────
+   组件 17/17：账号表格与展开行（accounts C1）
+   ────────────────────────────────────────────────────────────
+   ★ 这一组原本只写在 preview.html 的 <style> 里（步骤 1/2 的 demo），
+     没搬进 app.css —— 真实页面第一屏就缺件（坑 ㉝ 第四次复现）。
+   ──────────────────────────────────────────────────────────── */
+
+/* 账号列：主名 + 副行（渠道 · token 尾号） */
+.acc-name { font-size: var(--font-sm); font-weight: var(--weight-medium); color: var(--color-ink-1); }
+.acc-sub { font-size: var(--font-xs); color: var(--color-ink-3); line-height: 1.3; }
+.acc-fam { color: var(--color-ink-2); white-space: nowrap; }
+
+/* 额度条：56px 宽 + 百分比数字 */
+.meter-row { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-2); }
+.meter { width: 56px; height: 6px; border-radius: var(--radius-pill); background: var(--color-bg-soft); overflow: hidden; flex: 0 0 auto; }
+.meter-fill { height: 100%; border-radius: var(--radius-pill); background: var(--color-accent); }
+.meter-fill.is-warn { background: var(--color-warning); }
+.meter-fill.is-bad { background: var(--color-danger); }
+
+/* 表格本体：账号表比日志表窄，min-width 定 720 */
+.acc-dt { min-width: 720px; }
+
+/* 分页器 */
+.bar-spacer { flex: 1 1 auto; }
+.pager { display: flex; align-items: center; gap: var(--space-1); flex-wrap: wrap; width: 100%; }
+.pg-btn {
+  min-width: var(--size-control-sm);
+  height: var(--size-control-sm);
+  padding: 0 var(--space-2);
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-elev);
+  color: var(--color-ink-2);
+  font-size: var(--font-xs);
+  cursor: pointer;
+}
+.pg-btn.is-on { border-color: var(--color-accent); background: var(--color-accent-soft); color: var(--color-accent); font-weight: var(--weight-medium); }
+.pg-btn:disabled { color: var(--color-ink-4); cursor: not-allowed; }
+.pg-gap { color: var(--color-ink-3); font-size: var(--font-xs); }
+.pg-jump { display: inline-flex; align-items: center; gap: var(--space-1); font-size: var(--font-xs); color: var(--color-ink-3); }
+.pg-input { width: 56px; min-height: var(--size-control-sm); padding: 0 var(--space-2); font-size: var(--font-xs); }
+.pg-total { font-size: var(--font-xs); color: var(--color-ink-3); }
+
+/* 展开行（结构见 pages-v2/accounts.js 的 detailControls / detailActions） */
+.acc-detail {
+  background: var(--color-bg-soft);
+  border-bottom: 1px solid var(--color-line-subtle);
+  padding: var(--space-3) var(--space-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+.acc-detail__meta { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; }
+.acc-detail__usage { display: flex; flex-direction: column; gap: var(--space-1); }
+
+/* 展开行的控件区（4 组：中继 / 出口 IP / 套餐 / OpenDesign） */
+.acc-detail__controls { display: flex; flex-wrap: wrap; gap: var(--space-3) var(--space-4); align-items: center; }
+.ctrl { display: inline-flex; align-items: center; gap: var(--space-2); min-width: 0; max-width: 100%; flex-wrap: nowrap; }
+.ctrl--wide { width: 100%; }
+.ctrl__k { font-size: var(--font-xs); color: var(--color-ink-3); white-space: nowrap; }
+.ctrl__select { min-height: var(--size-control-sm); font-size: var(--font-xs); padding: 0 var(--space-2); }
+.ctrl__input { min-height: var(--size-control-sm); font-size: var(--font-xs); padding: 0 var(--space-2); min-width: 0; flex: 0 1 auto; }
+
+/* 展开行的动作区：次操作 ghost+400+ink-3，主操作 描边+600 */
+.acc-detail__actions { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); }
+.act-secondary { font-weight: var(--weight-regular); color: var(--color-ink-3); }
+.act-secondary:hover { color: var(--color-ink-1); }
+.act-main { font-weight: var(--weight-semibold); border-color: var(--color-line-strong); }
+
+/* 用量条（展开行里） */
+.quota-bars { display: flex; flex-direction: column; gap: var(--space-1); }
+.quota-row { display: flex; align-items: center; gap: var(--space-2); }
+.quota-row__k { font-size: var(--font-xs); color: var(--color-ink-3); min-width: 96px; }
+.quota-more summary { font-size: var(--font-xs); color: var(--color-ink-3); cursor: pointer; padding: var(--space-1) 0; }
+.quota-more summary:hover { color: var(--color-ink-2); }
+
+/* 窄屏隐藏次级按钮（page-head 的 4 个操作里，手机只留 2 个） */
+@media (max-width: 720px) {
+  .btn--hide-sm { display: none; }
+}
+
+/* ────────────────────────────────────────────────────────────
+   组件 18/18：渠道目录卡 + chip 内的 logo/文案 + 用量单行
+   ────────────────────────────────────────────────────────────
+   ★ 这三组原本只在 web/auth-demo.html 与 preview.html 的 <style> 里，
+   app.css 没有 → 真实页面缺件（坑 ㉝ 第五次复现，由 check-demo-css 抓出）。
+   ──────────────────────────────────────────────────────────── */
+
+/* 渠道目录卡（弹层 A 的 .channel-wall 用它） */
+.channel-wall { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: var(--space-2); }
+.channel-card {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  align-items: flex-start;
+  padding: var(--space-3);
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-elev);
+  cursor: pointer;
+  text-align: left;
+}
+.channel-card:hover { border-color: var(--color-line-strong); background: var(--color-bg-hover); }
+.channel-card__name { font-size: var(--font-md); font-weight: var(--weight-medium); color: var(--color-ink-1); }
+.channel-card__meta { font-size: var(--font-xs); color: var(--color-ink-3); }
+
+/* chip 内的 logo 与文案（.chip 本体已在组件 6/17 定义） */
+.chip-logo {
+  display: inline-grid;
+  place-items: center;
+  width: 20px; height: 20px;
+  flex: 0 0 auto;
+  border-radius: 4px;
+  background: var(--color-bg-soft);
+  font-size: var(--font-xs);
+  font-weight: var(--weight-semibold);
+  color: var(--color-ink-2);
+  line-height: 1;
+}
+.chip.is-on .chip-logo { background: var(--color-accent-soft); color: var(--color-accent); }
+.chip-label { font-size: var(--font-sm); }
+
+/* 用量单行（overview 与展开行都可能用） */
+.usage-line { display: flex; align-items: center; gap: var(--space-2); }
+.usage-line__k { font-size: var(--font-xs); color: var(--color-ink-3); min-width: 32px; }

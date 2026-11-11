@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>账号页 · 设计验收（task-15 阶段 C1）</title>
+<link rel="stylesheet" href="./assets/app.css">
+</head>
+<body>
+<div class="app">
+  <aside class="shell-side" id="shell-side">
+    <div class="shell-side-head">
+      <a class="shell-brand" href="#">
+        <span class="shell-brand-mark">白</span>
+        <span class="shell-brand-text"><strong>白嫖 Agent</strong><span>Freeload</span></span>
+      </a>
+    </div>
+    <nav class="shell-nav">
+      <a class="shell-navitem" href="#">总览</a>
+      <a class="shell-navitem is-on" href="#">账号</a>
+      <a class="shell-navitem" href="#">设置</a>
+    </nav>
+  </aside>
+  <div class="app-main">
+    <header class="shell-top">
+      <div class="shell-heading">
+        <span class="shell-eyebrow" id="page-eyebrow">IDENTITIES</span>
+        <h1 class="shell-title" id="page-title">账号</h1>
+        <p class="shell-sub" id="page-subtitle">管理各 provider 账号、渠道与登录</p>
+      </div>
+    </header>
+    <main id="view" class="shell-content" tabindex="-1"></main>
+  </div>
+</div>
+<script type="module">
+import { render } from "./js/pages-v2/accounts.js";
+render(document.getElementById("view"));
+</script>
+</body>
+</html>
