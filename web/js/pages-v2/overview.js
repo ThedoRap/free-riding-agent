@@ -46,6 +46,8 @@ const state = {
 let container = null;
 let pollTimer = null;
 let refreshHandler = null;
+/** 本页所有 document / container 上的监听都挂在这个 controller 上，destroy 时一次 abort 全清。 */
+let bindAbort = null;
 
 /** 最近 5 分钟内有错误 → degraded。阈值取 5 分钟而不是「最近 10 条里有没有错误」：
  *  环形日志里的旧错误不该让一个新启动的网关一直显示异常。 */
@@ -259,22 +261,27 @@ export async function render(target) {
   state.error = null;
   paint();
 
-  // 事件委托：只绑一次（用 target 上的委托，避免重复绑定）
-  if (!target.dataset.bound) {
-    target.dataset.bound = "1";
-    target.addEventListener("click", async (e) => {
-      const retry = e.target.closest('[data-act="retry"]');
-      if (retry) { await refresh(); return; }
-      const copyEl = e.target.closest("[data-copy-text]");
-      if (copyEl) {
-        const { copyText } = await import("../dom.js");
-        if (await copyText(copyEl.dataset.copyText)) toast.success("已复制端点");
-      }
-    });
-  }
+  // ── 事件委托：每次 render 重建，destroy 时一次 abort 全清
+  //   ★ 不用 `dataset.bound` 守卫 —— #view 是跨页复用的共享 DOM 元素，
+  //     dataset 标记不随页面生命周期清除 → 上一页的 listener 永不移除
+  //     → 两个页面都绑 [data-copy-text] → 点一次弹两条 toast。
+  //     实测：overview → settings → 点复制 = ["已复制端点","已复制"] 两条。
+  bindAbort?.abort();
+  bindAbort = new AbortController();
+  const sig = { signal: bindAbort.signal };
+
+  target.addEventListener("click", async (e) => {
+    const retry = e.target.closest('[data-act="retry"]');
+    if (retry) { await refresh(); return; }
+    const copyEl = e.target.closest("[data-copy-text]");
+    if (copyEl) {
+      const { copyText } = await import("../dom.js");
+      if (await copyText(copyEl.dataset.copyText)) toast.success("已复制端点");
+    }
+  }, sig);
 
   refreshHandler = () => refresh();
-  document.addEventListener("app:refresh", refreshHandler);
+  document.addEventListener("app:refresh", refreshHandler, sig);
   await refresh();
   pollTimer = setInterval(refresh, 8000);
 }
@@ -282,7 +289,8 @@ export async function render(target) {
 export function destroy() {
   if (pollTimer) clearInterval(pollTimer);
   pollTimer = null;
-  if (refreshHandler) document.removeEventListener("app:refresh", refreshHandler);
   refreshHandler = null;
+  // 一次 abort 清掉 click / app:refresh 等所有挂在该 signal 上的监听
+  if (bindAbort) { bindAbort.abort(); bindAbort = null; }
   container = null;
 }

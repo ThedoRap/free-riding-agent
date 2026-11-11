@@ -37,7 +37,8 @@ const state = {
 };
 
 let container = null;
-let bound = false;
+/** 本页所有监听挂在这个 controller 上，destroy 时一次 abort 全清。 */
+let bindAbort = null;
 
 /** 运行时长（旧页用 ui.js 的 formatUptime，这里本地实现，不复用旧 DOM 依赖） */
 function formatUptime(sec) {
@@ -373,24 +374,30 @@ export async function render(target) {
   state.error = null;
   paint();
 
-  if (!bound) {
-    bound = true;
-    target.addEventListener("click", async (e) => {
-      const saveBtn = e.target.closest('[data-act="save-settings"]');
-      if (saveBtn) { await save(); return; }
-      const reloadBtn = e.target.closest('[data-act="reload"]');
-      if (reloadBtn) { await load(); return; }
-      const copyEl = e.target.closest("[data-copy-text]");
-      if (copyEl) {
-        const { copyText } = await import("../dom.js");
-        if (await copyText(copyEl.dataset.copyText)) toast.success("已复制");
-      }
-    });
-  }
+  // ── 事件委托：每次 render 重建，destroy 时一次 abort 全清
+  //   ★ 原来的 `bound` 布尔守卫是模块级变量，同样「不随页面生命周期清」：
+  //     第一次 render 置 true，之后再也不绑 → 若 destroy 时不 abort，
+  //     这个 listener 会一直挂在共享的 #view 上。
+  bindAbort?.abort();
+  bindAbort = new AbortController();
+  const sig = { signal: bindAbort.signal };
+
+  target.addEventListener("click", async (e) => {
+    const saveBtn = e.target.closest('[data-act="save-settings"]');
+    if (saveBtn) { await save(); return; }
+    const reloadBtn = e.target.closest('[data-act="reload"]');
+    if (reloadBtn) { await load(); return; }
+    const copyEl = e.target.closest("[data-copy-text]");
+    if (copyEl) {
+      const { copyText } = await import("../dom.js");
+      if (await copyText(copyEl.dataset.copyText)) toast.success("已复制");
+    }
+  }, sig);
 
   await load();
 }
 
 export function destroy() {
+  if (bindAbort) { bindAbort.abort(); bindAbort = null; }
   container = null;
 }
