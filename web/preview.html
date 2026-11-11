@@ -30,9 +30,21 @@
   }
   .pv-stack { display: flex; flex-direction: column; gap: var(--space-3); }
 
-  /* 密度检查区：2096px 容器缩放显示（1440/2096 ≈ 0.6867） */
+  /* 密度检查区：2096px 容器缩放显示（1440/2096 ≈ 0.6867）
+     ── 为什么必须同时加 overflow:hidden + contain + max-width（task-15 实测）
+     ① transform: scale() 只改变绘制，**不改变布局占位宽** ——
+        width:2096 + scale(0.6867) 的元素仍向父容器贡献 2096px 布局宽。
+     ② 只写 overflow:hidden 能裁视觉溢出，但 scrollWidth 仍传播到文档，
+        390 视口下整页报「横向溢出 775px」—— 是这层造成的假阳性。
+     ③ contain: layout paint 让这层成为独立布局/绘制边界，
+        子元素布局尺寸不再传播给外部（实测在 Chrome 下对 scrollWidth
+        传播不完全生效，所以还要配 ④）。
+     ④ max-width: 100% 是最终兜底：即便 contain 没把 2096px 压住，
+        容器自身也不会超过父宽。overflow:hidden 裁掉内部溢出。 */
   .pv-density-shell {
-    overflow: hidden;                     /* 缩放过后的容器保持 1440 宽 */
+    overflow: hidden;
+    contain: layout paint;
+    max-width: 100%;
     border: 1px solid var(--color-line);
     border-radius: var(--radius-lg);
     background: var(--color-bg-soft);
@@ -51,6 +63,16 @@
   }
   .pv-density-inner { padding: var(--space-5) var(--space-6); }
   .pv-density-inner .card { margin-top: var(--space-5); }
+
+  /* settings 两列语义分组（方案 A）。1b 会移进 app.css */
+  .settings-two {
+    display: grid;
+    grid-template-columns: minmax(0, 1.45fr) minmax(280px, 0.9fr);
+    gap: var(--space-4);
+    align-items: start;
+  }
+  .settings-col { display: flex; flex-direction: column; gap: var(--space-4); }
+  @media (max-width: 960px) { .settings-two { grid-template-columns: 1fr; } }
 
   /* kv 列表（1b 会移进 app.css 成为正式组件；这里先内联验证结构） */
   .kv {
@@ -435,6 +457,216 @@
         <div class="error__title">日志加载失败</div>
         <div class="error__text">/api/logs 返回 500：上游网关超时，请稍后重试。</div>
         <button class="btn btn--sm" type="button">重试</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- ══════════ 13. settings 整页结构（方案 A：两列语义分组）══════════ -->
+  <section class="pv-section">
+    <h2><span class="pv-idx">13</span>settings 整页结构（方案 A·两列语义分组）</h2>
+    <p>左列「访问与日志」（安全模型 / 面板登录 / 系统日志），右列「路由与运行」（路由 / 运行信息 / API 端点）。
+      DOM 顺序 = 左列三卡 → 右列三卡，与视觉顺序一致（Tab 顺序不会跳）。</p>
+
+    <div class="pv-density-shell" style="width:1132px">
+      <div class="pv-density-note">1132px 宽，无缩放</div>
+      <div style="padding:var(--space-5) var(--space-6) var(--space-8)">
+        <div style="display:flex;flex-direction:column;gap:var(--space-5)">
+
+          <header class="page-head" id="st-head">
+            <div class="page-head__text">
+              <h1 class="page-head__title">设置</h1>
+              <p class="page-head__desc">安全模型 · 面板登录 · 路由 · 运行信息</p>
+            </div>
+            <div class="page-head__actions">
+              <button class="btn btn--md btn--ghost" type="button">重新加载</button>
+            </div>
+          </header>
+
+          <div class="settings-two" id="st-grid">
+
+            <!-- 左列：访问与日志 -->
+            <div class="settings-col" data-col="left">
+
+              <section class="card" data-card="安全模型">
+                <header class="card__head">
+                  <div class="card__titles">
+                    <div class="card__title">安全模型</div>
+                    <div class="card__desc">多 API Keys 保护 /v1/*（管理入口在左侧「Key 管理」）</div>
+                  </div>
+                  <div class="card__actions"><span class="badge badge--danger">未启用</span></div>
+                </header>
+                <div class="card__body">
+                  <div class="kv">
+                    <div class="kv__k">鉴权</div>
+                    <div class="kv__v">未启用（/v1/* 不校验 Key）</div>
+                    <div class="kv__k">管理入口</div>
+                    <div class="kv__v mono">侧栏「Key 管理」</div>
+                  </div>
+                </div>
+              </section>
+
+              <section class="card" data-card="面板登录">
+                <header class="card__head">
+                  <div class="card__titles">
+                    <div class="card__title">面板登录</div>
+                    <div class="card__desc">启用后访问管理台需要用户名密码</div>
+                  </div>
+                </header>
+                <div class="card__body">
+                  <div class="field-row">
+                    <div class="field-row__label">
+                      <span class="field-row__text">用户名</span>
+                      <span class="field-row__hint">默认 admin</span>
+                    </div>
+                    <input class="input" type="text" value="admin">
+                  </div>
+                  <div class="field-row">
+                    <div class="field-row__label">
+                      <span class="field-row__text">密码</span>
+                      <span class="field-row__hint">至少 8 位；留空则不修改</span>
+                    </div>
+                    <input class="input" type="password" placeholder="不修改则留空" autocomplete="new-password">
+                  </div>
+                  <div class="field-row">
+                    <div class="field-row__label">
+                      <span class="field-row__text">启用面板登录</span>
+                      <span class="field-row__hint">尚未设置密码，启用前需先设置</span>
+                    </div>
+                    <div class="row">
+                      <label class="switch"><input type="checkbox"><span class="switch__track"></span></label>
+                    </div>
+                  </div>
+                </div>
+              </section>
+
+              <section class="card" data-card="系统日志">
+                <header class="card__head">
+                  <div class="card__titles">
+                    <div class="card__title">系统日志</div>
+                    <div class="card__desc">只保存在内存，最多 2000 条</div>
+                  </div>
+                </header>
+                <div class="card__body">
+                  <div class="field-row">
+                    <div class="field-row__label">
+                      <span class="field-row__text">保存时长（小时）</span>
+                      <span class="field-row__hint">设为 0 表示不按时间清理，仍受条数上限约束</span>
+                    </div>
+                    <input class="input" type="number" value="24">
+                  </div>
+                </div>
+              </section>
+
+            </div>
+
+            <!-- 右列：路由与运行 -->
+            <div class="settings-col" data-col="right">
+
+              <section class="card" data-card="路由">
+                <header class="card__head">
+                  <div class="card__titles">
+                    <div class="card__title">路由</div>
+                    <div class="card__desc">设置默认中继与默认 provider</div>
+                  </div>
+                </header>
+                <div class="card__body">
+                  <div class="field-row">
+                    <div class="field-row__label">
+                      <span class="field-row__text">默认中继</span>
+                      <span class="field-row__hint">聊天与用量请求可经中继转发；OAuth 始终直连</span>
+                    </div>
+                    <select class="select">
+                      <option>直连（不使用中继）</option>
+                      <option>relay-a</option>
+                    </select>
+                  </div>
+                  <div class="field-row">
+                    <div class="field-row__label">
+                      <span class="field-row__text">默认 provider</span>
+                      <span class="field-row__hint">auto 会优先使用当前可用账号</span>
+                    </div>
+                    <select class="select">
+                      <option>auto</option>
+                      <option>opencode-zen</option>
+                      <option>ollama</option>
+                    </select>
+                  </div>
+                  <div class="field-row">
+                    <div class="field-row__label">
+                      <span class="field-row__text">仅使用分组账号</span>
+                      <span class="field-row__hint">开启后只在已加入分组的账号里调度</span>
+                    </div>
+                    <div class="row">
+                      <label class="switch"><input type="checkbox"><span class="switch__track"></span></label>
+                    </div>
+                  </div>
+                  <div class="field-row">
+                    <div class="field-row__label">
+                      <span class="field-row__text">循环守卫</span>
+                      <span class="field-row__hint">检测连续重复请求并自动扰动参数</span>
+                    </div>
+                    <div class="row">
+                      <label class="switch"><input type="checkbox" checked><span class="switch__track"></span></label>
+                    </div>
+                  </div>
+                  <div class="field-row">
+                    <div class="field-row__label">
+                      <span class="field-row__text">重试次数</span>
+                      <span class="field-row__hint">loop-guard 触发后的额外重试次数，0-2</span>
+                    </div>
+                    <select class="select">
+                      <option>0 次</option>
+                      <option>1 次</option>
+                      <option>2 次</option>
+                    </select>
+                  </div>
+                </div>
+                <footer class="card__foot" id="st-savebar">
+                  <span class="tiny muted">保存后立即生效，无需重启。</span>
+                  <button class="btn btn--md btn--primary" type="button">保存设置</button>
+                </footer>
+              </section>
+
+              <section class="card" data-card="运行信息">
+                <header class="card__head">
+                  <div class="card__titles"><div class="card__title">运行信息</div></div>
+                </header>
+                <div class="card__body">
+                  <div class="kv">
+                    <div class="kv__k">版本</div>
+                    <div class="kv__v mono">v1.0.0</div>
+                    <div class="kv__k">端口</div>
+                    <div class="kv__v mono">8799</div>
+                    <div class="kv__k">运行时长</div>
+                    <div class="kv__v">1 天 15 小时</div>
+                    <div class="kv__k">数据目录</div>
+                    <div class="kv__v mono">~/.freeload-agent</div>
+                  </div>
+                </div>
+              </section>
+
+              <section class="card" data-card="API 端点">
+                <header class="card__head">
+                  <div class="card__titles"><div class="card__title">API 端点</div></div>
+                </header>
+                <div class="card__body">
+                  <div class="kv">
+                    <div class="kv__k">Base URL</div>
+                    <div class="kv__v mono">http://127.0.0.1:8799/v1</div>
+                    <div class="kv__k">Chat</div>
+                    <div class="kv__v mono">POST /v1/chat/completions</div>
+                    <div class="kv__k">Messages</div>
+                    <div class="kv__v mono">POST /v1/messages</div>
+                    <div class="kv__k">Models</div>
+                    <div class="kv__v mono">GET /v1/models</div>
+                  </div>
+                </div>
+              </section>
+
+            </div>
+          </div>
+
+        </div>
       </div>
     </div>
   </section>
