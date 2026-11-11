@@ -135,7 +135,7 @@ function rowHtml(row) {
     </td>
     <td class="mono" style="font-size:10.5px">${esc(row.relayId ? String(row.relayId).slice(0, 12) : "直连")}${row.relayIp ? `<div class="muted">${esc(row.relayIp)}</div>` : ""}</td>
     <td>${statusBadge(row.status)}</td>
-    <td class="mono" style="font-size:10.5px">${esc(fmtDuration(row.latencyMs))}<div class="muted" style="font-size:9.5px">首 ${esc(fmtDuration(row.ttfbMs))}</div></td>
+    <td class="mono" style="font-size:10.5px">${esc(fmtDuration(row.latencyMs))}<div class="muted" style="font-size:9.5px">首字 ${esc(fmtDuration(row.ttfbMs))}</div></td>
     <td class="mono" style="font-size:10.5px" title="${speedOf(row) == null ? "无足够数据（缺 usage / 首字节，或生成时长过短）" : `${esc(fmtDuration(genMsOf(row)))} 生成 ${esc(row.completionTokens)} tokens`}">${esc(fmtSpeed(speedOf(row)))}${speedOf(row) == null ? "" : '<span class="muted" style="font-size:9.5px"> t/s</span>'}</td>
     <td class="mono" style="font-size:10.5px">${row.promptTokens != null || row.completionTokens != null
       ? `${esc(row.promptTokens ?? "—")} / ${esc(row.completionTokens ?? "—")}${

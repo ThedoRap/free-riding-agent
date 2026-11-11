@@ -4307,7 +4307,22 @@ html[data-route="lab"] .form-row > label {
 .mdl-rate .num { font-size: var(--fs-mono); color: var(--ink-1); }
 .mdl-tags { white-space: nowrap; }
 .mdl-tags .bdg { margin-right: var(--s1); }
-.mdl-ch { font-size: var(--fs-xs); color: var(--ink-2); white-space: nowrap; }
+/* 渠道列：单渠道行显示「logo + 名称」。
+   ── 为什么单渠道才加（task-13 批 3a）─────────────────────
+   一行模型可能同时挂在多个渠道（channels 用 " / " 拼），
+   那种情况下渠道是并列关系，两个 logo 挤在 266px 的列里比纯文本更难读，
+   所以只在「恰好一个渠道」时渲染图标，多渠道保持原来的纯文本。
+   ── 尺寸 ────────────────────────────────────────────
+   channelLogo(family, 14) 返回 size+14 = 28px 的盒子（组件约定，见 channel-logos.js），
+   与 accounts 页 chip 用的一致（那里也是 14 → 28px 盒）。
+   行高 44px，28px 的盒子垂直居中不撑高。 */
+.mdl-ch {
+  font-size: var(--fs-xs);
+  color: var(--ink-2);
+  white-space: nowrap;
+}
+.mdl-ch .channel-logo { vertical-align: middle; margin-right: 6px; }
+.mdl-ch-name { vertical-align: middle; }
 .mdl-none { color: var(--ink-3); }
 
 /* 搜索框：与 new-token 的输入同高 */

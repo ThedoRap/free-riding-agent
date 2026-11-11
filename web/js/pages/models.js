@@ -3,6 +3,7 @@ import { esc, on, copyText } from "../dom.js";
 import { apiGet, apiPost, apiPut, apiDelete } from "../api.js";
 import { toast } from "../toast.js";
 import { icon } from "../icons.js";
+import { channelLogo } from "../channel-logos.js";
 import { createStore } from "../store.js";
 import { openModal, confirmModal } from "../components/modal.js";
 import {
@@ -445,7 +446,18 @@ function view(s) {
             <span class="num">${esc(rate)}</span>
           </td>
           <td class="mdl-tags">${tags || `<span class="mdl-none">—</span>`}</td>
-          <td class="mdl-ch">${channels || "—"}</td>
+          <td class="mdl-ch">${(() => {
+            // 单渠道行：logo + 名称（与折叠头同源），让「这一行属于哪个渠道」一眼可认。
+            // 多渠道行保持纯文本 —— 一行塞两个 logo 会把列挤爆，而且那时渠道是并列关系，
+            // 用「A / B」文本比两个图标更清楚。
+            const list = m.channels || [];
+            if (list.length === 1) {
+              const c = list[0];
+              const fam = c.family || String(c.provider || "").replace(/-(cn|intl|global|plan|offpeak|start|idle)$/, "");
+              return `${channelLogo(c.family || fam, 14)}<span class="mdl-ch-name">${esc(c.label || c.provider)}</span>`;
+            }
+            return channels || "—";
+          })()}</td>
           <td class="col-num">
             <button type="button" class="icon-x" data-copy-model="${esc(m.fullId)}" title="复制模型 id" aria-label="复制模型 id：${esc(m.fullId)}">${icon("copy", 13)}</button>
           </td>
@@ -456,6 +468,10 @@ function view(s) {
         <div class="pnl-head">
           <button type="button" class="mdl-fold" data-fold-provider="${esc(p.id)}" aria-expanded="${collapsedNow ? "false" : "true"}">
             <span class="mdl-caret" aria-hidden="true">${collapsedNow ? "▸" : "▾"}</span>
+            ${/* 渠道 logo：与 accounts 的 chip / 渠道墙同源（channel-logo 组件按 brand 色画图），
+                  原来 models 页一个都没有 —— 55 个模型按 provider 分组，但组头只有文字，
+                  用户在「账号」「中继」里见过的图标到这里就断了。尺寸 20 与 pnl-title 视觉等重。 */ ""}
+            ${channelLogo(p.id, 20)}
             <span class="pnl-title">${esc(meta.label)}</span>
             <span class="bdg is-plain">${p.models.length} 个模型</span>
             <span class="mdl-hint">${collapsedNow ? "展开" : "收起"}</span>
