@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>账号页 · 设计验收（task-15 阶段 C1）</title>
+<title>账号页 · 设计验收（task-15 阶段 C1/C2）</title>
 <link rel="stylesheet" href="./assets/app.css">
 </head>
 <body>
@@ -32,9 +32,157 @@
     <main id="view" class="shell-content" tabindex="-1"></main>
   </div>
 </div>
+
+<!--
+  ════════════════════════════════════════════════════════════════
+  Mock 数据层（只影响这个 demo 页，不改产品代码）
+  ════════════════════════════════════════════════════════════════
+  ★ 为什么需要它（审计建议 1：demo 缺「有数据态」）
+  原来的 accounts-demo.html 直接调真实 /api/accounts ——
+  在无账号数据的机器上页面是空态，行操作按钮不渲染，
+  于是「第二次 render 后点了没反应」这个行为级验证做不了
+  （只能代码审读 → 证据强度降级）。
+
+  这里拦截 fetch，返回固定的 6 条 mock 账号，
+  覆盖 6 条条件显示所需的全部渠道组合：
+    ollama          → 无任务，有用量
+    opencode-zen    → 无套餐选择
+    opencode-go     → 套餐选择出现
+    opendesign      → OpenDesign 三件套出现
+    monkeycode-cn   → 任务按钮出现（settings.taskDefinitions 里声明了它）
+    custom-ch-1     → 用量按钮不出现（family === "custom"）
+  另外让 opendesign 那条 refreshable=true，覆盖「刷新凭据出现」。
+  ════════════════════════════════════════════════════════════════
+-->
+<script>
+(function mockApi() {
+  const ACCOUNTS = [
+    {
+      id: "acc-ollama-1", provider: "ollama", family: "ollama", channel: "local",
+      providerLabel: "Ollama", label: "本地 Ollama", accessTokenTail: null,
+      refreshable: false, hasRefreshToken: false, enabled: true,
+      expiresAt: null, status: "unknown", authStyle: "api-key",
+      relayId: null, relayIp: null, opencodePlan: null, odSessionSet: false, odWorkspaceId: null,
+    },
+    {
+      id: "acc-oczen-1", provider: "opencode-zen", family: "opencode", channel: "zen",
+      providerLabel: "OpenCode Zen", label: "Zen 主号", accessTokenTail: "7890",
+      refreshable: false, hasRefreshToken: false, enabled: true,
+      expiresAt: "2036-10-31T19:00:00.000Z", status: "valid", authStyle: "oauth",
+      relayId: null, relayIp: null, opencodePlan: null, odSessionSet: false, odWorkspaceId: null,
+    },
+    {
+      id: "acc-ocgo-1", provider: "opencode-go", family: "opencode", channel: "go",
+      providerLabel: "OpenCode Go", label: "Go 套餐号", accessTokenTail: "1234",
+      refreshable: false, hasRefreshToken: false, enabled: true,
+      expiresAt: "2026-12-01T00:00:00.000Z", status: "valid", authStyle: "oauth",
+      relayId: null, relayIp: null, opencodePlan: "go", odSessionSet: false, odWorkspaceId: null,
+    },
+    {
+      id: "acc-od-1", provider: "opendesign", family: "opendesign", channel: "default",
+      providerLabel: "OpenDesign", label: "OD 账号", accessTokenTail: "5555",
+      refreshable: true, hasRefreshToken: true, enabled: true,
+      expiresAt: null, status: "credential_invalid", authStyle: "cookie",
+      relayId: null, relayIp: null, opencodePlan: null, odSessionSet: true, odWorkspaceId: "ws-demo",
+    },
+    {
+      id: "acc-mc-1", provider: "monkeycode-cn", family: "monkeycode", channel: "cn",
+      providerLabel: "MonkeyCode 国内版", label: "MC 账号", accessTokenTail: "4321",
+      refreshable: false, hasRefreshToken: false, enabled: true,
+      expiresAt: "2026-11-01T00:00:00.000Z", status: "credential_invalid", authStyle: "password",
+      relayId: null, relayIp: null, opencodePlan: null, odSessionSet: false, odWorkspaceId: null,
+    },
+    {
+      id: "ch-custom-1", provider: "custom-ch-1", family: "custom", channel: "custom",
+      providerLabel: "自定义渠道", label: "自建渠道账号", accessTokenTail: "0001",
+      refreshable: false, hasRefreshToken: false, enabled: false,
+      expiresAt: null, status: "valid", authStyle: "api-key",
+      relayId: null, relayIp: null, opencodePlan: null, odSessionSet: false, odWorkspaceId: null,
+    },
+  ];
+
+  const STATUS = {
+    service: { version: "1.0.0", uptimeSec: 151200, port: 8799 },
+    relay: { mode: "direct" },
+    accounts: { total: ACCOUNTS.length },
+    models: { total: 12 },
+    recentErrors: [],
+  };
+
+  const SETTINGS = {
+    // taskDefinitions 里声明 monkeycode-cn → 该账号出现「任务」按钮
+    taskDefinitions: [
+      { id: "mc-checkin", hidden: false, providers: ["monkeycode-cn", "monkeycode-intl"] },
+      { id: "coding-plan", hidden: false, providers: ["trae-cn"] },
+    ],
+    defaultRelayId: null,
+    loopGuardEnabled: false,
+    gatewayApiKeySet: false,
+  };
+
+  const RELAYS = { relays: [{ id: "rl-1", name: "演示中继", enabled: true, mock: false }] };
+
+  const QUOTAS = {
+    quotas: [
+      { id: "acc-ollama-1", plan: null, error: null, quotas: {} },
+      { id: "acc-oczen-1", plan: "zen", error: null, quotas: { "每日请求": { total: 200, used: 40 }, "月度请求": { total: 5000, used: 1200 } } },
+      { id: "acc-ocgo-1", plan: "go", error: null, quotas: { "每日请求": { total: 100, used: 95 } } },
+      { id: "acc-od-1", plan: null, error: "上游 401（mock）", quotas: {} },
+      { id: "acc-mc-1", plan: null, error: null, quotas: { "签到积分": { total: 100, used: 20 } } },
+      { id: "ch-custom-1", plan: null, error: null, quotas: {} },
+    ],
+  };
+
+  const originalFetch = window.fetch.bind(window);
+  const ok = (data) => new Response(JSON.stringify({ ok: true, data }), {
+    status: 200, headers: { "Content-Type": "application/json" },
+  });
+
+  window.fetch = function patchedFetch(input, init) {
+    const url = typeof input === "string" ? input : (input && input.url) || "";
+    const path = url.replace(window.location.origin, "").split("?")[0];
+
+    if (path === "/api/accounts") return Promise.resolve(ok({ accounts: ACCOUNTS }));
+    if (path === "/api/settings") return Promise.resolve(ok(SETTINGS));
+    if (path === "/api/relays") return Promise.resolve(ok(RELAYS));
+    if (path === "/api/status") return Promise.resolve(ok(STATUS));
+    if (path === "/api/quotas") return Promise.resolve(ok(QUOTAS));
+    if (path === "/api/accounts/maintenance") return Promise.resolve(ok({ checked: 0, updated: 0 }));
+    if (path === "/api/accounts/probe") return Promise.resolve(ok({ probed: 0, queued: 0, results: [] }));
+    if (/^\/api\/accounts\/[^/]+\/usage$/.test(path)) return Promise.resolve(ok({}));
+    if (/^\/api\/tasks\/run$/.test(path)) return Promise.resolve(ok({ results: [{ tasks: {} }] }));
+    if (/^\/api\/accounts\/[^/]+\/refresh$/.test(path)) return Promise.resolve(ok({}));
+    if (/^\/api\/accounts\/[^/]+$/.test(path) && (init?.method === "PUT" || init?.method === "DELETE")) return Promise.resolve(ok({}));
+
+    return originalFetch(input, init);
+  };
+
+  // 供验收脚本使用：真实调 render / destroy，模拟 router 的生命周期契约
+  window.__demo = {
+    ACCOUNTS,
+    get module() { return window.__module; },
+    get view() { return document.getElementById("view"); },
+    /** 走一次 destroy → render（等价于切走再切回） */
+    cycle: async function cycle() {
+      const m = window.__module;
+      m.destroy();
+      await m.render(document.getElementById("view"));
+      return true;
+    },
+    /** 只 render（首次） */
+    mount: async function mount() {
+      await window.__module.render(document.getElementById("view"));
+      return true;
+    },
+  };
+})();
+</script>
+
 <script type="module">
-import { render } from "./js/pages-v2/accounts.js";
-render(document.getElementById("view"));
+import * as accounts from "./js/pages-v2/accounts.js";
+window.__module = accounts;
+await accounts.render(document.getElementById("view"));
+window.__demoReady = true;
 </script>
 </body>
 </html>
