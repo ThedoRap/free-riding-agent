@@ -64,6 +64,13 @@
   .pv-density-inner { padding: var(--space-5) var(--space-6); }
   .pv-density-inner .card { margin-top: var(--space-5); }
 
+  /* page-head actions 在 390 下隐藏次级按钮（Lead 定的方案：4 主 + 更多下拉，
+     先做「窄屏隐藏」这一半，下拉留到步骤 3）
+     理由：5 个按钮在 390 下各 ~90px，放进 page-head 会挤成 3 行（列布局） */
+  @media (max-width: 720px) {
+    .btn--hide-sm { display: none; }
+  }
+
   /* accounts 步骤 1 需要的补充样式（正式版会进 app.css） */
   .acc-name { font-size: var(--font-sm); font-weight: var(--weight-medium); color: var(--color-ink-1); }
   .acc-sub { font-size: var(--font-xs); color: var(--color-ink-3); line-height: 1.3; }
@@ -513,11 +520,13 @@
           <header class="page-head" id="ac-head">
             <div class="page-head__text">
               <h1 class="page-head__title">账号</h1>
-              <p class="page-head__desc">共 1133 个账号 · 覆盖 2 个渠道</p>
+              <p class="page-head__desc">共 1133 个账号 · 覆盖 2 个渠道 · 第 1–50 行</p>
             </div>
-            <div class="page-head__actions">
+            <div class="page-head__actions" id="ac-actions">
               <button class="btn btn--md btn--ghost" type="button">刷新状态</button>
               <button class="btn btn--md btn--ghost" type="button">探测凭据</button>
+              <button class="btn btn--md btn--ghost btn--hide-sm" type="button">刷新列表</button>
+              <button class="btn btn--md btn--ghost btn--hide-sm" type="button">分组</button>
               <button class="btn btn--md btn--primary" type="button">添加账号</button>
             </div>
           </header>
@@ -525,7 +534,7 @@
           <div class="strip" id="ac-strip">
             <div class="strip__cell"><div class="strip__label">账号</div><div class="strip__value">1133</div><div class="strip__sub" title="覆盖 2 个渠道">覆盖 2 个渠道</div></div>
             <div class="strip__cell"><div class="strip__label">启用</div><div class="strip__value strip__value--secondary">1133</div><div class="strip__sub" title="已关闭 0">已关闭 0</div></div>
-            <div class="strip__cell"><div class="strip__label">异常</div><div class="strip__value strip__value--secondary is-bad">0</div><div class="strip__sub" title="全部正常">全部正常</div></div>
+            <div class="strip__cell"><div class="strip__label">凭据失效</div><div class="strip__value strip__value--secondary">0</div><div class="strip__sub" title="全部正常">需重新登录 0 · 全部正常</div></div>
             <div class="strip__cell"><div class="strip__label">可刷新</div><div class="strip__value strip__value--secondary">0</div><div class="strip__sub" title="支持自动续期">支持自动续期</div></div>
             <div class="strip__cell"><div class="strip__label">即将过期</div><div class="strip__value strip__value--secondary">0</div><div class="strip__sub" title="7 天内">7 天内</div></div>
             <div class="strip__cell"><div class="strip__label">已拒绝</div><div class="strip__value strip__value--secondary">0</div><div class="strip__sub" title="无拒绝">无拒绝</div></div>
@@ -548,15 +557,6 @@
           </div>
 
           <section class="card" id="ac-table-card">
-            <header class="card__head">
-              <div class="card__titles">
-                <div class="card__title">账号列表</div>
-                <div class="card__desc">共 1133 个账号 · 第 1–50 行 · 点行展开详情</div>
-              </div>
-              <div class="card__actions">
-                <span class="tiny muted num">第 <strong>1</strong> / 23 页</span>
-              </div>
-            </header>
             <div class="card__body--table">
               <div class="dt-wrap" style="border:0;border-radius:0">
                 <table class="dt acc-dt" id="ac-table">
@@ -1174,7 +1174,7 @@
                 </table>
               </div>
             </div>
-            <footer class="card__foot" style="justify-content:center">
+            <footer class="card__foot" style="justify-content:center" id="ac-pager-foot">
               <div class="pager">
       <button class="pg-btn" type="button" disabled>上一页</button>
       <button class="pg-btn is-on" type="button"><span class="num">1</span></button>
