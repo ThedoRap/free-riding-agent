@@ -50,6 +50,27 @@
 `nth-child(7n)` 对不上，会在换行处留下残缺边框。
 改用 `gap: 1px` + 父容器底色当分隔线：任意列数、任意换行都自动完整。
 
+### ㉙ `fit-content` 与 `auto-fit` 同时用 = 循环依赖
+实测踩坑：弹层想「宽度随卡片数收紧」：
+```css
+.modal { width: fit-content; }                                  /* 宽度 ← 内容 */
+.grid  { grid-template-columns: repeat(auto-fit, minmax(320px,400px)); }  /* 列数 ← 宽度 */
+```
+**结果：modal 只有 432px，2 张 400px 的卡排成 2 行**（应为 848px 单行）。
+
+**原因**：`fit-content` 依赖内容宽，`auto-fit` 的列数又依赖可用宽 —— 互等，
+浏览器只能解出一个退化结果（Chrome 解成 1 列）。
+
+**修法：其中一方必须显式给出。** 这里是让 JS 输出 `data-cards="1|2"`，
+CSS 用属性选择器定列数 → `fit-content` 才有确定解：
+```css
+[data-cards="1"] .grid { grid-template-columns: 1fr; }
+[data-cards="2"] .grid { grid-template-columns: repeat(2, 400px); }
+```
+
+**通用判据**：任何「容器尺寸由内容决定，内容布局又由容器决定」的组合都会循环。
+**必须有一方是已知量**（内容数、固定尺寸、或显式属性）。
+
 ---
 
 ## 二、颜色与视觉：计算值不等于实际效果
@@ -209,6 +230,28 @@ masonry 布局测不出「两列高度差」（CSS columns 的列是浏览器内
 `check-*.mjs` 误挡过 `scripts/check-frontend-contract.mjs` / `check-provider-cards.mjs`。
 **规则：能锚定到根级的一律用 `/name/`；只有真正的产物目录才用裸名。**
 规则太宽会逼人加例外，例外多了就没人看。
+
+### ㉚ `.gitignore` 的 `!` 救不回被忽略父目录下的子文件
+实测：`protocol/*/` 忽略整个目录后，再加 `!protocol/kimi-desktop/REVERSE.md`
+**完全不生效** —— git 在父目录被排除时根本不会去遍历子文件。
+
+**正确顺序**：
+```
+!protocol/*/                 ← 先放行目录
+!protocol/*/REVERSE.md       ← 再放行具体文件
+protocol/xxx/large.json      ← 忽略规则必须写在放行之后，否则被静默覆盖
+```
+**验证方式**：`git check-ignore <file>` 逐个确认（不能靠肉眼推）。
+实测顺序错时，`evidence-bundle.json`（应被忽略）反而变成「可入库」。
+
+### 删文件之前先查「谁在依赖它」—— 两类依赖都要查
+- **运行时依赖**：`readFileSync` / `import` / `require` 指向该文件。
+  实测：`templates/qoder-baseprompt.json` 被 `gateway/qoder.js:57` 读，被 ignore 时
+  **新 clone 里 Qoder 渠道直接崩**。这不是「复现困难」，是「不能用」。
+- **测试依赖**：`tests/*.test.js` 里的 `readFileSync("../web/...")` + 正则断言。
+  实测：迁移方案里 23 处读 `web/` 源码，其中 **17 处读的是「将被删的旧文件」**。
+
+**只看文件大小/是否像「产物」会误删运行必需文件。**
 
 ### 已知的确定性缺陷不要「等复现」再修
 区分「可能发生」和「必然发生」：前者可等，后者必须当场修。
