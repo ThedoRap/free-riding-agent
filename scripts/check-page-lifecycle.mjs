@@ -47,6 +47,8 @@ import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
+/** git 二进制名。可用 CHECK_GIT_BIN 覆盖 —— 只为让「git 不可用」这条错误路径可被真实测试。 */
+const GIT_BIN = process.env.CHECK_GIT_BIN || "git";
 const PAGES_V2 = process.env.PAGES_V2_DIR
   ? join(ROOT, process.env.PAGES_V2_DIR)
   : join(ROOT, "web", "js", "pages-v2");
@@ -195,7 +197,7 @@ function ruleIdOf(rule) {
  */
 function checkFixturesTracked() {
   try {
-    const tracked = execFileSync("git", ["ls-files", "scripts/guards/fixtures"], {
+    const tracked = execFileSync(GIT_BIN, ["ls-files", "scripts/guards/fixtures"], {
       encoding: "utf8",
       cwd: ROOT,
     }).split("\n").filter(Boolean);
@@ -213,10 +215,13 @@ function checkFixturesTracked() {
     const FIXTURES_REL = relative(ROOT, FIXTURES).replace(/\\/g, "/");
     walk(FIXTURES, FIXTURES_REL);
 
-    return onDisk.filter((f) => !tracked.includes(f));
-  } catch {
-    // git 不可用（浅克隆 / 无 git）→ 跳过这条检查，不阻断
-    return null;
+    return { error: null, missing: onDisk.filter((f) => !tracked.includes(f)) };
+  } catch (e) {
+    // ★ 「无法执行」不能表达成「没有问题」——
+    //   以前这里 return null，上层 `if (untracked && untracked.length)` 会把它
+    //   当成「没发现未跟踪文件」→ 静默通过。这是最危险的失败模式。
+    console.error(`[checkFixturesTracked] 执行失败：${e.message}`);
+    return { error: e.message, missing: [] };
   }
 }
 
@@ -224,12 +229,18 @@ function selfTest() {
   const problems = [];
 
   // ── fixtures 必须被 git 跟踪（.gitignore 已静默挡过 4 次运行时必需文件）
-  const untracked = checkFixturesTracked();
-  if (untracked && untracked.length) {
+  const tracked = checkFixturesTracked();
+  if (tracked.error) {
+    problems.push({
+      type: "fixtures 跟踪检查无法执行",
+      detail: `git 调用失败：${tracked.error}`,
+      hint: "★ 这是「无法执行」，不是「没有问题」。修好 git 环境后重跑。",
+    });
+  } else if (tracked.missing.length) {
     problems.push({
       type: "fixtures 未被 git 跟踪",
       detail: `以下文件在磁盘上存在，但不在 git 里（克隆后自检会报「夹具缺失」）：\n` +
-        untracked.map((f) => `        ${f}`).join("\n"),
+        tracked.missing.map((f) => `        ${f}`).join("\n"),
       hint: "两种原因：\n" +
         "        ① 刚新增的 fixture 还没 git add —— 先暂存再跑（ls-files 看的是索引）；\n" +
         "        ② .gitignore 匹配了它们（常见：`_*` 挡下划线开头的文件、\n" +

@@ -1,0 +1,5 @@
+/* fixture 专用最小 app.css —— 只定义几个组件类，用于自检 */
+.btn { display: inline-flex; }
+.card { border: 1px solid #ccc; }
+.chip { display: inline-flex; }
+.pv-card-title { font-weight: 600; }
