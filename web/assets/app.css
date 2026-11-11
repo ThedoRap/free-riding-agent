@@ -57,8 +57,8 @@
   --color-line-strong: #b9c1cd; /* 强调边框（输入 hover / 分组边界） */
   --color-line-subtle: #e8ecf1; /* 表格行分隔（更淡） */
 
-  --color-ink-1: #161b23;       /* 主文字（15.8:1） */
-  --color-ink-2: #5a6475;       /* 次要文字（6.3:1） */
+  --color-ink-1: #161b23;       /* 主文字 · 白底 15.8:1 / 页面底 15.1:1 ✓ */
+  --color-ink-2: #5a6475;       /* 次要文字 · 白底 6.3:1 / 页面底 6.0:1 ✓ */
   /* ★ 弱文字必须过 AA 4.5:1 —— 它承载信息（标签、副行、说明），不是禁用态。
      第一版定成 #7d8798（白底 3.63:1 / 页面底 3.47:1）实际不过 AA，
      是 ui-audit 在 overview 页第一次跑真实数据时抓出来的。
@@ -191,9 +191,9 @@
   --color-line-strong: #333c49;
   --color-line-subtle: #1e242e;
 
-  --color-ink-1: #e8ecf2;       /* 14.2:1 */
-  --color-ink-2: #b6bfcd;       /* 9.1:1 */
-  --color-ink-3: #8b95a6;       /* 5.6:1 */
+  --color-ink-1: #e8ecf2;       /* 深底 14.2:1 ✓ */
+  --color-ink-2: #b6bfcd;       /* 深底 9.1:1 ✓ */
+  --color-ink-3: #8b95a6;       /* 深底 6.3:1 ✓ */
   --color-ink-4: #5c6674;       /* 禁用 */
 
   --color-accent: #5b9bff;      /* 6.3:1 */
@@ -815,10 +815,19 @@ button, input, select, textarea {
   text-overflow: ellipsis;
 }
 /* 次要值：同一条带里形成层次，不喧宾夺主 */
-.strip__value--secondary { font-size: var(--font-xl); font-weight: var(--weight-semibold); }
+.strip__value--secondary { font-size: var(--font-2xl); font-weight: var(--weight-semibold); color: var(--color-ink-2); }
 .strip__value--text { font-size: var(--font-lg); font-weight: var(--weight-semibold); font-family: var(--font-sans); }
 .strip__value.is-warn { color: var(--color-warning); }
 .strip__value.is-bad { color: var(--color-danger); }
+
+/* 主指标（1–2 个）：28px ink-1 700 —— 与次要值的 28px ink-2 600 形成层次。
+   ── 为什么需要它
+   第一版 5 个数值全用 28px ink-1：七个数一样大 = 没有重点，
+   用户看不出哪个指标重要（task-15 1a 就提过，overview 是第一次有机会验证）。
+   ── 怎么定谁是主指标
+   「一个回答是否正常，一个回答有多少资源」——服务 + 账号。 */
+.strip__value.is-primary { color: var(--color-ink-1); font-weight: var(--weight-bold); }
+.strip__sub.is-accent { color: var(--color-accent); }
 
 /* 副行：单行 ellipsis，且必须带 title（旧代码有「关着显示等级」这类矛盾，靠 title 兜底） */
 .strip__sub {
@@ -1295,6 +1304,10 @@ button, input, select, textarea {
 }
 .kv__k { color: var(--color-ink-3); }
 .kv__v { color: var(--color-ink-1); word-break: break-all; }
+/* ── 关于 per-kv 复制按钮
+   旧 overview 只有 1 个复制按钮（卡片头「复制端点」），没有逐项复制。
+   按「与旧行为对齐」原则，新页不逐项加复制按钮 ——
+   所以这里也不留 .kv__row / .kv__copy 的空样式：留着会让人以为「有功能只是没渲染」。 */
 .kv__v.mono { font-family: var(--font-mono); }
 
 @media (max-width: 720px) {

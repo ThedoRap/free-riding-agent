@@ -4,7 +4,8 @@
 >
 > 旧文件：`web/js/pages/overview.js`（239 行，切换前基线）
 > 新文件：`web/js/pages-v2/overview.js`（255 行）
-> 验证脚本：`.cache/t421` 的路由切换验证（15 项）+ `ui-audit` 65 条
+> 验证脚本：`.cache/t421` 路由切换（15 项）+ `.cache/t455/t456` 补充覆盖（13 项）+ `ui-audit` 65 条
+> **迁移状态：旧 `pages/overview.js` 已删除（阶段 A 第 4 步完成），`ROUTES.overview` 直接指向新实现。**
 
 ## 一、结构功能
 
@@ -82,11 +83,32 @@ overview 五个视口（wide/fhd/desktop/tablet/mobile）全部 clean：
 ✓ 页面标题/副标题正确
 ```
 
-**未覆盖（需要人工或构造故障才能验）**：
-```
-· 「复制端点」点击后的 toast（脚本未点）
-· 服务健康 degraded 档（需 recentErrors 非空）
-· 错误框架 + 重试（需 API 返回 500）
-· 8 秒轮询的定时准确性（只观察一次间隔）
-· destroy 后无泄漏定时器（切页来回一次观察请求数）
-```
+**原先 5 项「未覆盖」现已全部覆盖**（Lead 要求「补完再开 settings」）：
+
+| 项 | 为什么原先没覆盖 | 怎么覆盖的 | 结果 |
+|---|---|---|---|
+| 「复制端点」toast | 脚本只读 DOM，没点按钮 | Playwright 点 `[data-copy-text]`，断言 `#toast-root` 子节点数 0→1 且文本含「已复制」 | ✓ |
+| 服务健康 degraded 档 | 需要 `recentErrors` 非空，真实数据是空的 | `page.route` 拦截 `/api/status`，注入一条 60 秒前的错误后 fulfil | ✓ 显示「有错误」+「最近 5 分钟 1 条」 |
+| 错误框架 + 重试 | 需要 API 失败 | `page.route` 让 `/api/status` 返 500 → 断言 `.error` 与 `[data-act=retry]` 出现；再放开拦截点重试 → 断言恢复 | ✓ |
+| 8 秒轮询定时准确性 | 只观察一次间隔；且 `/api/status` 有两个消费者（页面 8s + main.js 侧栏 15s），间隔无法分辨 | 改为「25 秒内总次数 4–5 次」（页面 25/8≈3 + 侧栏 25/15≈1~2）；泄漏会显著超出 | ✓ 4 次 |
+| destroy 无泄漏定时器 | 切页来回一次不够 | 进出 overview 3 次后**停在别的路由**（#/relays）数 9 秒内的 `/api/status`：只应有侧栏 15s 那 1 次 | ✓ 1 次 |
+
+**★ 第 4 项的判据修正值得记**：原想着「量间隔是否 ≈8s」，但实测发现
+`/api/status` 被两处消费（页面 8s 轮询 + main.js 侧栏状态 15s 轮询），
+间隔序列变成 `0 / 8.1 / 7 / 1.1` —— 混了两个来源，无法验证任何一方。
+改成「总次数区间」才可判。**这是「判据选错对象」的又一例**（同坑清单⑬⑮类）。
+
+**★ 第 5 项的判据修正**：第一次把计数放在 overview 页上量，
+会同时数到页面自己的轮询（正常）+ 侧栏的轮询（正常）→ 恒 ≥2，无法区分泄漏。
+**必须离开该页再量**，才能把「页面的定时器」隔离出来。
+
+**补充：stylesheet 单 link 不变量（Lead 要求）**
+
+| 场景 | 期望 | 实测 |
+|---|---|---|
+| 切到新页（overview） | `link[rel=stylesheet]` 恰 1 个，指向 `/assets/app.css` | ✓ |
+| 切回旧页（accounts） | 恰 1 个，指向 `/assets/styles.css?v=…` | ✓ |
+| 受管 link（`link[data-route-css]`） | 恰 1 个 | ✓ 两种场景都是 1 |
+
+**`syncRouteCss` 的 throw 保护**（Lead 要求）：拿不到可接管的 link 时抛错，
+不静默用旧 CSS 继续跑；且每次切换后断言受管 link 数 = 1，不等于 1 也抛错。

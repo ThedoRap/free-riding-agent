@@ -3,7 +3,6 @@ import { $ } from "./dom.js";
 // 既给这里的加载骨架用，也给各页的错误态用。放 router.js 会形成循环依赖
 // （router 已 import pages，pages 再 import router 就成环）。
 import { skeletonHtml } from "./frame.js";
-import * as overviewOld from "./pages/overview.js";
 import * as overviewNew from "./pages-v2/overview.js";
 import { render as renderAccounts, destroy as destroyAccounts } from "./pages/accounts.js";
 import { render as renderRelays, destroy as destroyRelays } from "./pages/relays.js";
@@ -31,9 +30,9 @@ const STYLE_NEW = "/assets/app.css";
 
 const ROUTES = {
   overview: {
-    // ── 迁移开关：改这一个字段就切换实现（"old" | "new"）
-    impl: "new",
-    impls: { old: overviewOld, new: overviewNew },
+    // 迁移完成：旧 pages/overview.js 已删，直接指向新实现
+    render: overviewNew.render,
+    destroy: overviewNew.destroy,
     title: "总览",
     subtitle: "网关运行状态与快捷入口",
     eyebrow: "WORKSPACE",
@@ -165,12 +164,17 @@ function syncRouteCss(implName) {
     }
   }
   if (!link) {
-    link = document.createElement("link");
-    link.rel = "stylesheet";
-    link.dataset.routeCss = "1";
-    document.head.appendChild(link);
+    // ★ 拿不到 link 时必须抛错，不能静默用旧 CSS 继续跑：
+    //   静默 → 新页面套旧样式（全错但不报错）；throw → 立刻知道机制失效。
+    //   这与「return "" 兜底会把漏实现伪装成没有登录流程」是同一类问题。
+    throw new Error("[router] 找不到可接管的 stylesheet link，无法按 impl 切换 CSS");
   }
   if (!link.href.includes(want)) link.href = want;
+  // 不变量：任何时刻只应有一个由本机制管理的 route CSS
+  const managed = document.querySelectorAll("link[data-route-css]");
+  if (managed.length !== 1) {
+    throw new Error(`[router] route CSS link 数量应为 1，实际 ${managed.length}`);
+  }
 }
 
 export async function navigate() {
@@ -180,11 +184,16 @@ export async function navigate() {
   currentName = name;
   const route = ROUTES[name];
   // 按 impl 字段解析实际实现：支持未加 impl 的页（直接 { render, destroy }）
+  // 迁移期字段：impls 存在的页按 impl 切换；已迁完的页直接用自身
   const implName = route.impls ? (route.impl === "new" && route.impls.new ? "new" : "old") : "old";
   const impl = route.impls ? (route.impls[implName] || route.impls.old) : route;
   current = impl;
   // 新旧两套 CSS 变量体系互不兼容 → 按 impl 互斥加载
-  syncRouteCss(implName);
+  // ★ 已迁完的页（无 impls）也要走 syncRouteCss("new")，否则会挂回旧 CSS
+  // 迁移期名单：已迁完的页用新 CSS，其余仍用旧 CSS。
+  // 名单随逐页迁移增长；13 页全迁完后删掉这套机制、index.html 直接引 app.css。
+  const MIGRATED = new Set(["overview"]);
+  syncRouteCss(MIGRATED.has(name) || route.impls ? "new" : "old");
   setHeading(route);
   // 把当前路由写到 <html data-route>，供 CSS 按页面类型调整内容宽度：
   // 数据页（accounts/models/logs/quotas/relays）用 1920，表单页（settings/lab）用 1200。

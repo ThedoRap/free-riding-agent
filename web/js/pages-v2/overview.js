@@ -25,7 +25,12 @@ import { apiGet, errorMessage } from "../core/api.js";
 import { esc } from "../dom.js";
 import { toast } from "../toast.js";
 import { gatewayOpenAIBaseUrl } from "../endpoint-url.js";
-import { emptyState, formatUptime } from "../ui.js";
+import { icon } from "../icons.js";
+// 不 import 旧 ui.js 的 emptyState / formatUptime：
+//   ① emptyState 吐的是 .empty-icon（单连字符），app.css 定义的是 .empty__icon（双下划线）
+//      → 实测「最近错误」空态渲染成一行灰字，没有图标/标题/说明三件套
+//   ② 新页面不复用旧 DOM（迁移原则）
+// 这两个纯函数很小，本地实现即可。
 
 // ════════════════════════════════════════════════════════════
 // 状态
@@ -47,16 +52,18 @@ let refreshHandler = null;
 const DEGRADED_WINDOW_MS = 5 * 60_000;
 
 function serviceHealth(d, now = Date.now()) {
-  if (!d || !d.service) return { label: "未知", tone: "strip__value--text", detail: "未取到状态" };
+  if (!d || !d.service) {
+    return { label: "未知", tone: "is-primary is-warn", primaryTone: "is-primary is-warn", detail: "未取到状态" };
+  }
   const errors = Array.isArray(d.recentErrors) ? d.recentErrors : [];
   const recent = errors.filter((e) => {
     const t = Date.parse(e?.ts);
     return Number.isFinite(t) && t <= now && now - t <= DEGRADED_WINDOW_MS;
   });
   if (recent.length) {
-    return { label: "有错误", tone: "strip__value--text is-warn", detail: `最近 5 分钟 ${recent.length} 条` };
+    return { label: "有错误", tone: "is-primary is-warn", primaryTone: "is-primary is-warn", detail: `最近 5 分钟 ${recent.length} 条` };
   }
-  return { label: "在线", tone: "strip__value--text", detail: formatUptime(d.service?.uptimeSec) };
+  return { label: "在线", tone: "is-primary", primaryTone: "is-primary", detail: formatUptime(d.service?.uptimeSec) };
 }
 
 /** 鉴权状态：显示实际状态，不写「如已配置」这种把不确定性丢给用户的文案 */
@@ -71,11 +78,36 @@ function authState(settings) {
 // ════════════════════════════════════════════════════════════
 // 渲染
 // ════════════════════════════════════════════════════════════
-function stripCell({ label, value, sub, tone = "" }) {
+/** 运行时长：1 天 18 小时 / 42 分钟 / 30 秒 */
+function formatUptime(sec) {
+  const s = Number(sec);
+  if (!Number.isFinite(s) || s <= 0) return "—";
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  if (d > 0) return `${d} 天 ${h} 小时`;
+  if (h > 0) return `${h} 小时 ${m} 分钟`;
+  if (m > 0) return `${m} 分钟`;
+  return `${Math.floor(s)} 秒`;
+}
+
+/**
+ * 空态（成功态语义）：三件套 = 图标 + 主文案 + 副文案。
+ * 用 check 图标而不是「空盒子」——「没有错误」是好消息，不是「没东西」。
+ */
+function emptyOk({ title, text }) {
+  return `<div class="empty">
+    <div class="empty__icon" aria-hidden="true">${icon("check", 22)}</div>
+    <div class="empty__title">${esc(title)}</div>
+    <div class="empty__text">${esc(text)}</div>
+  </div>`;
+}
+
+function stripCell({ label, value, sub, tone = "", subTone = "" }) {
   return `<div class="strip__cell">
     <div class="strip__label">${esc(label)}</div>
     <div class="strip__value ${tone}">${esc(String(value ?? "—"))}</div>
-    <div class="strip__sub" title="${esc(sub || "")}">${esc(sub || "")}</div>
+    <div class="strip__sub ${subTone}" title="${esc(sub || "")}">${esc(sub || "")}</div>
   </div>`;
 }
 
@@ -121,11 +153,13 @@ function view() {
     </div>
   </header>
 
+  <!-- 数据带：主指标 2 个（账号 = 有多少资源 / 服务 = 是否正常）
+       主指标 value 28px ink-1 700 + accent 副行；其余 28px ink-2 600 —— 形成层次 -->
   <div class="strip">
-    ${stripCell({ label: "账号", value: d.accounts?.total ?? "—", sub: `覆盖 ${familyCount} 个渠道` })}
+    ${stripCell({ label: "账号", value: d.accounts?.total ?? "—", sub: `覆盖 ${familyCount} 个渠道`, tone: "is-primary", subTone: "is-accent" })}
+    ${stripCell({ label: "服务", value: health.label, sub: health.detail, tone: health.primaryTone })}
     ${stripCell({ label: "模型", value: d.models?.total ?? "—", sub: `来自 ${modelProviderCount} 个渠道`, tone: "strip__value--secondary" })}
     ${stripCell({ label: "中继", value: relayCount, sub: activeRelay ? activeRelay.name : "默认直连", tone: "strip__value--secondary" })}
-    ${stripCell({ label: "服务", value: health.label, sub: health.detail, tone: health.tone })}
     ${stripCell({ label: "端口", value: d.service?.port ?? "—", sub: d.service?.version ? `v${d.service.version}` : "—", tone: "strip__value--secondary" })}
   </div>
 
@@ -168,10 +202,9 @@ function view() {
     </header>
     <div class="card__body">
       ${errors.length === 0
-        ? emptyState({
-            iconName: "check",
-            title: "最近没有记录到错误",
-            text: "环形日志里最近 10 条都是空的，说明这段时间没有报错。",
+        ? emptyOk({
+            title: "最近没有错误",
+            text: "过去一段时间的所有请求都成功，网关没有记录到失败。",
           })
         : `<div class="err-list">${errors.map((e) => `<div class="err-row">
             <span class="err-time num">${esc(String(e.ts || "").slice(11, 19))}</span>
