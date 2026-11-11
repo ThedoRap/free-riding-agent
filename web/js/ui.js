@@ -1,5 +1,6 @@
 import { esc } from "./dom.js";
 import { icon, platformIcon, PLATFORM_META, PROVIDER_META, FAMILY_META } from "./icons.js";
+import { groupQuotaRows } from "./quota-group.js";
 
 /**
  * ui.js — 展示层小工具（纯函数，返回 HTML 字符串）。
@@ -214,7 +215,7 @@ export function museWebCreditBlock(summary) {
   </div>`;
 }
 
-export function quotaBars(item, { maxVisible = 6 } = {}) {
+export function quotaBars(item, { maxVisible = 6, groupBatches = false } = {}) {
   const now = Date.now();
   const rows = Object.entries(item?.quotas || {})
     .filter(([name, q]) => name !== "Total Points" && name !== "累计消耗" && q && (Number(q.total) > 0 || q.balance != null || q.percent))
@@ -248,11 +249,62 @@ export function quotaBars(item, { maxVisible = 6 } = {}) {
     showUsedPercent: q.unit === "词元",
   });
   if (rows.length === 0) return "";
+  // ── groupBatches: true → 先把「批量同类维度」合并，再渲染
+  // 默认 false 走下面原逻辑，旧 13 页行为 100% 不变（一行都没改）。
+  // 背景：生产实测 codebuddy-cn 一个账号返回 45-71 个配额维度（Bonus Pack 1..65），
+  // 逐条显示时用户读不到「总共还能用多少」。
+  if (groupBatches) {
+    return renderGroupedQuotaBars(rows, render, maxVisible);
+  }
   const visible = rows.slice(0, Math.max(1, maxVisible));
   const hidden = rows.slice(visible.length);
   return `<div class="credit-block quota-bars">
     ${visible.map(render).join("")}
     ${hidden.length ? `<details class="quota-more"><summary>另有 ${hidden.length} 项额度</summary>${hidden.map(render).join("")}</details>` : ""}
+  </div>`;
+}
+
+/**
+ * groupBatches 模式的渲染：合并条在前，单条在后，超出部分进 <details> 折叠。
+ *
+ * @param {Array} rows        原始配额行 [{name, q, resetAt, lifetime}]
+ * @param {Function} render   单行渲染（creditBar）
+ * @param {number} maxVisible 单条最多显示几条
+ */
+function renderGroupedQuotaBars(rows, render, maxVisible) {
+  const { singles, batches } = groupQuotaRows(rows);
+  const merged = batches.map((b) => renderBatch(b));
+  const visibleSingles = singles.slice(0, Math.max(1, maxVisible));
+  const hiddenSingles = singles.slice(visibleSingles.length);
+  return `<div class="credit-block quota-bars">
+    ${merged.join("")}
+    ${visibleSingles.map(render).join("")}
+    ${hiddenSingles.length ? `<details class="quota-more"><summary>另有 ${hiddenSingles.length} 项额度</summary>${hiddenSingles.map(render).join("")}</details>` : ""}
+  </div>`;
+}
+
+/**
+ * 合并条：「Bonus Pack ×65 · 合计 6500 · 已用 320 · 剩余 6180 · 最近到期 11-12」
+ *
+ * percentMode 时 used 为 null（百分比不可求和），改报「N 项 · 已用满 M 项」。
+ */
+function renderBatch(b) {
+  const count = b.count;
+  const label = esc(String(b.label || "批量额度"));
+  let right;
+  if (b.used === null) {
+    right = `${count} 项 · 已用满 ${b.fullCount} 项`;
+  } else {
+    const totalAll = b.total * count;
+    right = `合计 ${fmtCredit(totalAll)} · 已用 ${fmtCredit(b.used)} · 剩余 ${fmtCredit(Math.max(0, totalAll - b.used))}`;
+  }
+  const expiry = b.nextExpire ? new Date(b.nextExpire) : null;
+  const expiryText = expiry && !Number.isNaN(expiry.getTime())
+    ? `最近到期 ${expiry.getFullYear()}-${String(expiry.getMonth() + 1).padStart(2, "0")}-${String(expiry.getDate()).padStart(2, "0")}`
+    : "";
+  return `<div class="credit-bar credit-bar--batch">
+    <div class="credit-bar-head"><span class="credit-name">${label} ×${count}</span><span class="credit-value num">${esc(right)}</span></div>
+    ${expiryText ? `<div class="credit-note muted">${esc(expiryText)}</div>` : ""}
   </div>`;
 }
 
