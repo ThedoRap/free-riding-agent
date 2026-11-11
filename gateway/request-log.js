@@ -739,6 +739,65 @@ function pickDisplayName(names) {
   return scored[0];
 }
 
+/**
+ * 输出速度的守卫与累加器（task-13 批 2）。
+ *
+ * ── 口径 ────────────────────────────────────────────────
+ * 生成速度 = completionTokens / (latencyMs - ttfbMs) × 1000，单位 tok/s。
+ * **必须减掉首字节等待**：首字节是「等上游开始吐字」的时间，不产出 token。
+ * 实测（生产 500 条）最极端一例 deepseek-v4.1-flash：
+ *   lat=6714 ttfb=5727 out=121
+ *   排除首字节 122.59 tok/s，含首字节 18.02 tok/s —— 差 6.8 倍。
+ * 两种口径的全量平均差 51%（模拟 12 条样本），所以只能取排除首字节的那种。
+ *
+ * ── 三条守卫（缺一条就会算出荒谬值）──────────────────────
+ *   ① completionTokens 缺失（上游不报 usage）→ 不计入
+ *      （生产 20 万条里 1351 条，占 0.68%）
+ *   ② latencyMs / ttfbMs 缺失 → 不计入
+ *   ③ latencyMs <= ttfbMs（样本异常，首字节比总耗时还长）→ 不计入
+ *      若不过滤会算出负速度（实测 ttfb 超 latency 100ms 时得 -1000 tok/s）
+ *   ④ 生成时长 < 50ms（首包抖动主导）→ 不计入
+ *      实测 out=5 / gen=10ms → 500 tok/s，虚高十倍
+ *
+ * ── 为什么聚合用加权平均而不是算术平均 ───────────────────
+ * 算术平均会让「一次 1 token 的极短请求」和「一次 1 万 token 的长请求」等权，
+ * 而用户问「这个渠道多快」问的是「整体产出速率」。
+ * 实测构造 1 tok/100ms 与 10000 tok/10000ms 两条：
+ *   算术平均 = (10 + 1000)/2 = 505 tok/s
+ *   加权平均 = 10001/10100×1000 = 990 tok/s  ← 差近 2 倍
+ * 所以这里累加「总 completionTokens」与「总 genMs」，最后一次性相除。
+ */
+const SPEED_MIN_GEN_MS = 50;
+
+/** 单条记录的可计算性判定：返回 genMs 或 null。前后端必须用同一套判定。 */
+export function generationMs(row) {
+  const ct = row?.completionTokens;
+  const lat = row?.latencyMs;
+  const ttfb = row?.ttfbMs;
+  if (ct == null || lat == null || ttfb == null) return null;
+  const gen = Number(lat) - Number(ttfb);
+  if (!Number.isFinite(gen) || gen <= 0 || gen < SPEED_MIN_GEN_MS) return null;
+  if (!Number.isFinite(Number(ct)) || Number(ct) <= 0) return null;
+  return gen;
+}
+
+/** 速度累加器：只存「分子和分母」，最后再除，天然就是加权平均。 */
+function newSpeedAcc() {
+  return { tokens: 0, genMs: 0, samples: 0 };
+}
+function addSpeed(acc, row) {
+  const gen = generationMs(row);
+  if (gen == null) return;
+  acc.tokens += Number(row.completionTokens);
+  acc.genMs += gen;
+  acc.samples++;
+}
+function finishSpeed(acc) {
+  if (!acc.samples || !acc.genMs) return { tokensPerSec: null, speedSamples: 0 };
+  // 保留 2 位小数；genMs 已在守卫里确保 > 0
+  return { tokensPerSec: Math.round(acc.tokens / acc.genMs * 1000 * 100) / 100, speedSamples: acc.samples };
+}
+
 export async function summarizeRequests({ family = null, status = null, model = null, statusClass = null, group = null, keyId = null, accountId = null, from = null, to = null } = {}) {
   // 统计与列表共用同一套过滤条件（含时间范围），保证「列表看到的」与「汇总算的」是同一批记录
   const matched = await loadMatched({ family, status, model, statusClass, group, keyId, accountId, from, to });
@@ -753,6 +812,7 @@ export async function summarizeRequests({ family = null, status = null, model = 
     cacheCreationTokens: 0,
     cacheHitRate: null,
   };
+  const totalsSpeed = newSpeedAcc();
   const byKey = new Map();
   const byProvider = new Map();
   const byGroup = new Map();
@@ -768,6 +828,10 @@ export async function summarizeRequests({ family = null, status = null, model = 
     cachedTokens: 0,
     cacheCreationTokens: 0,
     cacheHitRate: null,
+    // 速度不是简单累加点：存分子（tokens）/ 分母（genMs）/ 样本数，
+    // 由 finishSpeed() 统一算出加权平均。不放进 tally 对象本身，
+    // 避免它被 spread 到响应里变成三个多余字段。
+    speed: newSpeedAcc(),
   });
 
   for (const row of matched) {
@@ -783,6 +847,7 @@ export async function summarizeRequests({ family = null, status = null, model = 
     totals.completionTokens += completion;
     totals.cachedTokens += cached;
     totals.cacheCreationTokens += cacheCreation;
+    addSpeed(totalsSpeed, row);
 
     // 调用方 key：id 缺失时归到「未知/未鉴权」
     const keyId = row.apiKeyId || "unknown";
@@ -795,6 +860,7 @@ export async function summarizeRequests({ family = null, status = null, model = 
     keyTally.completionTokens += completion;
     keyTally.cachedTokens += cached;
     keyTally.cacheCreationTokens += cacheCreation;
+    addSpeed(keyTally.speed, row);
     if (row.apiKeyName && !keyTally.keyName) keyTally.keyName = row.apiKeyName;
 
     // 渠道：优先 provider，其次分组名，最后直连/未知。
@@ -811,6 +877,7 @@ export async function summarizeRequests({ family = null, status = null, model = 
     provTally.completionTokens += completion;
     provTally.cachedTokens += cached;
     provTally.cacheCreationTokens += cacheCreation;
+    addSpeed(provTally.speed, row);
 
     // 模型：按归一后的键归组（同一模型的多种写法合成一行），
     // 展示名另挑一个「好看的」原始写法，见 modelStatKey 的说明
@@ -827,6 +894,7 @@ export async function summarizeRequests({ family = null, status = null, model = 
     modelTally.completionTokens += completion;
     modelTally.cachedTokens += cached;
     modelTally.cacheCreationTokens += cacheCreation;
+    addSpeed(modelTally.speed, row);
 
     // 分组：模型太多太杂，用量按调用分组看才有数。没走分组的请求归「未分组」。
     const groupKey = row.groupName || "unknown";
@@ -839,10 +907,12 @@ export async function summarizeRequests({ family = null, status = null, model = 
     groupTally.completionTokens += completion;
     groupTally.cachedTokens += cached;
     groupTally.cacheCreationTokens += cacheCreation;
+    addSpeed(groupTally.speed, row);
   }
 
   totals.totalTokens = totals.promptTokens + totals.completionTokens;
   totals.cacheHitRate = cacheHitRate(totals.promptTokens, totals.cachedTokens);
+  Object.assign(totals, finishSpeed(totalsSpeed));
   const finish = (map) =>
     [...map.values()]
       .map((tally) => {
@@ -852,11 +922,14 @@ export async function summarizeRequests({ family = null, status = null, model = 
         const display = rawNames && rawNames.length
           ? { label: pickDisplayName(rawNames), aliases: rawNames.filter((n) => n !== pickDisplayName(rawNames)) }
           : {};
+        // speed 是累加器对象，不直接暴露；换成两个可读字段
+        const { speed, ...fields } = rest;
         return {
-          ...rest,
+          ...fields,
           ...display,
           totalTokens: tally.promptTokens + tally.completionTokens,
           cacheHitRate: cacheHitRate(tally.promptTokens, tally.cachedTokens),
+          ...finishSpeed(speed || newSpeedAcc()),
         };
       })
       .sort((a, b) => b.requests - a.requests);

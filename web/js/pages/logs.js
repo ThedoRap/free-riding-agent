@@ -135,8 +135,8 @@ function rowHtml(row) {
     </td>
     <td class="mono" style="font-size:10.5px">${esc(row.relayId ? String(row.relayId).slice(0, 12) : "直连")}${row.relayIp ? `<div class="muted">${esc(row.relayIp)}</div>` : ""}</td>
     <td>${statusBadge(row.status)}</td>
-    <td class="mono" style="font-size:10.5px">${row.latencyMs != null ? `${esc(row.latencyMs)} ms` : "—"}</td>
-    <td class="mono" style="font-size:10.5px">${row.ttfbMs != null ? `${esc(row.ttfbMs)} ms` : "—"}</td>
+    <td class="mono" style="font-size:10.5px">${esc(fmtDuration(row.latencyMs))}<div class="muted" style="font-size:9.5px">首 ${esc(fmtDuration(row.ttfbMs))}</div></td>
+    <td class="mono" style="font-size:10.5px" title="${speedOf(row) == null ? "无足够数据（缺 usage / 首字节，或生成时长过短）" : `${esc(fmtDuration(genMsOf(row)))} 生成 ${esc(row.completionTokens)} tokens`}">${esc(fmtSpeed(speedOf(row)))}${speedOf(row) == null ? "" : '<span class="muted" style="font-size:9.5px"> t/s</span>'}</td>
     <td class="mono" style="font-size:10.5px">${row.promptTokens != null || row.completionTokens != null
       ? `${esc(row.promptTokens ?? "—")} / ${esc(row.completionTokens ?? "—")}${
           Number(row.cachedTokens) > 0 ? `<div class="muted" style="font-size:9.5px">缓存 ${esc(fmtNum(row.cachedTokens))}</div>` : ""
@@ -144,6 +144,55 @@ function rowHtml(row) {
       : "—"}</td>
     <td class="muted" style="font-size:10.5px;max-width:220px;word-break:break-word">${esc(row.error || "")}</td>
   </tr>`;
+}
+
+/**
+ * 输出速度（tok/s）—— 与后端 gateway/request-log.js 的 generationMs 同一套口径。
+ *
+ *   speed = completionTokens / (latencyMs - ttfbMs) × 1000
+ *
+ * 减掉首字节等待：ttfb 是「等上游开始吐字」的时间，不产出 token。
+ * 生产实测最极端一例（deepseek-v4.1-flash，lat=6714 / ttfb=5727 / out=121）：
+ *   排除首字节 122.59 tok/s，含首字节 18.02 tok/s —— 差 6.8 倍。
+ *
+ * 三条守卫（与后端逐条对齐，任一条不满足都返回 null → 页面显示「—」）：
+ *   ① completionTokens / latencyMs / ttfbMs 任一缺失（上游不报 usage）
+ *   ② latencyMs - ttfbMs <= 0（样本异常，会算出负速度）
+ *   ③ 生成时长 < 50ms（首包抖动主导，实测 out=5/gen=10ms 会得出 500 tok/s 的虚高值）
+ *
+ * 前后端口径必须一致：这里改了，gateway/request-log.js 的 generationMs 也要同步。
+ */
+const SPEED_MIN_GEN_MS = 50;
+function genMsOf(row) {
+  const ct = row?.completionTokens;
+  const lat = row?.latencyMs;
+  const ttfb = row?.ttfbMs;
+  if (ct == null || lat == null || ttfb == null) return null;
+  const gen = Number(lat) - Number(ttfb);
+  if (!Number.isFinite(gen) || gen <= 0 || gen < SPEED_MIN_GEN_MS) return null;
+  if (!Number.isFinite(Number(ct)) || Number(ct) <= 0) return null;
+  return gen;
+}
+/** 明细行的速度：不能算就返回 null（调用方渲染「—」）。 */
+function speedOf(row) {
+  const gen = genMsOf(row);
+  if (gen == null) return null;
+  return Number(row.completionTokens) / gen * 1000;
+}
+/** 速度展示：一位小数 + 单位；不可算时「—」。 */
+function fmtSpeed(v) {
+  if (v == null || !Number.isFinite(Number(v))) return "—";
+  return `${Number(v).toFixed(1)}`;
+}
+/**
+ * 秒/毫秒自适应：日志里既有 120ms 也有 26000ms，
+ * 统一按 ms 显示会变成「26000 ms」这种难读的串。
+ */
+function fmtDuration(ms) {
+  if (ms == null) return "—";
+  const n = Number(ms);
+  if (!Number.isFinite(n)) return "—";
+  return n >= 1000 ? `${(n / 1000).toFixed(1)}s` : `${Math.round(n)}ms`;
 }
 
 /** 数字格式化：万级缩写，避免统计表被长数字撑爆。 */
@@ -168,7 +217,7 @@ function fmtRate(rate) {
   return `${Number(rate).toFixed(1)}%`;
 }
 
-const TALLY_HEAD = `<tr><th>名称</th><th>请求</th><th>成功</th><th>失败</th><th>输入 tokens</th><th>输出 tokens</th><th>缓存命中</th><th>命中率</th><th>合计</th></tr>`;
+const TALLY_HEAD = `<tr><th>名称</th><th>请求</th><th>成功</th><th>失败</th><th>输入 tokens</th><th>输出 tokens</th><th class="col-num">输出速度</th><th>缓存命中</th><th>命中率</th><th>合计</th></tr>`;
 function tallyRows(list, nameKey, nameOf) {
   return list
     .map((item) => `<tr>
@@ -178,6 +227,7 @@ function tallyRows(list, nameKey, nameOf) {
       <td class="mono">${fmtNum(item.failed)}</td>
       <td class="mono">${fmtNum(item.promptTokens)}</td>
       <td class="mono">${fmtNum(item.completionTokens)}</td>
+      <td class="mono" title="${item.speedSamples ? `${esc(item.speedSamples)} 条样本的加权平均` : "没有可参与计算的样本"}">${esc(fmtSpeed(item.tokensPerSec))}${item.tokensPerSec == null ? "" : '<span class="muted" style="font-size:9.5px"> t/s</span>'}</td>
       <td class="mono">${fmtNum(item.cachedTokens)}</td>
       <td class="mono">${esc(fmtRate(item.cacheHitRate))}</td>
       <td class="mono">${fmtNum(item.totalTokens)}</td>
@@ -664,7 +714,7 @@ function view(s) {
         : `<div class="tbl-wrap"><table class="tbl logs-tbl">
             <thead><tr>
               <th>时间</th><th>协议</th><th>模型 / 渠道</th><th>API Key</th><th>账号</th><th>中继</th>
-              <th>状态</th><th class="col-num">耗时</th><th class="col-num">首字节</th><th class="col-num">tokens 入/出</th><th>错误</th>
+              <th>状态</th><th class="col-num">耗时</th><th class="col-num">速度</th><th class="col-num">tokens 入/出</th><th>错误</th>
             </tr></thead>
             <tbody>${s.logs.map(rowHtml).join("")}</tbody>
           </table></div>
