@@ -120,3 +120,5 @@ protocol/xiaohuanxiong-desktop/
 !scripts/check-staged.mjs
 # 前端契约校验是仓库源码（task-15 阶段 1 的重写护栏），同样不属于临时探针。
 !scripts/check-frontend-contract.mjs
+# 41 provider 可达性检查是仓库源码（第四类验证：路径可达性），不是临时探针。
+!scripts/check-provider-cards.mjs
