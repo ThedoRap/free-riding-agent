@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>设置页 · 设计验收（task-15 阶段 B）</title>
+<link rel="stylesheet" href="./assets/app.css">
+<style>
+  /* 这个页面只做验收：模拟 index.html 的外壳 + #view 容器 */
+  body { margin: 0; }
+  .shell-content > .page { max-width: 2160px; }
+</style>
+</head>
+<body>
+<div class="app">
+  <aside class="shell-side" id="shell-side">
+    <div class="shell-side-head">
+      <a class="shell-brand" href="#">
+        <span class="shell-brand-mark">白</span>
+        <span class="shell-brand-text"><strong>白嫖 Agent</strong><span>Freeload</span></span>
+      </a>
+    </div>
+    <nav class="shell-nav">
+      <a class="shell-navitem" href="#">总览</a>
+      <a class="shell-navitem" href="#">账号</a>
+      <a class="shell-navitem is-on" href="#">设置</a>
+    </nav>
+  </aside>
+  <div class="app-main">
+    <header class="shell-top">
+      <div class="shell-heading">
+        <span class="shell-eyebrow" id="page-eyebrow">SETTINGS</span>
+        <h1 class="shell-title" id="page-title">设置</h1>
+        <p class="shell-sub" id="page-subtitle">安全模型 · 面板登录 · 路由 · 运行信息</p>
+      </div>
+    </header>
+    <main id="view" class="shell-content" tabindex="-1"></main>
+  </div>
+</div>
+<script type="module">
+import { render } from "./js/pages-v2/settings.js";
+render(document.getElementById("view"));
+</script>
+</body>
+</html>

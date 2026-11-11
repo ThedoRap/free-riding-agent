@@ -60,10 +60,14 @@
   --color-ink-1: #161b23;       /* 主文字 · 白底 15.8:1 / 页面底 15.1:1 ✓ */
   --color-ink-2: #5a6475;       /* 次要文字 · 白底 6.3:1 / 页面底 6.0:1 ✓ */
   /* ★ 弱文字必须过 AA 4.5:1 —— 它承载信息（标签、副行、说明），不是禁用态。
-     第一版定成 #7d8798（白底 3.63:1 / 页面底 3.47:1）实际不过 AA，
-     是 ui-audit 在 overview 页第一次跑真实数据时抓出来的。
-     #677181：白底 4.93:1 / 页面底 4.72:1，同时满足两个底。 */
-  --color-ink-3: #677181;       /* 弱文字（白底 4.93:1，页面底 4.72:1）★ 承载信息的最浅一档 */
+     ── 这一格改过两次，两次都是「少核了一个底」
+        v1 #7d8798：白底 3.63 / 页面底 3.47 → 两个都不过（overview 报 19 处）
+        v2 #677181：白底 4.93 / 页面底 4.72 / **bg-soft 4.47** → 第三个底差 0.03
+        v3 #646e7e：白底 5.16 / 页面底 4.93 / bg-soft 4.67 → 三个底全过
+     ★ app.css 有 **3 个浅色底**：bg(#f8fafc) / bg-elev(#fff) / bg-soft(#f1f4f8)。
+       量对比度必须三个都量 —— bg-soft 最深，是最难过的那个。
+       （.card__foot 用的正是 bg-soft，所以「保存后立即生效」这行小字会命中。） */
+  --color-ink-3: #646e7e;       /* 弱文字 · bg-soft 4.67 / bg-page 4.93 / white 5.16 ★ 承载信息的最浅一档 */
   --color-ink-4: #a8b0bd;       /* 禁用 / 不承载信息（2.3:1，只用于 disabled 与装饰） */
 
   /* ── 语义色（都过 4.5:1 AA） */
@@ -1558,4 +1562,45 @@ body.nav-open { overflow: hidden; }
     transition: opacity var(--dur-base) var(--ease);
   }
   .nav-backdrop.is-open { opacity: 1; pointer-events: auto; }
+}
+
+/* ────────────────────────────────────────────────────────────
+   组件 16/16：两列语义分组（settings 用）
+   ────────────────────────────────────────────────────────────
+   ★ 这三个类原本只写在 preview.html 的 <style> 里（阶段 1a demo），
+     没搬进 app.css —— 真实页面第一屏就缺件（坑 ㉝ 的第二次复现）。
+     凡是「组件级」样式必须进 app.css，不能留在 demo 页里。
+
+   左列「访问与日志」（1.45fr） / 右列「路由与运行」（0.9fr）
+   高度不等是内容量的自然结果，不强行等高（强行等工会破坏语义分组）。
+   */
+
+.settings-two {
+  display: grid;
+  grid-template-columns: minmax(0, 1.45fr) minmax(280px, 0.9fr);
+  gap: var(--space-4);
+  align-items: start;
+}
+.settings-col { display: flex; flex-direction: column; gap: var(--space-4); min-width: 0; }
+
+@media (max-width: 960px) {
+  .settings-two { grid-template-columns: 1fr; }
+}
+
+/* 字段行的控件列（左 label / 右 control 两列布局的第二列） */
+.field-row__control { min-width: 0; }
+
+@media (max-width: 720px) {
+  .field-row__control { width: 100%; }
+}
+
+/* 卡片内的动作条（不是 footer，是 body 里的按钮组）
+   与 .card__foot 的区别：foot 有分隔线与底色（表示「这是卡片的提交区」），
+   form-actions 没有（表示「这是卡片内容里的一个动作」）。 */
+.form-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin-top: var(--space-3);
+  flex-wrap: wrap;
 }
