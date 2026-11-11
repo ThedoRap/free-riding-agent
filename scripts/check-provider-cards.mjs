@@ -51,11 +51,33 @@ const CHROME = getArg("chrome", "C:/Program Files/Google/Chrome/Application/chro
 
 // ══════ 从旧代码提取 FAMILIES（family → providers + 标记）
 // 新 demo 也复用这份清单：它是一个「声明」，不是「从 DOM 猜」。
-const ACC_PATH = join(ROOT, "web/js/pages/accounts.js");
-const ACC = readFileSync(ACC_PATH, "utf8").replace(/\r\n/g, "\n");
-const famStart = ACC.indexOf("const FAMILIES");
-const famEnd = ACC.indexOf("\nconst ", famStart + 20);
-const famSeg = ACC.slice(famStart, famEnd > 0 ? famEnd : famStart + 20000);
+// ★ 数据源要跟「被验证的页面」一致：
+//   old  模式 → 旧 accounts.js 的 FAMILIES（旧页面的真实标记，基线才有意义）
+//   demo 模式 → 新 web/js/data/channels.js（新页面的真实标记）
+// 用旧标记判新页面会得出「新页面标记不一致」的错误结论。
+let famSeg;
+if (MODE === "demo") {
+  const DATA = readFileSync(join(ROOT, "web/js/data/channels.js"), "utf8").replace(/\r\n/g, "\n");
+  // 新文件是扁平数组，逐条 provider 转成旧 FAMILIES 段同构的文本以便复用下面的解析
+  const rows = [...DATA.matchAll(/\{ family: "([^"]+)", familyLabel: "([^"]+)", provider: "([^"]+)", label: "([^"]+)"[^}]*\}/g)];
+  const byFam = new Map();
+  for (const m of rows) {
+    if (!byFam.has(m[1])) byFam.set(m[1], { label: m[2], chans: [] });
+    const rec = byFam.get(m[1]);
+    rec.chans.push(`{ provider: "${m[3]}", label: "${m[4]}" }`);
+  }
+  const keyOnly = new Set(["ollama", "opencode-zen", "opencode-go", "opendesign", "commandcode"]);
+  famSeg = [...byFam.entries()].map(([fam, v]) => {
+    const apiKeyOnly = v.chans.length > 0 && v.chans.every((c) => [...keyOnly].some((k) => c.includes(`"${k}"`)));
+    return `  ${fam}: {\n    label: "${v.label}",\n    channels: [${v.chans.join(", ")}],\n    ${apiKeyOnly ? "apiKeyOnly: true," : ""}\n    ${fam === "custom" ? "custom: true," : ""}\n  },`;
+  }).join("\n");
+} else {
+  const ACC_PATH = join(ROOT, "web/js/pages/accounts.js");
+  const ACC = readFileSync(ACC_PATH, "utf8").replace(/\r\n/g, "\n");
+  const famStart = ACC.indexOf("const FAMILIES");
+  const famEnd = ACC.indexOf("\nconst ", famStart + 20);
+  famSeg = ACC.slice(famStart, famEnd > 0 ? famEnd : famStart + 20000);
+}
 
 const FAMILIES = [];
 {
@@ -96,6 +118,16 @@ async function openCatalog(page) {
 }
 
 async function pickFamily(page, family) {
+  if (MODE === "demo") {
+    // demo 页暴露了 window.__demo.pickFamily —— 直接切，不依赖点击时序
+    const ok = await page.evaluate((fam) => {
+      if (typeof window.__demo?.pickFamily !== "function") return false;
+      window.__demo.pickFamily(fam);
+      return true;
+    }, family);
+    await page.waitForTimeout(250);
+    return { clicked: ok };
+  }
   const opened = await openCatalog(page);
   if (!opened) return { err: "open-catalog 按钮未找到" };
   await page.waitForTimeout(350);
@@ -112,16 +144,33 @@ async function pickFamily(page, family) {
 async function measureBody(page) {
   return page.evaluate((reSrc) => {
     const root = document.querySelector("#modal-root");
-    const body = root?.querySelector("[data-auth-modal-body]") || root;
+    // demo 页：内容在 #auth-body 里（外面是 [data-auth-modal-body] 包装）
+    // 旧页：内容直接是 [data-auth-modal-body] 本身
+    const body = root?.querySelector("[data-auth-modal]") || root?.querySelector("[data-auth-modal-body]") || root;
     if (!body) return { empty: true };
     const re = new RegExp(reSrc);
-    const loginCards = body.querySelectorAll(".auth-card.login-card").length;
-    const importForms = body.querySelectorAll("[data-import-submit]").length;
-    const loginBtns = [...body.querySelectorAll("button")].filter((b) => re.test((b.textContent || "").trim()) && !b.disabled).length;
-    const channelTabs = [...body.querySelectorAll("[data-channel-tab]")].map((t) => ({
-      id: t.dataset.channelTab,
-      label: (t.textContent || "").replace(/\d+$/, "").trim(),
-    }));
+    // 旧页：.auth-card.login-card + [data-import-submit]
+    // 新 demo：data-card-kind="login|import" + data-act="login-start|import-submit"
+    // 两套都要认 —— 否则「换了锚点」会被读成「功能缺失」。
+    const loginCards =
+      body.querySelectorAll(".auth-card.login-card").length +
+      body.querySelectorAll('[data-card-kind="login"]').length;
+    const importForms =
+      body.querySelectorAll("[data-import-submit]").length +
+      body.querySelectorAll('[data-card-kind="import"]').length +
+      body.querySelectorAll('[data-act="import-submit"]').length;
+    const loginBtns = [...body.querySelectorAll("button")].filter((b) => {
+      if (b.disabled) return false;
+      if (b.dataset.act === "login-start") return true;   // 新代码：锚点优先
+      return re.test((b.textContent || "").trim());        // 旧代码：按文案兜底
+    }).length;
+    // 旧页用 [data-channel-tab]，新 demo 用 data-act="pick-provider"
+    // ★ 注意：querySelectorAll 返回 NodeList，必须先展开成数组才能 .map ——
+    //   直接 x.map 会抛 TypeError，而且它跑在 page.evaluate 里，node --check 查不出。
+    const channelTabs = [
+      ...[...body.querySelectorAll("[data-channel-tab]")].map((t) => ({ id: t.dataset.channelTab, label: (t.textContent || "").trim() })),
+      ...[...body.querySelectorAll('[data-act="pick-provider"]')].map((t) => ({ id: t.dataset.provider, label: (t.textContent || "").trim() })),
+    ];
     return { empty: false, loginCards, importForms, loginBtns, channelTabs };
   }, LOGIN_BTN_RE.source);
 }
@@ -137,7 +186,8 @@ async function closeModal(page) {
 
 async function measureProviderInModal(page, family, provider) {
   const tabs = await page.evaluate((p) => {
-    const tab = document.querySelector(`#modal-root [data-channel-tab="${p}"]`);
+    const tab = document.querySelector(`#modal-root [data-channel-tab="${p}"]`)
+      || document.querySelector(`#modal-root [data-act="pick-provider"][data-provider="${p}"]`);
     if (!tab) return false;
     tab.click();
     return true;
@@ -156,13 +206,15 @@ async function run() {
   page.on("pageerror", (e) => pageErrs.push(e.message));
   await page.addInitScript(() => { try { localStorage.setItem("fwg-theme", "light"); } catch {} });
 
-  const url = MODE === "demo" ? `${BASE}/preview.html?theme=light` : `${BASE}/#/accounts`;
+  const url = MODE === "demo" ? `${BASE}/auth-demo.html?theme=light` : `${BASE}/#/accounts`;
   await page.goto(url, { waitUntil: "domcontentloaded" });
   if (MODE === "old") {
     await page.waitForSelector("#view .acc-tbl, #view .provider-wall, #view .empty", { timeout: 90000 }).catch(() => {});
     await page.waitForTimeout(3000);
   } else {
-    await page.waitForTimeout(2000);
+    // demo 页用 window.__demo 直接切渠道，避免点击时序问题
+    await page.waitForFunction(() => typeof window.__demo?.pickFamily === "function", { timeout: 20000 }).catch(() => {});
+    await page.waitForTimeout(400);
   }
 
   const rows = [];

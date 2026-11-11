@@ -1,0 +1,123 @@
+/**
+ * 弹层 B：添加账号（渠道目录 → 该渠道的登录/导入卡 + provider tab）
+ *
+ * ── 要解决的两个旧页面缺陷
+ * ① `openAuthModal(family, cfg.channels[0].provider)` 写死第一个 provider，
+ *    且 `authSection` 内部没有 provider 切换控件 →
+ *    9 个多 provider 渠道的第 2 个 provider 在弹层里根本选不到。
+ * ② 卡片类型靠 class 区分不可靠（renderImportCard 也带 login-card）→
+ *    「数登录卡」数出 2 张。
+ *
+ * ── 修法
+ * ① 弹层 B 内加 provider tab（仅 provider 数 > 1 时显示），文案用 label
+ * ② 每张卡带 data-card-kind="login" | "import" | "custom"
+ * ③ 登录按钮统一 data-act="login-start"，具体动作由 data-step 区分
+ *
+ * ── 状态驱动
+ * 卡片的「步骤/状态」由 flows/state.js 的纯函数决定，本文件只拼 HTML。
+ * 真实 HTTP 与轮询在接入层，本文件不碰。
+ */
+
+import { esc } from "../dom.js";
+import { FAMILIES, providersOf, API_KEY_ONLY, CUSTOM_FAMILIES, providerMeta } from "../data/channels.js";
+import { loginCardFor, cardKindOf } from "../ui/auth-builders.js";
+import { importCard } from "../ui/auth-card.js";
+
+/** 渠道目录墙（弹层 A） */
+export function catalogHtml() {
+  const rows = Object.entries(FAMILIES)
+    .filter(([, cfg]) => !cfg.hidden)
+    .map(([family, cfg]) => {
+      const count = providersOf(family).length;
+      return `<button type="button" class="channel-card" data-act="pick-family" data-family="${esc(family)}">
+        <span class="channel-card__name">${esc(cfg.label)}</span>
+        <span class="channel-card__meta">${count > 1 ? `${count} 个通道` : "1 个通道"}</span>
+      </button>`;
+    })
+    .join("");
+  return `<div class="channel-wall">${rows}</div>`;
+}
+
+/** provider tab（仅多 provider 渠道显示） */
+export function providerTabsHtml(family, activeProvider) {
+  const providers = providersOf(family);
+  if (providers.length <= 1) return "";
+  const cfg = FAMILIES[family];
+  return `<div class="provider-strip" role="tablist" aria-label="选择通道">
+    ${providers.map((p) => {
+      const label = cfg.channels.find((c) => c.provider === p)?.label || p;
+      const on = p === activeProvider;
+      return `<button type="button" class="chip${on ? " is-on" : ""}" role="tab"
+        aria-selected="${on ? "true" : "false"}"
+        data-act="pick-provider" data-family="${esc(family)}" data-provider="${esc(p)}">${esc(label)}</button>`;
+    }).join("")}
+  </div>`;
+}
+
+/**
+ * 弹层 B 的完整内容。
+ *
+ * @param {string} family
+ * @param {string} provider   当前选中的 provider（默认 providers[0]）
+ * @param {object} flow       该 provider 的流程状态（flows/state.js 的形状）
+ */
+export function authModalHtml(family, provider, flow = {}) {
+  const cfg = FAMILIES[family];
+  if (!cfg) {
+    // 显式报错，不静默返回空
+    return `<div class="card"><div class="card__body"><p class="status-line status-line--danger">未知渠道：${esc(family)}</p></div></div>`;
+  }
+
+  const providers = providersOf(family);
+  const active = provider && providers.includes(provider) ? provider : providers[0];
+  const tabs = providerTabsHtml(family, active);
+
+  let card;
+  if (CUSTOM_FAMILIES.has(family)) {
+    card = `<article class="card card--auth" data-card-kind="custom">
+  <header class="card__head"><div class="card__titles">
+    <h3 class="card__title">${esc(cfg.label)}</h3>
+    <p class="card__desc">自定义渠道是「渠道管理」，不属于添加账号流程</p>
+  </div></header>
+  <div class="card__body"><p class="muted tiny">新增/编辑自定义渠道请到左侧「账号 → 自定义渠道」页。</p></div>
+</article>`;
+  } else if (API_KEY_ONLY.has(active)) {
+    const meta = providerMeta(active);
+    card = importCard({
+      title: `${meta?.familyLabel || active} · 导入 API Key`,
+      desc: "该渠道只支持粘贴 API Key 导入，没有浏览器登录流程",
+      provider: active,
+      placeholder: "粘贴 API Key",
+    });
+  } else {
+    card = loginCardFor(active, flow);
+  }
+
+  // 双卡布局（登录卡 + 导入卡兜底），与旧页面 auth-grid 语义一致但用新组件
+  const fallbackImport = (!API_KEY_ONLY.has(active) && !CUSTOM_FAMILIES.has(family))
+    ? importCard({
+      title: "或手动粘贴凭据",
+      desc: "登录流程走不通时，可直接粘贴 accessToken / Cookie",
+      provider: active,
+      placeholder: "粘贴凭据",
+    })
+    : "";
+
+  return `<div class="auth-modal" data-auth-modal data-family="${esc(family)}" data-provider="${esc(active)}">
+  ${tabs}
+  <div class="auth-grid">
+    ${card}
+    ${fallbackImport}
+  </div>
+</div>`;
+}
+
+/** 该弹层当前应显示的 provider（默认第一个） */
+export function defaultProviderOf(family) {
+  return providersOf(family)[0] || null;
+}
+
+/** 供验收：某渠道的 provider 数 */
+export function providerCountOf(family) {
+  return providersOf(family).length;
+}

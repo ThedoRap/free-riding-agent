@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>添加账号弹层 · 设计验收（task-15 步骤 3）</title>
+<link rel="stylesheet" href="./assets/app.css">
+<style>
+  /* 这个页面只做验收，不复用预览页的排版 */
+  body { padding: 0; }
+  .demo-wrap { max-width: 1132px; margin-inline: auto; padding: var(--space-5) var(--space-6) var(--space-8); }
+  .demo-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-4); padding-bottom: var(--space-4); border-bottom: 1px solid var(--color-line); margin-bottom: var(--space-5); }
+  .channel-wall { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: var(--space-2); }
+  .channel-card {
+    display: flex; flex-direction: column; gap: 2px; align-items: flex-start;
+    padding: var(--space-3); border: 1px solid var(--color-line); border-radius: var(--radius-md);
+    background: var(--color-bg-elev); cursor: pointer; text-align: left;
+  }
+  .channel-card:hover { border-color: var(--color-line-strong); background: var(--color-bg-hover); }
+  .channel-card__name { font-size: var(--font-md); font-weight: var(--weight-medium); color: var(--color-ink-1); }
+  .channel-card__meta { font-size: var(--font-xs); color: var(--color-ink-3); }
+  .provider-strip { display: flex; gap: var(--space-2); flex-wrap: wrap; margin-bottom: var(--space-3); }
+  .auth-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: var(--space-4); }
+  .overlay[hidden] { display: none; }
+</style>
+</head>
+<body>
+
+<div class="demo-wrap">
+  <div class="demo-head">
+    <div>
+      <div style="font-size:var(--font-xl);font-weight:var(--weight-bold);color:var(--color-ink-1)">添加账号弹层</div>
+      <div class="tiny muted">task-15 步骤 3 · 41 provider 可达性验收 · 无真实网络请求</div>
+    </div>
+    <div class="row">
+      <span class="badge" id="theme-label">light</span>
+      <button class="btn btn--md btn--ghost" type="button" id="theme-toggle">切换主题</button>
+      <button class="btn btn--md btn--primary" type="button" data-act="open-catalog">添加账号</button>
+    </div>
+  </div>
+
+  <section class="card">
+    <header class="card__head">
+      <div class="card__titles">
+        <div class="card__title">渠道目录（弹层 A）</div>
+        <div class="card__desc">32 个渠道 · 点任意渠道进入弹层 B（登录卡 + 导入卡兜底）</div>
+      </div>
+    </header>
+    <div class="card__body" id="catalog-host"></div>
+  </section>
+</div>
+
+<!-- 弹层 A：渠道目录 -->
+<div class="overlay" id="catalog-overlay" hidden>
+  <div class="modal modal--lg" role="dialog" aria-modal="true" aria-labelledby="catalog-title">
+    <header class="modal__head">
+      <div>
+        <div class="modal__title" id="catalog-title">添加账号</div>
+        <div class="modal__desc">选择一个渠道，下一步在该渠道的弹层里登录或导入凭据</div>
+      </div>
+      <button class="btn btn--icon btn--sm" type="button" data-act="close-modal" aria-label="关闭">✕</button>
+    </header>
+    <div class="modal__body" id="catalog-modal-host"></div>
+  </div>
+</div>
+
+<!-- 弹层 B：登录卡 -->
+<div class="overlay" id="auth-overlay" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="auth-title">
+    <header class="modal__head">
+      <div>
+        <div class="modal__title" id="auth-title">添加账号</div>
+        <div class="modal__desc">登录或手动导入凭据；关闭弹层后账号列表不受影响</div>
+      </div>
+      <button class="btn btn--icon btn--sm" type="button" data-act="close-modal" aria-label="关闭">✕</button>
+    </header>
+    <div class="modal__body" id="modal-root">
+      <div data-auth-modal-body id="auth-body"></div>
+    </div>
+  </div>
+</div>
+
+<div class="toast-host" id="toast-host"></div>
+
+<script type="module">
+import { catalogHtml, authModalHtml, defaultProviderOf } from "./js/ui/auth-modal.js";
+import { FAMILIES } from "./js/data/channels.js";
+import { reduceFlow, IDLE } from "./js/flows/state.js";
+
+const $ = (s, r = document) => r.querySelector(s);
+
+/* 主题 */
+const applyTheme = (t) => {
+  document.documentElement.dataset.theme = t;
+  $("#theme-label").textContent = t;
+};
+applyTheme(new URLSearchParams(location.search).get("theme") === "dark" ? "dark" : "light");
+$("#theme-toggle").addEventListener("click", () => {
+  applyTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark");
+});
+
+/* 页面上的目录墙（同时充当脚本的 [data-act="open-catalog"] 入口） */
+$("#catalog-host").innerHTML = catalogHtml();
+$("#catalog-modal-host").innerHTML = catalogHtml();
+
+/* 弹层状态 */
+let currentFamily = null;
+let currentProvider = null;
+let flowState = { ...IDLE };
+
+function openOverlay(el) { el.hidden = false; }
+function closeOverlay(el) { el.hidden = true; }
+
+function renderAuth() {
+  if (!currentFamily) return;
+  // ★ 验收脚本的 closeModal() 会把 #modal-root 的 innerHTML 清空，
+  //   连带删掉 #auth-body 容器 —— 所以这里必须能重建它，否则脚本跑到
+  //   第二个渠道就抛「Cannot set properties of null (setting 'innerHTML')」。
+  const modalRoot = document.querySelector("#modal-root");
+  let host = document.querySelector("#auth-body");
+  if (!host && modalRoot) {
+    host = document.createElement("div");
+    host.id = "auth-body";
+    host.setAttribute("data-auth-modal-body", "");
+    modalRoot.appendChild(host);
+  }
+  if (!host) return;
+  host.innerHTML = authModalHtml(currentFamily, currentProvider, flowState);
+  const cfg = FAMILIES[currentFamily];
+  $("#auth-title").textContent = `添加 ${cfg?.label || currentFamily} 账号`;
+}
+
+function openCatalog() { openOverlay($("#catalog-overlay")); }
+function closeAll() { closeOverlay($("#catalog-overlay")); closeOverlay($("#auth-overlay")); }
+
+function pickFamily(family) {
+  currentFamily = family;
+  currentProvider = defaultProviderOf(family);
+  flowState = { ...IDLE };
+  closeOverlay($("#catalog-overlay"));
+  // 脚本可能已把 overlay 关掉或清空容器 —— 先恢复容器再渲染
+  const authOverlay = $("#auth-overlay");
+  if (authOverlay) authOverlay.hidden = false;
+  renderAuth();
+}
+
+/* 事件委托：data-act 锚点（不靠 class、不靠文案） */
+document.addEventListener("click", (e) => {
+  const el = e.target.closest("[data-act]");
+  if (!el) return;
+  const act = el.dataset.act;
+
+  if (act === "open-catalog") { openCatalog(); return; }
+  if (act === "close-modal") { closeAll(); return; }
+
+  if (act === "pick-family") { pickFamily(el.dataset.family); return; }
+
+  if (act === "pick-provider") {
+    currentProvider = el.dataset.provider;
+    flowState = { ...IDLE };
+    renderAuth();
+    return;
+  }
+
+  if (act === "login-start") {
+    const kind = flowState.__kind || "generic";
+    flowState = reduceFlow(flowState, { type: "start" }, kind);
+    renderAuth();
+    return;
+  }
+  if (act === "login-complete") {
+    flowState = reduceFlow(flowState, { type: "success" }, flowState.__kind || "generic");
+    renderAuth();
+    return;
+  }
+  if (act === "import-submit") {
+    // 不真的发请求：接入层才用 fetch。这里只做视觉确认。
+    flowState = reduceFlow(flowState, { type: "success", text: "已提交导入（demo 不发请求）" }, "generic");
+    renderAuth();
+    return;
+  }
+});
+
+/* 遮罩点击关闭 + Esc 关闭 */
+for (const id of ["#catalog-overlay", "#auth-overlay"]) {
+  $(id).addEventListener("click", (e) => { if (e.target.id === id.slice(1)) closeAll(); });
+}
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeAll(); });
+
+/* 供验收脚本直接调用（避免依赖点击时序） */
+window.__demo = { pickFamily, FAMILIES, defaultProviderOf, renderAuth };
+</script>
+</body>
+</html>
