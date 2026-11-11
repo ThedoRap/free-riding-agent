@@ -86,6 +86,35 @@ const KNOWN_DYNAMIC = [
   },
 ];
 
+/**
+ * ══════════════════════════════════════════════════════════════
+ * 契约基线 —— 显式声明，不从「上次跑的值」推断。
+ * ══════════════════════════════════════════════════════════════
+ *
+ * ── 为什么写死在脚本里，不从文件读
+ * 如果从文件读，「删测试 + 改基线文件」可以一次做完 → 契约变少不会暴露。
+ * 写死在脚本里，契约减少时必须改这个常量 → **这个动作本身是「有人要看一眼」的门槛**。
+ *
+ * ── 什么时候更新
+ * 契约正常增长时（新增测试断言、或产品侧新增契约）→ 手动改这里的数字，
+ * commit message 写明「契约 49 → N」，并说明为什么增长。
+ *
+ * ── 为什么用 Object.freeze
+ * 防止运行时被改（有人可能写 BASELINE.parsed = 30 让检查通过）。
+ *
+ * ── 三个判据（全部在 run() 里执行）
+ *  A  parsed < BASELINE.parsed → exit 1「解析数下降」+ 列出缺失的契约
+ *  B  passed < BASELINE.passed → exit 1「通过数下降」+ 列出失败的契约
+ *  C  parsed !== passed        → 打印不一致（不 exit 1，只警告）
+ *     ★ C 的理由：契约增长了但新契约失败 → 应该被看到，
+ *       不该因为「总数都 ≥ 基线」而静默。
+ * ══════════════════════════════════════════════════════════════
+ */
+const BASELINE = Object.freeze({
+  parsed: 49,     // tests/*.test.js 里解析到的前端契约总数
+  passed: 49,     // 其中通过的条数
+});
+
 const argv = process.argv.slice(2);
 const VERBOSE = argv.includes("--verbose") || argv.includes("-v");
 const JSON_OUT = argv.includes("--json");
@@ -267,6 +296,18 @@ function parseAssertExpr(expr) {
 // 三、收集契约
 // ════════════════════════════════════════════════════════════
 
+/** 字符偏移 → 行号（1-based）。报错里用「文件:行」标识契约，人能对照。 */
+function lineAt(src, idx) {
+  let n = 1;
+  for (let i = 0; i < idx && i < src.length; i++) if (src[i] === "\n") n++;
+  return n;
+}
+
+/** 契约的稳定标识：文件:行 + 正则 + 方向 */
+function contractId(c) {
+  return `${c.file}:${c.line ?? "?"}  ${c.negative ? "不应匹配" : "应匹配"} ${c.regex ?? "?"}`;
+}
+
 function collectContracts() {
   const contracts = [];
   const files = readdirSync(TESTS_DIR).filter((f) => f.endsWith(".test.js"));
@@ -314,7 +355,7 @@ function collectContracts() {
           const bindingSkip = resolveBinding(bindings, info.testedVar, idx);
           if (!bindingSkip) continue;
           contracts.push({
-            file, at: idx, path: bindingSkip.path, varName: info.testedVar,
+            file, at: idx, line: lineAt(src, idx), path: bindingSkip.path, varName: info.testedVar,
             status: "SKIP", detail: info.skipReason, regex: "（动态，见白名单）", negative: false,
           });
           continue;
@@ -324,7 +365,7 @@ function collectContracts() {
         if (!binding) continue;   // 该位置的变量不是 web 文件 → 不是前端契约
 
         contracts.push({
-          file, at: idx, path: binding.path, varName: testedVar,
+          file, at: idx, line: lineAt(src, idx), path: binding.path, varName: testedVar,
           regex: `/${info.source}/${info.flags}`,
           source: info.source, flags: info.flags, negative: info.negative,
         });
@@ -441,14 +482,51 @@ function run() {
   for (const c of skipped) results.push(c);
 
 
+  const parsed = results.length;                                   // 解析到的契约总数
   const pass = results.filter((r) => r.status === "PASS").length;
   const fail = results.filter((r) => r.status === "FAIL").length;
   const skip = results.filter((r) => r.status === "SKIP").length;
   const broken = results.filter((r) => r.status === "MISSING_FILE" || r.status === "BAD_REGEX").length;
 
+  // ════════════════════════════════════════════════════════════
+  // 基线自检（三条判据）
+  // ════════════════════════════════════════════════════════════
+  const baselineProblems = [];
+
+  // 判据 A：解析数不能少于基线
+  if (parsed < BASELINE.parsed) {
+    const missing = parsed;   // 具体缺哪条无法直接知道（少了解析结果本身就缺了信息）
+    baselineProblems.push({
+      type: "解析数下降",
+      detail: `基线 ${BASELINE.parsed} 条 → 当前 ${parsed} 条（少 ${BASELINE.parsed - parsed} 条）`,
+      hint: "两种原因：\n" +
+        "        ① 测试文件被删/改（tests/ 不跟踪，本地可能是误删）\n" +
+        "        ② 解析正则写坏（collectContracts 认不出新写法）\n" +
+        "        若确认是「契约真的减少了」（产品功能下线导致测试删除），\n" +
+        "        需要**手动改 BASELINE 常量**并写进 commit message —— 这个动作本身是门槛。\n" +
+        "        当前解析到的契约：" + results.map((r) => "\n          " + contractId(r)).join(""),
+    });
+  }
+
+  // 判据 B：通过数不能少于基线
+  if (pass < BASELINE.passed) {
+    const failed = results.filter((r) => r.status !== "PASS" && r.status !== "SKIP");
+    baselineProblems.push({
+      type: "通过数下降",
+      detail: `基线 ${BASELINE.passed} 条 → 当前 ${pass} 条（少 ${BASELINE.passed - pass} 条）`,
+      hint: "未通过的契约：\n" +
+        failed.map((r) => `          [${r.status}] ${contractId(r)}  ← ${r.detail}`).join("\n"),
+    });
+  }
+
+  // 判据 C：解析数 ≠ 通过数 → 有契约解析到但没通过（即使总数都 ≥ 基线也要看到）
+  const inconsistent = parsed !== pass && pass >= BASELINE.passed && parsed >= BASELINE.parsed;
+
   if (JSON_OUT) {
     console.log(JSON.stringify({
-      total: results.length, pass, fail, skip, broken,
+      baseline: { parsed: BASELINE.parsed, passed: BASELINE.passed },
+      parsed, pass, fail, skip, broken,
+      baselineOk: baselineProblems.length === 0,
       results: results.map((r) => ({
         testFile: r.file, webFile: r.path, regex: r.regex,
         negative: r.negative, status: r.status, detail: r.detail,
@@ -467,6 +545,24 @@ function run() {
       console.log("─".repeat(78));
     }
     console.log(`通过 ${pass} / ${results.length}${skip ? `（另 ${skip} 条无法静态校验）` : ""}${broken ? `，${broken} 条异常` : ""}`);
+
+    // ── 基线自检结论（always 打印，证明基线检查真的在跑）
+    if (baselineProblems.length) {
+      for (const p of baselineProblems) {
+        console.log("");
+        console.log(`★ 基线自检失败 —— ${p.type}`);
+        console.log(`  ${p.detail}`);
+        console.log(`  ★ ${p.hint}`);
+      }
+    } else if (inconsistent) {
+      // 判据 C：不失败，但要看到
+      const notPassed = results.filter((r) => r.status !== "PASS");
+      console.log(`\n⚠ 基线自检通过（解析 ${parsed} ≥ ${BASELINE.parsed}、通过 ${pass} ≥ ${BASELINE.passed}），`);
+      console.log(`  但有 ${notPassed.length} 条契约解析到却未通过（总数不下降所以不阻断）：`);
+      for (const r of notPassed) console.log(`    [${r.status}] ${contractId(r)}`);
+    } else {
+      console.log(`基线自检：解析 ${parsed}/${BASELINE.parsed} · 通过 ${pass}/${BASELINE.passed} ✓`);
+    }
     if (fail) {
       console.log("\n失败明细：");
       for (const r of results.filter((x) => x.status === "FAIL")) {
@@ -488,7 +584,7 @@ function run() {
     }
   }
 
-  process.exit(fail > 0 || broken > 0 ? 1 : 0);
+  process.exit(fail > 0 || broken > 0 || baselineProblems.length > 0 ? 1 : 0);
 }
 
 run();
