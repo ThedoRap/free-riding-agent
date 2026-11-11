@@ -403,13 +403,13 @@ function view(s) {
       </div>
       <div class="strip-cell">
         <div class="strip-label">Purge 清洗</div>
-        <div class="strip-value ${purgeOn ? "is-warn" : ""}" style="font-size:var(--fs-h2)">${purge.state === "active" ? "开" : purge.state === "no-key" ? "开(不生效)" : "关"}</div>
+        <div class="strip-value ${purge.badgeWarn ? "is-warn" : ""}" style="font-size:var(--fs-h2)">${purge.state === "active" ? "开" : purge.state === "no-key" ? "开(不生效)" : "关"}</div>
         <div class="strip-sub">${purge.desc}</div>
       </div>
       <div class="strip-cell">
         <div class="strip-label">按模型注入</div>
         <div class="strip-value">${purgeModels.length}</div>
-        <div class="strip-sub">${(st.purgeRedteamKeys || []).length} 红队 / ${(st.purgeJailbreakKeys || []).length} 越狱</div>
+        <div class="strip-sub">${purge.red.length} 红队 / ${purge.jail.length} 越狱</div>
       </div>
     </div>
 
