@@ -3322,6 +3322,56 @@ html[data-theme="light"] .relogin-banner {
   padding-right: var(--s4);
 }
 
+/* ── 把上面那层的「is-flush 面板」部分改由 body 承担（task-13 批 1）──────
+   上面那批 padding-left/right 是 task-11 为修「内容贴边」加的，
+   但它只处理了「直接挂在 .pnl 上」和「is-flush body 的子元素」两种容器，
+   于是同一份视觉内边距出现了两种来源：
+     Token 节省器（is-flush）  body padding 0    + 行 padL 16 → 起点 17px
+     Purge 指令清洗（非 flush）body padding 16   + 行 padL 16 → 起点 17px（两层叠加）
+   视觉结果相同，但「一个贴边一个不贴边」的争论由此而来 —— 因为结构确实不同。
+   这里把 is-flush 面板的水平内边距收到 body 上，行内水平 padding 归零：
+     改前 body 0    行 16 → label 距面板左边框 17px
+     改后 body 16   行 0  → label 距面板左边框 17px（实测不变）
+   反向验证过：只把行 padL 归零而不给 body → 17px 变 1px（贴边）。
+   竖向一律不动：行自带的 16px 上下正是 is-flush 存在的理由，
+   给 body 加竖向 padding 会变成 32px 双层留白（实测 16→32）。
+   只作用于 .pnl-body / .panel-body 下的直接子元素；
+   直接挂在 .pnl 上的 setting-row（lab 的 is-danger 面板）不在此列，保持原样。 */
+.pnl-body.is-flush > .setting-row,
+.pnl-body.is-flush > .form-row,
+.pnl-body.is-flush > .save-bar,
+.pnl-body.is-flush > .kv-list,
+.pnl-body.is-flush > .kv,
+.panel-body.is-flush > .setting-row,
+.panel-body.is-flush > .form-row,
+.panel-body.is-flush > .save-bar,
+.panel-body.is-flush > .kv-list,
+.panel-body.is-flush > .kv {
+  padding-left: 0;
+  padding-right: 0;
+}
+.pnl-body.is-flush,
+.panel-body.is-flush {
+  padding-left: var(--s4);
+  padding-right: var(--s4);
+}
+
+/* ── 说明行（无控件的 setting-row）不占两列（task-13 批 1）──────────
+   「清洗强度（两个模式独立开放，可同时勾选）」这类行只有一段说明文字、
+   没有控件，却套着 .setting-row 的 grid 两列 —— 右侧 682px 全是空白，
+   而且和下一行（带控件的行）长得一样，读起来像「这一行少了个开关」。
+   改单列 + 内层限宽 720px：
+     · 只改成 1fr 会让文字铺满 1098px（一行读到底，反而更难扫读，已验证）
+     · 限宽 720px 保持 2 行折行（与改前一致），右侧留白 682 → 394px
+     · 去掉虚线分隔：它不是「一条配置」，是下面几行名单的组标题 */
+.setting-row.is-group-title {
+  grid-template-columns: 1fr;
+  border-bottom: 0;
+}
+.setting-row.is-group-title > div {
+  max-width: 720px;
+}
+
 /* lab 的表单行改两列（label 左、控件右）。
    ── 与 settings 的 .setting-row 对齐 ──────────────────────
    lab 用的是 .form-row（flex column：label 在上、控件在下）。

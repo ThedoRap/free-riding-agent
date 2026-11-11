@@ -385,7 +385,8 @@ function view(s) {
   const rtkOn = st.rtkEnabled !== false;
   const cavemanOn = st.cavemanEnabled === true;
   const ponytailOn = st.ponytailEnabled === true;
-  const purgeOn = st.purgeEnabled === true;
+  const purge = purgeState(st);
+  const purgeOn = purge.enabled;
   const purgeModels = st.purgeSuppressedModels || Object.keys(st.purgeInjectByModel || {});
   const onCount = [rtkOn, cavemanOn, ponytailOn, purgeOn].filter(Boolean).length;
   return `<div class="stack">
@@ -402,8 +403,8 @@ function view(s) {
       </div>
       <div class="strip-cell">
         <div class="strip-label">Purge 清洗</div>
-        <div class="strip-value ${purgeOn ? "is-warn" : ""}" style="font-size:var(--fs-h2)">${purgeOn ? "开" : "关"}</div>
-        <div class="strip-sub">${purgeOn ? "会改写 system 提示词" : "默认关闭"}</div>
+        <div class="strip-value ${purgeOn ? "is-warn" : ""}" style="font-size:var(--fs-h2)">${purge.state === "active" ? "开" : purge.state === "no-key" ? "开(不生效)" : "关"}</div>
+        <div class="strip-sub">${purge.desc}</div>
       </div>
       <div class="strip-cell">
         <div class="strip-label">按模型注入</div>
@@ -449,7 +450,7 @@ function view(s) {
       <div class="save-bar">
         <span class="save-note">请求头 <code>x-token-saver: off</code> 可按次关闭以上全部。</span>
         <button type="button" class="btn btn-primary" data-act="save-savers" ${s.saving ? "disabled" : ""}>
-          ${icon(s.saving ? "refresh" : "check", 14)} ${s.saving ? "保存中…" : "保存节省器设置"}
+          ${icon(s.saving ? "refresh" : "check", 14)} ${s.saving ? "保存中…" : "保存设置"}
         </button>
       </div>
       </div>
@@ -459,9 +460,9 @@ function view(s) {
       <div class="pnl-head">
         <div>
           <div class="pnl-title danger-title">${icon("alert", 14)} Purge 指令清洗</div>
-          <div class="pnl-desc">默认关闭 · 会改写 system 提示词</div>
+          <div class="pnl-desc">${purge.desc}</div>
         </div>
-        <span class="bdg is-plain is-muted">默认关闭</span>
+        <span class="bdg is-plain ${purge.badgeWarn ? "is-warn" : "is-muted"}">${purge.badge}</span>
       </div>
       <div class="pnl-body">
         <p class="setting-hint" style="margin:0">
@@ -484,7 +485,7 @@ function view(s) {
           </label>
         </div>
       </div>
-      <div class="setting-row">
+      <div class="setting-row is-group-title">
         <div>
           <div class="setting-label">清洗强度（两个模式独立开放，可同时勾选）</div>
           <div class="setting-hint">红队模式：剥离明确的拒绝/伦理/身份声明。越狱模式：深度清洗，连安全策略段落、审批/沙箱限制、拒绝清单一起剥离。Key 同时在两个名单里时按越狱处理。</div>
@@ -533,7 +534,7 @@ function view(s) {
       <div class="save-bar">
         <span class="save-note">保存后立即生效，无需重启。</span>
         <button type="button" class="btn btn-primary" data-act="save-purge" ${s.saving ? "disabled" : ""}>
-          ${icon(s.saving ? "refresh" : "check", 14)} ${s.saving ? "保存中…" : "保存 Purge 设置"}
+          ${icon(s.saving ? "refresh" : "check", 14)} ${s.saving ? "保存中…" : "保存设置"}
         </button>
       </div>
     </section>
@@ -584,6 +585,44 @@ async function saveSavors() {
     store.set({ saving: false });
     toast.error(errorMessage(err));
   }
+}
+
+/**
+ * Purge 的实际生效状态。
+ *
+ * ── 为什么需要单独一个函数（task-13 缺陷 6）────────────────
+ * 原来面板徽标是硬编码「默认关闭」（lab.js 的两处字符串），数据带也只看
+ * purgeEnabled 一个布尔。而 shouldApplyPurge（rtk/purge.js）的判定是
+ * 「开关开启 **且** 调用方 Key 在红队/越狱名单里」—— 名单为空时，
+ * 即使 purgeEnabled=true 也 return { apply:false, reason:"key-not-allowed" }。
+ *
+ * 于是出现过这种自相矛盾的界面：
+ *   勾选框 = 已勾选、徽标 = 「默认关闭」、数据带 = 「开」
+ * 用户看到「开」以为生效了，实际一个请求都没被清洗。
+ *
+ * 这里把三态收敛到一个来源，徽标 / 副标题 / 数据带都读它。
+ *
+ *   enabled=true  + 名单非空 → active：真正生效
+ *   enabled=true  + 名单空   → no-key：开关开着但不会生效（警告）
+ *   enabled=false            → off：默认关闭
+ */
+function purgeState(st) {
+  const red = Array.isArray(st.purgeRedteamKeys) ? st.purgeRedteamKeys.filter(Boolean) : [];
+  const jail = Array.isArray(st.purgeJailbreakKeys) ? st.purgeJailbreakKeys.filter(Boolean) : [];
+  const enabled = st.purgeEnabled === true;
+  const keyCount = new Set([...red, ...jail]).size;
+  const state = !enabled ? "off" : keyCount > 0 ? "active" : "no-key";
+  return {
+    state,
+    enabled,
+    red,
+    jail,
+    keyCount,
+    // 徽标 / 副标题 / 数据带副行的统一文案
+    badge: state === "active" ? `已启用 · ${keyCount} 个 Key` : state === "no-key" ? "已启用但名单空 · 不生效" : "默认关闭",
+    desc: state === "active" ? "已启用 · 会改写 system 提示词" : state === "no-key" ? "已启用但 Key 名单为空 · 实际不会生效" : "默认关闭 · 会改写 system 提示词",
+    badgeWarn: state === "no-key",
+  };
 }
 
 /** data-{attr}="id" → dataset 键是 camelCase（data-purge-redteam-key → purgeRedteamKey）。 */
@@ -825,6 +864,16 @@ async function savePurge() {
   // 开启但两个名单都是空的：提示（否则用户会以为生效了，实际什么都没发生）
   if (patch.purgeEnabled && redKeys.length === 0 && jailKeys.length === 0) {
     toast.error("已开启但红队/越狱 Key 名单都为空，实际不会生效");
+    // ── 回滚复选框（task-13 缺陷 6 的核心）─────────────────────
+    // 改前：保存被拦下，但复选框仍勾着、页面不重渲染 → 用户看到「已勾选」
+    // 以为开启了，实际服务端 purgeEnabled 还是 false。这是「Purge 打开了但失效」
+    // 抱怨的直接来源。这里把 UI 拉回与服务端一致的状态，
+    // 并把焦点放回勾选框，让用户的注意力落到「还需要选 Key」这件事上。
+    const cb = container.querySelector("#lab-purge-enabled");
+    if (cb) {
+      cb.checked = false;
+      cb.focus({ preventScroll: false });
+    }
     return;
   }
   // 同一模型出现在两行、注入词却不同：不猜，让用户先合并
@@ -850,6 +899,19 @@ function bind() {
   on(container, "click", "[data-act='reload']", () => refresh(), sig);
   on(container, "click", "[data-act='save-savers']", () => saveSavors(), sig);
   on(container, "click", "[data-act='save-purge']", () => savePurge(), sig);
+  // 勾「启用 Purge」那一刻就检查名单：不要等用户点保存才告诉他「不生效」。
+  // 注意**不禁用**复选框 —— 用户的自然顺序是「先勾开关，再去选 Key」，
+  // 禁用会把这个顺序堵死。这里只提示，不拦操作。
+  // 用 setTimeout(0) 而不是微任务：change 事件里直接读其它 checkbox 的 checked
+  // 是安全的，但留一拍可以让「同一次点击引发的多处 DOM 更新」都落定。
+  on(container, "change", "#lab-purge-enabled", (_event, el) => {
+    if (!el.checked) return;
+    const red = checkedKeys("purge-redteam-key").length;
+    const jail = checkedKeys("purge-jailbreak-key").length;
+    if (red + jail === 0) {
+      toast.error("已开启 Purge，但 Key 名单还是空的 —— 请在下方红队或越狱名单里至少勾选一个 Key，否则保存不会生效");
+    }
+  }, sig);
   on(container, "click", "[data-act='add-by-model']", () => {
     const box = container.querySelector("#lab-purge-by-model");
     if (!box) return;
