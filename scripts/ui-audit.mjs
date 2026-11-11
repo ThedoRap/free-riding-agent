@@ -414,6 +414,13 @@ for (const v of VIEWS) {
         for (let i = 0; i < kids.length; i++) {
           for (let j = i + 1; j < kids.length; j++) {
             const a = rectOf(kids[i]), c = rectOf(kids[j]);
+            // ★ sticky / fixed 元素与滚动内容重叠是设计意图，不是缺陷。
+            //   实测：sticky 顶栏（y 0..64）+ 可滚动内容，滚动 155px 后内容上沿到 -91，
+            //   两者必然相交 oy=64 —— 任何「sticky 顶栏 + 长页面」都命中。
+            //   真正该抓的是「两个 static 元素重叠」。任何一方脱离文档流就跳过。
+            const posOf = (el) => getComputedStyle(el).position;
+            const pa = posOf(kids[i]), pc = posOf(kids[j]);
+            if (pa === "sticky" || pa === "fixed" || pc === "sticky" || pc === "fixed") continue;
             const ox = Math.min(a.right, c.right) - Math.max(a.left, c.left);
             const oy = Math.min(a.bottom, c.bottom) - Math.max(a.top, c.top);
             if (ox > 8 && oy > 8) {

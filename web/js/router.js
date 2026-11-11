@@ -3,7 +3,8 @@ import { $ } from "./dom.js";
 // 既给这里的加载骨架用，也给各页的错误态用。放 router.js 会形成循环依赖
 // （router 已 import pages，pages 再 import router 就成环）。
 import { skeletonHtml } from "./frame.js";
-import { render as renderOverview, destroy as destroyOverview } from "./pages/overview.js";
+import * as overviewOld from "./pages/overview.js";
+import * as overviewNew from "./pages-v2/overview.js";
 import { render as renderAccounts, destroy as destroyAccounts } from "./pages/accounts.js";
 import { render as renderRelays, destroy as destroyRelays } from "./pages/relays.js";
 import { render as renderModels, destroy as destroyModels } from "./pages/models.js";
@@ -24,10 +25,15 @@ const consoleSchedule = createConsolePage("schedule");
 const consoleLogs = createConsolePage("logs");
 const consoleSystem = createConsolePage("system");
 
+/** 新旧两套样式表路径（迁移期按 impl 互斥加载） */
+const STYLE_OLD = "/assets/styles.css?v=20261109-ds1";
+const STYLE_NEW = "/assets/app.css";
+
 const ROUTES = {
   overview: {
-    render: renderOverview,
-    destroy: destroyOverview,
+    // ── 迁移开关：改这一个字段就切换实现（"old" | "new"）
+    impl: "new",
+    impls: { old: overviewOld, new: overviewNew },
     title: "总览",
     subtitle: "网关运行状态与快捷入口",
     eyebrow: "WORKSPACE",
@@ -137,13 +143,48 @@ function setHeading(meta) {
   document.title = `${meta.title} · 白嫖 Agent 网关`;
 }
 
+/**
+ * 按 impl 挂载对应的样式表。
+ *
+ * 新旧两套 CSS 不能同时加载：styles.css 与 app.css 都定义了 .btn / .card /
+ * .chip / .strip 等同名 class，同时加载会让后加载的覆盖前者 ——
+ * 切一页就影响其余 12 页的外观。所以互斥。
+ */
+function syncRouteCss(implName) {
+  const want = implName === "new" ? `${STYLE_NEW}` : `${STYLE_OLD}`;
+  // ★ 优先「接管」index.html 里已有的那个 stylesheet link，而不是新建第二个。
+  //   第一版找不到 data-route-css 就新建 → 实测 old 页加载 2 个 styles.css、
+  //   new 页加载 styles.css + app.css（两套并存，违反「互斥」原则）。
+  let link = document.querySelector("link[data-route-css]");
+  if (!link) {
+    const existing = [...document.querySelectorAll('link[rel="stylesheet"]')]
+      .find((l) => l.href.includes(STYLE_OLD) || l.href.includes(STYLE_NEW));
+    if (existing) {
+      existing.dataset.routeCss = "1";
+      link = existing;
+    }
+  }
+  if (!link) {
+    link = document.createElement("link");
+    link.rel = "stylesheet";
+    link.dataset.routeCss = "1";
+    document.head.appendChild(link);
+  }
+  if (!link.href.includes(want)) link.href = want;
+}
+
 export async function navigate() {
   const name = parseHash();
   if (name === currentName) return;
   if (current && typeof current.destroy === "function") current.destroy();
   currentName = name;
   const route = ROUTES[name];
-  current = route;
+  // 按 impl 字段解析实际实现：支持未加 impl 的页（直接 { render, destroy }）
+  const implName = route.impls ? (route.impl === "new" && route.impls.new ? "new" : "old") : "old";
+  const impl = route.impls ? (route.impls[implName] || route.impls.old) : route;
+  current = impl;
+  // 新旧两套 CSS 变量体系互不兼容 → 按 impl 互斥加载
+  syncRouteCss(implName);
   setHeading(route);
   // 把当前路由写到 <html data-route>，供 CSS 按页面类型调整内容宽度：
   // 数据页（accounts/models/logs/quotas/relays）用 1920，表单页（settings/lab）用 1200。
@@ -165,7 +206,7 @@ export async function navigate() {
   // —— 因为各页 render 都是 async 且首个 await 之前不写 DOM。
   // 所以骨架会一直显示到数据回来，不会被提前覆盖。
   view.innerHTML = skeletonHtml(name);
-  await route.render(view);
+  await impl.render(view);
 }
 
 export function start() {
