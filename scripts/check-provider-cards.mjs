@@ -211,8 +211,17 @@ async function measureProviderInModal(page, family, provider) {
  * ══════════════════════════════════════════════════════════════
  */
 const BASELINE = Object.freeze({
-  providers: 41,     // FAMILIES 展开后的 provider 总数（不含 hidden）
-  reachable: 41,     // 其中能走通入口的条数
+  providers: 41,     // FAMILIES 展开后的 provider 总数（不含 hidden）—— 与 MODE 无关
+  // ★ reachable 必须按 MODE 分开，否则会在我方引入假阳性：
+  //   实测 --mode old → ok=31（9 个「多 provider 未暴露」+ 1 个「标记不一致」
+  //   是旧 pages/accounts.js 的已知缺陷，见 task-13 的旧基线 ✓31 / ✗9 / ⚠1）。
+  //   若两个模式共用一个 41，old 模式必然报「可达数下降」，
+  //   而那不是产品退化 —— 会驱使人去查一个不存在的问题。
+  //   这正是本 commit 要防的「假阳性」，只是换了个位置。
+  reachableByMode: Object.freeze({
+    demo: 41,        // 新实现（auth-demo.html）：41/41 全达标
+    old: 31,         // 旧实现（pages/accounts.js）：✓31 / ✗9 / ⚠1（已知缺陷，未修）
+  }),
 });
 
 /** 退出码语义 */
@@ -266,6 +275,9 @@ async function run() {
     if (pageErrs.length) console.error(`   页面错误 ${pageErrs.length} 条: ${pageErrs.slice(0, 3).join(" | ")}`);
     console.error("   请先确认：① BASE 服务在跑  ② 页面能打开  ③ CHROME 路径正确  ④ MODE 选对");
     console.error("   ★ 这是工具失败，退出码 2；产品缺陷才是退出码 1。不要据此改产品代码。");
+    console.error("   ★ 人工升级路径：如果确认服务在跑、页面能手动打开、CHROME 路径正确，");
+    console.error("     但仍然全部不可达，请人工打开页面看一眼 —— 可能是产品真的坏了（罕见但可能）。");
+    console.error("     这种情况请先人工确认，再决定是否改产品代码（改完把结论写进 commit message）。");
     await ctx.close();
     await browser.close();
     process.exit(EXIT_TOOL);
@@ -349,6 +361,9 @@ async function run() {
     console.error("   41 个渠道同时缺入口不是真实的产品状态。这是假阳性。");
     console.error("   请检查：MODE 选对了吗？页面加载完成了吗？页面错误见上。");
     if (pageErrs.length) console.error(`   页面错误 ${pageErrs.length} 条: ${pageErrs.slice(0, 3).join(" | ")}`);
+    console.error("   ★ 人工升级路径：如果确认服务在跑、页面能手动打开、CHROME 路径正确，");
+    console.error("     但 N 个 provider 仍然全部不达标，请人工打开页面逐一看 ——");
+    console.error("     可能是产品真的坏了（罕见但可能）。这种情况先人工确认，再决定改不改产品代码。");
     await ctx.close();
     await browser.close();
     process.exit(EXIT_TOOL);
@@ -366,11 +381,18 @@ async function run() {
         "        若确认是「渠道真的减少了」，需要**手动改 BASELINE 常量**并写进 commit message。",
     });
   }
-  if (ok < BASELINE.reachable) {
+  const baselineReachable = BASELINE.reachableByMode[MODE];
+  if (baselineReachable == null) {
+    baselineProblems.push({
+      type: "基线未定义该 MODE",
+      detail: `BASELINE.reachableByMode 里没有 mode="${MODE}" 的基线值`,
+      hint: "新增 MODE 时必须同步加基线（写死在脚本里，不从上次跑的值推断）。",
+    });
+  } else if (ok < baselineReachable) {
     const notOk = rows.filter((r) => r.verdict !== "✓ 达标");
     baselineProblems.push({
       type: "可达数下降",
-      detail: `基线 ${BASELINE.reachable} 个 → 当前 ${ok} 个（少 ${BASELINE.reachable - ok} 个）`,
+      detail: `基线 ${baselineReachable} 个 → 当前 ${ok} 个（少 ${baselineReachable - ok} 个）`,
       hint: "未达标的 provider：\n" +
         notOk.map((r) => `          ${String(r.provider).padEnd(22)} ${r.verdict}  ${r.err || r.note || ""}`).join("\n"),
     });
@@ -379,7 +401,7 @@ async function run() {
   if (JSON_OUT) {
     console.log(JSON.stringify({
       mode: MODE, base: BASE,
-      baseline: { providers: BASELINE.providers, reachable: BASELINE.reachable },
+      baseline: { providers: BASELINE.providers, reachable: BASELINE.reachableByMode[MODE], mode: MODE },
       total, ok, noEntry, notExposed, mismatched,
       baselineOk: baselineProblems.length === 0,
       rows, pageErrs,
@@ -404,7 +426,7 @@ async function run() {
         console.log(`  ★ ${p.hint}`);
       }
     } else {
-      console.log(`基线自检：provider ${total}/${BASELINE.providers} · 可达 ${ok}/${BASELINE.reachable} ✓`);
+      console.log(`基线自检：provider ${total}/${BASELINE.providers} · 可达 ${ok}/${BASELINE.reachableByMode[MODE]} ✓（mode=${MODE}）`);
     }
     if (pageErrs.length) console.log(`页面错误 ${pageErrs.length} 条: ${pageErrs.slice(0, 3).join(" | ")}`);
 
