@@ -15,22 +15,31 @@
  * 全部从 `web/js/pages/accounts.js` 的 FAMILIES 段（L63–L387）机械提取，
  * 不是手抄。
  *
- * ── LABEL_REVIEW（待 Lead 定文案，此处保持原值不动）
- * 同一个概念（国内 / 国际）在 6 个渠道上有 3 种写法：
- *   codebuddy   CN                 / International
- *   autoclaw    CN                 / Global
- *   trae        国内版              / 国际版
- *   qoder       国内版              / 国际版
- *   monkeycode  国内版              / 国际版
- *   accio       国际版（在前）       / 国内版（在后）   ← 顺序也与其他渠道相反
- * 另外 cline 用 Free / Pass（产品档位，不是区域），opencode 用 Zen / Go（子品牌），
- * 这两组语义不同，不该强行统一。
+ * ── label 的语义分类（已定案，改 label 前先看这里）
+ *
+ * 【区域类】统一为「国内版 / 国际版」，共 6 个渠道：
+ *   codebuddy   国内版 / 国际版     （原 CN / International，2026-11 统一）
+ *   autoclaw    国内版 / 国际版     （原 CN / Global，2026-11 统一）
+ *   trae        国内版 / 国际版
+ *   qoder       国内版 / 国际版
+ *   monkeycode  国内版 / 国际版
+ *   accio       国内版 / 国际版     （顺序也调成国内在前，与其他渠道一致）
+ *
+ * 【档位类】保持原样 —— Free / Pass 是产品档位，不是区域：
+ *   cline       Free / Pass
+ *
+ * 【子品牌类】保持原样 —— Zen / Go 是子品牌，不是区域：
+ *   opencode    Zen / Go
+ *
+ * 为什么不把档位类也「统一」成「免费版/付费版」：
+ * 那是改语义不是改风格 —— Free/Pass 是上游产品的官方名字。
+ * 下一个人看到「Free/Pass 没统一」时，不应以为是漏改。
  */
 
 /** 41 个 provider 的扁平清单，每项带所属渠道 */
 export const PROVIDERS = [
-  { family: "codebuddy", familyLabel: "CodeBuddy", provider: "codebuddy-cn", label: "CN", oauth: true },
-  { family: "codebuddy", familyLabel: "CodeBuddy", provider: "codebuddy-intl", label: "International", oauth: true },
+  { family: "codebuddy", familyLabel: "CodeBuddy", provider: "codebuddy-cn", label: "国内版", oauth: true },
+  { family: "codebuddy", familyLabel: "CodeBuddy", provider: "codebuddy-intl", label: "国际版", oauth: true },
   { family: "zcode", familyLabel: "ZCode", provider: "zcode-bigmodel", label: "智谱 BigModel" },
   { family: "zcode", familyLabel: "ZCode", provider: "zcode-zai", label: "Z.AI" },
   { family: "loomy", familyLabel: "Loomy", provider: "loomy", label: "Loomy" },
@@ -45,13 +54,13 @@ export const PROVIDERS = [
   { family: "teleagent", familyLabel: "TeleAgent", provider: "teleagent", label: "天翼 AI" },
   { family: "cline", familyLabel: "Cline", provider: "cline-free", label: "Free" },
   { family: "cline", familyLabel: "Cline", provider: "cline-pass", label: "Pass" },
-  { family: "autoclaw", familyLabel: "AutoClaw", provider: "autoclaw-cn", label: "CN" },
-  { family: "autoclaw", familyLabel: "AutoClaw", provider: "autoclaw-global", label: "Global" },
+  { family: "autoclaw", familyLabel: "AutoClaw", provider: "autoclaw-cn", label: "国内版" },
+  { family: "autoclaw", familyLabel: "AutoClaw", provider: "autoclaw-global", label: "国际版" },
   { family: "kuku", familyLabel: "KukuAI", provider: "kuku", label: "百度文库" },
   { family: "monkeycode", familyLabel: "MonkeyCode", provider: "monkeycode", label: "国内版" },
   { family: "monkeycode", familyLabel: "MonkeyCode", provider: "monkeycode-intl", label: "国际版" },
-  { family: "accio", familyLabel: "Accio", provider: "accio", label: "国际版" },
   { family: "accio", familyLabel: "Accio", provider: "accio-cn", label: "国内版" },
+  { family: "accio", familyLabel: "Accio", provider: "accio", label: "国际版" },
   { family: "codearts", familyLabel: "CodeArts", provider: "codearts", label: "华为云" },
   { family: "antigravity", familyLabel: "Antigravity", provider: "antigravity", label: "Google" },
   { family: "officeace", familyLabel: "OfficeAce", provider: "officeace", label: "华为云果办" },
