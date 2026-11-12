@@ -1,4 +1,5 @@
 import { esc } from "../dom.js";
+import { legacyDom } from "./dom-adapter.js";
 import { icon } from "../icons.js";
 
 /**
@@ -81,9 +82,10 @@ export const IMPORT_RELAY_SELECT_ID = "import-relay-select";
  * `querySelector` 只命中第一个 —— 用户在导入卡上改选择器会被静默忽略，
  * 导入实际用的是登录卡的值。给导入卡一个独立 id，各读各的。
  */
-export function currentLoginRelayId(selectId = LOGIN_RELAY_SELECT_ID) {
+export function currentLoginRelayId(selectId = LOGIN_RELAY_SELECT_ID, ctx) {
+  const dom = ctx?.dom ?? legacyDom();
   try {
-    return document.querySelector(`#${selectId}`)?.value || "";
+    return dom.value(dom.get(`#${selectId}`)) || "";
   } catch {
     return "";
   }
