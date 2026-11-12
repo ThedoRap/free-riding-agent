@@ -9,6 +9,7 @@ import * as relaysNew from "./pages-v2/relays.js";
 import * as modelsNew from "./pages-v2/models.js";
 import * as groupsNew from "./pages-v2/groups.js";
 import * as tasksLogsNew from "./pages-v2/tasks-logs.js";
+import * as tasksScheduleNew from "./pages-v2/tasks-schedule.js";
 import * as logsNew from "./pages-v2/logs.js";
 import { createConsolePage } from "./pages/console-pages.js";
 import * as apiKeysNew from "./pages-v2/apikeys.js";
@@ -21,7 +22,6 @@ import * as labNew from "./pages-v2/lab.js";
  * 控制台三页共用同一个数据引擎实例组（2026-10-27 从单一控制台页拆出）。
  */
 
-const consoleSchedule = createConsolePage("schedule");
 const consoleSystem = createConsolePage("system");
 
 /** 新旧两套样式表路径（迁移期按 impl 互斥加载） */
@@ -78,8 +78,9 @@ const ROUTES = {
     eyebrow: "REQUEST LOG",
   },
   "tasks-schedule": {
-    render: consoleSchedule.render,
-    destroy: consoleSchedule.destroy,
+    // 迁移完成：C4 批 4 拆出独立页（列表 + 表单型）
+    render: tasksScheduleNew.render,
+    destroy: tasksScheduleNew.destroy,
     title: "任务计划",
     subtitle: "各渠道定时任务的执行时间与开启状态",
     eyebrow: "SCHEDULE",
