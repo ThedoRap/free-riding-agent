@@ -1,0 +1,300 @@
+/**
+ * 任务执行日志页（pages-v2，C4 批 4）
+ *
+ * ── 页面类型：**纯列表型**
+ *   判据：
+ *     ① 首屏行数 === min(数据量, 结构上限)
+ *     ② 筛选：provider / task / status / trigger 四条件组合 → 行数变化 + 请求参数正确
+ *     ③ 分页：上一页 / 下一页 / 每页条数
+ *     ④ 行渲染：时间 / 触发 / 任务·渠道 / 账号 / 状态 / 积分 / 耗时 / 信息
+ *
+ * ── 从 console-pages.js 拆出（原工厂 mode="logs"）
+ *   logsSection   L227-329（103 行）
+ *   logRow        L89-104（16 行，表格行）
+ *   共用 refresh / syncAutoTimer / view / bind
+ *
+ * ── 端点
+ *   GET /api/console?limit=300（三页同源，本页只取 logs + schedule）
+ *
+ * ── ★ 一个历史坑（旧 L253-256 注释）
+ *   累计耗时字段是 `latencyMs`（gateway/task-log.js 的 sanitize），不是 `elapsedMs`。
+ *   曾写成 elapsedMs → 数据带「累计耗时」恒为 0，而表格那列用 latencyMs 是对的
+ *   → 只有总计错、明细对，很难一眼看出。这里保留原字段名并写断言。
+ */
+
+import { apiGet, errorMessage } from "../core/api.js";
+import { esc } from "../dom.js";
+import { toast } from "../toast.js";
+import { icon } from "../icons.js";
+import { statusGroup, statusTone, taskLabel, triggerLabel, matches } from "../console-utils.js";
+
+const PAGE_SIZES = [20, 50, 100];
+const AUTO_REFRESH_MS = 15000;
+
+const state = {
+  logs: [],
+  schedule: [],
+  loading: true,
+  error: null,
+  provider: "all",
+  task: "all",
+  status: "all",
+  trigger: "all",
+  page: 1,
+  pageSize: 20,
+  auto: false,
+  updatedAt: "",
+};
+
+let container = null;
+let bindAbort = null;
+let autoTimer = null;
+
+// ════════════════════════════════════════════════════════════
+// 行渲染（旧 logRow L89-104）
+// ════════════════════════════════════════════════════════════
+
+function logRow(row, schedule) {
+  const g = statusGroup(row.status);
+  return `<tr data-log-row="${esc(String(row.id ?? row.ts ?? ""))}">
+    <td class="tiny muted nowrap">${esc(String(row.ts || "").slice(0, 19).replace("T", " "))}</td>
+    <td><span class="tag">${esc(triggerLabel(row.trigger))}</span></td>
+    <td>
+      <div class="tiny">${esc(taskLabel(row.task, schedule))}</div>
+      <div class="tiny muted">${esc(row.provider || "—")}</div>
+    </td>
+    <td class="tiny">${esc(row.accountLabel || row.accountId || "—")}</td>
+    <td><span class="pill ${statusTone(row.status)}">${esc(row.status || "—")}</span></td>
+    <td class="col-num mono tiny">${row.points != null ? esc(String(row.points)) : "—"}</td>
+    <td class="col-num mono tiny">${row.latencyMs != null ? `${esc(String(row.latencyMs))}ms` : "—"}</td>
+    <td class="tiny" style="max-width:280px;word-break:break-word">${esc(row.message || row.error || "")}</td>
+  </tr>`;
+}
+
+// ════════════════════════════════════════════════════════════
+// 视图
+// ════════════════════════════════════════════════════════════
+
+function filteredLogs() {
+  // ★ matches() 的契约是 s.statusClass（与 console-utils 的单测一致），
+  //   而本页 state 字段名是 status → 必须显式映射，否则状态筛选永远不生效。
+  return state.logs.filter((row) => matches(row, {
+    provider: state.provider,
+    task: state.task,
+    trigger: state.trigger,
+    statusClass: state.status,
+  }));
+}
+
+function totalPages(n) {
+  return Math.max(1, Math.ceil(n / state.pageSize));
+}
+
+function view() {
+  if (state.loading && state.logs.length === 0) {
+    return `<div class="page"><div class="card"><div class="card__body">${[0, 1, 2, 3, 4].map(() => `<div class="sk-row"><div class="sk sk--circle"></div><div class="sk sk--line"></div></div>`).join("")}</div></div></div>`;
+  }
+  if (state.error && state.logs.length === 0) {
+    return `<div class="page">
+      <div class="error">
+        <div class="error__title">加载失败</div>
+        <div class="error__text">${esc(state.error)}</div>
+        <button class="btn btn--md btn--primary" type="button" data-act="reload">${icon("refresh", 14)} 重试</button>
+      </div>
+    </div>`;
+  }
+
+  const allLogs = filteredLogs();
+  const pages = totalPages(allLogs.length);
+  const page = Math.min(Math.max(1, state.page), pages);
+  const pageLogs = allLogs.slice((page - 1) * state.pageSize, page * state.pageSize);
+
+  const providers = [...new Set(state.logs.map((r) => r.provider).filter(Boolean))].sort();
+  const tasks = [...new Set(state.logs.map((r) => r.task).filter(Boolean))].sort();
+
+  // ── 数据带 5 格
+  const okN = allLogs.filter((r) => statusGroup(r.status) === "success").length;
+  const failN = allLogs.filter((r) => statusGroup(r.status) === "failed").length;
+  const skipN = allLogs.filter((r) => statusGroup(r.status) === "skipped").length;
+  // ★ 字段名是 latencyMs（见 gateway/task-log.js 的 sanitize），不是 elapsedMs
+  const totalMs = allLogs.reduce((n, r) => n + (Number(r.latencyMs) || 0), 0);
+  const timedN = allLogs.filter((r) => Number(r.latencyMs) > 0).length;
+  const execN = okN + failN;
+  const okRate = execN ? ((okN / execN) * 100).toFixed(0) : null;
+
+  const cell = (label, value, sub, tone = "") => `<div class="strip__cell">
+    <div class="strip__label">${esc(label)}</div>
+    <div class="strip__value ${tone}">${value}</div>
+    <div class="strip__sub">${esc(sub)}</div>
+  </div>`;
+
+  const select = (id, options, value) => `<select class="select" id="${id}" style="width:auto;min-width:110px">${options
+    .map((o) => `<option value="${esc(o.value)}" ${String(o.value) === String(value) ? "selected" : ""}>${esc(o.label)}</option>`)
+    .join("")}</select>`;
+
+  return `<div class="page">
+  <header class="page-head">
+    <div class="page-head__text">
+      <h1 class="page-head__title">任务日志</h1>
+      <p class="page-head__desc">记录定时与手动任务的渠道、账号、状态与耗时 · 每页 ${state.pageSize} 条</p>
+    </div>
+    <div class="page-head__actions">
+      <span class="tiny muted">更新于 ${esc(String(state.updatedAt).slice(11, 19) || "—")}</span>
+      <button class="btn btn--md btn--ghost" type="button" data-act="reload">${icon("refresh", 13)} 刷新</button>
+    </div>
+  </header>
+
+  <div class="strip">
+    ${cell("记录", String(allLogs.length), `最近 ${state.logs.length} 条已载入`, "is-primary")}
+    ${cell("成功", String(okN), execN ? `执行成功率 ${okRate}%` : "当前筛选", "strip__value--secondary")}
+    ${cell("失败", String(failN), failN ? "需排查" : "无失败", failN ? "strip__value--secondary is-bad" : "strip__value--secondary")}
+    ${cell("跳过", String(skipN), "已签到 / 条件不满足", "strip__value--secondary")}
+    ${cell("累计耗时", `${(totalMs / 1000).toFixed(1)}s`, timedN ? `均 ${Math.round(totalMs / timedN)}ms（按执行计）` : "—", "strip__value--secondary")}
+  </div>
+
+  <div class="row" style="gap:var(--space-2);flex-wrap:wrap;align-items:center">
+    ${select("console-provider", [{ value: "all", label: "全部渠道" }, ...providers.map((p) => ({ value: p, label: p }))], state.provider)}
+    ${select("console-task", [{ value: "all", label: "全部任务" }, ...tasks.map((t) => ({ value: t, label: taskLabel(t, state.schedule) }))], state.task)}
+    ${select("console-status", [
+      { value: "all", label: "全部状态" },
+      { value: "success", label: "成功 / 已签到" },
+      { value: "failed", label: "失败" },
+      { value: "skipped", label: "跳过" },
+      { value: "other", label: "其他" },
+    ], state.status)}
+    ${select("console-trigger", [
+      { value: "all", label: "全部触发" },
+      { value: "scheduled", label: "定时任务" },
+      { value: "manual", label: "手动执行" },
+    ], state.trigger)}
+    <label class="tiny muted" style="display:flex;align-items:center;gap:var(--space-1)">
+      <input type="checkbox" data-console-auto ${state.auto ? "checked" : ""} aria-label="自动刷新任务日志"> 自动刷新
+    </label>
+  </div>
+
+  <section class="card" data-block="logs">
+    <header class="card__head">
+      <div class="card__titles">
+        <div class="card__title">任务执行日志</div>
+        <div class="card__desc">${allLogs.length} 条（当前筛选） · 每页 ${state.pageSize} 条</div>
+      </div>
+    </header>
+    ${pageLogs.length === 0
+      ? `<div class="card__body"><div class="empty">
+          <div class="empty__icon" aria-hidden="true">${icon("activity", 22)}</div>
+          <div class="empty__title">暂无任务记录</div>
+          <div class="empty__text">在账号页点击「任务」或等待定时任务执行后，这里会显示每个渠道的结果。</div>
+        </div></div>`
+      : `<div class="card__body--table">
+          <div class="dt-wrap" style="border:0;border-radius:0">
+            <table class="dt tlog-tbl">
+              <thead><tr>
+                <th>时间</th><th>触发</th><th>任务 / 渠道</th><th>账号</th><th>状态</th>
+                <th class="col-num">积分</th><th class="col-num">耗时</th><th>信息</th>
+              </tr></thead>
+              <tbody>${pageLogs.map((row) => logRow(row, state.schedule)).join("")}</tbody>
+            </table>
+          </div>
+        </div>`}
+    ${allLogs.length > state.pageSize ? `<div class="card__foot">
+      <div class="row" style="gap:var(--space-2);align-items:center;flex-wrap:wrap">
+        <button class="btn btn--sm btn--ghost" type="button" data-console-page="prev" ${page <= 1 ? "disabled" : ""} aria-label="上一页">上一页</button>
+        <span class="tiny muted">第 <span class="num">${page}</span> / ${pages} 页 · 共 <span class="num">${allLogs.length}</span> 条</span>
+        <button class="btn btn--sm btn--ghost" type="button" data-console-page="next" ${page >= pages ? "disabled" : ""} aria-label="下一页">下一页</button>
+        <select class="select" id="console-page-size" style="width:auto;margin-left:auto">
+          ${PAGE_SIZES.map((n) => `<option value="${n}" ${state.pageSize === n ? "selected" : ""}>${n} 条/页</option>`).join("")}
+        </select>
+      </div>
+    </div>` : ""}
+  </section>
+</div>`;
+}
+
+function paint() {
+  if (container) container.innerHTML = view();
+}
+
+// ════════════════════════════════════════════════════════════
+// 数据
+// ════════════════════════════════════════════════════════════
+
+async function load(silent = false) {
+  try {
+    const data = await apiGet("/api/console?limit=300");
+    state.logs = data?.logs || [];
+    state.schedule = data?.schedule || [];
+    state.updatedAt = data?.serverTime || new Date().toISOString();
+    state.loading = false;
+    state.error = null;
+  } catch (err) {
+    state.loading = false;
+    state.error = errorMessage(err);
+    if (!silent) toast.error(errorMessage(err));
+  }
+}
+
+function syncAutoTimer(sig) {
+  if (autoTimer) clearInterval(autoTimer);
+  autoTimer = null;
+  if (!state.auto) return;
+  autoTimer = setInterval(() => { load(true).then(paint); }, AUTO_REFRESH_MS);
+  void sig;
+}
+
+// ════════════════════════════════════════════════════════════
+// 生命周期
+// ════════════════════════════════════════════════════════════
+
+export const meta = {
+  title: "任务日志",
+  subtitle: "记录定时与手动任务的渠道、账号、状态与耗时",
+  eyebrow: "TASKS / LOGS",
+};
+
+export async function render(target) {
+  container = target;
+  state.loading = true;
+  paint();
+
+  bindAbort?.abort();
+  bindAbort = new AbortController();
+  const sig = { signal: bindAbort.signal };
+
+  target.addEventListener("click", async (e) => {
+    if (e.target.closest("[data-act='reload']")) { state.loading = true; paint(); await load(); paint(); return; }
+    const pg = e.target.closest("[data-console-page]");
+    if (pg) {
+      const dir = pg.dataset.consolePage;
+      const pages = totalPages(filteredLogs().length);
+      state.page = dir === "prev" ? Math.max(1, state.page - 1) : Math.min(pages, state.page + 1);
+      paint();
+      return;
+    }
+  }, sig);
+
+  target.addEventListener("change", (e) => {
+    const id = e.target.id;
+    if (id === "console-provider") { state.provider = e.target.value; state.page = 1; paint(); return; }
+    if (id === "console-task") { state.task = e.target.value; state.page = 1; paint(); return; }
+    if (id === "console-status") { state.status = e.target.value; state.page = 1; paint(); return; }
+    if (id === "console-trigger") { state.trigger = e.target.value; state.page = 1; paint(); return; }
+    if (id === "console-page-size") { state.pageSize = Number(e.target.value) || 20; state.page = 1; paint(); return; }
+    if (e.target.dataset.consoleAuto !== undefined) {
+      state.auto = e.target.checked;
+      syncAutoTimer(sig);
+    }
+  }, sig);
+
+  // 筛选变化后行数可能小于当前页 → 拉回最后一页
+  await load();
+  paint();
+}
+
+export function destroy() {
+  if (autoTimer) clearInterval(autoTimer);
+  autoTimer = null;
+  if (bindAbort) { bindAbort.abort(); bindAbort = null; }
+  container = null;
+}
+
+export { filteredLogs };

@@ -8,6 +8,7 @@ import * as accountsNew from "./pages-v2/accounts.js";
 import * as relaysNew from "./pages-v2/relays.js";
 import * as modelsNew from "./pages-v2/models.js";
 import * as groupsNew from "./pages-v2/groups.js";
+import * as tasksLogsNew from "./pages-v2/tasks-logs.js";
 import * as logsNew from "./pages-v2/logs.js";
 import { createConsolePage } from "./pages/console-pages.js";
 import * as apiKeysNew from "./pages-v2/apikeys.js";
@@ -21,7 +22,6 @@ import * as labNew from "./pages-v2/lab.js";
  */
 
 const consoleSchedule = createConsolePage("schedule");
-const consoleLogs = createConsolePage("logs");
 const consoleSystem = createConsolePage("system");
 
 /** 新旧两套样式表路径（迁移期按 impl 互斥加载） */
@@ -85,8 +85,9 @@ const ROUTES = {
     eyebrow: "SCHEDULE",
   },
   "tasks-logs": {
-    render: consoleLogs.render,
-    destroy: consoleLogs.destroy,
+    // 迁移完成：C4 批 4 拆出独立页（纯列表型）
+    render: tasksLogsNew.render,
+    destroy: tasksLogsNew.destroy,
     title: "任务日志",
     subtitle: "定时与手动任务的执行结果",
     eyebrow: "TASK LOG",
