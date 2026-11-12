@@ -31,8 +31,8 @@ import { esc } from "../dom.js";
  * @param {string} p.body     primitives 拼出的主体
  * @param {string} [p.actions] 底部按钮区
  */
-export function loginCardShell({ title, desc = "", kind, body, actions = "" }) {
-  return `<article class="card card--auth" data-card-kind="${esc(kind)}">
+export function loginCardShell({ title, desc = "", kind, body, actions = "", attrs = "" }) {
+  return `<article class="card card--auth" data-card-kind="${esc(kind)}" ${attrs}>
   <header class="card__head">
     <div class="card__titles">
       <h3 class="card__title">${esc(title)}</h3>

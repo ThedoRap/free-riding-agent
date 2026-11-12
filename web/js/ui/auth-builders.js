@@ -155,16 +155,17 @@ function buildPasteOAuth({ provider, flow = {} }) {
     title: `${name} · 粘贴授权码`,
     desc: "回调指向本机，需要手动粘贴 code",
     kind: "login",
-    body: `<div data-auth-anchor="paste-provider" data-auth-provider="${esc(provider)}" hidden></div>
+    attrs: `data-paste-provider="${esc(provider)}"`,
+    body: `<div></div>
       ${aInput({
       id: `paste-code-${provider}`,
-      anchor: "paste-callback",
+      anchor: "paste-callback", anchorVal: provider,
       label: "授权码 / 回调链接",
       placeholder: "粘贴 code 或完整回调链接",
       autocomplete: "off",
       provider,
     })}
-      ${aStatus({ anchor: "paste-status", provider })}
+      ${aStatus({ anchor: "paste-status", anchorVal: provider })}
       ${hintBox({ lines: ["授权页在浏览器打开后会跳转到本机地址", "把地址栏内容整段粘回来即可"] })}`,
     actions: `${aBtn("打开授权页", ACT_LOGIN_START, { anchor: "paste-start", provider })}
       ${aBtn("用授权码完成", "login-complete", { anchor: "paste-complete", provider, tone: "ghost" })}`,
@@ -268,37 +269,37 @@ function buildMonkeycode({ provider, flow = {} }) {
   const tabs = `<div class="mode-strip" role="tablist">
   ${modes.map((m) => `<button type="button" class="chip${m.id === mode ? " is-on" : ""}"
     role="tab" aria-selected="${m.id === mode ? "true" : "false"}"
-    data-act="login-mode" data-mode="${esc(m.id)}"
-    data-auth-anchor="${esc(`mc-tab-${m.id}`)}" data-auth-provider="${esc(provider)}">${esc(m.label)}</button>`).join("")}
+    data-act="login-mode" data-mode="${esc(m.id)}" data-mc-tab="${esc(m.id)}">${esc(m.label)}</button>`).join("")}
 </div>`;
 
   const panePassword = aBox({
-    anchor: "mc-pane-password", provider, cls: "auth-pane", hidden: mode !== "password",
+    anchor: "mc-pane", anchorVal: "password", cls: "auth-pane", hidden: mode !== "password",
     inner: `${aInput({ id: `mc-email-${provider}`, anchor: "mc-email", label: "邮箱", placeholder: "you@example.com", type: "email", autocomplete: "username", provider })}
       ${aInput({ id: `mc-password-${provider}`, anchor: "mc-password", label: "密码", placeholder: "账号密码", type: "password", autocomplete: "current-password", provider })}
-      ${aStatus({ anchor: "mc-status", provider })}`,
+      ${aStatus({ anchor: "mc-status" })}`,
   });
 
   const paneSms = aBox({
-    anchor: "mc-pane-sms", provider, cls: "auth-pane", hidden: mode !== "sms",
+    anchor: "mc-pane", anchorVal: "sms", cls: "auth-pane", hidden: mode !== "sms",
     inner: `${aInput({ id: `mc-phone-${provider}`, anchor: "mc-phone", label: "手机号", placeholder: "11 位手机号", inputmode: "tel", autocomplete: "tel", provider })}
       ${aBtn("发送短信验证码", "sms-send", { anchor: "mc-sms-send", provider, tone: "ghost" })}
       ${aInput({ id: `mc-sms-code-${provider}`, anchor: "mc-sms-code", label: "短信验证码", placeholder: "6 位验证码", inputmode: "numeric", provider })}
       ${aBtn("验证并加入账号池", "sms-submit", { anchor: "mc-sms-submit", provider })}
-      ${aStatus({ anchor: "mc-sms-status", provider })}`,
+      ${aStatus({ anchor: "mc-sms-status" })}`,
   });
 
   const paneWechat = aBox({
-    anchor: "mc-pane-wechat", provider, cls: "auth-pane", hidden: mode !== "wechat",
+    anchor: "mc-pane", anchorVal: "wechat", cls: "auth-pane", hidden: mode !== "wechat",
     inner: `${aBtn("获取微信二维码", "wechat-start", { anchor: "mc-wechat-start", provider })}
-      ${aQr({ anchorWrap: "mc-qr-wrap", anchorImg: "mc-qr", provider, hint: "扫码后在微信里确认登录" })}
-      ${aStatus({ anchor: "mc-wechat-status", provider })}`,
+      ${aQr({ anchorWrap: "mc-qr-wrap", anchorImg: "mc-qr", hint: "扫码后在微信里确认登录" })}
+      ${aStatus({ anchor: "mc-wechat-status" })}`,
   });
 
   return loginCardShell({
     title: `${name} · 登录`,
     desc: "支持邮箱密码、手机短信和微信扫码；验证码由服务端自动完成",
     kind: "login",
+    attrs: `data-mc-provider="${esc(provider)}"`,
     body: `${tabs}
       ${panePassword}
       ${paneSms}
@@ -315,9 +316,10 @@ function buildMonkeycodeIntl({ provider, flow = {} }) {
     title: `${name} · 邮箱登录`,
     desc: "使用邮箱和密码登录；验证码由服务端自动完成",
     kind: "login",
+    attrs: `data-mc-provider="${esc(provider)}"`,
     body: `${aInput({ id: `mc-email-${provider}`, anchor: "mc-email", label: "邮箱", placeholder: "you@example.com", type: "email", autocomplete: "username", provider })}
       ${aInput({ id: `mc-password-${provider}`, anchor: "mc-password", label: "密码", placeholder: "账号密码", type: "password", autocomplete: "current-password", provider })}
-      ${aStatus({ anchor: "mc-status", provider })}`,
+      ${aStatus({ anchor: "mc-status" })}`,
     actions: `${aBtn("登录并加入账号池", ACT_LOGIN_START, { anchor: "mc-submit", provider })}`,
   });
 }
@@ -329,17 +331,18 @@ function buildTeleagent({ provider, flow = {} }) {
     title: `${name} · 天翼账号登录`,
     desc: "天翼短信验证 → 走一次授权页 → 粘贴回调链接换取 JWT",
     kind: "login",
+    attrs: `data-ta-card="${esc(provider)}"`,
     body: `${aInput({ id: `ta-phone-${provider}`, anchor: "ta-phone", label: "手机号", placeholder: "11 位手机号", inputmode: "tel", autocomplete: "username", provider })}
       ${aBtn("发送验证码", "sms-send", { anchor: "ta-send", provider, tone: "ghost" })}
       ${aInput({ id: `ta-code-${provider}`, anchor: "ta-code", label: "短信验证码", placeholder: "6 位验证码", inputmode: "numeric", autocomplete: "one-time-code", provider })}
       ${aBtn("验证天翼账号", ACT_LOGIN_START, { anchor: "ta-login", provider, step: "login" })}
-      ${aStatus({ anchor: "ta-status", provider })}
+      ${aStatus({ anchor: "ta-status" })}
       ${flow.needAuthorize
         ? `${aBtn("打开授权页", "open-auth", { anchor: "ta-open-auth", provider, tone: "ghost" })}
            ${aInput({ id: `ta-callback-${provider}`, anchor: "ta-callback", label: "回调链接（第二步）", placeholder: "粘贴含 code=… 的回调链接", type: "url", provider })}
            ${aBtn("用这条链接完成登录", "login-complete", { anchor: "ta-complete", provider })}
-           ${aStatus({ anchor: "ta-auth-status", provider })}`
-        : aStatus({ anchor: "ta-auth-status", provider })}
+           ${aStatus({ anchor: "ta-auth-status" })}`
+        : aStatus({ anchor: "ta-auth-status" })}
       ${hintBox({ lines: ["登录会话由网关自动建立，无需复制会话链接", "天翼短信登录只验证账号；TeleAgent 的 JWT 需再走一次授权页"] })}`,
   });
 }
@@ -351,6 +354,7 @@ function buildAutoclaw({ provider, flow = {} }) {
     title: `${name} · 授权登录`,
     desc: "先过一次阿里云验证码，把参数复制回来；再黏回调链接",
     kind: "login",
+    attrs: `data-acl-oauth`,
     body: `${aSelect({
       id: `acl-vendor-${provider}`, anchor: "acl-vendor", provider,
       options: `<option value="zai">Zai</option><option value="google">Google</option>`,
@@ -359,7 +363,7 @@ function buildAutoclaw({ provider, flow = {} }) {
       ${aBtn("申请授权地址", ACT_LOGIN_START, { anchor: "acl-start", provider, step: "oauth-start" })}
       ${aInput({ id: `acl-callback-${provider}`, anchor: "acl-callback", label: "回调链接", placeholder: "粘贴地址栏整条链接", type: "url", provider })}
       ${aBtn("用这条链接完成登录", "login-complete", { anchor: "acl-complete", provider })}
-      ${aStatus({ anchor: "acl-status", provider })}
+      ${aStatus({ anchor: "acl-status" })}
       ${hintBox({ lines: ["第 1 步要过阿里云验证码：在浏览器里过一次，把参数复制回来", "回调跳到 localhost:18432（打不开是正常的），把地址栏整条链接粘回来"] })}`,
   });
 }
@@ -371,10 +375,11 @@ function buildOfficeAceV2({ provider, flow = {} }) {
     title: `${name} · 授权登录`,
     desc: "打开授权链接登录华为云；云端回调异常时可把地址栏链接粘回来完成",
     kind: "login",
+    attrs: `data-oa-card`,
     body: `${aBox({
       anchor: "oa-slot", provider, cls: "auth-slot",
       inner: `${aInput({ id: `oa-callback-${provider}`, anchor: "oa-callback", label: "回调链接", placeholder: "https://agentarts…/v1/claw/auth/callback?code=...&state=..." , type: "url", provider })}
-        ${aStatus({ anchor: "oa-status", provider })}`,
+        ${aStatus({ anchor: "oa-status" })}`,
     })}
       ${hintBox({ lines: ["授权回调在云端，网关轮询取码，无需本机端口与浏览器", "若提示「云端未回传授权码」，把地址栏整条链接粘到上面"] })}`,
     actions: `${aBtn("发起登录", ACT_LOGIN_START, { anchor: "oa-start", provider })}
@@ -390,33 +395,33 @@ function buildOrcaterm({ provider, flow = {} }) {
   const tabs = `<div class="mode-strip" role="tablist">
   ${[{ id: "email", label: "邮箱密码" }, { id: "wechat", label: "微信扫码" }, { id: "wework", label: "企业微信" }].map((m) => `<button type="button" class="chip${m.id === mode ? " is-on" : ""}"
     role="tab" aria-selected="${m.id === mode ? "true" : "false"}"
-    data-act="login-mode" data-mode="${esc(m.id)}"
-    data-auth-anchor="${esc(`orca-tab-${m.id}`)}" data-auth-provider="${esc(provider)}">${esc(m.label)}</button>`).join("")}
+    data-act="login-mode" data-mode="${esc(m.id)}" data-orca-tab="${esc(m.id)}">${esc(m.label)}</button>`).join("")}
 </div>`;
 
   return loginCardShell({
     title: `${name} · 登录`,
     desc: "邮箱密码 / 微信扫码 / 企业微信扫码",
     kind: "login",
+    attrs: `data-orca-card`,
     body: `${tabs}
       ${aBox({
-        anchor: "orca-pane-email", provider, cls: "auth-pane", hidden: mode !== "email",
+        anchor: "orca-pane", anchorVal: "email", cls: "auth-pane", hidden: mode !== "email",
         inner: `${aInput({ id: `orca-email-${provider}`, anchor: "orca-email", label: "邮箱", placeholder: "you@example.com", type: "email", provider })}
           ${aInput({ id: `orca-password-${provider}`, anchor: "orca-password", label: "密码", placeholder: "账号密码", type: "password", provider })}
           ${aBtn("登录", ACT_LOGIN_START, { anchor: "orca-email-submit", provider, step: "email-login" })}
-          ${aStatus({ anchor: "orca-email-status", provider })}`,
+          ${aStatus({ anchor: "orca-email-status" })}`,
       })}
       ${aBox({
-        anchor: "orca-pane-wechat", provider, cls: "auth-pane", hidden: mode !== "wechat",
-        inner: `${aBtn("获取微信二维码", "qr-start", { anchor: "orca-qr-start-wechat", provider, extra: 'data-kind="wechat"' })}
-          ${aQr({ anchorWrap: "orca-qr-wrap-wechat", anchorImg: "orca-qr-wechat", provider, hint: "扫码后在手机上确认" })}
-          ${aStatus({ anchor: "orca-qr-status-wechat", provider })}`,
+        anchor: "orca-pane", anchorVal: "wechat", cls: "auth-pane", hidden: mode !== "wechat",
+        inner: `${aBtn("获取微信二维码", "qr-start", { anchor: "orca-qr-start", anchorVal: "wechat" })}
+          ${aQr({ anchorWrap: "orca-qr-wrap", anchorWrapVal: "wechat", anchorImg: "orca-qr", anchorImgVal: "wechat", hint: "扫码后在手机上确认" })}
+          ${aStatus({ anchor: "orca-qr-status", anchorVal: "wechat" })}`,
       })}
       ${aBox({
-        anchor: "orca-pane-wework", provider, cls: "auth-pane", hidden: mode !== "wework",
-        inner: `${aBtn("获取企业微信二维码", "qr-start", { anchor: "orca-qr-start-wework", provider, extra: 'data-kind="wework"' })}
-          ${aQr({ anchorWrap: "orca-qr-wrap-wework", anchorImg: "orca-qr-wework", provider, hint: "扫码后在手机上确认" })}
-          ${aStatus({ anchor: "orca-qr-status-wework", provider })}`,
+        anchor: "orca-pane", anchorVal: "wework", cls: "auth-pane", hidden: mode !== "wework",
+        inner: `${aBtn("获取企业微信二维码", "qr-start", { anchor: "orca-qr-start", anchorVal: "wework" })}
+          ${aQr({ anchorWrap: "orca-qr-wrap", anchorWrapVal: "wework", anchorImg: "orca-qr", anchorImgVal: "wework", hint: "扫码后在手机上确认" })}
+          ${aStatus({ anchor: "orca-qr-status", anchorVal: "wework" })}`,
       })}
       ${hintBox({ lines: ["JWT 约 2 小时，网关会自动续期", "腾讯云已下线手机号验证码登录，故不提供该入口"] })}`,
   });
@@ -436,50 +441,59 @@ function buildOrcaterm({ provider, flow = {} }) {
 // 为什么同时带 data-auth-provider
 //   防止「多张卡同时在 DOM 里」时查到别的卡（Lead 提的风险）。
 
-function aInput({ id, anchor, label, placeholder = "", type = "text", value = "", autocomplete = "", inputmode = "", provider = "" }) {
-  const anchors = anchor ? `data-auth-anchor="${esc(anchor)}"` : "";
+function aInput({ id, anchor, anchorVal, label, placeholder = "", type = "text", value = "", autocomplete = "", inputmode = "", provider = "" }) {
+  const a = anchor ? (anchorVal !== undefined ? `data-${anchor}="${esc(anchorVal)}"` : `data-${anchor}`) : "";
   return inputRow({ id, label, placeholder, type, value, autocomplete, inputmode })
-    .replace('<input class="input', `<input ${anchors} data-auth-provider="${esc(provider)}" class="input`);
+    .replace('<input class="input', `<input ${a} class="input`);
 }
 
 function aBtn(text, act, opts = {}) {
-  const { anchor = "", provider = "", step = "", mode = "", extra = "", tone = "primary" } = opts;
-  const anchors = anchor ? `data-auth-anchor="${esc(anchor)}"` : "";
+  const { anchor = "", anchorVal, provider = "", step = "", mode = "", extra = "", tone = "primary" } = opts;
+  const a = anchor ? (anchorVal !== undefined ? `data-${anchor}="${esc(anchorVal)}"` : `data-${anchor}`) : "";
   const st = step ? `data-step="${esc(step)}"` : "";
   const md = mode ? `data-mode="${esc(mode)}"` : "";
   const pr = provider ? `data-provider="${esc(provider)}"` : "";
   const cls = tone === "primary" ? "btn btn--lg btn--primary" : "btn btn--md btn--ghost";
-  return `<button type="button" class="${cls} auth-action" data-act="${esc(act)}" ${anchors} ${st} ${md} ${pr} ${extra}>${esc(text)}</button>`;
+  return `<button type="button" class="${cls} auth-action" data-act="${esc(act)}" ${a} ${st} ${md} ${pr} ${extra}>${esc(text)}</button>`;
 }
 
-/** 状态行（带锚点）：旧组件靠它写文本 + 改 className */
-function aStatus({ anchor, provider, text = "", tone = "pending" }) {
+/** 状态行（带字面旧 data-*）：旧组件靠它写文本 + 改 className */
+function aStatus({ anchor, anchorVal, text = "", tone = "pending" }) {
+  const a = anchorVal !== undefined ? `data-${anchor}="${esc(anchorVal)}"` : `data-${anchor}`;
   if (!text) {
-    // 旧组件用 el.hidden = !text；初始无文本时元素也必须存在（hidden）
-    return `<p class="status-line status-line--${esc(tone)}" data-auth-anchor="${esc(anchor)}" data-auth-provider="${esc(provider)}" role="status" hidden><span class="status-line__dot" aria-hidden="true"></span></p>`;
+    return `<p class="status-line status-line--${esc(tone)}" ${a} role="status" hidden><span class="status-line__dot" aria-hidden="true"></span></p>`;
   }
-  return `<p class="status-line status-line--${esc(tone)}" data-auth-anchor="${esc(anchor)}" data-auth-provider="${esc(provider)}" role="status"><span class="status-line__dot" aria-hidden="true"></span>${esc(text)}</p>`;
+  return `<p class="status-line status-line--${esc(tone)}" ${a} role="status"><span class="status-line__dot" aria-hidden="true"></span>${esc(text)}</p>`;
 }
 
-/** 容器（pane / slot / 卡根），带锚点 */
-function aBox({ anchor, provider, inner = "", cls = "", hidden = false, attrs = "" }) {
-  return `<div class="${cls}" data-auth-anchor="${esc(anchor)}" data-auth-provider="${esc(provider)}" ${hidden ? "hidden" : ""} ${attrs}>${inner}</div>`;
+/** 容器（pane / slot / 卡根），带字面旧 data-* */
+function aBox({ anchor, anchorVal, inner = "", cls = "", hidden = false, attrs = "" }) {
+  const a = anchorVal !== undefined ? `data-${anchor}="${esc(anchorVal)}"` : `data-${anchor}`;
+  return `<div class="${cls}" ${a} ${hidden ? "hidden" : ""} ${attrs}>${inner}</div>`;
 }
 
-/** 下拉（vendor / kind 这类），带锚点 */
-function aSelect({ id, anchor, options, provider = "" }) {
-  const anchors = anchor ? `data-auth-anchor="${esc(anchor)}"` : "";
-  return `<select class="select" id="${esc(id)}" ${anchors} data-auth-provider="${esc(provider)}">${options}</select>`;
+/** 下拉，带字面旧 data-* */
+function aSelect({ id, anchor, anchorVal, options }) {
+  const a = anchorVal !== undefined ? `data-${anchor}="${esc(anchorVal)}"` : `data-${anchor}`;
+  return `<select class="select" id="${esc(id)}" ${a}>${options}</select>`;
 }
 
-/** 二维码框（带锚点：wrap + img 两块，旧组件分别查） */
-function aQr({ anchorWrap, anchorImg, provider, src = "", hint = "" }) {
+/** 二维码框（wrap + img 两块，旧组件分别查） */
+function aQr({ anchorWrap, anchorWrapVal, anchorImg, anchorImgVal, src = "", hint = "" }) {
+  const aw = anchorWrapVal !== undefined ? `data-${anchorWrap}="${esc(anchorWrapVal)}"` : `data-${anchorWrap}`;
+  const ai = anchorImgVal !== undefined ? `data-${anchorImg}="${esc(anchorImgVal)}"` : `data-${anchorImg}`;
   return `<div class="qr-frame">
-  <div class="qr-frame__box" data-auth-anchor="${esc(anchorWrap)}" data-auth-provider="${esc(provider)}"${src ? "" : " hidden"}>
-    <img class="qr-frame__img" data-auth-anchor="${esc(anchorImg)}" data-auth-provider="${esc(provider)}" ${src ? `src="${esc(src)}"` : ""} alt="登录二维码">
+  <div class="qr-frame__box" ${aw}${src ? "" : " hidden"}>
+    <img class="qr-frame__img" ${ai} ${src ? `src="${esc(src)}"` : ""} alt="登录二维码">
   </div>
   ${hint ? `<p class="tiny muted" style="margin-top:var(--space-1)">${esc(hint)}</p>` : ""}
 </div>`;
+}
+
+/** 卡根标记：旧组件用它判「卡是否存在」（hidden 不影响 querySelector） */
+function aCardRoot(anchor, anchorVal) {
+  const a = anchorVal !== undefined ? `data-${anchor}="${esc(anchorVal)}"` : `data-${anchor}`;
+  return `<div ${a} hidden></div>`;
 }
 
 /** 模式切换 tab（登录卡内部，不是弹层 B 的 provider tab） */
