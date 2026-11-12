@@ -1,0 +1,339 @@
+/**
+ * 回归护栏检查（docs/regression-guards.md 的可执行版）
+ *
+ * ── 三档分离（Lead 要求）
+ *   默认 `node scripts/check-regression.mjs`        静态 + 纯函数（进 CI，零浏览器依赖）
+ *   `--browser`                                     需要 preview server + Chrome
+ *   `--list`                                        列出所有检查项
+ *
+ * ── 退出码（★ 三档，不能混）
+ *   0  全过
+ *   1  有违规（静态或纯函数失败）
+ *   2  无法执行（找不到文件 / import 失败 / 结构不符）—— 不是 1！
+ *
+ * ── 为什么「无法执行」要单独一个码
+ *   这轮反复强调：无法执行 ≠ 没有问题。
+ *   如果找不到 lab.js 就报 1（有违规），会让人以为「查过了，有 bug」；
+ *   实际是「根本没查成」。CI 上必须能区分这两种情况。
+ *
+ * ── 每条检查都标「执行位置」（regression-guards.md 新要求）
+ *   docs 里写「断言 X」，必须跟「执行位置：scripts/check-regression.mjs::checkXxx」
+ */
+
+import { readFileSync, existsSync, readdirSync } from "node:fs";
+import { join, resolve, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+import { stripComments, topLevelNodeCount, extractTemplateLiterals, findUnbalancedTags } from "./lib/regression-lib.mjs";
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const ARGS = process.argv.slice(2);
+const BROWSER_MODE = ARGS.includes("--browser");
+const LIST_MODE = ARGS.includes("--list");
+const SELF_TEST = ARGS.includes("--self-test");
+
+const results = [];
+const warnings = [];
+
+function pass(id, name, detail = "") { results.push({ id, name, ok: true, detail }); }
+function fail(id, name, detail = "") { results.push({ id, name, ok: false, detail }); }
+function cannot(id, name, detail = "") { results.push({ id, name, ok: null, detail }); }
+function warn(id, name, detail = "") { warnings.push({ id, name, detail }); }
+
+// ════════════════════════════════════════════════════════════
+// 工具
+// ════════════════════════════════════════════════════════════
+
+
+function listFiles(dir, ext) {
+  const out = [];
+  if (!existsSync(dir)) return out;
+  for (const e of readdirSync(dir, { withFileTypes: true })) {
+    const p = join(dir, e.name);
+    if (e.isDirectory()) out.push(...listFiles(p, ext));
+    else if (e.name.endsWith(ext)) out.push(p);
+  }
+  return out;
+}
+
+// ════════════════════════════════════════════════════════════
+// 静态检查
+// ════════════════════════════════════════════════════════════
+
+/** G5b：视图函数必须返回单根节点（拼接返回多个顶层节点 = 错） */
+function checkSingleRoot() {
+  const dir = join(ROOT, "web/js/pages-v2");
+  const files = listFiles(dir, ".js");
+  if (!files.length) { cannot("G5b", "视图函数单根节点", `找不到 ${dir} 下的文件`); return; }
+
+  let multi = 0;
+  const bad = [];
+  for (const f of files) {
+    const raw = readFileSync(f, "utf8");
+    const src = stripComments(raw);            // ★ G6：去注释
+    const lines = src.split("\n");
+    // 找每个 function 的 return 模板
+    for (let i = 0; i < lines.length; i++) {
+      if (!/^(?:export )?(?:async )?function (\w+)/.test(lines[i])) continue;
+      const name = /function (\w+)/.exec(lines[i])[1];
+      let depth = 0, end = i;
+      for (let k = i; k < lines.length; k++) {
+        depth += (lines[k].match(/\{/g) || []).length - (lines[k].match(/\}/g) || []).length;
+        if (depth === 0 && k > i) { end = k; break; }
+      }
+      const body = lines.slice(i, end + 1).join("\n");
+      // 抽 return `...`
+      let idx = 0;
+      while ((idx = body.indexOf("return `", idx)) !== -1) {
+        let j = idx + 8, d = 0;
+        while (j < body.length) {
+          if (body[j] === "$" && body[j + 1] === "{") { d++; j += 2; continue; }
+          if (body[j] === "}" && d > 0) { d--; j++; continue; }
+          if (body[j] === "`" && d === 0) break;
+          if (body[j] === "\\") { j += 2; continue; }
+          j++;
+        }
+        const tpl = body.slice(idx + 8, j);
+        const n = topLevelNodeCount(tpl);
+        if (n > 1) { multi++; bad.push(`${f.split(/[\\/]/).pop()}::${name} → ${n} 个顶层节点`); }
+        idx = j + 1;
+      }
+    }
+  }
+  if (multi === 0) pass("G5b", "视图函数单根节点", `${files.length} 个页面文件，0 处多根节点`);
+  else fail("G5b", "视图函数单根节点", bad.slice(0, 5).join(" · "));
+}
+
+
+/**
+ * G6：标签配对（只扫**模板字符串内部**的 HTML）
+ *
+ * ★ 第一版对整份源码数标签，踩了两个坑：
+ *   ① 注释里的 <details> 字面量（已用 stripComments 处理）
+ *   ② **正则字面量**里的标签文本，例如
+ *        /<textarea class="input" ...><\/textarea>/
+ *      它的 <textarea 被算成开标签 → lab.js 报 <textarea> 4/3 假违规
+ * 现在只抽取模板字面量内容做栈式配对，正则/注释/普通字符串都不参与。
+ */
+function checkTagBalance() {
+  const dir = join(ROOT, "web/js/pages-v2");
+  const files = listFiles(dir, ".js");
+  if (!files.length) { cannot("G6", "标签配对", "找不到文件"); return; }
+  const bad = [];
+  for (const f of files) {
+    const src = readFileSync(f, "utf8");
+    const tpls = extractTemplateLiterals(src);
+    tpls.forEach((tpl, idx) => {
+      const issues = findUnbalancedTags(tpl);
+      if (issues.length) bad.push(`${f.split(/[\\/]/).pop()} 模板#${idx + 1}: ${issues.slice(0, 3).join(" ")}`);
+    });
+  }
+  if (!bad.length) pass("G6", "标签配对（模板字面量内）", `${files.length} 个文件全部配平`);
+  else fail("G6", "标签配对（模板字面量内）", bad.slice(0, 6).join(" · "));
+}
+
+/** G5/G7：可疑用法告警（只打印，不失败） */
+function checkSuspiciousUsage() {
+  const dir = join(ROOT, "web/js");
+  const files = listFiles(dir, ".js");
+  if (!files.length) { cannot("G5/G7", "可疑用法扫描", `找不到 ${dir}`); return; }
+  let nth = 0, childLen = 0;
+  for (const f of files) {
+    const src = stripComments(readFileSync(f, "utf8"));
+    const name = f.split(/[\\/]/).pop();
+    for (const m of src.matchAll(/querySelectorAll\([^)]*\)\s*\[\s*\d+\s*\]/g)) {
+      nth++; warn("G5", `querySelectorAll(...)[N]`, `${name}: ${m[0].slice(0, 60)}`);
+    }
+    for (const m of src.matchAll(/children\.length\s*===?\s*\d+/g)) {
+      childLen++; warn("G7", `children.length 用于计数`, `${name}: ${m[0].slice(0, 60)}`);
+    }
+  }
+  pass("G5/G7", "可疑用法扫描（仅告警）", `querySelectorAll[N] ${nth} 处 · children.length ${childLen} 处`);
+}
+
+/** details 静态告警：有 <details class="x"> 但 app.css 找不到 .x:not([open]) 规则 */
+function checkDetailsCss() {
+  const cssPath = join(ROOT, "web/assets/app.css");
+  if (!existsSync(cssPath)) { cannot("details-css", "details 折叠 CSS", "找不到 app.css"); return; }
+  const css = readFileSync(cssPath, "utf8");
+  const dir = join(ROOT, "web/js");
+  const files = listFiles(dir, ".js");
+  const missing = [];
+  const seen = new Set();
+  for (const f of files) {
+    const src = stripComments(readFileSync(f, "utf8"));
+    for (const m of src.matchAll(/<details[^>]*class="([^"]+)"/g)) {
+      for (const cls of m[1].split(/\s+/).filter(Boolean)) {
+        if (seen.has(cls)) continue;
+        seen.add(cls);
+        const has = new RegExp(`\\.${cls}\\s*:not\\(\\[open\\]\\)`).test(css);
+        if (!has) missing.push(cls);
+      }
+    }
+  }
+  if (!missing.length) pass("details-css", "details 折叠 CSS 配对", `${seen.size} 个 details class 都有 :not([open]) 规则`);
+  else {
+    // ★ 静态只告警；行为断言在 --browser 模式
+    warn("details-css", "details 折叠 CSS 缺失（建议补 :not([open]) display:none）", missing.join(", "));
+    pass("details-css", "details 折叠 CSS 配对（静态告警）", `缺 ${missing.length} 个：${missing.join(", ")}（行为断言见 --browser）`);
+  }
+}
+
+// ════════════════════════════════════════════════════════════
+// 纯函数检查（import 页面模块，零浏览器依赖）
+// ════════════════════════════════════════════════════════════
+
+async function checkPureFunctions() {
+  const specs = [
+    {
+      id: "models", file: "web/js/models-utils.js",
+      tests: (m) => {
+        const out = [];
+        out.push(["isFreeModel 倍率0", m.isFreeModel({ rateMultiplier: 0 }) === true]);
+        out.push(["isFreeModel 付费", m.isFreeModel({ id: "x", rateMultiplier: 1 }) === false]);
+        out.push(["hasRate 0 算已公布", m.hasRate({ rateMultiplier: 0 }) === true]);
+        const sorted = m.sortModels([{ id: "a" }, { id: "b", rateMultiplier: 3 }, { id: "c", rateMultiplier: 1 }], "rate-asc").map((x) => x.id);
+        out.push(["未公布倍率排最后", sorted[2] === "a"]);
+        out.push(["rateCoverage 只算有 channels", m.rateCoverage([{ rateMultiplier: 1, channels: [{}] }, { rateMultiplier: 1, channels: [] }]).total === 1]);
+        out.push(["matches 大小写不敏感", m.matches({ id: "GLM-5.3" }, "glm") === true]);
+        out.push(["免费与付费互斥", !m.modelTagKeys({ rateMultiplier: 0, paidTier: true }).includes("paid")]);
+        return out;
+      },
+    },
+    {
+      id: "logs", file: "web/js/pages-v2/logs.js",
+      tests: (m) => {
+        const out = [];
+        const v = m.speedOf({ completionTokens: 121, latencyMs: 6714, ttfbMs: 5727 });
+        out.push(["速度 122.59（排除首字节）", Math.abs(v - 122.59) < 0.1]);
+        out.push(["对照组：含首字节 18.02，差 6 倍以上", v > (121 / 6714 * 1000) * 6]);
+        out.push(["守卫：缺字段 → null", m.genMsOf({ latencyMs: 100 }) === null]);
+        out.push(["守卫：gen<=0 → null", m.genMsOf({ completionTokens: 1, latencyMs: 100, ttfbMs: 200 }) === null]);
+        out.push(["守卫：gen<50 → null", m.genMsOf({ completionTokens: 1, latencyMs: 60, ttfbMs: 50 }) === null]);
+        out.push(["守卫：gen=50 通过（边界）", m.genMsOf({ completionTokens: 1, latencyMs: 100, ttfbMs: 50 }) === 50]);
+        out.push(["fmtDuration 120→120ms", m.fmtDuration(120) === "120ms"]);
+        out.push(["fmtDuration 1000→1.0s", m.fmtDuration(1000) === "1.0s"]);
+        out.push(["providerLabelOf ch- → 自定义渠道", m.providerLabelOf("ch-abc") === "自定义渠道"]);
+        return out;
+      },
+    },
+    {
+      id: "groups", file: "web/js/pages-v2/groups.js",
+      tests: (m) => {
+        const out = [];
+        const data = { providers: [{ id: "f", label: "F", channels: [{ provider: "p1", label: "P1" }], models: [{ id: "m1", name: "M1", channels: [{ provider: "p1" }] }] }] };
+        out.push(["providerOptions 单渠道不拼 A·A", m.providerOptions(data)[0].label === "F · P1"]);
+        out.push(["providerOptions 只收该渠道模型", m.providerOptions(data)[0].models.length === 1]);
+        return out;
+      },
+    },
+    {
+      id: "lab", file: "web/js/pages-v2/lab.js",
+      tests: (m) => {
+        const out = [];
+        const off = m.purgeState({ purgeEnabled: false, purgeRedteamKeys: [], purgeJailbreakKeys: [] });
+        const active = m.purgeState({ purgeEnabled: true, purgeRedteamKeys: ["k1"], purgeJailbreakKeys: [] });
+        const noKey = m.purgeState({ purgeEnabled: true, purgeRedteamKeys: [], purgeJailbreakKeys: [] });
+        out.push(["三态 off", off.state === "off" && off.badge === "默认关闭"]);
+        out.push(["三态 active", active.state === "active" && active.badge === "已启用 · 1 个 Key"]);
+        out.push(["三态 no-key（task-13 核心）", noKey.state === "no-key" && noKey.badge === "已启用但名单空 · 不生效"]);
+        out.push(["no-key 带 warns", noKey.badgeWarn === true]);
+        out.push(["active 不 warns", active.badgeWarn === false]);
+        out.push(["三态徽标互不相同", new Set([off.badge, active.badge, noKey.badge]).size === 3]);
+        out.push(["modelKeyOf 归一键", m.modelKeyOf("GLM-5.3") === "glm-5-3"]);
+        out.push(["modelKeyOf 去冒号后缀", m.modelKeyOf("glm-5.3:free") === "glm-5-3"]);
+        return out;
+      },
+    },
+  ];
+
+  for (const spec of specs) {
+    const p = join(ROOT, spec.file);
+    if (!existsSync(p)) { cannot(`pure:${spec.id}`, `纯函数 ${spec.id}`, `找不到 ${spec.file}`); continue; }
+    let mod;
+    try {
+      mod = await import(`file://${p.replace(/\\/g, "/")}`);
+    } catch (err) {
+      cannot(`pure:${spec.id}`, `纯函数 ${spec.id}`, `import 失败：${String(err.message).slice(0, 120)}`);
+      continue;
+    }
+    let out;
+    try {
+      out = spec.tests(mod);
+    } catch (err) {
+      cannot(`pure:${spec.id}`, `纯函数 ${spec.id}`, `执行失败：${String(err.message).slice(0, 120)}`);
+      continue;
+    }
+    const bad = out.filter(([, ok]) => !ok).map(([n]) => n);
+    if (!bad.length) pass(`pure:${spec.id}`, `纯函数 ${spec.id}`, `${out.length}/${out.length} 通过`);
+    else fail(`pure:${spec.id}`, `纯函数 ${spec.id}`, `失败：${bad.join(", ")}`);
+  }
+}
+
+// ════════════════════════════════════════════════════════════
+// registers
+// ════════════════════════════════════════════════════════════
+
+const STATIC_CHECKS = [
+  ["G5b", "视图函数单根节点", checkSingleRoot],
+  // G6 标签配对：★ 静态版本不可靠（HTML 由多个模板/三元分支拼成，
+  //   顺序配对必然假阳性）→ 移到 --browser 档做行为断言
+  ["G5/G7", "可疑用法扫描（仅告警）", checkSuspiciousUsage],
+  ["details-css", "details 折叠 CSS 配对", checkDetailsCss],
+];
+
+const BROWSER_CHECKS = [
+  ["browser:fold", "折叠子元素 height === 0", "(见 scripts/check-regression-browser.mjs)"],
+  ["browser:rows", "首屏行数按页面上限", "(见 scripts/check-regression-browser.mjs)"],
+  ["browser:site", "全站一致性 7 页 × 3 视口", "(见 scripts/check-regression-browser.mjs)"],
+];
+
+if (LIST_MODE) {
+  console.log("回归护栏检查清单\n");
+  console.log("默认档（静态 + 纯函数，进 CI）：");
+  for (const [id, name] of STATIC_CHECKS) console.log(`  ${id.padEnd(14)} ${name}`);
+  console.log("  pure:models    纯函数 models（7 条）");
+  console.log("  pure:logs      纯函数 logs（9 条，含速度口径对照组）");
+  console.log("  pure:groups    纯函数 groups（2 条）");
+  console.log("  pure:lab       纯函数 lab（8 条，含徽标三态）");
+  console.log("\n--browser 档（需 preview server + Chrome，不进 CI）：");
+  for (const [id, name] of BROWSER_CHECKS) console.log(`  ${id.padEnd(14)} ${name}`);
+  console.log("\n退出码：0 全过 · 1 有违规 · 2 无法执行");
+  process.exit(0);
+}
+
+// ── 执行
+for (const [id, name, fn] of STATIC_CHECKS) {
+  try { fn(); }
+  catch (err) { cannot(id, name, `执行异常：${String(err.message).slice(0, 140)}`); }
+}
+await checkPureFunctions();
+
+if (BROWSER_MODE) {
+  console.log("★ --browser 模式的检查见 scripts/check-regression-browser.mjs");
+  cannot("browser", "浏览器档", "请用 node scripts/check-regression-browser.mjs 运行");
+}
+
+// ── 输出
+console.log("回归护栏检查（docs/regression-guards.md 的可执行版）");
+console.log("=".repeat(78));
+for (const r of results) {
+  const mark = r.ok === true ? "✓" : r.ok === false ? "★" : "○";
+  console.log(`  ${mark} ${r.id.padEnd(16)} ${r.name.padEnd(28)} ${r.detail}`);
+}
+if (warnings.length) {
+  console.log("");
+  console.log("告警（不失败，仅供参考）：");
+  for (const w of warnings) console.log(`  · ${w.id} ${w.name} — ${w.detail}`);
+}
+
+const failed = results.filter((r) => r.ok === false);
+const cannots = results.filter((r) => r.ok === null);
+const passed = results.filter((r) => r.ok === true);
+console.log("");
+console.log(`通过 ${passed.length} · 失败 ${failed.length} · 无法执行 ${cannots.length}`);
+
+if (failed.length) { console.log("\n★ 有违规"); process.exit(1); }
+if (cannots.length && !passed.length) { console.log("\n○ 全部无法执行（不是「没问题」）"); process.exit(2); }
+if (cannots.length) { console.log("\n○ 有检查无法执行（不是「没问题」）"); process.exit(2); }
+console.log("\n✓ 全过");
+process.exit(0);

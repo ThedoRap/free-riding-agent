@@ -135,6 +135,12 @@ protocol/kimi-desktop/evidence-bundle.json
 !scripts/check-page-lifecycle.mjs
 # 流程调用序列提取器是仓库源码（C2a 的等价性验收工具，不是临时探针）。
 !scripts/flow-sequence.mjs
+# 回归护栏的可执行版是仓库源码（docs/regression-guards.md 的执行端，进 CI）。
+!scripts/check-regression.mjs
+# 回归护栏的浏览器档（需 preview + Chrome，不进 CI 但仍是仓库源码）。
+!scripts/check-regression-browser.mjs
+# 回归护栏检查的共用工具（无副作用，被检查脚本与诊断脚本 import）。
+!scripts/lib/
 # 新前端的渠道元数据是源码（task-15 步骤 3 的单一数据源），
 # 不受上面 `data/`（运行数据目录）那条规则影响。
 !web/js/data/
