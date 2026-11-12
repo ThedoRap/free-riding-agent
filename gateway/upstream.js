@@ -76,6 +76,13 @@ const FIRST_BYTE_TIMEOUT_MS = (() => {
   return 120_000;
 })();
 const MAX_ATTEMPTS = 4;
+/**
+ * CatPaw 上游（openresty）对请求体有大小限制，超限一律 413 + 整页 HTML——
+ * 对同一请求是确定性失败：冷却账号没用（小请求体仍可用），重撞也没用，
+ * 只会白占一个尝试槽位并把 nginx HTML 透传给客户端。超限直接跳过 catpaw 候选。
+ * 上游未公布具体限值，按 openresty 常见 client_max_body_size 1m 留余量取 900KB。
+ */
+const CATPAW_MAX_BODY_BYTES = 900 * 1024;
 
 /**
  * 构造续期用的 meta —— 实现已上移到 accounts/refresh.js 的 `refreshMeta`，
@@ -192,8 +199,54 @@ function isCooling(accountId) {
   return true;
 }
 
+/** 落盘冷却的持久层读取：meta.cooldownUntil 在未来 → 视为冷却中。兼容数字与 ISO 字符串。 */
+function accountPersistCooling(account) {
+  const raw = account?.meta?.cooldownUntil;
+  const until = typeof raw === "number" ? raw : Date.parse(raw);
+  return Number.isFinite(until) && until > Date.now();
+}
+
+/**
+ * 长冷却落盘（2026-11-12 重启风暴复盘）：
+ *
+ * cooldowns 是进程内存 Map —— 「冷却至次日」的日额度冷却在重启后直接消失，
+ * 所有死号被放回候选池，被并发重连的客户端重撞一轮（16:10:23 重启后 17 秒内
+ * 连续 6 条最终失败透传客户端，就是这么来的）。≥5 分钟的冷却（日额度、
+ * 403/凭据类、重置型）同时写入 meta.cooldownUntil，重启后经
+ * accountPersistCooling() 恢复；60s 内的短冷却不落盘（重启重撞一次代价可接受，
+ * 避免高频写 accounts.json）。
+ */
+const PERSIST_COOLDOWN_MIN_MS = 5 * 60_000;
+let cooldownPersister = null;
+export function setCooldownPersister(fn) {
+  cooldownPersister = fn;
+}
+function persistCooldown(accountId, untilMs) {
+  if (!cooldownPersister) return;
+  try {
+    Promise.resolve(cooldownPersister(accountId, untilMs)).catch(() => { /* 落盘失败不影响本次冷却 */ });
+  } catch {
+    /* 同上 */
+  }
+}
+
 function setCooldown(accountId, ms) {
-  if (ms > 0) cooldowns.set(accountId, Date.now() + ms);
+  if (ms > 0) {
+    const until = Date.now() + ms;
+    cooldowns.set(accountId, until);
+    if (ms >= PERSIST_COOLDOWN_MIN_MS) persistCooldown(accountId, until);
+  }
+}
+
+/** 成功响应后清掉残留的落盘冷却（额度提前恢复/人工处理后，不必等时间戳自然过期）。 */
+async function clearPersistedCooldown(account, opts) {
+  if (account?.meta?.cooldownUntil && opts?.persistAccountPatch) {
+    try {
+      await opts.persistAccountPatch(account.id, { metaPatch: { cooldownUntil: null } });
+    } catch {
+      /* 清理失败不影响本次成功 */
+    }
+  }
 }
 
 /**
@@ -730,6 +783,14 @@ async function callSpecialProvider({ provider, token, refreshToken, account, bod
 export async function callChatUpstream(opts) {
   const { bodyBuffer, rawAnthropicBuffer = null, inboundModel, defaultProvider = "auto", accounts, keyringKey, relay, groupOnly } = opts;
 
+  // 长冷却落盘钩子：persistAccountPatch 进来后，「冷却至次日」级别的冷却才跨重启生效。
+  // 分组/自定义/单模型三路都从这里进，注册一次全覆盖。
+  setCooldownPersister(
+    opts.persistAccountPatch
+      ? (accountId, untilMs) => opts.persistAccountPatch(accountId, { metaPatch: { cooldownUntil: untilMs } })
+      : null
+  );
+
   const group = await findGroup(inboundModel);
   if (group) return callGroupUpstream(opts, group);
 
@@ -782,6 +843,7 @@ export async function callChatUpstream(opts) {
         a.status !== "credential_invalid" &&
         modelInfo.providerIds.includes(a.provider) &&
         !isCooling(a.id) &&
+        !accountPersistCooling(a) &&
         !tried400.has(a.id)
     );
     if (available.length === 0) {
@@ -950,6 +1012,12 @@ export async function callChatUpstream(opts) {
       ? resolveZcodeSessionId(opts.clientSessionId, sessionKey, account.id)
       : "";
     if (provider.id === "catpaw") {
+      // 请求体超限是请求级确定性失败：不冷却账号、不占上游往返，直接换下一个账号
+      if (outboundBuffer.length > CATPAW_MAX_BODY_BYTES) {
+        evictBinding();
+        lastError = fail(413, "upstream_request_too_large", "请求体超过 CatPaw 上游大小限制，已跳过该渠道");
+        continue;
+      }
       // requestAborted 是入站 HTTP 请求对象（IncomingMessage），不是 AbortSignal；
       // 直接当 signal 传会触发 fetch 的 "member signal is not of type AbortSignal"。
       // 这里用真正的 AbortController，把「客户端断开」翻译成 signal 再交给适配器。
@@ -986,6 +1054,11 @@ export async function callChatUpstream(opts) {
         // 与分组路径同语义：冷却本账号、记错误、换下一个账号，而不是直接中止整个循环。
         // 直接 throw 会跳过其它 provider 的账号（同名模型可能同时挂在 codebuddy 等渠道上）。
         evictBinding();
+        if (Number(err?.status || err?.statusCode) === 413) {
+          // 阈值内仍被上游 413 拒绝：请求级确定性失败，不冷却账号（小请求体仍可用）
+          lastError = fail(413, "upstream_request_too_large", "请求体超过 CatPaw 上游大小限制");
+          continue;
+        }
         setCooldown(account.id, 30_000);
         lastError = fail(502, "catpaw_error", err.message || "CatPaw 上游失败");
         continue;
@@ -1414,6 +1487,7 @@ export async function callChatUpstream(opts) {
     }
 
     cooldowns.delete(account.id);
+    await clearPersistedCooldown(account, opts);
     logInfo("gateway", "上游调用完成", {
       provider: account.provider,
       status: res.status,
@@ -1561,8 +1635,8 @@ async function callGroupUpstream(opts, group) {
     const idx = ordered.findIndex(
       (candidate) => candidate.account.id === binding.accountId && candidate.index === binding.memberIndex
     );
-    // 绑定账号已被冷却 → 丢弃粘性绑定按权重重排，避免每轮先撞失败账号
-    if (idx >= 0 && !isCooling(ordered[idx].account.id)) {
+    // 绑定账号已被冷却（内存或落盘）→ 丢弃粘性绑定按权重重排，避免每轮先撞失败账号
+    if (idx >= 0 && !isCooling(ordered[idx].account.id) && !accountPersistCooling(ordered[idx].account)) {
       const [bound] = ordered.splice(idx, 1);
       ordered = [bound, ...weightedOrder(ordered)];
     } else if (idx >= 0) {
@@ -1590,10 +1664,14 @@ async function callGroupUpstream(opts, group) {
   const evictBinding = (account) => {
     if (bindKey && sessions.get(bindKey)?.accountId === account.id) sessions.delete(bindKey);
   };
-  const queue = ordered.slice(0, MAX_ATTEMPTS);
+  // 冷却候选在切片前过滤：否则死号占满前 MAX_ATTEMPTS 个槽位被逐一跳过，
+  // 排在后面的健康候选（如 loomy）永远进不了队列 → 全跳完 503「暂无可用成员」。
+  const queue = ordered
+    .filter((candidate) => !isCooling(candidate.account.id) && !accountPersistCooling(candidate.account))
+    .slice(0, MAX_ATTEMPTS);
   let attempts = 0;
   for (const candidate of queue) {
-    if (isCooling(candidate.account.id)) continue;
+    if (isCooling(candidate.account.id) || accountPersistCooling(candidate.account)) continue;
     if (attempts >= MAX_ATTEMPTS) break;
     attempts += 1;
     const { account, accessToken, refreshToken: rt, needsRefresh, member, index, customChannel } = candidate;
@@ -1729,6 +1807,12 @@ async function callGroupUpstream(opts, group) {
       ? resolveZcodeSessionId(opts.clientSessionId, sessionKey, account.id)
       : "";
     if (provider.id === "catpaw") {
+      // 请求体超限是请求级确定性失败：不冷却成员、不占尝试槽位，直接切下一成员
+      if (outboundBuffer.length > CATPAW_MAX_BODY_BYTES) {
+        evictBinding(account);
+        lastError = fail(413, "upstream_request_too_large", "请求体超过 CatPaw 上游大小限制，已跳过该渠道");
+        continue;
+      }
       // 同上：requestAborted 不是 AbortSignal，先翻译成真正的 controller.signal
       const catpawAbort = new AbortController();
       if (opts.requestAborted) {
@@ -1753,6 +1837,7 @@ async function callGroupUpstream(opts, group) {
           }),
           { relayId: catpawRelay?.id || null, provider: "catpaw" },
         );
+        await clearPersistedCooldown(account, opts);
         return {
           upstreamResponse,
           account,
@@ -1776,6 +1861,11 @@ async function callGroupUpstream(opts, group) {
         const status = Number(err?.status || err?.statusCode) || 502;
         const message = err?.message || "CatPaw 上游失败";
         evictBinding(account);
+        if (status === 413) {
+          // 请求体超限：请求级确定性失败，不冷却成员（小请求体仍可用），切下一成员
+          lastError = fail(413, "upstream_request_too_large", "请求体超过 CatPaw 上游大小限制");
+          continue;
+        }
         if (status === 402 || QUOTA_TEXT_RE.test(message)) {
           await recordGroupQuotaExhaustion(account, group);
           setCooldown(account.id, dailyQuotaCooldownMs(account, nextDayFourAm()));
@@ -1899,6 +1989,7 @@ async function callGroupUpstream(opts, group) {
         const upstreamResponse = provider.id === "kimiwork"
           ? normalizeAnthropicUpstream(special, member.model)
           : special;
+        await clearPersistedCooldown(account, opts);
         return {
           upstreamResponse,
           account,
@@ -2222,6 +2313,7 @@ async function callGroupUpstream(opts, group) {
     const normalized = account?.provider === "opendesign"
       ? await wrapOpenDesignResponse(normalizedRawGroup)
       : normalizedRawGroup;
+    await clearPersistedCooldown(account, opts);
     return {
       upstreamResponse: normalized,
       account,
