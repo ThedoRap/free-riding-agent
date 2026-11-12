@@ -21,6 +21,7 @@
  */
 
 import { readFileSync, existsSync, readdirSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { join, resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { stripComments, topLevelNodeCount, extractTemplateLiterals, findUnbalancedTags } from "./lib/regression-lib.mjs";
@@ -53,6 +54,50 @@ function listFiles(dir, ext) {
     else if (e.name.endsWith(ext)) out.push(p);
   }
   return out;
+}
+
+// ════════════════════════════════════════════════════════════
+// 护栏脚本 git 跟踪自检（★ 动态扫描，不硬编码清单）
+// ════════════════════════════════════════════════════════════
+//
+// ── 为什么需要
+//   .gitignore 有一条 `check-*.mjs` 规则（拦临时探针）。新增真护栏脚本时
+//   容易忘加 `!` 放行 → 本地跑得好好的，克隆后 CI 直接跳过它。
+//   这轮已经发生 6 次（data/、check-*、protocol/*、_expected.json、
+//   check-regression、check-opendesign-import）。
+//
+// ── 为什么动态扫而不是硬编码 8 个路径
+//   硬编码清单本身也要维护，而且「新增了脚本但忘了登记」和「登记了但文件没了」
+//   同样会漏。动态扫 = 「scripts/ 下所有 check-*/smoke-* 都必须在 git 里」。
+//
+// ── 排除规则
+//   .tmp-*.mjs 是探针，不该被跟踪 → 文件名以 .tmp- 开头的不参与。
+function checkGuardScriptsTracked() {
+  const scriptsDir = join(ROOT, "scripts");
+  if (!existsSync(scriptsDir)) { cannot("guards-tracked", "护栏脚本 git 跟踪", "找不到 scripts/"); return; }
+  // 用 git ls-files 拿清单；没有 git 仓库时「无法执行」
+  let tracked;
+  try {
+    tracked = new Set(
+      execFileSync("git", ["ls-files", "scripts/"], { cwd: ROOT, encoding: "utf8" })
+        .split("\n").filter(Boolean)
+    );
+  } catch (err) {
+    cannot("guards-tracked", "护栏脚本 git 跟踪", `git 不可用（${String(err.message).slice(0, 60)}）`);
+    return;
+  }
+  const files = readdirSync(scriptsDir, { withFileTypes: true })
+    .filter((e) => e.isFile())
+    .map((e) => e.name)
+    .filter((n) => /^(check-|smoke-).*\.mjs$/.test(n))
+    .filter((n) => !n.startsWith(".tmp-"));
+  const missing = files.filter((n) => !tracked.has(`scripts/${n}`));
+  if (!missing.length) {
+    pass("guards-tracked", "护栏脚本 git 跟踪", `${files.length} 个 check-*/smoke-* 全部已跟踪`);
+  } else {
+    fail("guards-tracked", "护栏脚本 git 跟踪",
+      `未被跟踪（克隆后 CI 会跳过）：${missing.join(", ")} —— 在 .gitignore 加 !scripts/<name>`);
+  }
 }
 
 // ════════════════════════════════════════════════════════════
@@ -274,6 +319,7 @@ async function checkPureFunctions() {
 // ════════════════════════════════════════════════════════════
 
 const STATIC_CHECKS = [
+  ["guards-tracked", "护栏脚本 git 跟踪", checkGuardScriptsTracked],
   ["G5b", "视图函数单根节点", checkSingleRoot],
   // G6 标签配对：★ 静态版本不可靠（HTML 由多个模板/三元分支拼成，
   //   顺序配对必然假阳性）→ 移到 --browser 档做行为断言
