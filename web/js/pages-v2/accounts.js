@@ -26,7 +26,9 @@
  *   其余 4 个      无条件                              L873-877
  *
  * ── C1 未接的三项（显式提示，不静默）
- *   data-account-logs / data-edit-account / data-relogin → C2 接
+ *   ★ C3 后清理：data-account-logs / data-edit-account / data-relogin 三个按钮已移除
+ *     （「渲染了但功能未接」= 假功能，比按钮不存在更糟）。
+ *     它们列为 docs/feature-parity-accounts.md 第四节的「已知未接项」。
  */
 
 import { apiGet, apiPost, apiPut, apiDelete, errorMessage } from "../core/api.js";
@@ -942,13 +944,16 @@ function detailActions(a, s) {
     const hasQuota = quotaForAccount(a, s) || state.usages[a.id];
     acts.push(`<button class="btn btn--sm btn--ghost act-secondary" type="button" data-usage="${esc(a.id)}" ${busy === "usage" ? "disabled" : ""}>${hasQuota ? "刷新用量" : "查询用量"}</button>`);
   }
-  acts.push(`<button class="btn btn--sm btn--ghost act-secondary" type="button" data-account-logs="${esc(a.id)}">调用记录</button>`);
   if (a.refreshable) {
     acts.push(`<button class="btn btn--sm btn--ghost act-secondary" type="button" data-refresh="${esc(a.id)}" ${busy === "refresh" ? "disabled" : ""} title="重新获取该账号的 access token">刷新凭据</button>`);
   }
 
-  acts.push(`<button class="btn btn--sm act-main" type="button" data-edit-account="${esc(a.id)}">编辑</button>`);
-  acts.push(`<button class="btn btn--sm act-main" type="button" data-relogin="${esc(a.id)}">重登</button>`);
+  // ★ 已移除 3 个「渲染了但功能未接」的按钮（C3 后清理假功能）：
+  //   · 调用记录（旧页面有 account-logs 面板，新页没有）
+  //   · 编辑（旧页面 openEditAccount 弹层，新页没有）
+  //   · 重登（旧页面 startRelogin + reloginBanner，新页没有）
+  //   这三项在 docs/feature-parity-accounts.md 第四节列为「已知未接项」。
+  //   移除按钮而不是改文案 —— 「暂未开放」仍然是点了没得到想要的东西。
   acts.push(`<button class="btn btn--sm btn--danger act-main" type="button" data-delete="${esc(a.id)}" ${busy === "delete" ? "disabled" : ""}>删除</button>`);
 
   return `<div class="acc-detail__actions">${acts.join("")}</div>`;
@@ -1150,7 +1155,7 @@ export async function render(target) {
       }
 
       const el = e.target.closest(
-        "[data-family-tab], [data-channel-tab], [data-page], [data-act], [data-usage], [data-run-tasks], [data-refresh], [data-delete], [data-edit-account], [data-relogin], [data-account-logs], [data-od-save], [data-refresh-statuses], [data-probe-accounts], " +
+        "[data-family-tab], [data-channel-tab], [data-page], [data-act], [data-usage], [data-run-tasks], [data-refresh], [data-delete], [data-od-save], [data-refresh-statuses], [data-probe-accounts], " +
         "[data-run-family-tasks], [data-new-channel], [data-edit-channel], [data-cancel-channel], [data-add-channel-key], [data-remove-key], [data-test-key], [data-fetch-models], [data-create-channel], [data-delete-channel]"
       );
       if (!el) return;
@@ -1195,9 +1200,8 @@ export async function render(target) {
       if (el.dataset.deleteChannel) { await deleteChannel(el.dataset.deleteChannel); return; }
 
       // C1 未接的三个（显式提示，不静默）
-      if (el.dataset.accountLogs) { toast.info("调用记录：C2b-2 接入"); return; }
-      if (el.dataset.editAccount) { toast.info("编辑：C2b-2 接入"); return; }
-      if (el.dataset.relogin) { toast.info("重登：C2b-2 接入"); return; }
+      // ★ 三个占位分支已删除（对应按钮也已移除，见 detailActions 的注释）
+      //   data-account-logs / data-edit-account / data-relogin
   }, sig);
 
   target.addEventListener("change", async (e) => {
