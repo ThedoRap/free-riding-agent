@@ -126,21 +126,44 @@ async function openPage(route, vp) {
       const view = document.querySelector("#view");
       if (!view) return null;
       const trs = [...view.querySelectorAll("table.dt tbody tr, table.tbl tbody tr")];
-      const rowH = trs[0] ? trs[0].getBoundingClientRect().height : 0;
-      const visible = trs.filter((tr) => { const b = tr.getBoundingClientRect(); return b.top < innerHeight && b.bottom > 0; }).length;
-      const tableTop = trs[0] ? Math.round(trs[0].getBoundingClientRect().top) : null;
+      if (!trs.length) return null;
+      const firstRect = trs[0].getBoundingClientRect();
+      const rowH = firstRect.height;
+      const tableTop = Math.round(firstRect.top);
+
+      // ★ 只用「完全可见」：top >= 0 且 bottom <= 视口高。
+      //   旧版判定是 top < innerHeight && bottom > 0 —— 会把「只露 6.7px 的
+      //   最后一行」也算成可见，导致「实际 12 > 上限 11」的假象（实测 accounts/relays）。
+      const fullyVisible = trs.filter((tr) => {
+        const b = tr.getBoundingClientRect();
+        return b.top >= 0 && b.bottom <= innerHeight;
+      }).length;
+      const withPartial = trs.filter((tr) => {
+        const b = tr.getBoundingClientRect();
+        return b.top < innerHeight && b.bottom > 0;
+      }).length;
+
+      // 结构上限 = 视口内还能完整放下几行；数据量不足时取数据量
       const structMax = rowH ? Math.floor((innerHeight - tableTop) / rowH) : 0;
-      // ★ 判据取 min(数据量, 结构上限)：只有 1 条数据时上限就是 1
       const max = Math.min(structMax, trs.length);
-      return { visible, max, structMax, rowCount: trs.length, rowH: Math.round(rowH), tableTop };
+      return {
+        fullyVisible, withPartial, max, structMax,
+        rowCount: trs.length, rowH: Math.round(rowH), tableTop,
+      };
     });
     if (r && r.max > 0) rows.push({ route, ...r });
     await ctx.close();
   }
-  const bad = rows.filter((r) => r.visible < r.max);
-  if (bad.length) fail("rows", "首屏行数 === min(数据量, 结构上限)", bad.map((b) => `${b.route} ${b.visible}/${b.max}`).join(" · "));
-  else pass("rows", "首屏行数 === min(数据量, 结构上限)",
-    rows.map((r) => `${r.route} ${r.visible}/${r.max}(结构${r.structMax}/数据${r.rowCount})`).join(" · ") || "无表格页");
+  const bad = rows.filter((r) => r.fullyVisible !== r.max);
+  const overflow = rows.filter((r) => r.withPartial > r.structMax + 1);
+  if (bad.length || overflow.length) {
+    fail("rows", "首屏完全可见行数 === min(数据量, 结构上限)",
+      [...bad.map((b) => `${b.route} 完全可见${b.fullyVisible}≠上限${b.max}`),
+       ...overflow.map((o) => `${o.route} 含部分${o.withPartial}>结构上限${o.structMax}+1`)].join(" · "));
+  } else {
+    pass("rows", "首屏完全可见行数 === min(数据量, 结构上限)",
+      rows.map((r) => `${r.route} ${r.fullyVisible}/${r.max}(结构${r.structMax}/数据${r.rowCount}/行高${r.rowH}/表顶${r.tableTop})`).join(" · ") || "无表格页");
+  }
 }
 
 // ══════ site：全站一致性
