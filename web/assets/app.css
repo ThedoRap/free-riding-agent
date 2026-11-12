@@ -2285,4 +2285,24 @@ html[data-theme="light"] .channel-logo.has-image { background: #fff; border-colo
 .stats-fold:not([open]) > *:not(summary) {
   display: none !important;
 }
+
+/* ────────────────────────────────────────────────────────────
+   组件 27：lab 的高级折叠（按模型注入）
+   ────────────────────────────────────────────────────────────
+   ★ 与 .stats-fold 同一问题：details[open=false] 时子元素
+     getComputedStyle(div).display 仍是 "block"、height 仍 484px
+     → 视觉收起但几何占位（验收误判 + 可访问性问题）。
+   同理显式隐藏。 */
+.lab-adv:not([open]) > *:not(summary) {
+  display: none !important;
+}
+.lab-adv > summary {
+  cursor: pointer;
+  list-style: none;
+  font-size: var(--font-sm);
+  color: var(--color-ink-2);
+  border-top: 1px solid var(--color-line-subtle);
+}
+.lab-adv > summary::-webkit-details-marker { display: none; }
+.lab-adv > summary:hover { background: var(--color-bg-hover); }
 .stats-fold__label { font-weight: var(--weight-medium); color: var(--color-ink-1); }

@@ -13,7 +13,7 @@ import { createConsolePage } from "./pages/console-pages.js";
 import * as apiKeysNew from "./pages-v2/apikeys.js";
 import * as quotasNew from "./pages-v2/quotas.js";
 import * as settingsNew from "./pages-v2/settings.js";
-import { render as renderLab, destroy as destroyLab } from "./pages/lab.js";
+import * as labNew from "./pages-v2/lab.js";
 
 /**
  * hash 路由：页面静态注册；切页先 destroy 再挂载。
@@ -115,8 +115,9 @@ const ROUTES = {
     eyebrow: "CREDITS",
   },
   lab: {
-    render: renderLab,
-    destroy: destroyLab,
+    // 迁移完成：旧 pages/lab.js 已删，直接指向新实现（C4 批 3，2026-11）
+    render: labNew.render,
+    destroy: labNew.destroy,
     title: "实验室",
     subtitle: "Token 节省器与 Purge 指令清洗（实验性）",
     eyebrow: "LAB",
@@ -200,7 +201,7 @@ export async function navigate() {
   // ★ 已迁完的页（无 impls）也要走 syncRouteCss("new")，否则会挂回旧 CSS
   // 迁移期名单：已迁完的页用新 CSS，其余仍用旧 CSS。
   // 名单随逐页迁移增长；13 页全迁完后删掉这套机制、index.html 直接引 app.css。
-  const MIGRATED = new Set(["overview", "settings", "accounts", "apikeys", "quotas", "relays", "models", "groups", "logs"]);
+  const MIGRATED = new Set(["overview", "settings", "accounts", "apikeys", "quotas", "relays", "models", "groups", "logs", "lab"]);
   syncRouteCss(MIGRATED.has(name) || route.impls ? "new" : "old");
   setHeading(route);
   // 把当前路由写到 <html data-route>，供 CSS 按页面类型调整内容宽度：
