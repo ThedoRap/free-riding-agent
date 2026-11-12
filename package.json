@@ -21,7 +21,8 @@
     "check:demo-css": "node scripts/check-demo-css.mjs",
     "check:lifecycle": "node scripts/check-page-lifecycle.mjs",
     "check:regression": "node scripts/check-regression.mjs",
-    "check:regression:browser": "node scripts/check-regression-browser.mjs"
+    "check:regression:browser": "node scripts/check-regression-browser.mjs",
+    "smoke:prod": "node scripts/smoke-prod.mjs"
   },
   "keywords": [
     "llm-gateway",

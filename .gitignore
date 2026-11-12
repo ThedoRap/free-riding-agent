@@ -139,6 +139,10 @@ protocol/kimi-desktop/evidence-bundle.json
 !scripts/check-regression.mjs
 # 回归护栏的浏览器档（需 preview + Chrome，不进 CI 但仍是仓库源码）。
 !scripts/check-regression-browser.mjs
+# OpenDesign 导入行为断言（浏览器档，验 meta.session 真的进 body）。
+!scripts/check-opendesign-import.mjs
+# 生产冒烟（需 PROD_URL + Chrome，不进 CI）。
+!scripts/smoke-prod.mjs
 # 回归护栏检查的共用工具（无副作用，被检查脚本与诊断脚本 import）。
 !scripts/lib/
 # 新前端的渠道元数据是源码（task-15 步骤 3 的单一数据源），
