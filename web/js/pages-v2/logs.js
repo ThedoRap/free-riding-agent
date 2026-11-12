@@ -558,16 +558,13 @@ function usageSection() {
 
   if (!stats && !report) {
     // 筛选行常驻（它驱动下方请求记录列表），统计区空数据时也不消失
-    return `<section class="card">
-      <header class="card__head"><div class="card__titles">
-        <div class="card__title">用量统计</div>
-        <div class="card__desc">统计 / 记录 / 趋势共用同一筛选与时间轴</div>
-      </div></header>
+    // ★ 单根节点契约（G5b）：外层 div 包住，避免拼接返回
+    return `<div data-block="stats"><section class="card">
       <div class="card__body">
         ${logsFilterBar()}
         <p class="tiny muted" style="margin-top:var(--space-2)">当前筛选下暂无用量数据。</p>
       </div>
-    </section>`;
+    </section></div>`;
   }
 
   const cell = (label, value, sub, tone = "") => `<div class="strip__cell">
@@ -587,18 +584,14 @@ function usageSection() {
   </div>`;
 
   // ★ 方案 B（Lead 定）：数据带留在外面，只折叠「饼图 + 明细 + 统计卡 + 趋势 + 热力」。
-  //   理由：数据带是「一眼概览」，折叠它就失去意义；而折叠统计详情能让
-  //   「请求记录」回到首屏（用户 80% 的时候是来找某条失败请求的）。
-  //   折叠头带摘要（与 stats 同源），折叠状态下也能一眼看到关键数字。
+  // ★★ 另外把「用量统计」的 header 去掉（Lead 第二批要求）：它的信息已由
+  //    page-head 的统计摘要 + 折叠头摘要承担，省 61px 给首屏。
+  //    省掉后 section 只剩：筛选行 + 折叠头(summary) + 折叠内容。
   const summary = `用量统计 · ${fmtNum(t.requests)} 请求 · ${successRate}% 成功${t.failed ? ` · ${fmtNum(t.failed)} 失败` : ""}`;
-  return `${stripHtml}<section class="card">
-    <header class="card__head">
-      <div class="card__titles">
-        <div class="card__title">用量统计</div>
-        <div class="card__desc">统计 / 请求记录 / 历史趋势共用同一筛选与时间轴 · 历史来自按日聚合（明细清理后仍在）</div>
-      </div>
-      ${stats?.recordsWithoutUsage ? `<div class="card__actions"><span class="badge" title="部分上游 SSE 不返回 usage（如 loomy），这些请求不计 token">${esc(stats.recordsWithoutUsage)} 条无 usage</span></div>` : ""}
-    </header>
+  return `<div data-block="stats">
+    ${stripHtml}
+    <section class="card">
+    ${stats?.recordsWithoutUsage ? `<div class="card__body"><span class="badge" title="部分上游 SSE 不返回 usage（如 loomy），这些请求不计 token">${esc(stats.recordsWithoutUsage)} 条无 usage</span></div>` : ""}
     <div class="card__body">
       ${logsFilterBar()}
     </div>
@@ -647,7 +640,8 @@ function usageSection() {
       ` : ""}
     </div>
     </details>
-  </section>`;
+  </section>
+  </div>`;
 }
 
 function view() {
@@ -671,6 +665,7 @@ function view() {
       <p class="page-head__desc">JSONL 日志的只读视图（不含提示词 / 响应正文 / 凭据）</p>
     </div>
     <div class="page-head__actions">
+      <span class="badge num" data-log-total>${state.total} 条</span>
       <button class="btn btn--md btn--ghost" type="button" data-act="reload">${icon("refresh", 13)} 刷新</button>
     </div>
   </header>
@@ -679,14 +674,10 @@ function view() {
 
   ${usageSection()}
 
-  <section class="card">
-    <header class="card__head">
-      <div class="card__titles">
-        <div class="card__title">请求记录</div>
-        <div class="card__desc">与上方统计共用同一筛选 · 只记录元数据，不保存提示词、响应正文或凭据 · 保留最近 30 天</div>
-      </div>
-      <div class="card__actions"><span class="badge num" data-log-total>${state.total} 条</span></div>
-    </header>
+  ${/* ★ Lead 第二批要求：省掉「请求记录」的 section header（61px），
+       「请求记录」这个词并进 page-head 的标题语义（本页就是记录页），
+       只把「120 条」徽标移到 page-head 右侧。表格直接作为 section 首个子级。 */ ""}
+  <section class="card" data-block="records">
     ${state.logs.length === 0
       ? `<div class="card__body">
           <div class="empty">

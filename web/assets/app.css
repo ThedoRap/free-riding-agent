@@ -2273,4 +2273,16 @@ html[data-theme="light"] .channel-logo.has-image { background: #fff; border-colo
 .stats-fold > summary:hover { background: var(--color-bg-hover); }
 .stats-fold > summary svg { transition: transform var(--dur-fast) var(--ease); }
 .stats-fold[open] > summary svg { transform: rotate(90deg); }
+
+/* ★★ 显式隐藏折叠内容（不依赖 UA 规则）
+   ────────────────────────────────────────────────────────────
+   实测：details[open=false] 时，浏览器虽把 details 高度算成 51px，
+   但子 div 的 getBoundingClientRect().height 仍是 595、svg 仍 168px 且 display:block。
+   原因：UA 样式 `details:not([open]) > *:not(summary) { display: none }` 在部分
+   Chromium 版本/布局下不会把子元素的 getBoundingClientRect 归零
+   → 「视觉上收起了，但几何上仍占位」，验收脚本量几何就会误判「饼图仍可见」。
+   这里显式写死，判据与视觉一致。 */
+.stats-fold:not([open]) > *:not(summary) {
+  display: none !important;
+}
 .stats-fold__label { font-weight: var(--weight-medium); color: var(--color-ink-1); }
