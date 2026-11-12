@@ -15,6 +15,35 @@
 | **断言** | 怎么验（**可执行**，不是「看一眼」） |
 | **commit** | 可追溯（哪个提交修的） |
 
+**★ 第六要素：执行位置。**
+文档里写「断言 X」，如果没写「在哪执行」，它就只是**描述**，不是**护栏**。
+下一个人看到它，还是不知道该跑什么 —— 要么去翻一次性探针脚本（可能已删），要么重新写一遍（可能写错）。
+
+> 🔵 **回归断言必须指向「执行位置」。**
+> 判据：每条断言后面必须跟 `执行位置：文件::检查id`。
+
+**执行位置速查**：
+
+| 检查 | 命令 | 依赖 |
+|---|---|---|
+| G5b 单根节点 | `node scripts/check-regression.mjs` | 无（静态） |
+| G5/G7 可疑用法 | `node scripts/check-regression.mjs` | 无（静态，仅告警） |
+| details 折叠 CSS | `node scripts/check-regression.mjs` | 无（静态，仅告警） |
+| 纯函数 models/logs/groups/lab | `node scripts/check-regression.mjs` | 无（import 模块） |
+| 折叠子元素 height 0 | `node scripts/check-regression-browser.mjs` | preview + Chrome |
+| 首屏行数按页面上限 | `node scripts/check-regression-browser.mjs` | preview + Chrome |
+| 全站一致性 | `node scripts/check-regression-browser.mjs` | preview + Chrome |
+| 页面生命周期 | `node scripts/check-page-lifecycle.mjs` | 无 |
+| 前端契约 | `node scripts/check-frontend-contract.mjs` | 无 |
+| demo CSS | `node scripts/check-demo-css.mjs` | 无 |
+
+**退出码约定（三档，不能混）**：
+```
+0 全过 · 1 有违规 · 2 无法执行（找不到文件 / import 失败 / 连不上服务 / 没 Chrome）
+```
+> 「无法执行」必须单独一个码 —— 无法执行 ≠ 没有问题。
+> 如果找不到文件就报 1，会让人以为「查过了，有 bug」；实际是「根本没查成」。
+
 **不在本文档里的条目 = 没有人验过 = 重写时会静默回归。**
 
 ---
@@ -30,6 +59,7 @@
   ★ `--logo-size` 必须 `!important`：`channelLogo()` 把它写在元素内联 style 上
 - **断言**：`document.querySelectorAll("[data-fold-provider]")` 每个的 `getBoundingClientRect().height === 32`
 - **commit**：68cd042（task-13）；C4 批 2 复核（fcdd029）
+- **执行位置**：迁移时 models 验收脚本「② 三个已知问题硬断言」；`node scripts/check-regression-browser.mjs::fold`（折叠高度类）
 
 ### ② 图标必须 20×20（不是 22）
 
@@ -63,6 +93,7 @@
 - **修法**：断言只认 `[data-clash-body]` 容器存在 + 点击转发可用（`handleClashClick`）
 - **断言**：`document.querySelector("#view [data-clash-body]")` 非空；点击面板内按钮时请求发出
 - **commit**：3ee15a5（C4 批 2）
+- **执行位置**：迁移时 relays 验收脚本「② Clash 面板契约」
 
 ---
 
@@ -76,6 +107,7 @@
 - **修法**：两个函数各自 `const options = providerOptions(s.data)`（不跨函数引用）
 - **断言**：分组列表渲染出卡片（`[data-group-card]` 数量 > 0）**且** 表单渲染出（`[data-group-save]` 存在）**且** `pageerror` 数量 = 0
 - **commit**：bae5285（C4 批 3）
+- **执行位置**：迁移时 groups 验收脚本「② 历史修复① providerOptions 作用域」
 
 ### ② draftFromForm 直接读权重输入框
 
@@ -117,9 +149,9 @@
 
 ---
 
-## logs（5 条，待验 —— C4 批 3）
+## logs（5 条，全部已硬断言 —— C4 批 3）
 
-> 以下五条的**原文已定位**，断言待本次迁移落地后回填。
+> 执行位置：`tests/logs-utils.test.js`（纯函数部分）+ `node scripts/check-regression.mjs::pure:logs`（CI 档）
 
 ### ① 速度列 = `completionTokens / (latencyMs - ttfbMs) × 1000`（排除首字节）
 
@@ -127,6 +159,8 @@
 - **根因**：用 `latencyMs` 当分母，把「等上游开始吐字」的时间也算进生成时长
 - **修法**：`genMsOf(row) = latencyMs - ttfbMs`，`speedOf(row) = completionTokens / genMs × 1000`
 - **断言**：`lat=6714/ttfb=5727/out=121` → 速度 ≈ 122.59（不是 18.02）
+  + **对照组**：断言排除首字节与含首字节差 6 倍以上（锁「为什么必须排除」而非某个数字）
+- **执行位置**：`tests/logs-utils.test.js` · `node scripts/check-regression.mjs::pure:logs`
 - **commit**：待填
 
 ### ② 聚合速度用加权平均（∑tokens / ∑genMs），不是算术平均
@@ -156,6 +190,7 @@
 - **修法**：`<td class="logs-err" title="...">`；CSS `overflow: hidden; text-overflow: ellipsis; white-space: nowrap`
 - **断言**：`td.logs-err` 的 `title` 非空且等于 cell 文本；`getComputedStyle(td).textOverflow === "ellipsis"`
 - **commit**：task-13 批 3b（待填具体 hash）
+- **执行位置**：`node scripts/check-regression-browser.mjs`（DOM 侧）+ 迁移时 logs 验收脚本「⑤ 历史修复 DOM 侧断言」
 
 ### ⑤ 耗时列是两行（主行 "8.0s" + 副行 "首字 1.2s"）
 
@@ -167,9 +202,10 @@
 
 ---
 
-## lab（5 条，待验 —— C4 批 3）
+## lab（5 条，全部已硬断言 —— C4 批 3）
 
-> 以下五条的**现象已知**，断言待本次迁移落地后回填。
+> 执行位置：`node scripts/check-regression.mjs::pure:lab`（purgeState 三态 8 条，CI 档）
+> 　 DOM 侧：`scripts/check-regression-browser.mjs`（折叠）+ 迁移时的 lab 验收脚本（① ② ③ ⑤）
 
 ### ① 数据带「已开启」不再是 "1 / 4"，而是 "1 项" + sub 列名字
 
@@ -178,6 +214,7 @@
 - **修法**：主值改为 `{n} 项`，`sub` 列出已开启项的名字
 - **断言**：该格 `.strip__value` 文本匹配 `/^\d+ 项$/`；`.strip__sub` 非空且不等于总数说明
 - **commit**：5648919（task-13）
+- **执行位置**：迁移时 lab 验收脚本「④ 数据带四格语义」
 
 ### ② Token 节省器格是「开 M/3」（M = RTK/Caveman/Ponytail 开了几个）
 

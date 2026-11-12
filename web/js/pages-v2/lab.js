@@ -250,7 +250,12 @@ function loadModelOptions() {
   modelPickerPromise = apiGet("/api/groups")
     .then((data) => {
       const groups = Array.isArray(data?.groups) ? data.groups : [];
-      modelPickerOptions = groups.map((g) => g.name).filter(Boolean);
+      // ★ 只列**启用中**的分组（旧实现行为：停用的分组不能作为调用入口，
+      //   列出来会误导用户以为可以按它配注入词）
+      modelPickerOptions = groups
+        .filter((g) => g.enabled !== false)
+        .map((g) => g.name)
+        .filter(Boolean);
       return modelPickerOptions;
     })
     .catch(() => {
@@ -399,8 +404,9 @@ function collectByModel() {
     const text = row.querySelector(".by-model-name")?.value.trim() || "";
     const inject = row.querySelector("[data-inject]")?.value ?? "";
     const builtinText = row.dataset?.builtinText ?? "";
-    for (const name of splitModels(text)) {
-      const key = modelKeyOf(name);
+    // ★ 模型名与归一键必须成对构造（不先 map 再 filter，否则名字与 key 会错位）
+    const pairs = splitModels(text).map((name) => ({ name, key: modelKeyOf(name) }));
+    for (const { name, key } of pairs) {
       if (!key) continue;
       if (!(key in map)) {
         map[key] = inject;
@@ -621,6 +627,10 @@ async function load() {
   }
   // 分组列表只影响「选择分组」下拉的候选，晚一步没关系
   await loadModelOptions();
+  // ★ 只补画已展开的下拉：不重建整页，否则用户的焦点/未保存编辑都会被打断
+  for (const row of container?.querySelectorAll("[data-by-model-row]") || []) {
+    if (isPickerOpen(row)) renderPickerList(row);
+  }
 }
 
 async function saveSavors() {
