@@ -1,0 +1,200 @@
+{
+ "file": "orcaterm-login.js",
+ "count": 29,
+ "ops": [
+  {
+   "op": "get",
+   "sel": "selector",
+   "scope": "scope",
+   "line": 58,
+   "fn": "statusOf"
+  },
+  {
+   "op": "show",
+   "target": "target",
+   "line": 60,
+   "fn": "statusOf"
+  },
+  {
+   "op": "setText",
+   "target": "target",
+   "line": 61,
+   "fn": "statusOf"
+  },
+  {
+   "op": "classNameSet",
+   "target": "target",
+   "line": 62,
+   "fn": "statusOf"
+  },
+  {
+   "op": "get",
+   "sel": "\"#login-relay-select\"",
+   "scope": null,
+   "line": 72,
+   "fn": "loginRelayId"
+  },
+  {
+   "op": "value",
+   "target": "target",
+   "line": 72,
+   "fn": "loginRelayId"
+  },
+  {
+   "op": "get",
+   "sel": "\"[data-orca-card]\"",
+   "scope": null,
+   "line": 76,
+   "fn": "switchOrcatermTab"
+  },
+  {
+   "op": "getAll",
+   "sel": "\"[data-orca-tab]\"",
+   "scope": "scope",
+   "line": 78,
+   "fn": "switchOrcatermTab"
+  },
+  {
+   "op": "data",
+   "target": "target",
+   "key": "\"orcaTab\"",
+   "line": 79,
+   "fn": "switchOrcatermTab"
+  },
+  {
+   "op": "toggleClass",
+   "target": "target",
+   "cls": "\"active\"",
+   "line": 80,
+   "fn": "switchOrcatermTab"
+  },
+  {
+   "op": "getAll",
+   "sel": "\"[data-orca-pane]\"",
+   "scope": "scope",
+   "line": 83,
+   "fn": "switchOrcatermTab"
+  },
+  {
+   "op": "show",
+   "target": "target",
+   "line": 83,
+   "fn": "switchOrcatermTab"
+  },
+  {
+   "op": "data",
+   "target": "target",
+   "key": "\"orcaPane\"",
+   "line": 83,
+   "fn": "switchOrcatermTab"
+  },
+  {
+   "op": "get",
+   "sel": "\"[data-orca-card]\"",
+   "scope": null,
+   "line": 88,
+   "fn": "startOrcatermQr"
+  },
+  {
+   "op": "get",
+   "sel": "`[data-orca-qr-start=\"${kind}\"]`",
+   "scope": "scope",
+   "line": 93,
+   "fn": "startOrcatermQr"
+  },
+  {
+   "op": "fetch",
+   "method": "post",
+   "path": "`/api/accounts/tencent/${kind}/start`",
+   "line": 98,
+   "fn": "startOrcatermQr"
+  },
+  {
+   "op": "get",
+   "sel": "`[data-orca-qr-wrap=\"${kind}\"]`",
+   "scope": "scope",
+   "line": 99,
+   "fn": "startOrcatermQr"
+  },
+  {
+   "op": "get",
+   "sel": "`[data-orca-qr=\"${kind}\"]`",
+   "scope": "scope",
+   "line": 100,
+   "fn": "startOrcatermQr"
+  },
+  {
+   "op": "show",
+   "target": "target",
+   "line": 102,
+   "fn": "startOrcatermQr"
+  },
+  {
+   "op": "fetch",
+   "method": "post",
+   "path": "`/api/accounts/tencent/${kind}/poll`",
+   "line": 110,
+   "fn": "startOrcatermQr"
+  },
+  {
+   "op": "get",
+   "sel": "\"[data-orca-card]\"",
+   "scope": null,
+   "line": 150,
+   "fn": "submitOrcatermEmail"
+  },
+  {
+   "op": "get",
+   "sel": "\"[data-orca-email]\"",
+   "scope": "scope",
+   "line": 151,
+   "fn": "submitOrcatermEmail"
+  },
+  {
+   "op": "value",
+   "target": "target",
+   "line": 151,
+   "fn": "submitOrcatermEmail"
+  },
+  {
+   "op": "get",
+   "sel": "\"[data-orca-password]\"",
+   "scope": "scope",
+   "line": 152,
+   "fn": "submitOrcatermEmail"
+  },
+  {
+   "op": "value",
+   "target": "target",
+   "line": 152,
+   "fn": "submitOrcatermEmail"
+  },
+  {
+   "op": "get",
+   "sel": "\"[data-orca-email-submit]\"",
+   "scope": "scope",
+   "line": 158,
+   "fn": "submitOrcatermEmail"
+  },
+  {
+   "op": "fetch",
+   "method": "post",
+   "path": "\"/api/accounts/tencent/email/login\"",
+   "line": 162,
+   "fn": "submitOrcatermEmail"
+  },
+  {
+   "op": "get",
+   "sel": "\"[data-orca-password]\"",
+   "scope": "scope",
+   "line": 163,
+   "fn": "submitOrcatermEmail"
+  },
+  {
+   "op": "setValue",
+   "target": "target",
+   "line": 164,
+   "fn": "submitOrcatermEmail"
+  }
+ ]
+}

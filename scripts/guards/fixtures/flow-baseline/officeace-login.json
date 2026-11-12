@@ -1,0 +1,92 @@
+{
+ "file": "officeace-login.js",
+ "count": 13,
+ "ops": [
+  {
+   "op": "fetch",
+   "method": "post",
+   "path": "\"/api/accounts/officeace/login/start\"",
+   "line": 74,
+   "fn": "startOfficeAceFlow"
+  },
+  {
+   "op": "fetch",
+   "method": "post",
+   "path": "\"/api/accounts/officeace/login/poll\"",
+   "line": 96,
+   "fn": "poll"
+  },
+  {
+   "op": "get",
+   "sel": "\"[data-oa-callback]\"",
+   "scope": null,
+   "line": 114,
+   "fn": "poll"
+  },
+  {
+   "op": "get",
+   "sel": "\"[data-oa-card]\"",
+   "scope": null,
+   "line": 134,
+   "fn": "repaint"
+  },
+  {
+   "op": "get",
+   "sel": "\"[data-oa-slot]\"",
+   "scope": "scope",
+   "line": 136,
+   "fn": "repaint"
+  },
+  {
+   "op": "setHTML",
+   "target": "target",
+   "line": 139,
+   "fn": "repaint"
+  },
+  {
+   "op": "setHTML",
+   "target": "target",
+   "line": 146,
+   "fn": "repaint"
+  },
+  {
+   "op": "get",
+   "sel": "\"[data-oa-callback]\"",
+   "scope": null,
+   "line": 168,
+   "fn": "completeOfficeAceWithCallback"
+  },
+  {
+   "op": "value",
+   "target": "target",
+   "line": 169,
+   "fn": "completeOfficeAceWithCallback"
+  },
+  {
+   "op": "fetch",
+   "method": "post",
+   "path": "\"/api/accounts/officeace/login/complete\"",
+   "line": 177,
+   "fn": "completeOfficeAceWithCallback"
+  },
+  {
+   "op": "get",
+   "sel": "\"[data-oa-status]\"",
+   "scope": null,
+   "line": 200,
+   "fn": "setStatus"
+  },
+  {
+   "op": "setText",
+   "target": "target",
+   "line": 202,
+   "fn": "setStatus"
+  },
+  {
+   "op": "classNameSet",
+   "target": "target",
+   "line": 203,
+   "fn": "setStatus"
+  }
+ ]
+}

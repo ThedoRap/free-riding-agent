@@ -1,0 +1,143 @@
+{
+ "file": "teleagent-login.js",
+ "count": 21,
+ "ops": [
+  {
+   "op": "get",
+   "sel": "`[data-ta-card=\"${provider}\"]`",
+   "scope": null,
+   "line": 84,
+   "fn": "card"
+  },
+  {
+   "op": "get",
+   "sel": "\"[data-ta-status]\"",
+   "scope": "scope",
+   "line": 88,
+   "fn": "setStatus"
+  },
+  {
+   "op": "show",
+   "target": "target",
+   "line": 90,
+   "fn": "setStatus"
+  },
+  {
+   "op": "setText",
+   "target": "target",
+   "line": 91,
+   "fn": "setStatus"
+  },
+  {
+   "op": "classNameSet",
+   "target": "target",
+   "line": 92,
+   "fn": "setStatus"
+  },
+  {
+   "op": "fetch",
+   "method": "post",
+   "path": "\"/api/accounts/teleagent/189/session\"",
+   "line": 104,
+   "fn": "startTeleagent189Session"
+  },
+  {
+   "op": "get",
+   "sel": "\"[data-ta-phone]\"",
+   "scope": "scope",
+   "line": 126,
+   "fn": "sendTeleagent189Sms"
+  },
+  {
+   "op": "value",
+   "target": "target",
+   "line": 126,
+   "fn": "sendTeleagent189Sms"
+  },
+  {
+   "op": "fetch",
+   "method": "post",
+   "path": "\"/api/accounts/teleagent/189/sms/send\"",
+   "line": 143,
+   "fn": "sendTeleagent189Sms"
+  },
+  {
+   "op": "get",
+   "sel": "\"[data-ta-phone]\"",
+   "scope": "scope",
+   "line": 180,
+   "fn": "submitTeleagent189Login"
+  },
+  {
+   "op": "value",
+   "target": "target",
+   "line": 180,
+   "fn": "submitTeleagent189Login"
+  },
+  {
+   "op": "get",
+   "sel": "\"[data-ta-code]\"",
+   "scope": "scope",
+   "line": 181,
+   "fn": "submitTeleagent189Login"
+  },
+  {
+   "op": "value",
+   "target": "target",
+   "line": 181,
+   "fn": "submitTeleagent189Login"
+  },
+  {
+   "op": "fetch",
+   "method": "post",
+   "path": "\"/api/accounts/teleagent/189/login\"",
+   "line": 194,
+   "fn": "submitTeleagent189Login"
+  },
+  {
+   "op": "get",
+   "sel": "\"[data-ta-callback]\"",
+   "scope": "scope",
+   "line": 226,
+   "fn": "submitTeleagent189Callback"
+  },
+  {
+   "op": "value",
+   "target": "target",
+   "line": 226,
+   "fn": "submitTeleagent189Callback"
+  },
+  {
+   "op": "get",
+   "sel": "\"[data-ta-auth-status]\"",
+   "scope": "scope",
+   "line": 228,
+   "fn": "submitTeleagent189Callback"
+  },
+  {
+   "op": "show",
+   "target": "target",
+   "line": 231,
+   "fn": "submitTeleagent189Callback"
+  },
+  {
+   "op": "setText",
+   "target": "target",
+   "line": 232,
+   "fn": "submitTeleagent189Callback"
+  },
+  {
+   "op": "classNameSet",
+   "target": "target",
+   "line": 233,
+   "fn": "submitTeleagent189Callback"
+  },
+  {
+   "op": "fetch",
+   "method": "post",
+   "path": "\"/api/accounts/teleagent/189/complete\"",
+   "line": 241,
+   "fn": "submitTeleagent189Callback"
+  }
+ ]
+}

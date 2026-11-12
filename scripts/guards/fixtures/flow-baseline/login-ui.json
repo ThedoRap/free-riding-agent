@@ -1,0 +1,19 @@
+{
+ "file": "login-ui.js",
+ "count": 2,
+ "ops": [
+  {
+   "op": "get",
+   "sel": "`#${selectId}`",
+   "scope": null,
+   "line": 86,
+   "fn": "currentLoginRelayId"
+  },
+  {
+   "op": "value",
+   "target": "target",
+   "line": 86,
+   "fn": "currentLoginRelayId"
+  }
+ ]
+}

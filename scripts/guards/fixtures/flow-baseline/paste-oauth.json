@@ -1,0 +1,78 @@
+{
+ "file": "paste-oauth.js",
+ "count": 11,
+ "ops": [
+  {
+   "op": "get",
+   "sel": "`[data-paste-provider=\"${provider}\"] [data-paste-status=\"${provider}\"]`",
+   "scope": null,
+   "line": 69,
+   "fn": "setStatus"
+  },
+  {
+   "op": "show",
+   "target": "target",
+   "line": 71,
+   "fn": "setStatus"
+  },
+  {
+   "op": "setText",
+   "target": "target",
+   "line": 72,
+   "fn": "setStatus"
+  },
+  {
+   "op": "classNameSet",
+   "target": "target",
+   "line": 73,
+   "fn": "setStatus"
+  },
+  {
+   "op": "get",
+   "sel": "\"#login-relay-select\"",
+   "scope": null,
+   "line": 84,
+   "fn": "selectedRelayId"
+  },
+  {
+   "op": "value",
+   "target": "target",
+   "line": 84,
+   "fn": "selectedRelayId"
+  },
+  {
+   "op": "fetch",
+   "method": "post",
+   "path": "\"/api/accounts/paste-oauth/start\"",
+   "line": 90,
+   "fn": "startPasteOAuth"
+  },
+  {
+   "op": "get",
+   "sel": "`[data-paste-provider=\"${provider}\"]`",
+   "scope": null,
+   "line": 111,
+   "fn": "completePasteOAuth"
+  },
+  {
+   "op": "get",
+   "sel": "`[data-paste-callback=\"${provider}\"]`",
+   "scope": "scope",
+   "line": 112,
+   "fn": "completePasteOAuth"
+  },
+  {
+   "op": "value",
+   "target": "target",
+   "line": 112,
+   "fn": "completePasteOAuth"
+  },
+  {
+   "op": "fetch",
+   "method": "post",
+   "path": "\"/api/accounts/paste-oauth/complete\"",
+   "line": 120,
+   "fn": "completePasteOAuth"
+  }
+ ]
+}

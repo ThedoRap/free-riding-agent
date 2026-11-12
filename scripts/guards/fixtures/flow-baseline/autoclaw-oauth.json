@@ -1,0 +1,98 @@
+{
+ "file": "autoclaw-oauth.js",
+ "count": 14,
+ "ops": [
+  {
+   "op": "get",
+   "sel": "\"[data-acl-status]\"",
+   "scope": null,
+   "line": 78,
+   "fn": "setStatus"
+  },
+  {
+   "op": "show",
+   "target": "target",
+   "line": 80,
+   "fn": "setStatus"
+  },
+  {
+   "op": "setText",
+   "target": "target",
+   "line": 81,
+   "fn": "setStatus"
+  },
+  {
+   "op": "classNameSet",
+   "target": "target",
+   "line": 82,
+   "fn": "setStatus"
+  },
+  {
+   "op": "get",
+   "sel": "\"[data-acl-oauth]\"",
+   "scope": null,
+   "line": 86,
+   "fn": "startAutoclawOauth"
+  },
+  {
+   "op": "get",
+   "sel": "\"[data-acl-vendor]\"",
+   "scope": "scope",
+   "line": 87,
+   "fn": "startAutoclawOauth"
+  },
+  {
+   "op": "value",
+   "target": "target",
+   "line": 87,
+   "fn": "startAutoclawOauth"
+  },
+  {
+   "op": "get",
+   "sel": "\"[data-acl-captcha]\"",
+   "scope": "scope",
+   "line": 88,
+   "fn": "startAutoclawOauth"
+  },
+  {
+   "op": "value",
+   "target": "target",
+   "line": 88,
+   "fn": "startAutoclawOauth"
+  },
+  {
+   "op": "fetch",
+   "method": "post",
+   "path": "\"/api/accounts/autoclaw/oauth/start\"",
+   "line": 96,
+   "fn": "startAutoclawOauth"
+  },
+  {
+   "op": "get",
+   "sel": "\"[data-acl-oauth]\"",
+   "scope": null,
+   "line": 116,
+   "fn": "completeAutoclawOauth"
+  },
+  {
+   "op": "get",
+   "sel": "\"[data-acl-callback]\"",
+   "scope": "scope",
+   "line": 117,
+   "fn": "completeAutoclawOauth"
+  },
+  {
+   "op": "value",
+   "target": "target",
+   "line": 117,
+   "fn": "completeAutoclawOauth"
+  },
+  {
+   "op": "fetch",
+   "method": "post",
+   "path": "\"/api/accounts/autoclaw/oauth/complete\"",
+   "line": 124,
+   "fn": "completeAutoclawOauth"
+  }
+ ]
+}

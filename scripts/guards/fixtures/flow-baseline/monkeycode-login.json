@@ -1,0 +1,248 @@
+{
+ "file": "monkeycode-login.js",
+ "count": 36,
+ "ops": [
+  {
+   "op": "get",
+   "sel": "selector",
+   "scope": "scope",
+   "line": 54,
+   "fn": "statusOf"
+  },
+  {
+   "op": "show",
+   "target": "target",
+   "line": 56,
+   "fn": "statusOf"
+  },
+  {
+   "op": "setText",
+   "target": "target",
+   "line": 57,
+   "fn": "statusOf"
+  },
+  {
+   "op": "classNameSet",
+   "target": "target",
+   "line": 58,
+   "fn": "statusOf"
+  },
+  {
+   "op": "get",
+   "sel": "`[data-mc-provider=\"${provider}\"]`",
+   "scope": null,
+   "line": 68,
+   "fn": "switchMonkeycodeTab"
+  },
+  {
+   "op": "getAll",
+   "sel": "\"[data-mc-tab]\"",
+   "scope": "scope",
+   "line": 70,
+   "fn": "switchMonkeycodeTab"
+  },
+  {
+   "op": "toggleClass",
+   "target": "target",
+   "cls": "\"active\"",
+   "line": 70,
+   "fn": "switchMonkeycodeTab"
+  },
+  {
+   "op": "data",
+   "target": "target",
+   "key": "\"mcTab\"",
+   "line": 70,
+   "fn": "switchMonkeycodeTab"
+  },
+  {
+   "op": "getAll",
+   "sel": "\"[data-mc-pane]\"",
+   "scope": "scope",
+   "line": 71,
+   "fn": "switchMonkeycodeTab"
+  },
+  {
+   "op": "show",
+   "target": "target",
+   "line": 71,
+   "fn": "switchMonkeycodeTab"
+  },
+  {
+   "op": "data",
+   "target": "target",
+   "key": "\"mcPane\"",
+   "line": 71,
+   "fn": "switchMonkeycodeTab"
+  },
+  {
+   "op": "get",
+   "sel": "`[data-mc-provider=\"${provider}\"]`",
+   "scope": null,
+   "line": 75,
+   "fn": "submitMonkeycodeLogin"
+  },
+  {
+   "op": "get",
+   "sel": "\"[data-mc-email]\"",
+   "scope": "scope",
+   "line": 77,
+   "fn": "submitMonkeycodeLogin"
+  },
+  {
+   "op": "value",
+   "target": "target",
+   "line": 77,
+   "fn": "submitMonkeycodeLogin"
+  },
+  {
+   "op": "get",
+   "sel": "\"[data-mc-password]\"",
+   "scope": "scope",
+   "line": 78,
+   "fn": "submitMonkeycodeLogin"
+  },
+  {
+   "op": "value",
+   "target": "target",
+   "line": 78,
+   "fn": "submitMonkeycodeLogin"
+  },
+  {
+   "op": "get",
+   "sel": "\"[data-mc-submit]\"",
+   "scope": "scope",
+   "line": 80,
+   "fn": "submitMonkeycodeLogin"
+  },
+  {
+   "op": "fetch",
+   "method": "post",
+   "path": "\"/api/accounts/monkeycode/login\"",
+   "line": 85,
+   "fn": "submitMonkeycodeLogin"
+  },
+  {
+   "op": "get",
+   "sel": "'[data-mc-provider=\"monkeycode\"]'",
+   "scope": null,
+   "line": 98,
+   "fn": "sendMonkeycodeSms"
+  },
+  {
+   "op": "get",
+   "sel": "\"[data-mc-phone]\"",
+   "scope": "scope",
+   "line": 99,
+   "fn": "sendMonkeycodeSms"
+  },
+  {
+   "op": "value",
+   "target": "target",
+   "line": 99,
+   "fn": "sendMonkeycodeSms"
+  },
+  {
+   "op": "get",
+   "sel": "\"[data-mc-sms-send]\"",
+   "scope": "scope",
+   "line": 101,
+   "fn": "sendMonkeycodeSms"
+  },
+  {
+   "op": "fetch",
+   "method": "post",
+   "path": "\"/api/accounts/monkeycode/phone/send\"",
+   "line": 105,
+   "fn": "sendMonkeycodeSms"
+  },
+  {
+   "op": "get",
+   "sel": "'[data-mc-provider=\"monkeycode\"]'",
+   "scope": null,
+   "line": 115,
+   "fn": "submitMonkeycodeSmsLogin"
+  },
+  {
+   "op": "get",
+   "sel": "\"[data-mc-phone]\"",
+   "scope": "scope",
+   "line": 116,
+   "fn": "submitMonkeycodeSmsLogin"
+  },
+  {
+   "op": "value",
+   "target": "target",
+   "line": 116,
+   "fn": "submitMonkeycodeSmsLogin"
+  },
+  {
+   "op": "get",
+   "sel": "\"[data-mc-sms-code]\"",
+   "scope": "scope",
+   "line": 117,
+   "fn": "submitMonkeycodeSmsLogin"
+  },
+  {
+   "op": "value",
+   "target": "target",
+   "line": 117,
+   "fn": "submitMonkeycodeSmsLogin"
+  },
+  {
+   "op": "get",
+   "sel": "\"[data-mc-sms-submit]\"",
+   "scope": "scope",
+   "line": 119,
+   "fn": "submitMonkeycodeSmsLogin"
+  },
+  {
+   "op": "fetch",
+   "method": "post",
+   "path": "\"/api/accounts/monkeycode/phone/login\"",
+   "line": 123,
+   "fn": "submitMonkeycodeSmsLogin"
+  },
+  {
+   "op": "get",
+   "sel": "'[data-mc-provider=\"monkeycode\"]'",
+   "scope": null,
+   "line": 136,
+   "fn": "startMonkeycodeWechat"
+  },
+  {
+   "op": "fetch",
+   "method": "post",
+   "path": "\"/api/accounts/monkeycode/wechat/start\"",
+   "line": 142,
+   "fn": "startMonkeycodeWechat"
+  },
+  {
+   "op": "get",
+   "sel": "\"[data-mc-qr-wrap]\"",
+   "scope": "scope",
+   "line": 143,
+   "fn": "startMonkeycodeWechat"
+  },
+  {
+   "op": "get",
+   "sel": "\"[data-mc-qr]\"",
+   "scope": "scope",
+   "line": 144,
+   "fn": "startMonkeycodeWechat"
+  },
+  {
+   "op": "show",
+   "target": "target",
+   "line": 146,
+   "fn": "startMonkeycodeWechat"
+  },
+  {
+   "op": "fetch",
+   "method": "post",
+   "path": "\"/api/accounts/monkeycode/wechat/poll\"",
+   "line": 155,
+   "fn": "startMonkeycodeWechat"
+  }
+ ]
+}

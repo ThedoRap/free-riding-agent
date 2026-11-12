@@ -1,0 +1,301 @@
+#!/usr/bin/env node
+/**
+ * 调用序列提取器（C2a-A2）
+ *
+ * ── 为什么是「静态提取」而不是「执行录制」
+ * Lead 给了两种验收机制：① 逐行等价性比对（静态）③ spy dom + spy fetch 执行录制（运行时）。
+ *
+ * ③ 更强，但对这 7 个组件不可行，三个硬事实：
+ *   1. 流程要真实上游（OAuth 跳转 / 设备码 / 短信 / 扫码），本地没有
+ *   2. 有几个是长轮询（monkeycode 微信 10 分钟、orcaterm 扫码），要造完整
+ *      fake DOM + 可控定时器 + 可编排上游响应
+ *   3. 组件 import 了 toast / api / login-ui，这些在调用期就碰 document，
+ *      在 Node 里跑要先注入全局 document
+ *
+ * 所以本工具做 ① —— 它证明「同一组 DOM/fetch 操作，同样的顺序，同样的选择器」。
+ * ★ 这是「流程走向 + 取值目标 等价」，不是「行为等价」的完整证明（见坑清单六·㊼）。
+ *
+ * ── ★ 第一版的一个真缺陷（已修，记下来）
+ * 第一版只扫 `export function` 的函数体 → **漏掉所有本地辅助函数里的 DOM 操作**：
+ *   monkeycode 的 statusOf(card, sel, text, tone) 里才有 querySelector / hidden /
+ *   textContent / className；paste-oauth 的 setStatus、orcaterm 的 statusOf 同理。
+ * 后果：基线里 monkeycode 只有 show=2（应为 6+），大部分 setText 全丢了 ——
+ *       **基线不完整 → 改造后「序列一致」是假的**。
+ *
+ * 修法：扫「所有函数体」，只排除 `render*` / `Render*`（那是将被重写的视觉层）。
+ *
+ * ── 提取什么
+ *   get / getAll / value / setValue / setText / setHTML / show / toggleClass
+ *   / data / on / fetch
+ * 其它 DOM 形态（className 整体赋值）记为 classNameSet。
+ *
+ * ── 归一化规则
+ *   · 选择器字符串原样保留（含模板插值 ${}）
+ *   · 变量名归一（作用域 → scope，目标 → target）：改造前后变量可能改名
+ *   · 行号不进序列（改造后必然变），只用于对照表
+ *   · 函数名只用于分组展示，不进可比序列
+ *
+ * ── 用法
+ *   node scripts/flow-sequence.mjs --record      录基线 → scripts/guards/fixtures/flow-baseline/
+ *   node scripts/flow-sequence.mjs --compare     比对当前源码与基线
+ *   --verbose 打印逐条明细；--json 输出 JSON
+ *
+ * ── 退出码  0 一致 / 1 不一致 / 2 用法错误
+ */
+import { readFileSync, writeFileSync, mkdirSync, existsSync } from "node:fs";
+import { join, relative } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const ROOT = fileURLToPath(new URL("..", import.meta.url));
+const COMPONENTS = join(ROOT, "web", "js", "components");
+const BASELINE_DIR = join(ROOT, "scripts", "guards", "fixtures", "flow-baseline");
+
+/** C2a 改造范围（oauth-flow / cline-login 的流程函数不碰 DOM） */
+const TARGETS = [
+  "monkeycode-login.js",
+  "paste-oauth.js",
+  "teleagent-login.js",
+  "autoclaw-oauth.js",
+  "officeace-login.js",
+  "orcaterm-login.js",
+  "login-ui.js",
+];
+
+const argv = process.argv.slice(2);
+const MODE = argv.includes("--record") ? "record" : argv.includes("--compare") ? "compare" : null;
+const JSON_OUT = argv.includes("--json");
+const VERBOSE = argv.includes("--verbose") || argv.includes("-v");
+
+// ════════════════════════════════════════════════════════════
+// 函数体切分
+// ════════════════════════════════════════════════════════════
+
+/**
+ * 找出文件里所有函数（export 与本地），返回 { name, startLine, body }。
+ * 只排除 render* / Render*（视觉层，会被重写）。
+ */
+function functionSpans(src) {
+  const lines = src.replace(/\r\n/g, "\n").split("\n");
+  const spans = [];
+  for (let i = 0; i < lines.length; i++) {
+    const m = /^(?:export\s+)?(?:async\s+)?function\s+([A-Za-z0-9_$]+)\s*\(/.exec(lines[i]);
+    if (!m) continue;
+    const name = m[1];
+    // 找函数体起止（花括号配对，从本行开始）
+    let depth = 0;
+    let started = false;
+    let endLine = i;
+    const bodyLines = [];
+    for (let j = i; j < lines.length; j++) {
+      const line = lines[j];
+      for (const c of line) {
+        if (c === "{") { depth++; started = true; }
+        else if (c === "}") depth--;
+      }
+      bodyLines.push(line);
+      if (started && depth === 0) { endLine = j; break; }
+    }
+    spans.push({ name, startLine: i + 1, endLine: endLine + 1, body: bodyLines.join("\n") });
+    i = endLine;   // 跳过已消费的行
+  }
+  return spans;
+}
+
+// ════════════════════════════════════════════════════════════
+// 操作提取
+// ════════════════════════════════════════════════════════════
+
+/** 提取一个函数体里的所有 DOM / fetch 操作（按源码顺序） */
+function extractOpsFromBody(body, startLine, fnName) {
+  const ops = [];
+  const lines = body.split("\n");
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    if (trimmed.startsWith("//") || trimmed.startsWith("*") || trimmed.startsWith("/*")) continue;
+    const lineNo = startLine + i;
+    const found = [];
+
+    // ── get / getAll
+    for (const m of line.matchAll(/(?:document|([A-Za-z0-9_$.?]+))\s*(?:\.|\?\.)\s*querySelector(All)?\s*\(\s*([^,\n]+?)\s*\)/g)) {
+      found.push({
+        at: m.index,
+        op: m[2] ? "getAll" : "get",
+        sel: String(m[3]).trim(),
+        scope: m[1] ? "scope" : null,
+        line: lineNo,
+        fn: fnName,
+      });
+    }
+
+    // ── className 整体赋值（旧代码 status.className = `login-status ...`）
+    for (const m of line.matchAll(/([A-Za-z0-9_$.?]+)\s*(?:\.|\?\.)\s*className\s*=(?!=)/g)) {
+      // 排除 `el.className` 出现在模板字符串内部的情况（粗判：前面没有 <）：已由正则限定为赋值
+      found.push({ at: m.index, op: "classNameSet", target: "target", line: lineNo, fn: fnName });
+    }
+
+    // ── textContent / innerHTML / hidden / value
+    for (const m of line.matchAll(/([A-Za-z0-9_$.?]+)\s*(?:\.|\?\.)\s*(textContent|innerHTML|hidden|value)\s*(=)?/g)) {
+      const prop = m[2];
+      const isAssign = !!m[3];
+      let op;
+      if (prop === "textContent") op = isAssign ? "setText" : "textContentRead";
+      else if (prop === "innerHTML") op = isAssign ? "setHTML" : "innerHTMLRead";
+      else if (prop === "hidden") op = isAssign ? "show" : "hiddenRead";
+      else op = isAssign ? "setValue" : "value";
+      found.push({ at: m.index, op, target: "target", line: lineNo, fn: fnName });
+    }
+
+    // ── toggleClass
+    for (const m of line.matchAll(/([A-Za-z0-9_$.?]+)\s*(?:\.|\?\.)\s*classList\s*\.\s*toggle\s*\(\s*([^,\n)]+)/g)) {
+      found.push({ at: m.index, op: "toggleClass", target: "target", cls: String(m[2]).trim(), line: lineNo, fn: fnName });
+    }
+
+    // ── dataset[key] / dataset.key
+    for (const m of line.matchAll(/([A-Za-z0-9_$.?]+)\s*(?:\.|\?\.)\s*dataset\s*\[\s*([^\]]+)\]/g)) {
+      found.push({ at: m.index, op: "data", target: "target", key: String(m[2]).trim(), line: lineNo, fn: fnName });
+    }
+    for (const m of line.matchAll(/([A-Za-z0-9_$.?]+)\s*(?:\.|\?\.)\s*dataset\s*\.\s*([A-Za-z0-9_]+)/g)) {
+      found.push({ at: m.index, op: "data", target: "target", key: `"${m[2]}"`, line: lineNo, fn: fnName });
+    }
+
+    // ── addEventListener
+    for (const m of line.matchAll(/([A-Za-z0-9_$.?]+)\s*(?:\.|\?\.)\s*addEventListener\s*\(/g)) {
+      found.push({ at: m.index, op: "on", target: "target", line: lineNo, fn: fnName });
+    }
+
+    // ── fetch（apiPost / apiGet / apiPut / apiDelete）+ 原生 fetch(path)
+    for (const m of line.matchAll(/api(Post|Get|Put|Delete)\s*\(\s*([`"][^`"]*[`"])/g)) {
+      found.push({ at: m.index, op: "fetch", method: m[1].toLowerCase(), path: String(m[2]).trim(), line: lineNo, fn: fnName });
+    }
+
+    found.sort((a, b) => a.at - b.at);
+    for (const f of found) { delete f.at; ops.push(f); }
+  }
+
+  return ops;
+}
+
+function extractOps(src) {
+  const spans = functionSpans(src);
+  const ops = [];
+  for (const s of spans) {
+    // 排除视觉层（render* / Render*）
+    if (/^render|^Render/.test(s.name)) continue;
+    ops.push(...extractOpsFromBody(s.body, s.startLine, s.name));
+  }
+  return ops;
+}
+
+/**
+ * 序列的可比形态：只保留语义字段，去掉行号与函数名。
+ * ★ 函数名不进序列 —— 改造后可能把 helper 内联/改名，但「操作顺序」不该变。
+ */
+function comparable(ops) {
+  return ops.map((o) => {
+    const base = { op: o.op };
+    for (const k of ["sel", "scope", "target", "cls", "key", "method", "path"]) {
+      if (o[k] !== undefined) base[k] = o[k];
+    }
+    return base;
+  });
+}
+
+// ════════════════════════════════════════════════════════════
+// 主流程
+// ════════════════════════════════════════════════════════════
+
+function readTargets() {
+  return TARGETS.map((f) => ({ file: f, src: readFileSync(join(COMPONENTS, f), "utf8") }));
+}
+
+function summarize(ops) {
+  const byOp = {};
+  for (const o of ops) byOp[o.op] = (byOp[o.op] || 0) + 1;
+  return Object.entries(byOp).sort().map(([k, v]) => `${k}=${v}`).join(" ");
+}
+
+function runRecord() {
+  mkdirSync(BASELINE_DIR, { recursive: true });
+  console.log("录制流程操作序列基线（改造前）");
+  console.log("─".repeat(78));
+  let total = 0;
+  for (const { file, src } of readTargets()) {
+    const ops = extractOps(src);
+    total += ops.length;
+    console.log(`  ${file.padEnd(22)} ${String(ops.length).padStart(3)} 条  ${summarize(ops) || "（无）"}`);
+    if (VERBOSE) {
+      for (const o of ops) {
+        const desc = o.sel ? o.sel : o.path ? `${o.method} ${o.path}` : o.key ? `[${o.key}]` : o.cls ? `(${o.cls})` : "";
+        console.log(`      L${String(o.line).padStart(3)}  ${o.fn.padEnd(30)} ${o.op.padEnd(14)} ${desc}`);
+      }
+    }
+    writeFileSync(
+      join(BASELINE_DIR, file.replace(/\.js$/, ".json")),
+      JSON.stringify({ file, count: ops.length, ops }, null, 1) + "\n",
+      "utf8"
+    );
+  }
+  console.log("─".repeat(78));
+  console.log(`合计 ${total} 条操作，已写入 ${relative(ROOT, BASELINE_DIR).replace(/\\/g, "/")}/`);
+  if (JSON_OUT) console.log("（--json 与 --record 同用时不额外输出，基线已在文件里）");
+  process.exit(0);
+}
+
+function runCompare() {
+  console.log("流程操作序列比对（当前源码 vs 基线）");
+  console.log("─".repeat(78));
+  const problems = [];
+  let total = 0;
+
+  for (const { file, src } of readTargets()) {
+    const basePath = join(BASELINE_DIR, file.replace(/\.js$/, ".json"));
+    if (!existsSync(basePath)) {
+      problems.push({ file, type: "基线缺失" });
+      console.log(`  ${file.padEnd(22)} ★ 基线缺失（找不到 ${relative(ROOT, basePath)}）`);
+      continue;
+    }
+    const base = JSON.parse(readFileSync(basePath, "utf8"));
+    const now = extractOps(src);
+    total += now.length;
+    const a = comparable(base.ops);
+    const b = comparable(now);
+
+    if (JSON.stringify(a) === JSON.stringify(b)) {
+      console.log(`  ${file.padEnd(22)} ✓ ${b.length} 条一致`);
+      continue;
+    }
+
+    const diffs = [];
+    for (let i = 0; i < Math.max(a.length, b.length); i++) {
+      if (JSON.stringify(a[i]) !== JSON.stringify(b[i])) {
+        diffs.push({ i, before: a[i] ?? null, after: b[i] ?? null, line: now[i]?.line ?? null });
+      }
+    }
+    problems.push({ file, type: "序列不一致", diffs });
+    console.log(`  ${file.padEnd(22)} ★ ${diffs.length} 处不一致（基线 ${a.length} / 当前 ${b.length}）`);
+    for (const d of diffs.slice(0, 6)) {
+      console.log(`       #${d.i} 前: ${JSON.stringify(d.before)}`);
+      console.log(`            后: ${JSON.stringify(d.after)}${d.line ? `  (L${d.line})` : ""}`);
+    }
+    if (diffs.length > 6) console.log(`       … 另有 ${diffs.length - 6} 处`);
+  }
+
+  console.log("─".repeat(78));
+  if (!problems.length) {
+    console.log(`✓ 全部一致：7 个组件共 ${total} 条 DOM/fetch 操作，序列与基线完全相同`);
+    console.log("  证据强度：静态序列等价（流程走向 + 取值目标），非行为等价 —— 见文件头说明");
+    process.exit(0);
+  }
+  console.log(`★ ${problems.length} 个文件有问题：`);
+  for (const p of problems) console.log(`  ${p.file} — ${p.type}`);
+  process.exit(1);
+}
+
+if (MODE === "record") runRecord();
+else if (MODE === "compare") runCompare();
+else {
+  console.error("用法：node scripts/flow-sequence.mjs --record | --compare  [--verbose] [--json]");
+  process.exit(2);
+}
