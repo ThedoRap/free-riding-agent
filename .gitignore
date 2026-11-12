@@ -155,3 +155,4 @@ protocol/kimi-desktop/evidence-bundle.json
 # 已经被误挡过的：web/js/data/（源码）、scripts/check-*.mjs（靠 !反例绕过）。
 # 规则：**能锚定到根级的一律用 `/name/`**；只有真正的产物目录
 # （node_modules / coverage / 明确不在源码树里的目录）才用裸名。
+!scripts/verify-purge-retry-prod.mjs

@@ -18,6 +18,7 @@ import { saverSettingsFor } from "../rtk/saverSettings.js";
 import { labSettings } from "../rtk/labSettings.js";
 import { shouldApplyPurge, applyPurgeToBody } from "../rtk/purge.js";
 import { looksLikeRefusal, RETRY_NUDGE } from "../rtk/refusal.js";
+import { createStreamRefusalGuard } from "../rtk/stream-refusal.js";
 import { probe } from "./purge-probe.js";
 import { isClientDisconnect, closeWithoutResponse } from "../server/client-disconnect.js";
 import { createLoopGuard, truncateLoopContent } from "./loop-guard.js";
@@ -411,7 +412,7 @@ export async function handleMessages(req, res, deps) {
     return;
   }
 
-  const upstream = result.upstreamResponse;
+  let upstream = result.upstreamResponse;
   const logFields = {
     ...logBase,
     family: result.modelInfo.family,
@@ -674,12 +675,28 @@ export async function handleMessages(req, res, deps) {
     return;
   }
 
-  res.writeHead(200, {
-    "content-type": "text/event-stream; charset=utf-8",
-    "cache-control": "no-store",
-    connection: "keep-alive",
-  });
-  const translator = new OpenAIToAnthropicStream(result.modelInfo.modelId);
+  // ★★ 流式拒绝检测：必须在这个位置开启（写响应头之前）。
+  //    res.writeHead 一旦发出，客户端就认为「响应已开始」，之后无法改判。
+  //    所以先缓冲上游前 400 字符（或 2000ms / 流结束）判断是否拒绝，再写头。
+  const refusalLab = await labSettings().catch(() => ({}));
+  const streamRefusalOn = refusalLab?.purgeRetryOnRefusal === true;
+  const refusalGuard = createStreamRefusalGuard({ enabled: streamRefusalOn });
+  let streamRefusalRetried = 0;
+  const STREAM_REFUSAL_LIMIT = 1;
+  let headWritten = false;
+  let translator = null;
+
+  /** 写响应头（只写一次） */
+  const ensureHead = () => {
+    if (headWritten) return;
+    headWritten = true;
+    res.writeHead(200, {
+      "content-type": "text/event-stream; charset=utf-8",
+      "cache-control": "no-store",
+      connection: "keep-alive",
+    });
+    translator = new OpenAIToAnthropicStream(result.modelInfo.modelId);
+  };
   // DSML 出站守卫（流式）：在喂给 Anthropic 翻译器之前拦掉泄漏的工具标记文本。
   // 翻译器把 delta.content 映射为 text 块——拦在它前面，泄漏帧就不会出现在
   // 客户端正文里（DSH 把 text 块原样渲染，正是截图乱码块的来源）。
@@ -688,7 +705,7 @@ export async function handleMessages(req, res, deps) {
     model: result.modelInfo.modelId || "",
   });
   const dsmlDecoder = new TextDecoder();
-  const reader = upstream.body.getReader();
+  let reader = upstream.body.getReader();
   // 复读守卫：与 OpenAI 入站同口径；命中后给翻译器补一帧 finish_reason=length
   const loopGuard = createLoopGuard({ enabled: await loopGuardEnabledFor(req, deps) });
   let loopTruncated = false;
@@ -699,6 +716,63 @@ export async function handleMessages(req, res, deps) {
       if (done) break;
       if (ttfbMs == null) ttfbMs = Date.now() - startedAt;
       const asText = dsmlDecoder.decode(value, { stream: true });
+
+      // ── ★ 拒绝判定阶段（只在上游前 400 字符 / 2000ms 内）
+      if (!headWritten && streamRefusalOn) {
+        const verdict = refusalGuard.feed(asText);
+        if (verdict.decision === "buffer") continue;          // 继续攒，不写 res
+
+        if (verdict.decision === "refusal" && streamRefusalRetried < STREAM_REFUSAL_LIMIT) {
+          streamRefusalRetried += 1;
+          logWarn(
+            "gateway",
+            `[PURGE] 检测到流式拒绝输出，第 ${streamRefusalRetried}/${STREAM_REFUSAL_LIMIT} 次重试（Anthropic 流式，${logFields.provider || "?"}/${result.modelInfo.modelId}，已缓冲 ${verdict.accLen} 字符 / ${refusalGuard.elapsedMs}ms）`
+          );
+          try { await reader.cancel(); } catch { /* 忽略 */ }
+          // 追加 nudge 后重发（system + "\n\n" + nudge，不是重新组装）
+          const retryBody = buildLoopRetryBody(openaiBuffer, streamRefusalRetried, RETRY_NUDGE);
+          const retryAnthropic = buildLoopRetryBody(rawAnthropicBuffer, streamRefusalRetried, RETRY_NUDGE);
+          try {
+            const retryResult = await callChatUpstream({
+              bodyBuffer: retryBody,
+              rawAnthropicBuffer: retryAnthropic,
+              clientSessionId: readClientSessionId(req.headers),
+              inboundModel: parsed.model,
+              defaultProvider: deps.defaultProvider,
+              groupOnly: deps.groupOnly === true,
+              accounts: deps.accounts,
+              keyringKey: deps.keyringKey,
+              relay: deps.relay,
+              persistAccountPatch: deps.persistAccountPatch,
+              requestAborted: req,
+            });
+            result = retryResult;
+            upstream = retryResult.upstreamResponse;
+            reader = upstream.body.getReader();
+            ttfbMs = null;
+            continue;   // 重新读第二路流（第二路不再判拒绝，直接透传）
+          } catch (err) {
+            logWarn("gateway", `[PURGE] 流式拒绝重试失败：${err?.message || err}，原样返回第一次的拒绝内容`);
+            // 重试失败 → 把已缓冲的原样吐出去（不是 502）
+            ensureHead();
+            const flushed = refusalGuard.takeBuffered();
+            if (flushed) res.write(flushed);
+            break;
+          }
+        }
+
+        // pass / timeout / 已用尽重试 → 写头 + 吐缓冲 + 之后全部透传
+        if (verdict.decision === "refusal") {
+          logWarn("gateway", `[PURGE] 流式拒绝已重试 ${STREAM_REFUSAL_LIMIT} 次，原样返回`);
+        }
+        ensureHead();
+        const flushed = verdict.flushed ?? refusalGuard.takeBuffered();
+        if (flushed) res.write(flushed);
+        continue;   // 当前 chunk 已写，后续走正常路径
+      }
+
+      // 非拒绝检测路径（关闭 / 已放行）
+      if (!headWritten && !streamRefusalOn) ensureHead();
       const guarded = dsmlGuard.push(asText);
       const contentBefore = loopGuard.content().length;
       if (loopGuard.push(guarded).tripped) {
@@ -717,6 +791,7 @@ export async function handleMessages(req, res, deps) {
       const out = translator.push(guarded);
       if (out) res.write(out);
     }
+    ensureHead();
     const flushed = dsmlGuard.flush();
     // 命中复读时结束帧已经发过，残留文本不能再补在后面
     if (flushed && !loopTruncated) res.write(translator.push(flushed));
@@ -749,10 +824,11 @@ export async function handleMessages(req, res, deps) {
       status: 200,
       latencyMs: Date.now() - startedAt,
       ttfbMs,
-      promptTokens: translator.sawUsage ? (translator.usage?.input_tokens ?? null) : null,
-      completionTokens: translator.sawUsage ? (translator.usage?.output_tokens ?? null) : null,
-      cachedTokens: translator.cachedTokens,
-      cacheCreationTokens: translator.cacheCreationTokens,
+      // ★ translator 可能为 null（流式拒绝重试失败时未写过响应头）→ 全部可选链兜底
+      promptTokens: translator?.sawUsage ? (translator.usage?.input_tokens ?? null) : null,
+      completionTokens: translator?.sawUsage ? (translator.usage?.output_tokens ?? null) : null,
+      cachedTokens: translator?.cachedTokens ?? 0,
+      cacheCreationTokens: translator?.cacheCreationTokens ?? 0,
       error: [
         loopTruncated ? "repetition_loop_truncated" : null,
         traeErrorTag(upstream),
