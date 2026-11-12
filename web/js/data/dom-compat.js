@@ -108,11 +108,17 @@ export function translateSelector(sel) {
 export function adapterDom(opts = {}) {
   const root = opts.root || document;
   const base = legacyDom(root);
+  // ★ 默认不翻译选择器。
+  //   实测教训：如果无脑翻译，已经正确的字面选择器会被改成
+  //   [data-auth-anchor="mc-provider-monkeycode"]，而卡上只有
+  //   data-mc-provider="monkeycode" → card = null → 流程函数第一句就 return，
+  //   表现为「点了没反应、也没有提示」（最坏的一类故障）。
+  const doTranslate = opts.translate === true;
 
   return {
     ...base,
-    get: (sel, scope) => base.get(translateSelector(sel), scope),
-    getAll: (sel, scope) => base.getAll(translateSelector(sel), scope),
+    get: (sel, scope) => base.get(doTranslate ? translateSelector(sel) : sel, scope),
+    getAll: (sel, scope) => base.getAll(doTranslate ? translateSelector(sel) : sel, scope),
     setClassName: (el, cls) => base.setClassName(el, CLASS_MAP[cls] ?? cls),
   };
 }

@@ -5,8 +5,9 @@
  *   ① 表格层：family-tab / page / page-jump / account-toggle / goto-custom / channel-tab（6 个）
  *   ② 行操作：13 个 data-*（4 无条件 + 6 条件显示）
  *   ③ 页级操作：probe-accounts / refresh-statuses / reload（3 个）
+ *   C2b-2 已加：弹层入口（data-act="open-catalog" → 目录 → 登录卡 → 7 组件流程分发）
  *   C2b-3 已加：taskPanel（data-task-auto / data-task-time / data-run-family-tasks 3 个）
- *   不含：弹层入口、登录流程、custom CRUD（归 C2b-2 / C2b-4）
+ *   C2b-4 已加：custom CRUD（9 个）
  *
  * ── 从旧代码搬来的逻辑（语义不变，只换 store → 本地 state）
  *   handleUsage    L2192-2212 → 统一刷 /api/quotas + codebuddy 额外取 /usage
@@ -35,6 +36,7 @@ import { toast } from "../toast.js";
 import { FAMILIES, providerMeta, CUSTOM_FAMILIES } from "../data/channels.js";
 import { groupQuotaRows } from "../quota-group.js";
 import { confirmModal } from "../components/modal.js";
+import { openCatalog } from "../ui/auth-modal-wire.js";
 
 const PAGE_SIZE = 50;
 
@@ -1164,6 +1166,12 @@ export async function render(target) {
       if (el.dataset.channelTab) { state.activeProvider = el.dataset.channelTab; state.page = 1; paint(); return; }
       if (el.dataset.page !== undefined) { state.page = Math.min(Math.max(1, Number(el.dataset.page)), 99999); paint(); return; }
       if (el.dataset.act === "reload") { await load(); return; }
+      if (el.dataset.act === "open-catalog") {
+        openCatalog({
+          onLogin: async () => { await load(); },
+        });
+        return;
+      }
       if (el.dataset.refreshStatuses !== undefined) { await refreshStatuses(el); return; }
       if (el.dataset.probeAccounts !== undefined) { await probeAccounts(el); return; }
       if (el.dataset.usage) { await handleUsage(el.dataset.usage); return; }

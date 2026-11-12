@@ -1,0 +1,181 @@
+/**
+ * 弹层接线（C2b-2 commit 3）
+ *
+ * 三个入口：
+ *   ① 点「添加账号」 → catalogHtml（渠道目录）
+ *   ② 点渠道卡（data-act="pick-family"）→ authModalHtml（登录卡）
+ *   ③ 点 provider tab（data-act="pick-provider"）→ 重渲染该 provider 的卡
+ *   ④ 点 data-act="login-start" / "sms-send" / "login-complete" 等
+ *      → 按 provider 分发到旧组件的流程函数（传 adapterDom）
+ *   ⑤ 点 data-act="import-submit" → 导入流程
+ *
+ * ★ 关键设计
+ *   · 弹层内容全量重建（每次切 provider 都重新 openModal 的内容）
+ *     → 天然清掉上一张卡，不会串（隔离测试 t761 已证明作用域查询本来就隔离）
+ *   · 流程函数传 adapterDom()，它只是 legacyDom + CLASS_MAP
+ *     （选择器翻译已不需要 —— 卡直接带字面旧 data-*）
+ *   · window.open 被拦截时给出可点链接（旧 paste-oauth 的既有行为，保持）
+ */
+import { openModal, closeModal } from "../components/modal.js";
+import { catalogHtml, authModalHtml, defaultProviderOf } from "../ui/auth-modal.js";
+import { providerMeta, FAMILIES } from "../data/channels.js";
+import { adapterDom } from "../data/dom-compat.js";
+import { toast } from "../toast.js";
+
+// 7 个有真实流程的 provider 的流程函数（动态 import 避免循环依赖）
+const FLOW_MODULES = {
+  monkeycode: () => import("../components/monkeycode-login.js"),
+  "monkeycode-intl": () => import("../components/monkeycode-login.js"),
+  teleagent: () => import("../components/teleagent-login.js"),
+  "autoclaw-global": () => import("../components/autoclaw-oauth.js"),
+  "autoclaw-cn": () => import("../components/autoclaw-oauth.js"),
+  officeace: () => import("../components/officeace-login.js"),
+  orcaterm: () => import("../components/orcaterm-login.js"),
+  accio: () => import("../components/paste-oauth.js"),
+  "accio-cn": () => import("../components/paste-oauth.js"),
+  antigravity: () => import("../components/paste-oauth.js"),
+  codearts: () => import("../components/paste-oauth.js"),
+};
+
+/** 弹层当前状态 */
+const modalState = { family: null, provider: null };
+
+/** 打开渠道目录（弹层 A） */
+export function openCatalog(onPick, onLogin) {
+  modalState.family = null;
+  modalState.provider = null;
+  const handle = openModal(catalogHtml(), { title: "添加账号", subtitle: "选择一个渠道" });
+  handle.overlay.addEventListener("click", (e) => {
+    const card = e.target.closest('[data-act="pick-family"]');
+    if (!card) return;
+    const family = card.dataset.family;
+    modalState.family = family;
+    const provider = defaultProviderOf(family);
+    modalState.provider = provider;
+    renderAuthBody(handle, family, provider, onLogin);
+  });
+  return handle;
+}
+
+/** 把弹层的 body 换成「某 family 某 provider 的登录卡」 */
+function renderAuthBody(handle, family, provider, onLogin) {
+  const body = handle.overlay.querySelector(".modal-body");
+  if (!body) return;
+  body.innerHTML = authModalHtml(family, provider, {});
+
+  // provider tab 切换
+  body.addEventListener("click", (e) => {
+    const chip = e.target.closest('[data-act="pick-provider"]');
+    if (!chip) return;
+    e.preventDefault();
+    const nextProvider = chip.dataset.provider;
+    modalState.provider = nextProvider;
+    renderAuthBody(handle, family, nextProvider, onLogin);
+  });
+
+  // 登录动作分发
+  body.addEventListener("click", async (e) => {
+    const btn = e.target.closest("[data-act]");
+    if (!btn) return;
+    const act = btn.dataset.act;
+    if (act === "pick-provider" || act === "pick-family") return;   // 上面已处理
+    if (act === "open-auth") return;                                 // <a> 自己会开
+    if (act === "copy") {
+      // 交给上层（复制逻辑在 v2 页面）
+      return;
+    }
+    if (!["login-start", "sms-send", "login-complete", "sms-submit", "wechat-start", "qr-start", "cancel", "import-submit", "login-mode"].includes(act)) return;
+
+    e.preventDefault();
+    await dispatch(act, btn, onLogin);
+  });
+}
+
+/** 按 act + provider 分发到旧组件的流程函数 */
+async function dispatch(act, btn, onLogin) {
+  const provider = btn.dataset.provider || modalState.provider;
+  if (!provider) return;
+
+  // 模式切换（login-mode）：重渲染该 provider 的卡到指定 mode
+  if (act === "login-mode") {
+    // 新模式 = btn.dataset.mode，用它重渲染
+    const mode = btn.dataset.mode;
+    const family = modalState.family;
+    const handle = { overlay: document.getElementById("modal-root").lastElementChild };
+    // 直接改 hidden（比整卡重渲染更轻，且不丢已填值）
+    const dom = adapterDom();
+    const card = dom.get(`[data-mc-provider="${provider}"]`) || dom.get("[data-orca-card]");
+    if (card) {
+      for (const tab of card.querySelectorAll("[data-mc-tab], [data-orca-tab]")) {
+        const on = (dom.data(tab, "mcTab") || dom.data(tab, "orcaTab")) === mode;
+        dom.toggleClass(tab, "is-on", on);
+        dom.setAttr(tab, "aria-selected", on ? "true" : "false");
+      }
+      for (const pane of card.querySelectorAll("[data-mc-pane]")) dom.show(pane, dom.data(pane, "mcPane") === mode);
+      for (const pane of card.querySelectorAll("[data-orca-pane]")) dom.show(pane, dom.data(pane, "orcaPane") === mode);
+    }
+    return;
+  }
+
+  const loader = FLOW_MODULES[provider];
+  if (!loader) {
+    toast.info(`${provider}：该渠道的登录流程暂未接入弹层（C2b-2 范围外）`);
+    return;
+  }
+
+  const mod = await loader();
+  const dom = adapterDom();
+  const ctx = { dom };
+  const onSuccess = (account) => {
+    onLogin?.(account, provider);
+    closeModal();
+  };
+
+  try {
+    // monkeycode
+    if (provider === "monkeycode" || provider === "monkeycode-intl") {
+      if (act === "sms-send") return void (await mod.sendMonkeycodeSms(ctx));
+      if (act === "sms-submit") return void (await mod.submitMonkeycodeSmsLogin(onSuccess, ctx));
+      if (act === "wechat-start") return void (await mod.startMonkeycodeWechat(onSuccess, ctx));
+      if (act === "login-start") return void (await mod.submitMonkeycodeLogin(provider, onSuccess, ctx));
+      return;
+    }
+    // teleagent
+    if (provider === "teleagent") {
+      if (act === "sms-send") return void (await mod.sendTeleagent189Sms(provider, ctx));
+      if (act === "login-start") return void (await mod.submitTeleagent189Login(provider, onSuccess, ctx));
+      if (act === "login-complete") return void (await mod.submitTeleagent189Callback(provider, onSuccess, ctx));
+      if (act === "open-auth") return void mod.openTeleagentAuthorize(provider);
+      return;
+    }
+    // autoclaw
+    if (provider === "autoclaw-global" || provider === "autoclaw-cn") {
+      if (act === "login-start") return void (await mod.startAutoclawOauth(() => {}, ctx));
+      if (act === "login-complete") return void (await mod.completeAutoclawOauth(onSuccess, ctx));
+      return;
+    }
+    // officeace
+    if (provider === "officeace") {
+      if (act === "login-start") return void (await mod.startOfficeAceFlow(onSuccess, ctx));
+      if (act === "login-complete") return void (await mod.completeOfficeAceWithCallback(ctx));
+      if (act === "cancel") { mod.stopOfficeAceLogin(); return; }
+      return;
+    }
+    // orcaterm
+    if (provider === "orcaterm") {
+      if (act === "login-start") return void (await mod.submitOrcatermEmail(onSuccess, ctx));
+      if (act === "qr-start") return void (await mod.startOrcatermQr(btn.dataset.authKind || btn.getAttribute("data-orca-qr-start") || "wechat", onSuccess, ctx));
+      return;
+    }
+    // paste-oauth 4 个
+    if (["accio", "accio-cn", "antigravity", "codearts"].includes(provider)) {
+      if (act === "login-start") return void (await mod.startPasteOAuth(provider, () => {}, ctx));
+      if (act === "login-complete") return void (await mod.completePasteOAuth(provider, onSuccess, ctx));
+      return;
+    }
+  } catch (err) {
+    toast.error(err?.message || "登录失败");
+  }
+}
+
+export { modalState };
