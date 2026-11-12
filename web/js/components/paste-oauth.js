@@ -3,6 +3,7 @@ import { esc } from "../dom.js";
 import { icon } from "../icons.js";
 import { toast } from "../toast.js";
 import { loginShell, loginStatus, loginPoints } from "./login-ui.js";
+import { legacyDom } from "./dom-adapter.js";
 
 /**
  * 粘贴式 OAuth 登录卡片（Accio / CodeArts）。
@@ -14,7 +15,7 @@ import { loginShell, loginStatus, loginPoints } from "./login-ui.js";
  *
  * 为什么不自动回调：那两家的回调地址指向 127.0.0.1，服务器部署时那个地址是
  * 用户自己的电脑，网关收不到。粘贴链接是这条约束下唯一不依赖网络可达性的
- * 做法（上游实测。
+ * 做法（上游实测）。
  */
 
 const state = new Map(); // provider → { flowId, authUrl, returnUrl }
@@ -65,12 +66,12 @@ export function renderPasteOAuthCard(provider) {
   });
 }
 
-function setStatus(provider, message, tone = "") {
-  const el = document.querySelector(`[data-paste-provider="${provider}"] [data-paste-status="${provider}"]`);
+function setStatus(provider, message, tone = "", dom = legacyDom()) {
+  const el = dom.get(`[data-paste-provider="${provider}"] [data-paste-status="${provider}"]`);
   if (!el) return;
-  el.hidden = !message;
-  el.textContent = message || "";
-  el.className = `login-status${tone ? ` is-${tone}` : ""}`;
+  dom.show(el, !!message);
+  dom.setText(el, message || "");
+  dom.setClassName(el, `login-status${tone ? ` is-${tone}` : ""}`);
 }
 
 /**
@@ -80,61 +81,63 @@ function setStatus(provider, message, tone = "") {
  * 服务器部署下必须经中继才能通。选择器由 loginShell 渲染在卡片顶部，
  * 这里按它的当前值取值——与其它渠道（Trae / Codex / Grok …）一致。
  */
-function selectedRelayId() {
-  return document.querySelector("#login-relay-select")?.value || "";
+function selectedRelayId(dom = legacyDom()) {
+  return dom.value(dom.get("#login-relay-select")) || "";
 }
 
-export async function startPasteOAuth(provider, onRerender) {
-  setStatus(provider, "正在生成授权链接…");
+export async function startPasteOAuth(provider, onRerender, ctx) {
+  const dom = ctx?.dom ?? legacyDom();
+  setStatus(provider, "正在生成授权链接…", "", dom);
   try {
     const data = await apiPost("/api/accounts/paste-oauth/start", {
       provider,
-      relayId: selectedRelayId(),
+      relayId: selectedRelayId(dom),
     });
     state.set(provider, {
       flowId: data.flowId,
       authUrl: data.authUrl,
       returnUrl: data.returnUrl,
-      relayId: data.relayId || selectedRelayId(),
+      relayId: data.relayId || selectedRelayId(dom),
     });
     if (onRerender) onRerender();
     // 尝试自动打开；被拦截也没关系，链接就在卡片里可点
     window.open(data.authUrl, "_blank", "noopener,noreferrer");
     toast.info(data.hint || "请在新标签页完成授权，然后粘贴回调链接");
   } catch (err) {
-    setStatus(provider, err?.message || "生成失败", "failed");
+    setStatus(provider, err?.message || "生成失败", "failed", dom);
     toast.error(err?.message || "生成授权链接失败");
   }
 }
 
-export async function completePasteOAuth(provider, onSuccess) {
-  const card = document.querySelector(`[data-paste-provider="${provider}"]`);
-  const callbackUrl = card?.querySelector(`[data-paste-callback="${provider}"]`)?.value.trim() || "";
+export async function completePasteOAuth(provider, onSuccess, ctx) {
+  const dom = ctx?.dom ?? legacyDom();
+  const card = dom.get(`[data-paste-provider="${provider}"]`);
+  const callbackUrl = dom.value(dom.get(`[data-paste-callback="${provider}"]`, card)).trim() || "";
   if (!callbackUrl) {
     toast.error("请粘贴浏览器地址栏里的回调链接");
     return;
   }
   const current = state.get(provider);
-  setStatus(provider, "正在换取凭证…");
+  setStatus(provider, "正在换取凭证…", "", dom);
   try {
     const data = await apiPost("/api/accounts/paste-oauth/complete", {
       provider,
       flowId: current?.flowId || "",
       callbackUrl,
       // 中继在 start 时已绑到 flowId 上；这里再带一次，兼容「生成链接后又改了选择器」
-      relayId: current?.relayId || selectedRelayId(),
+      relayId: current?.relayId || selectedRelayId(dom),
     });
     if (data?.warning) {
-      setStatus(provider, data.warning, "warn");
+      setStatus(provider, data.warning, "warn", dom);
       toast.info(data.warning);
     } else {
-      setStatus(provider, "登录成功，账号已入池", "success");
+      setStatus(provider, "登录成功，账号已入池", "success", dom);
       toast.success("账号已加入账号池");
     }
     state.delete(provider);
     if (onSuccess) onSuccess(data?.account);
   } catch (err) {
-    setStatus(provider, err?.message || "登录失败", "failed");
+    setStatus(provider, err?.message || "登录失败", "failed", dom);
     toast.error(err?.message || "登录失败");
   }
 }
