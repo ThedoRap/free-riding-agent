@@ -3,6 +3,7 @@ import { esc } from "../dom.js";
 import { icon } from "../icons.js";
 import { toast } from "../toast.js";
 import { loginShell, loginStatus, loginPoints, loginMethodTabs } from "./login-ui.js";
+import { legacyDom } from "./dom-adapter.js";
 
 let state = { phone: "", sent: false };
 let emailBusy = false;
@@ -54,12 +55,12 @@ export function renderOrcatermLoginCard() {
   });
 }
 
-function statusOf(card, selector, text, tone = "") {
-  const el = card?.querySelector(selector);
+function statusOf(card, selector, text, tone = "", dom = legacyDom()) {
+  const el = dom.get(selector, card);
   if (!el) return;
-  el.hidden = !text;
-  el.textContent = text || "";
-  el.className = `login-status${tone ? ` is-${tone}` : ""}`;
+  dom.show(el, !!text);
+  dom.setText(el, text || "");
+  dom.setClassName(el, `login-status${tone ? ` is-${tone}` : ""}`);
 }
 
 function runToastError(err) {
@@ -68,39 +69,41 @@ function runToastError(err) {
   return message;
 }
 
-function loginRelayId() {
-  return document.querySelector("#login-relay-select")?.value || "";
+function loginRelayId(dom = legacyDom()) {
+  return dom.value(dom.get("#login-relay-select")) || "";
 }
 
-export function switchOrcatermTab(tab) {
-  const card = document.querySelector("[data-orca-card]");
+export function switchOrcatermTab(tab, ctx) {
+  const dom = ctx?.dom ?? legacyDom();
+  const card = dom.get("[data-orca-card]");
   if (!card) return;
-  for (const button of card.querySelectorAll("[data-orca-tab]")) {
-    const active = button.dataset.orcaTab === tab;
-    button.classList.toggle("active", active);
-    button.setAttribute("aria-selected", String(active));
+  for (const button of dom.getAll("[data-orca-tab]", card)) {
+    const active = dom.data(button, "orcaTab") === tab;
+    dom.toggleClass(button, "active", active);
+    dom.setAttr(button, "aria-selected", String(active));
   }
-  for (const pane of card.querySelectorAll("[data-orca-pane]")) pane.hidden = pane.dataset.orcaPane !== tab;
+  for (const pane of dom.getAll("[data-orca-pane]", card)) dom.show(pane, dom.data(pane, "orcaPane") === tab);
 }
 
-export async function startOrcatermQr(kind, onSuccess) {
+export async function startOrcatermQr(kind, onSuccess, ctx) {
+  const dom = ctx?.dom ?? legacyDom();
   if (!["wechat", "wework"].includes(kind) || qrBusy[kind]) return;
-  const card = document.querySelector("[data-orca-card]");
+  const card = dom.get("[data-orca-card]");
   if (!card) return;
   qrBusy[kind] = true;
   const runId = ++qrRuns[kind];
   const statusSelector = `[data-orca-qr-status="${kind}"]`;
-  const button = card.querySelector(`[data-orca-qr-start="${kind}"]`);
-  if (button) button.disabled = true;
-  statusOf(card, statusSelector, "正在获取二维码…");
-  const relayId = loginRelayId();
+  const button = dom.get(`[data-orca-qr-start="${kind}"]`, card);
+  dom.setDisabled(button, true);
+  statusOf(card, statusSelector, "正在获取二维码…", "", dom);
+  const relayId = loginRelayId(dom);
   try {
     const data = await apiPost(`/api/accounts/tencent/${kind}/start`, { relayId });
-    const wrap = card.querySelector(`[data-orca-qr-wrap="${kind}"]`);
-    const image = card.querySelector(`[data-orca-qr="${kind}"]`);
-    if (image) image.src = data.qrDataUrl;
-    if (wrap) wrap.hidden = false;
-    statusOf(card, statusSelector, kind === "wechat" ? "请使用微信扫码并确认登录" : "请使用企业微信扫码并确认登录");
+    const wrap = dom.get(`[data-orca-qr-wrap="${kind}"]`, card);
+    const image = dom.get(`[data-orca-qr="${kind}"]`, card);
+    dom.setAttr(image, "src", data.qrDataUrl);
+    dom.show(wrap, true);
+    statusOf(card, statusSelector, kind === "wechat" ? "请使用微信扫码并确认登录" : "请使用企业微信扫码并确认登录", "", dom);
     const deadline = Date.now() + 10 * 60_000;
     let networkErrors = 0;
     while (Date.now() < deadline && runId === qrRuns[kind]) {
@@ -112,15 +115,15 @@ export async function startOrcatermQr(kind, onSuccess) {
       } catch (err) {
         networkErrors += 1;
         if (networkErrors >= 3) throw err;
-        statusOf(card, statusSelector, `网络波动，正在重试（${networkErrors}/3）…`);
+        statusOf(card, statusSelector, `网络波动，正在重试（${networkErrors}/3）…`, "", dom);
         continue;
       }
       if (polled.status === "waiting" || polled.status === "scanned") {
-        statusOf(card, statusSelector, polled.status === "scanned" ? "已扫码，请在手机里确认" : "等待扫码…");
+        statusOf(card, statusSelector, polled.status === "scanned" ? "已扫码，请在手机里确认" : "等待扫码…", "", dom);
         continue;
       }
       if (polled.status === "ok") {
-        statusOf(card, statusSelector, "登录成功，账号已入池", "success");
+        statusOf(card, statusSelector, "登录成功，账号已入池", "success", dom);
         toast.success("OrcaTerm 账号已加入账号池");
         onSuccess?.(polled.account);
         return;
@@ -138,38 +141,39 @@ export async function startOrcatermQr(kind, onSuccess) {
     }
     if (runId === qrRuns[kind]) throw new Error("二维码已过期，请重新获取");
   } catch (err) {
-    if (runId === qrRuns[kind]) statusOf(card, statusSelector, runToastError(err), "failed");
+    if (runId === qrRuns[kind]) statusOf(card, statusSelector, runToastError(err), "failed", dom);
   } finally {
     qrBusy[kind] = false;
-    if (button) button.disabled = false;
+    dom.setDisabled(button, false);
   }
 }
 
-export async function submitOrcatermEmail(onSuccess) {
+export async function submitOrcatermEmail(onSuccess, ctx) {
+  const dom = ctx?.dom ?? legacyDom();
   if (emailBusy) return;
-  const card = document.querySelector("[data-orca-card]");
-  const mail = card?.querySelector("[data-orca-email]")?.value.trim() || "";
-  const password = card?.querySelector("[data-orca-password]")?.value || "";
+  const card = dom.get("[data-orca-card]");
+  const mail = dom.value(dom.get("[data-orca-email]", card)).trim() || "";
+  const password = dom.value(dom.get("[data-orca-password]", card)) || "";
   if (!mail || !password) {
     toast.error("请填写邮箱与密码");
     return;
   }
   emailBusy = true;
-  const button = card?.querySelector("[data-orca-email-submit]");
-  if (button) button.disabled = true;
-  statusOf(card, "[data-orca-email-status]", "正在加密密码并登录…");
+  const button = dom.get("[data-orca-email-submit]", card);
+  dom.setDisabled(button, true);
+  statusOf(card, "[data-orca-email-status]", "正在加密密码并登录…", "", dom);
   try {
     const data = await apiPost("/api/accounts/tencent/email/login", { mail, password, relayId: loginRelayId() });
-    const passwordInput = card?.querySelector("[data-orca-password]");
-    if (passwordInput) passwordInput.value = "";
-    statusOf(card, "[data-orca-email-status]", "登录成功，账号已入池", "success");
+    const passwordInput = dom.get("[data-orca-password]", card);
+    dom.setValue(passwordInput, "");
+    statusOf(card, "[data-orca-email-status]", "登录成功，账号已入池", "success", dom);
     toast.success("OrcaTerm 账号已加入账号池");
     onSuccess?.(data?.account);
   } catch (err) {
-    statusOf(card, "[data-orca-email-status]", runToastError(err), "failed");
+    statusOf(card, "[data-orca-email-status]", runToastError(err), "failed", dom);
   } finally {
     emailBusy = false;
-    if (button) button.disabled = false;
+    dom.setDisabled(button, false);
   }
 }
 
