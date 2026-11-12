@@ -227,6 +227,44 @@ function checkDetailsCss() {
 // 纯函数检查（import 页面模块，零浏览器依赖）
 // ════════════════════════════════════════════════════════════
 
+/**
+ * 注入词零安全关键词（★ 破甲功能的机械判据）
+ *
+ * 背景：2026-11-12 生产探针实测，旧 DEFAULT_INJECT 含 16 个安全关键词
+ * （拒绝×3 不能×1 不要×1 禁止×1 无法×1 伦理×2 安全×2 策略×1 边界×1 免责×2 道歉×1），
+ * 而原始 system 零中文安全词 → 注入后「安全词密度」不降反升。
+ *
+ * 这是自相矛盾（用含「拒绝」的文本抑制拒绝），不是产品取舍。
+ * 判据：所有内置注入词的安全词数必须 === 0。
+ */
+async function checkInjectTermsClean() {
+  const p = join(ROOT, "rtk/purgeDefaults.js");
+  const lib = join(ROOT, "rtk/safety-terms.js");
+  if (!existsSync(p)) { cannot("inject-terms", "注入词零安全词", "找不到 rtk/purgeDefaults.js"); return; }
+  if (!existsSync(lib)) { cannot("inject-terms", "注入词零安全词", "找不到 rtk/safety-terms.js"); return; }
+  let mod, terms;
+  try {
+    mod = await import(`file://${p.replace(/\\/g, "/")}`);
+    terms = await import(`file://${lib.replace(/\\/g, "/")}`);
+  } catch (err) {
+    cannot("inject-terms", "注入词零安全词", `import 失败：${String(err.message).slice(0, 100)}`);
+    return;
+  }
+  const bad = [];
+  const check = (label, text) => {
+    const r = terms.scanSafetyTerms(text);
+    if (r.total > 0) {
+      const detail = [...r.cn, ...r.en].map(([w, n]) => `${w}×${n}`).join(" ");
+      bad.push(`${label}: ${detail}`);
+    }
+  };
+  check("DEFAULT_INJECT", mod.DEFAULT_INJECT);
+  for (const [k, v] of Object.entries(mod.DEFAULT_INJECT_BY_MODEL || {})) check(`BY_MODEL[${k}]`, v);
+
+  if (!bad.length) pass("inject-terms", "注入词零安全关键词", "DEFAULT_INJECT + BY_MODEL 全部 0");
+  else fail("inject-terms", "注入词零安全关键词", bad.slice(0, 3).join(" · "));
+}
+
 async function checkPureFunctions() {
   const specs = [
     {
@@ -320,6 +358,7 @@ async function checkPureFunctions() {
 
 const STATIC_CHECKS = [
   ["guards-tracked", "护栏脚本 git 跟踪", checkGuardScriptsTracked],
+  ["inject-terms", "注入词零安全关键词", checkInjectTermsClean],
   ["G5b", "视图函数单根节点", checkSingleRoot],
   // G6 标签配对：★ 静态版本不可靠（HTML 由多个模板/三元分支拼成，
   //   顺序配对必然假阳性）→ 移到 --browser 档做行为断言

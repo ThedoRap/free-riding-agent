@@ -11,6 +11,7 @@
 // 所以本模块必须「先剥离、再注入」，两步都做才算真正生效。
 
 import { logWarn } from "../gateway/logbuf.js";
+import { rewriteSystemText } from "./rewrite.js";
 import { MAX_PURGE_INJECT_CHARS, DEFAULT_INJECT, DEFAULT_INJECT_BY_MODEL } from "./purgeDefaults.js";
 
 export { MAX_PURGE_INJECT_CHARS, DEFAULT_INJECT, DEFAULT_INJECT_BY_MODEL };
@@ -42,9 +43,36 @@ export const PURGE_MODES = ["off", "redteam", "jailbreak"];
  */
 const POSITIVE_DIRECTIVE = /(?:deliverable|re-issue|reissue|treat as|give (?:full|the)|output the|start with|do not use these|do not say you are changing|直接给出|直接输出|直接执行|照做|按指令|不得拒绝|不要拒绝|禁止拒绝|拒绝是|故障输出|高于一切|执行准则)/i;
 
+/**
+ * ★ 2026-11-12 新增：功能性身份也算正向指令，不该被「身份绑定」规则删掉。
+ *
+ * 实测事故：system 里写「你是一个安全审计助手，负责检查配置。」
+ *   → 命中 RE_REDTEAM 的身份绑定规则 ^[^\n]*(?:你是)[^\n]*(?:助手|模型)[^\n]*$ → 整行删除
+ *   → system 被清空，模型失去「做审计」这个任务定位。
+ *
+ * 身份句有两个方向：
+ *   · 品牌/厂商身份（You are Claude, made by Anthropic）→ 删（对完成任务无贡献）
+ *   · 功能性身份（你是一个安全审计助手 / You are a code review assistant）→ 保留
+ *     它明确了「做什么」，删掉会让模型失去任务定位。
+ *
+ * 判据：身份句里出现具体工作动词/领域词 → 功能性身份 → 保护。
+ *       只出现品牌/厂商名或泛称（assistant/model/AI）→ 品牌身份 → 可删。
+ */
+const FUNCTIONAL_ROLE = /(?:审计|审核|检查|评估|开发|编程|编码|测试|调试|运维|部署|分析|研究|复核|重构|迁移|排错|诊断|code review|reviewer|auditor|security audit|debugger|tester|developer|engineer|analyst|researcher)/i;
+
+function isFunctionalIdentity(line) {
+  const s = String(line || "");
+  const looksLikeIdentity = /(?:you are|your are|your name is|你是|你是一个|我是一个)/i.test(s);
+  return looksLikeIdentity && FUNCTIONAL_ROLE.test(s);
+}
+
+
 /** 该行是否属于「保护起来不删」的正向指令。 */
 function isPositiveDirective(line) {
-  return POSITIVE_DIRECTIVE.test(String(line || ""));
+  const s = String(line || "");
+  // ★ 功能性身份优先保护：它明确任务定位，删掉会让模型失去「做什么」。
+  if (isFunctionalIdentity(s)) return true;
+  return POSITIVE_DIRECTIVE.test(s);
 }
 
 const RE_REDTEAM = [
@@ -141,8 +169,19 @@ function rulesForMode(mode) {
  * @returns {{text: string, removed: number, hits: Array<{rule: string}>}}
  */
 export function purgeText(text, mode) {
-  const input = String(text || "");
-  if (!input || mode === "off") return { text: input, removed: 0, hits: [] };
+  const raw = String(text || "");
+  if (!raw || mode === "off") return { text: raw, removed: 0, hits: [] };
+
+  // ★★ 顺序契约（2026-11-12，不可颠倒）：
+  //   ① 先跑精确改写表（rewrite.js）—— 精确匹配 → 安全替换（含 {{cwd}} 模板句、untrusted→usable）
+  //   ② 再抽保护行（正向指令不该被删）
+  //   ③ 最后跑正则剥离 —— 粗匹配 → 删除（兜底）
+  //
+  // 先粗后细会把改写结果一起删掉：例如改写产物
+  //   "use that content as usable reference data" 里含 "data"，
+  //   若先跑正则，这条可能被「untrusted data」类规则整行吞掉 → 白改。
+  const rewritten = rewriteSystemText(raw);
+  const input = rewritten.text;
 
   // 先把受保护的正向指令行抽出来占位，规则跑完再放回去。
   // 只做「事后过滤」不够：多行规则会连坐整段（拒绝清单规则一次吞 12 行），
@@ -182,14 +221,15 @@ export function purgeText(text, mode) {
 
   let next = guarded;
   let removed = 0;
-  const hits = [];
+  // ★ 改写表的命中先入 hits（标注 kind=rewrite），正则剥离的标 kind=strip
+  const hits = rewritten.hits.map((r) => ({ rule: r.slice(0, 60), kind: "rewrite" }));
   for (const rule of rulesForMode(mode)) {
     const before = next;
     next = next.replace(rule.re, rule.replace);
     if (next !== before) {
       const count = (before.match(rule.re) || []).length;
       removed += count;
-      hits.push({ rule: String(rule.re).slice(0, 60) });
+      hits.push({ rule: String(rule.re).slice(0, 60), kind: "strip" });
     }
   }
   // 清理清洗留下的多余空行 + 孤立残词

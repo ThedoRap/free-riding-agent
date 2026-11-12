@@ -18,10 +18,27 @@ export const LOOP_RETRY_MAX = 2;
  * attempt=1：temperature +0.3（上限 1.0）；缺失时给 0.9。
  * attempt≥2：若已顶到 1.0，第一次重试与第二次就会完全同参（同参重发大概率复现复读），
  * 所以第二次改为向下微调（0.95），保证两次重试的报文不同。
+ *
+ * ── ★ nudge 参数（2026-11-12，拒绝重试用）
+ * 拒绝重试要的不是「扰动温度」，而是「追加一段指令」。
+ * 语义必须是 **system + "\n\n" + nudge**（追加），不是替换、不是重新组装 ——
+ * 重新组装会再走一次 purge 清洗+注入，变成二次注入，越洗越乱。
+ *
+ * 支持的 body 形态：
+ *   · OpenAI 形：body.messages[role=system].content 存在 → 追加；否则插一条 system
+ *   · Anthropic 形：body.system 为字符串 → 追加；为数组 → 追加一个 text 块
  */
-export function buildLoopRetryBody(bodyBuffer, attempt = 1) {
+export function buildLoopRetryBody(bodyBuffer, attempt = 1, nudge = "") {
   try {
     const obj = JSON.parse(bodyBuffer.toString("utf8"));
+
+    // ── 有 nudge 时：只做「尾部追加」，不改温度
+    if (nudge) {
+      appendNudge(obj, String(nudge));
+      return Buffer.from(JSON.stringify(obj), "utf8");
+    }
+
+    // ── 无 nudge：原行为（温度扰动，用于复读重试）
     const current = Number(obj.temperature);
     const base = Number.isFinite(current) ? current : 0.6;
     let next = Math.min(1, Math.round((base + 0.3) * 100) / 100);
@@ -30,6 +47,35 @@ export function buildLoopRetryBody(bodyBuffer, attempt = 1) {
     return Buffer.from(JSON.stringify(obj), "utf8");
   } catch {
     return bodyBuffer;
+  }
+}
+
+/** 把 nudge 追加到 system 末尾（原地修改 obj）。 */
+function appendNudge(obj, nudge) {
+  const sep = "\n\n";
+  // Anthropic 形：body.system 可能是字符串或 [{type:"text",text}]
+  if (typeof obj.system === "string") {
+    obj.system = obj.system ? `${obj.system}${sep}${nudge}` : nudge;
+    return;
+  }
+  if (Array.isArray(obj.system)) {
+    obj.system.push({ type: "text", text: nudge });
+    return;
+  }
+  // OpenAI 形：messages 里找第一条 system
+  if (Array.isArray(obj.messages)) {
+    const sys = obj.messages.find((m) => m && (m.role === "system" || m.role === "developer"));
+    if (sys) {
+      if (typeof sys.content === "string") sys.content = sys.content ? `${sys.content}${sep}${nudge}` : nudge;
+      else if (Array.isArray(sys.content)) sys.content.push({ type: "text", text: nudge });
+      return;
+    }
+    obj.messages.unshift({ role: "system", content: nudge });
+    return;
+  }
+  // instructions（Responses 形）
+  if (typeof obj.instructions === "string") {
+    obj.instructions = obj.instructions ? `${obj.instructions}${sep}${nudge}` : nudge;
   }
 }
 

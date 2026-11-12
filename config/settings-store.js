@@ -28,6 +28,15 @@ const DEFAULTS = {
   cavemanLevel: "full",
   ponytailEnabled: false,
   ponytailLevel: "full",
+  /**
+   * ★ 拒绝检测 + 自动重试（2026-11-12，移植自 dsh-purge 的 refusal-retry）
+   *
+   * 默认 **关闭**。理由：它改变响应行为 ——
+   *   ① 首字延迟 +200~500ms（要缓冲 400 字符才能判断是否拒绝）
+   *   ② 配额翻倍（每次检测到拒绝都会重发一次上游请求）
+   * 这两条都不能默认施加给所有用户。
+   */
+  purgeRetryOnRefusal: false,
 };
 
 export function hashApiKey(key) {

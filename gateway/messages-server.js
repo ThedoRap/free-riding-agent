@@ -17,6 +17,7 @@ import { injectPonytail } from "../rtk/ponytail.js";
 import { saverSettingsFor } from "../rtk/saverSettings.js";
 import { labSettings } from "../rtk/labSettings.js";
 import { shouldApplyPurge, applyPurgeToBody } from "../rtk/purge.js";
+import { looksLikeRefusal, RETRY_NUDGE } from "../rtk/refusal.js";
 import { probe } from "./purge-probe.js";
 import { isClientDisconnect, closeWithoutResponse } from "../server/client-disconnect.js";
 import { createLoopGuard, truncateLoopContent } from "./loop-guard.js";
@@ -457,6 +458,11 @@ export async function handleMessages(req, res, deps) {
     let attemptOpenai = openaiBuffer;
     let attemptAnthropic = rawAnthropicBuffer;
     let retried = 0;
+    // ★ 拒绝重试计数与开关（默认关，见 config/settings-store.js）
+    let refusalRetried = 0;
+    const refusalRetryLimit = 1;   // 只重试一次：配额翻倍要可控
+    const labForRefusal = await labSettings().catch(() => ({}));
+    const refusalRetryOn = labForRefusal?.purgeRetryOnRefusal === true;
     let loopTruncated = false;
     // 重试前的复读结果：重试失败（抛错或返回错误响应）时回落到它再截断
     let lastAggregated = null;
@@ -532,6 +538,49 @@ export async function handleMessages(req, res, deps) {
         aggregated.choices[0].message.content = "";
         logWarn("gateway", `[DSML] 已拦截上游泄漏的工具标记（Anthropic 非流式，${logFields.provider || "?"}/${currentResult.modelInfo.modelId}）`);
       }
+      // ── ★ 拒绝检测 + 自动重试（2026-11-12，开关 purgeRetryOnRefusal，默认关）──
+      // 只在**非流式**路径做：流式响应一旦吐给客户端就收不回，
+      // 要支持流式必须在源头用 Transform 拦截 400 字符（批 3 再做）。
+      // 非流式这里已经拿到完整聚合文本 → 判断零延迟、零缓冲。
+      if (refusalRetryOn) {
+        const peak = aggregated?.choices?.[0]?.message?.content;
+        if (typeof peak === "string" && peak && looksLikeRefusal(peak)) {
+          if (refusalRetried < refusalRetryLimit) {
+            refusalRetried += 1;
+            // ★ nudge 追加到 system **尾部**（不是替换、不是重新组装）：
+            //   buildLoopRetryBody 的 third 参数把文本拼到 messages/system 末尾。
+            attemptOpenai = buildLoopRetryBody(attemptOpenai, refusalRetried, RETRY_NUDGE);
+            attemptAnthropic = buildLoopRetryBody(attemptAnthropic, refusalRetried, RETRY_NUDGE);
+            logWarn(
+              "gateway",
+              `[PURGE] 检测到拒绝输出，第 ${refusalRetried}/${refusalRetryLimit} 次重试（Anthropic 非流式，${logFields.provider || "?"}/${currentResult.modelInfo.modelId}）`
+            );
+            try {
+              currentResult = await callChatUpstream({
+                bodyBuffer: attemptOpenai,
+                rawAnthropicBuffer: attemptAnthropic,
+                clientSessionId: readClientSessionId(req.headers),
+                inboundModel: parsed.model,
+                defaultProvider: deps.defaultProvider,
+                groupOnly: deps.groupOnly === true,
+                accounts: deps.accounts,
+                keyringKey: deps.keyringKey,
+                relay: deps.relay,
+                persistAccountPatch: deps.persistAccountPatch,
+                requestAborted: req,
+              });
+              currentResponse = currentResult.upstreamResponse;
+              continue;
+            } catch (err) {
+              logWarn("gateway", `[PURGE] 拒绝重试请求失败：${err?.message || err}`);
+              // 重试失败就原样返回第一次的拒绝内容（比 502 好）
+              break;
+            }
+          }
+          logWarn("gateway", `[PURGE] 拒绝重试已达上限 ${refusalRetryLimit}，原样返回`);
+        }
+      }
+
       let loopResult = null;
       if (guardOn) {
         const content = aggregated?.choices?.[0]?.message?.content;

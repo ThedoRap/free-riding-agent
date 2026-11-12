@@ -77,6 +77,8 @@ export async function labSettings() {
     purgeInjectByModel: expandModelMap(config.purgeInjectByModel),
     // 用户删掉的内置按模型默认：这些模型不再回落到内置词
     purgeSuppressedModels: normalizeModelList(config.purgeSuppressedModels),
+    // ★ 拒绝检测 + 自动重试开关（默认关闭，见 settings-store 的说明）
+    purgeRetryOnRefusal: config.purgeRetryOnRefusal === true,
   };
 }
 
