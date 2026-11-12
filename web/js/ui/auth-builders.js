@@ -30,6 +30,7 @@ import {
   ACT_LOGIN_START,
 } from "./auth-card.js";
 import { FAMILIES, API_KEY_ONLY, CUSTOM_FAMILIES, providerMeta } from "../data/channels.js";
+import { esc } from "../dom.js";
 
 /** 按 provider 取「显示名」：渠道名 · provider label（多 provider 渠道才加 label） */
 function displayName(provider) {
@@ -146,20 +147,27 @@ function buildSmsOtp({ provider, flow = {} }) {
 /** ⑤ 粘贴式 OAuth（accio / codearts / antigravity —— 回调指向本机） */
 function buildPasteOAuth({ provider, flow = {} }) {
   const name = displayName(provider);
+  // ★ 三个锚点（paste-provider / paste-callback / paste-status）
+  //   旧选器形如 [data-paste-provider="accio"]（带 provider 值），
+  //   所以锚点承载「键名」，值由 data-auth-provider 承载 →
+  //   映射表一条通配规则即可覆盖全部 [data-KEY="V"] 形态。
   return loginCardShell({
     title: `${name} · 粘贴授权码`,
     desc: "回调指向本机，需要手动粘贴 code",
     kind: "login",
-    body: `${inputRow({
+    body: `<div data-auth-anchor="paste-provider" data-auth-provider="${esc(provider)}" hidden></div>
+      ${aInput({
       id: `paste-code-${provider}`,
+      anchor: "paste-callback",
       label: "授权码 / 回调链接",
       placeholder: "粘贴 code 或完整回调链接",
       autocomplete: "off",
+      provider,
     })}
-      ${flow.status ? statusLine({ text: flow.status, tone: flow.tone || "pending" }) : ""}
+      ${aStatus({ anchor: "paste-status", provider })}
       ${hintBox({ lines: ["授权页在浏览器打开后会跳转到本机地址", "把地址栏内容整段粘回来即可"] })}`,
-    actions: `${primaryBtn("打开授权页", "login-start", `data-provider="${provider}"`)}
-      ${ghostBtn("用授权码完成", "login-complete", `data-provider="${provider}"`)}`,
+    actions: `${aBtn("打开授权页", ACT_LOGIN_START, { anchor: "paste-start", provider })}
+      ${aBtn("用授权码完成", "login-complete", { anchor: "paste-complete", provider, tone: "ghost" })}`,
   });
 }
 
@@ -245,6 +253,235 @@ function buildGeneric({ provider, flow = {} }) {
   });
 }
 
+// 6 个专用 builder（C2b-2 commit 1 的主体）
+// 放在 buildGeneric 之后、tabStrip 之前
+
+/** ⑩ monkeycode 国内版：密码 / 短信 / 微信扫码 三模式（旧组件 12 项元素） */
+function buildMonkeycode({ provider, flow = {} }) {
+  const name = displayName(provider);
+  const mode = flow.mode || "password";
+  const modes = [
+    { id: "password", label: "邮箱密码" },
+    { id: "sms", label: "手机短信" },
+    { id: "wechat", label: "微信扫码" },
+  ];
+  const tabs = `<div class="mode-strip" role="tablist">
+  ${modes.map((m) => `<button type="button" class="chip${m.id === mode ? " is-on" : ""}"
+    role="tab" aria-selected="${m.id === mode ? "true" : "false"}"
+    data-act="login-mode" data-mode="${esc(m.id)}"
+    data-auth-anchor="${esc(`mc-tab-${m.id}`)}" data-auth-provider="${esc(provider)}">${esc(m.label)}</button>`).join("")}
+</div>`;
+
+  const panePassword = aBox({
+    anchor: "mc-pane-password", provider, cls: "auth-pane", hidden: mode !== "password",
+    inner: `${aInput({ id: `mc-email-${provider}`, anchor: "mc-email", label: "邮箱", placeholder: "you@example.com", type: "email", autocomplete: "username", provider })}
+      ${aInput({ id: `mc-password-${provider}`, anchor: "mc-password", label: "密码", placeholder: "账号密码", type: "password", autocomplete: "current-password", provider })}
+      ${aStatus({ anchor: "mc-status", provider })}`,
+  });
+
+  const paneSms = aBox({
+    anchor: "mc-pane-sms", provider, cls: "auth-pane", hidden: mode !== "sms",
+    inner: `${aInput({ id: `mc-phone-${provider}`, anchor: "mc-phone", label: "手机号", placeholder: "11 位手机号", inputmode: "tel", autocomplete: "tel", provider })}
+      ${aBtn("发送短信验证码", "sms-send", { anchor: "mc-sms-send", provider, tone: "ghost" })}
+      ${aInput({ id: `mc-sms-code-${provider}`, anchor: "mc-sms-code", label: "短信验证码", placeholder: "6 位验证码", inputmode: "numeric", provider })}
+      ${aBtn("验证并加入账号池", "sms-submit", { anchor: "mc-sms-submit", provider })}
+      ${aStatus({ anchor: "mc-sms-status", provider })}`,
+  });
+
+  const paneWechat = aBox({
+    anchor: "mc-pane-wechat", provider, cls: "auth-pane", hidden: mode !== "wechat",
+    inner: `${aBtn("获取微信二维码", "wechat-start", { anchor: "mc-wechat-start", provider })}
+      ${aQr({ anchorWrap: "mc-qr-wrap", anchorImg: "mc-qr", provider, hint: "扫码后在微信里确认登录" })}
+      ${aStatus({ anchor: "mc-wechat-status", provider })}`,
+  });
+
+  return loginCardShell({
+    title: `${name} · 登录`,
+    desc: "支持邮箱密码、手机短信和微信扫码；验证码由服务端自动完成",
+    kind: "login",
+    body: `${tabs}
+      ${panePassword}
+      ${paneSms}
+      ${paneWechat}
+      ${hintBox({ lines: ["登录态有效期 30 天，且上游不提供续期，过期需重新登录", "登录成功会自动发现 imageId（无历史任务的账号需手动补）"] })}`,
+    actions: `${aBtn("登录并加入账号池", ACT_LOGIN_START, { anchor: "mc-submit", provider, mode })}`,
+  });
+}
+
+/** ⑪ monkeycode 国际版：只有邮箱密码 */
+function buildMonkeycodeIntl({ provider, flow = {} }) {
+  const name = displayName(provider);
+  return loginCardShell({
+    title: `${name} · 邮箱登录`,
+    desc: "使用邮箱和密码登录；验证码由服务端自动完成",
+    kind: "login",
+    body: `${aInput({ id: `mc-email-${provider}`, anchor: "mc-email", label: "邮箱", placeholder: "you@example.com", type: "email", autocomplete: "username", provider })}
+      ${aInput({ id: `mc-password-${provider}`, anchor: "mc-password", label: "密码", placeholder: "账号密码", type: "password", autocomplete: "current-password", provider })}
+      ${aStatus({ anchor: "mc-status", provider })}`,
+    actions: `${aBtn("登录并加入账号池", ACT_LOGIN_START, { anchor: "mc-submit", provider })}`,
+  });
+}
+
+/** ⑫ teleagent：短信验证 + 授权回调两步（旧组件 8 项元素） */
+function buildTeleagent({ provider, flow = {} }) {
+  const name = displayName(provider);
+  return loginCardShell({
+    title: `${name} · 天翼账号登录`,
+    desc: "天翼短信验证 → 走一次授权页 → 粘贴回调链接换取 JWT",
+    kind: "login",
+    body: `${aInput({ id: `ta-phone-${provider}`, anchor: "ta-phone", label: "手机号", placeholder: "11 位手机号", inputmode: "tel", autocomplete: "username", provider })}
+      ${aBtn("发送验证码", "sms-send", { anchor: "ta-send", provider, tone: "ghost" })}
+      ${aInput({ id: `ta-code-${provider}`, anchor: "ta-code", label: "短信验证码", placeholder: "6 位验证码", inputmode: "numeric", autocomplete: "one-time-code", provider })}
+      ${aBtn("验证天翼账号", ACT_LOGIN_START, { anchor: "ta-login", provider, step: "login" })}
+      ${aStatus({ anchor: "ta-status", provider })}
+      ${flow.needAuthorize
+        ? `${aBtn("打开授权页", "open-auth", { anchor: "ta-open-auth", provider, tone: "ghost" })}
+           ${aInput({ id: `ta-callback-${provider}`, anchor: "ta-callback", label: "回调链接（第二步）", placeholder: "粘贴含 code=… 的回调链接", type: "url", provider })}
+           ${aBtn("用这条链接完成登录", "login-complete", { anchor: "ta-complete", provider })}
+           ${aStatus({ anchor: "ta-auth-status", provider })}`
+        : aStatus({ anchor: "ta-auth-status", provider })}
+      ${hintBox({ lines: ["登录会话由网关自动建立，无需复制会话链接", "天翼短信登录只验证账号；TeleAgent 的 JWT 需再走一次授权页"] })}`,
+  });
+}
+
+/** ⑬ autoclaw-global：vendor 下拉 + 阿里云验证码参数 + 授权回调（旧组件 6 项） */
+function buildAutoclaw({ provider, flow = {} }) {
+  const name = displayName(provider);
+  return loginCardShell({
+    title: `${name} · 授权登录`,
+    desc: "先过一次阿里云验证码，把参数复制回来；再黏回调链接",
+    kind: "login",
+    body: `${aSelect({
+      id: `acl-vendor-${provider}`, anchor: "acl-vendor", provider,
+      options: `<option value="zai">Zai</option><option value="google">Google</option>`,
+    })}
+      ${aInput({ id: `acl-captcha-${provider}`, anchor: "acl-captcha", label: "阿里云验证码参数", placeholder: "ali_captcha_verify_param", provider })}
+      ${aBtn("申请授权地址", ACT_LOGIN_START, { anchor: "acl-start", provider, step: "oauth-start" })}
+      ${aInput({ id: `acl-callback-${provider}`, anchor: "acl-callback", label: "回调链接", placeholder: "粘贴地址栏整条链接", type: "url", provider })}
+      ${aBtn("用这条链接完成登录", "login-complete", { anchor: "acl-complete", provider })}
+      ${aStatus({ anchor: "acl-status", provider })}
+      ${hintBox({ lines: ["第 1 步要过阿里云验证码：在浏览器里过一次，把参数复制回来", "回调跳到 localhost:18432（打不开是正常的），把地址栏整条链接粘回来"] })}`,
+  });
+}
+
+/** ⑭ officeace：补 slot 容器（旧组件 repaint 会重绘它） */
+function buildOfficeAceV2({ provider, flow = {} }) {
+  const name = displayName(provider);
+  return loginCardShell({
+    title: `${name} · 授权登录`,
+    desc: "打开授权链接登录华为云；云端回调异常时可把地址栏链接粘回来完成",
+    kind: "login",
+    body: `${aBox({
+      anchor: "oa-slot", provider, cls: "auth-slot",
+      inner: `${aInput({ id: `oa-callback-${provider}`, anchor: "oa-callback", label: "回调链接", placeholder: "https://agentarts…/v1/claw/auth/callback?code=...&state=..." , type: "url", provider })}
+        ${aStatus({ anchor: "oa-status", provider })}`,
+    })}
+      ${hintBox({ lines: ["授权回调在云端，网关轮询取码，无需本机端口与浏览器", "若提示「云端未回传授权码」，把地址栏整条链接粘到上面"] })}`,
+    actions: `${aBtn("发起登录", ACT_LOGIN_START, { anchor: "oa-start", provider })}
+      ${aBtn("用这条链接完成登录", "login-complete", { anchor: "oa-complete", provider, tone: "ghost" })}
+      ${aBtn("取消", "cancel", { anchor: "oa-cancel", provider, tone: "ghost" })}`,
+  });
+}
+
+/** ⑮ orcaterm：邮箱密码 + 微信/企业微信扫码 + 模式 tab（旧组件 9 项） */
+function buildOrcaterm({ provider, flow = {} }) {
+  const name = displayName(provider);
+  const mode = flow.mode || "email";
+  const tabs = `<div class="mode-strip" role="tablist">
+  ${[{ id: "email", label: "邮箱密码" }, { id: "wechat", label: "微信扫码" }, { id: "wework", label: "企业微信" }].map((m) => `<button type="button" class="chip${m.id === mode ? " is-on" : ""}"
+    role="tab" aria-selected="${m.id === mode ? "true" : "false"}"
+    data-act="login-mode" data-mode="${esc(m.id)}"
+    data-auth-anchor="${esc(`orca-tab-${m.id}`)}" data-auth-provider="${esc(provider)}">${esc(m.label)}</button>`).join("")}
+</div>`;
+
+  return loginCardShell({
+    title: `${name} · 登录`,
+    desc: "邮箱密码 / 微信扫码 / 企业微信扫码",
+    kind: "login",
+    body: `${tabs}
+      ${aBox({
+        anchor: "orca-pane-email", provider, cls: "auth-pane", hidden: mode !== "email",
+        inner: `${aInput({ id: `orca-email-${provider}`, anchor: "orca-email", label: "邮箱", placeholder: "you@example.com", type: "email", provider })}
+          ${aInput({ id: `orca-password-${provider}`, anchor: "orca-password", label: "密码", placeholder: "账号密码", type: "password", provider })}
+          ${aBtn("登录", ACT_LOGIN_START, { anchor: "orca-email-submit", provider, step: "email-login" })}
+          ${aStatus({ anchor: "orca-email-status", provider })}`,
+      })}
+      ${aBox({
+        anchor: "orca-pane-wechat", provider, cls: "auth-pane", hidden: mode !== "wechat",
+        inner: `${aBtn("获取微信二维码", "qr-start", { anchor: "orca-qr-start-wechat", provider, extra: 'data-kind="wechat"' })}
+          ${aQr({ anchorWrap: "orca-qr-wrap-wechat", anchorImg: "orca-qr-wechat", provider, hint: "扫码后在手机上确认" })}
+          ${aStatus({ anchor: "orca-qr-status-wechat", provider })}`,
+      })}
+      ${aBox({
+        anchor: "orca-pane-wework", provider, cls: "auth-pane", hidden: mode !== "wework",
+        inner: `${aBtn("获取企业微信二维码", "qr-start", { anchor: "orca-qr-start-wework", provider, extra: 'data-kind="wework"' })}
+          ${aQr({ anchorWrap: "orca-qr-wrap-wework", anchorImg: "orca-qr-wework", provider, hint: "扫码后在手机上确认" })}
+          ${aStatus({ anchor: "orca-qr-status-wework", provider })}`,
+      })}
+      ${hintBox({ lines: ["JWT 约 2 小时，网关会自动续期", "腾讯云已下线手机号验证码登录，故不提供该入口"] })}`,
+  });
+}
+
+// ════════════════════════════════════════════════════════════
+// 带「旧锚点」的 primitives（C2b-2）
+// ════════════════════════════════════════════════════════════
+// 为什么需要 data-auth-anchor
+//   旧组件的流程函数读 [data-mc-email] / [data-ta-phone] / [data-acl-status] 这类
+//   固定 data-*。新卡的视觉是新设计语言，但 DOM 契约必须能被旧选择器找到。
+//   两种做法：
+//     a) 每条旧选择器手工映射到新 id（38 条硬编码，易漏、易错配）
+//     b) 用统一的 data-auth-anchor 承载旧锚点，映射表一条通配规则覆盖全部
+//   选 b —— 锚点是「数据」，映射是「一条规则」，不会漏。
+//
+// 为什么同时带 data-auth-provider
+//   防止「多张卡同时在 DOM 里」时查到别的卡（Lead 提的风险）。
+
+function aInput({ id, anchor, label, placeholder = "", type = "text", value = "", autocomplete = "", inputmode = "", provider = "" }) {
+  const anchors = anchor ? `data-auth-anchor="${esc(anchor)}"` : "";
+  return inputRow({ id, label, placeholder, type, value, autocomplete, inputmode })
+    .replace('<input class="input', `<input ${anchors} data-auth-provider="${esc(provider)}" class="input`);
+}
+
+function aBtn(text, act, opts = {}) {
+  const { anchor = "", provider = "", step = "", mode = "", extra = "", tone = "primary" } = opts;
+  const anchors = anchor ? `data-auth-anchor="${esc(anchor)}"` : "";
+  const st = step ? `data-step="${esc(step)}"` : "";
+  const md = mode ? `data-mode="${esc(mode)}"` : "";
+  const pr = provider ? `data-provider="${esc(provider)}"` : "";
+  const cls = tone === "primary" ? "btn btn--lg btn--primary" : "btn btn--md btn--ghost";
+  return `<button type="button" class="${cls} auth-action" data-act="${esc(act)}" ${anchors} ${st} ${md} ${pr} ${extra}>${esc(text)}</button>`;
+}
+
+/** 状态行（带锚点）：旧组件靠它写文本 + 改 className */
+function aStatus({ anchor, provider, text = "", tone = "pending" }) {
+  if (!text) {
+    // 旧组件用 el.hidden = !text；初始无文本时元素也必须存在（hidden）
+    return `<p class="status-line status-line--${esc(tone)}" data-auth-anchor="${esc(anchor)}" data-auth-provider="${esc(provider)}" role="status" hidden><span class="status-line__dot" aria-hidden="true"></span></p>`;
+  }
+  return `<p class="status-line status-line--${esc(tone)}" data-auth-anchor="${esc(anchor)}" data-auth-provider="${esc(provider)}" role="status"><span class="status-line__dot" aria-hidden="true"></span>${esc(text)}</p>`;
+}
+
+/** 容器（pane / slot / 卡根），带锚点 */
+function aBox({ anchor, provider, inner = "", cls = "", hidden = false, attrs = "" }) {
+  return `<div class="${cls}" data-auth-anchor="${esc(anchor)}" data-auth-provider="${esc(provider)}" ${hidden ? "hidden" : ""} ${attrs}>${inner}</div>`;
+}
+
+/** 下拉（vendor / kind 这类），带锚点 */
+function aSelect({ id, anchor, options, provider = "" }) {
+  const anchors = anchor ? `data-auth-anchor="${esc(anchor)}"` : "";
+  return `<select class="select" id="${esc(id)}" ${anchors} data-auth-provider="${esc(provider)}">${options}</select>`;
+}
+
+/** 二维码框（带锚点：wrap + img 两块，旧组件分别查） */
+function aQr({ anchorWrap, anchorImg, provider, src = "", hint = "" }) {
+  return `<div class="qr-frame">
+  <div class="qr-frame__box" data-auth-anchor="${esc(anchorWrap)}" data-auth-provider="${esc(provider)}"${src ? "" : " hidden"}>
+    <img class="qr-frame__img" data-auth-anchor="${esc(anchorImg)}" data-auth-provider="${esc(provider)}" ${src ? `src="${esc(src)}"` : ""} alt="登录二维码">
+  </div>
+  ${hint ? `<p class="tiny muted" style="margin-top:var(--space-1)">${esc(hint)}</p>` : ""}
+</div>`;
+}
+
 /** 模式切换 tab（登录卡内部，不是弹层 B 的 provider tab） */
 function tabStrip(items, active, actPrefix) {
   return `<div class="mode-strip" role="tablist">
@@ -266,17 +503,17 @@ const KIND_BY_PROVIDER = {
   // ② 设备码
   "cline-free": "device-code", "cline-pass": "device-code",
   // ③ 扫码轮询
-  "orcaterm": "qr-poll", "kimiwork": "qr-poll",
+  "orcaterm": "orcaterm", "kimiwork": "qr-poll",
   "xiaohuanxiong": "qr-poll", "minimax": "qr-poll",
   // ④ 短信验证
-  "autoclaw-cn": "sms-otp", "autoclaw-global": "sms-otp",
-  "monkeycode": "sms-otp", "monkeycode-intl": "sms-otp",
-  "teleagent": "sms-otp",
+  "autoclaw-cn": "sms-otp", "autoclaw-global": "autoclaw",
+  "monkeycode": "monkeycode", "monkeycode-intl": "monkeycode-intl",
+  "teleagent": "teleagent",
   // ⑤ 粘贴式 OAuth
   "accio": "paste-oauth", "accio-cn": "paste-oauth",
   "codearts": "paste-oauth", "antigravity": "paste-oauth",
-  // ⑥ OfficeAce
-  "officeace": "officeace",
+  // ⑥ OfficeAce（V2 补 slot 容器）
+  "officeace": "officeace-v2",
   // ⑦ 多模式
   "loomy": "multi-mode",
   // ⑧ 平台二选一
@@ -294,9 +531,16 @@ const BUILDERS = {
   "sms-otp": buildSmsOtp,
   "paste-oauth": buildPasteOAuth,
   officeace: buildOfficeAce,
+  "officeace-v2": buildOfficeAceV2,
   "multi-mode": buildMultiMode,
   platform: buildPlatformChoice,
   generic: buildGeneric,
+  // C2b-2：6 个专用 builder（元素齐 + 带旧锚点）
+  monkeycode: buildMonkeycode,
+  "monkeycode-intl": buildMonkeycodeIntl,
+  teleagent: buildTeleagent,
+  autoclaw: buildAutoclaw,
+  orcaterm: buildOrcaterm,
 };
 
 /**
