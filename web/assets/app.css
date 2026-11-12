@@ -1730,3 +1730,22 @@ body.nav-open { overflow: hidden; }
 /* 用量单行（overview 与展开行都可能用） */
 .usage-line { display: flex; align-items: center; gap: var(--space-2); }
 .usage-line__k { font-size: var(--font-xs); color: var(--color-ink-3); min-width: 32px; }
+
+/* ────────────────────────────────────────────────────────────
+   组件 19/19：自定义渠道的多密钥行（accounts C2b-4）
+   ────────────────────────────────────────────────────────────
+   ★ 这三个 class 只在旧 styles.css 里，新页面用 app.css → 缺件
+     （坑 ㉝ 的第 5 次复现，由「pages-v2 的 class 对照 app.css」抓到）。
+   一行 = [密钥输入] [备注输入] [测试] [×]
+   ──────────────────────────────────────────────────────────── */
+
+.channel-key-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin-bottom: var(--space-2);
+  flex-wrap: nowrap;
+  min-width: 0;
+}
+.channel-key-row > .channel-key-input { flex: 1 1 auto; min-width: 0; }
+.channel-key-row > .channel-key-label { flex: 0 1 160px; min-width: 0; }

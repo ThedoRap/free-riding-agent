@@ -5,7 +5,8 @@
  *   ① 表格层：family-tab / page / page-jump / account-toggle / goto-custom / channel-tab（6 个）
  *   ② 行操作：13 个 data-*（4 无条件 + 6 条件显示）
  *   ③ 页级操作：probe-accounts / refresh-statuses / reload（3 个）
- *   不含：弹层入口、登录流程、custom CRUD（归 C2）、taskPanel（归 C2）
+ *   C2b-3 已加：taskPanel（data-task-auto / data-task-time / data-run-family-tasks 3 个）
+ *   不含：弹层入口、登录流程、custom CRUD（归 C2b-2 / C2b-4）
  *
  * ── 从旧代码搬来的逻辑（语义不变，只换 store → 本地 state）
  *   handleUsage    L2192-2212 → 统一刷 /api/quotas + codebuddy 额外取 /usage
@@ -29,6 +30,7 @@
 
 import { apiGet, apiPost, apiPut, apiDelete, errorMessage } from "../core/api.js";
 import { esc } from "../dom.js";
+import { icon } from "../icons.js";
 import { toast } from "../toast.js";
 import { FAMILIES, providerMeta, CUSTOM_FAMILIES } from "../data/channels.js";
 import { groupQuotaRows } from "../quota-group.js";
@@ -42,6 +44,8 @@ const state = {
   settings: null,
   quotas: [],
   usages: {},
+  customChannels: [],
+  channelDraft: null,
   activeFamily: "__all__",
   activeProvider: null,
   expandedAccount: null,
@@ -95,6 +99,17 @@ function usagePercent(a, s) {
   return Math.min(100, Math.round(used / total * 100));
 }
 
+/** 字段行：label（含说明）+ 控件（与 settings.js 的同名实现一致） */
+function fieldRow({ label, hint, id, control }) {
+  return `<div class="field-row" data-field="${esc(id || "")}">
+    <div class="field-row__label">
+      <label class="field-row__text" for="${esc(id || "")}">${esc(label)}</label>
+      ${hint ? `<span class="field-row__hint">${esc(hint)}</span>` : ""}
+    </div>
+    <div class="field-row__control">${control}</div>
+  </div>`;
+}
+
 function setBusy(id, key) {
   if (key) state.busy[id] = key;
   else delete state.busy[id];
@@ -105,15 +120,17 @@ function setBusy(id, key) {
 // ════════════════════════════════════════════════════════════
 async function load() {
   try {
-    const [accountsData, relaysData, settings, quotasData] = await Promise.all([
+    const [accountsData, relaysData, settings, channelsData, quotasData] = await Promise.all([
       apiGet("/api/accounts"),
       apiGet("/api/relays"),
       apiGet("/api/settings").catch(() => null),
+      apiGet("/api/custom-channels").catch(() => ({ channels: [] })),
       apiGet("/api/quotas").catch(() => ({ quotas: [] })),
     ]);
     state.accounts = accountsData?.accounts || [];
     state.relays = relaysData?.relays || [];
     state.settings = settings;
+    state.customChannels = channelsData?.channels || [];
     state.quotas = quotasData?.quotas || [];
     state.loading = false;
     state.error = null;
@@ -248,6 +265,502 @@ async function bindIp(id, ip) {
   try {
     await apiPut(`/api/accounts/${id}`, { relayIp: ip || null });
     toast.success("出口 IP 已更新");
+    await load();
+  } catch (err) {
+    toast.error(errorMessage(err));
+  }
+}
+
+// ════════════════════════════════════════════════════════════
+// 任务面板（C2b-3，从旧 taskPanel L1595-1640 搬）
+// ════════════════════════════════════════════════════════════
+/**
+ * 该 provider 的任务定义（按名称排序，与旧实现一致）。
+ * 旧实现的排序理由：名称前缀就是渠道名，按名称排序后同渠道自然连在一起。
+ */
+function taskDefsFor(provider, s) {
+  const catalog = Array.isArray(s.settings?.taskDefinitions) ? s.settings.taskDefinitions : [];
+  const defs = catalog
+    .filter((def) => Array.isArray(def.providers) && def.providers.includes(provider));
+  defs.sort((a, b) => {
+    const byLabel = String(a.label || a.key).localeCompare(String(b.label || b.key), "zh-Hans-CN");
+    if (byLabel !== 0) return byLabel;
+    return String(a.key).localeCompare(String(b.key));
+  });
+  return defs;
+}
+
+/** 任务面板（仅在单渠道视图显示） */
+function taskPanel(s) {
+  const defs = taskDefsFor(s.activeProvider, s);
+  if (defs.length === 0) return "";
+  const auto = s.settings?.autoTasks || {};
+  const times = s.settings?.autoTaskTimes || {};
+
+  const rows = defs.map((def) => `<div class="field-row">
+    <div class="field-row__label">
+      <label class="field-row__text" for="task-auto-${esc(def.key)}">${esc(def.label)}</label>
+      ${def.arrivalDriven || def.key === "workbuddyTravel"
+        ? `<span class="field-row__hint">读取上游返回时间，到点自动领取并再派出；日上限或无 Buddy 当天停止，其余失败延后 10 分钟</span>`
+        : ""}
+    </div>
+    <div class="field-row__control">
+      ${def.arrivalDriven || def.key === "workbuddyTravel"
+        ? ""
+        : `<input class="input" type="time" value="${esc(times[def.key] || def.defaultTime)}" data-task-time="${esc(def.key)}" aria-label="${esc(def.label)}执行时间">`}
+      <label class="switch" style="margin-left:var(--space-3)">
+        <input type="checkbox" id="task-auto-${esc(def.key)}" data-task-auto="${esc(def.key)}" ${auto[def.key] ? "checked" : ""}>
+        <span class="switch__track"></span>
+      </label>
+    </div>
+  </div>`).join("");
+
+  return `<section class="card">
+    <header class="card__head">
+      <div class="card__titles">
+        <div class="card__title">任务与自动执行</div>
+        <div class="card__desc">普通任务按设定时间执行；猫猫旅行按每个账号的上游到家时间自动执行。</div>
+      </div>
+      <div class="card__actions">
+        <button type="button" class="btn btn--md btn--ghost" data-run-family-tasks>${icon("sparkles", 13)} 立即执行</button>
+      </div>
+    </header>
+    <div class="card__body">
+      ${rows}
+      <p class="tiny muted" style="margin-top:var(--space-2)">勾选即保存开关，时间修改后立即生效；「立即执行」只跑当前渠道的账号，不受计划时间限制。</p>
+    </div>
+  </section>`;
+}
+
+/** 自动任务开关：勾选即保存（旧 L3521-3533） */
+async function toggleAutoTask(el) {
+  const key = el.dataset.taskAuto;
+  const auto = { ...(state.settings?.autoTasks || {}) };
+  auto[key] = el.checked;
+  try {
+    const settings = await apiPut("/api/settings", { autoTasks: auto });
+    state.settings = settings;
+    toast.success(el.checked ? "已开启自动任务" : "已关闭自动任务");
+  } catch (err) {
+    el.checked = !el.checked;
+    toast.error(errorMessage(err));
+  }
+}
+
+/** 任务执行时间：改完立即保存（旧 L3534-3545） */
+async function setAutoTaskTime(el) {
+  const key = el.dataset.taskTime;
+  const previous = state.settings?.autoTaskTimes?.[key];
+  try {
+    const settings = await apiPut("/api/settings", { autoTaskTimes: { [key]: el.value } });
+    state.settings = settings;
+    toast.success(`已设置为每天 ${el.value}`);
+  } catch (err) {
+    el.value = previous || el.value;
+    toast.error(errorMessage(err));
+  }
+}
+
+/** 立即执行当前渠道的任务（旧 L3546-3558） */
+async function runFamilyTasks(el) {
+  el.disabled = true;
+  try {
+    const data = await apiPost("/api/tasks/run", { providers: [state.activeProvider] });
+    const count = data?.results?.length || 0;
+    toast.success(`已执行 ${count} 个账号的任务`);
+    await load();
+  } catch (err) {
+    toast.error(errorMessage(err));
+  } finally {
+    el.disabled = false;
+  }
+}
+
+// ════════════════════════════════════════════════════════════
+// 自定义渠道 CRUD（C2b-4，从旧 customChannelsPanel / customChannelForm 搬）
+// ════════════════════════════════════════════════════════════
+
+/** 中继下拉（旧 relayOptions L515-521） */
+function relayOptions(selected) {
+  const relays = (state.relays || []).filter((r) => r.enabled && !r.mock);
+  return [
+    `<option value="">全局中继 / 直连</option>`,
+    ...relays.map((r) => `<option value="${esc(r.id)}" ${selected === r.id ? "selected" : ""}>${esc(r.name)}（${esc(r.type)}）</option>`),
+  ].join("");
+}
+
+/** 密钥行（旧 channelKeyRows L1800-1814） */
+function channelKeyRows(editing) {
+  const saved = Array.isArray(editing?.apiKeys) ? editing.apiKeys : [];
+  const rows = saved.map((k, index) => `<div class="channel-key-row" data-key-row data-key-keep="${esc(k.apiKeyTail)}">
+      <input class="input channel-key-input" type="text" value="${esc(k.apiKey || "")}" placeholder="未保存明文" readonly title="明文 Key，可随时读取复制">
+      <input class="input channel-key-label" type="text" data-key-label="${index}" value="${esc(k.label || "")}" placeholder="备注（可选）" autocomplete="off">
+      <button type="button" class="btn btn--sm btn--ghost" data-test-key title="用这把 key 实测上游">测试</button>
+      <button type="button" class="btn btn--sm btn--danger" data-remove-key="${esc(k.apiKeyTail)}" title="移除该密钥">×</button>
+    </div>`).join("");
+  const blank = editing ? "" : `<div class="channel-key-row" data-key-row>
+      <input class="input channel-key-input" type="password" placeholder="sk-...（可选，多个 Key 可逐个添加）" autocomplete="off">
+      <input class="input channel-key-label" type="text" placeholder="备注（可选）" autocomplete="off">
+      <button type="button" class="btn btn--sm btn--ghost" data-test-key title="用这把 key 实测上游">测试</button>
+    </div>`;
+  return rows + blank;
+}
+
+/** 收集表单密钥行（旧 collectChannelKeys L1780-1790） */
+function collectChannelKeys(root) {
+  const out = [];
+  for (const row of root.querySelectorAll("[data-key-row]")) {
+    const label = row.querySelector(".channel-key-label")?.value.trim() || "";
+    const input = row.querySelector(".channel-key-input")?.value.trim() || "";
+    const keepTail = row.dataset.keyKeep;
+    if (keepTail) out.push({ keep: true, apiKeyTail: keepTail, label });
+    else if (input) out.push({ apiKey: input, label });
+  }
+  return out;
+}
+
+/** 渠道列表（旧 customChannelsPanel L1664-1703） */
+function customChannelsPanel(s) {
+  const empty = s.customChannels.length === 0;
+  const header = `<header class="card__head">
+    <div class="card__titles">
+      <div class="card__title">已接入的自定义渠道（${s.customChannels.length}）</div>
+      <div class="card__desc">对话：custom/&lt;渠道id&gt;/&lt;模型id&gt; · 生图：POST /v1/images/generations · 搜索：POST/GET /v1/search</div>
+    </div>
+    <div class="card__actions">
+      <button type="button" class="btn btn--sm btn--ghost" data-new-channel="anthropic">${icon("plus", 13)} 添加 Anthropic 兼容</button>
+      <button type="button" class="btn btn--sm btn--ghost" data-new-channel="openai">${icon("plus", 13)} 添加 OpenAI 兼容</button>
+      <button type="button" class="btn btn--sm btn--ghost" data-new-channel="openai" data-new-kind="image">${icon("plus", 13)} 添加生图渠道</button>
+      <button type="button" class="btn btn--sm btn--ghost" data-new-channel="openai" data-new-kind="search">${icon("plus", 13)} 添加搜索渠道</button>
+    </div>
+  </header>`;
+
+  if (empty) {
+    return `<section class="card">
+  ${header}
+  <div class="card__body">
+    <div class="empty">
+      <div class="empty__icon" aria-hidden="true">${icon("plug", 22)}</div>
+      <div class="empty__title">还没有自定义渠道</div>
+      <div class="empty__text">接入任意 OpenAI / Anthropic 兼容的第三方网关，填 Base URL 即可。</div>
+    </div>
+  </div>
+</section>`;
+  }
+
+  const rows = s.customChannels.map((ch) => {
+    const kindLabel = ch.kind === "image" ? "生图" : ch.kind === "search" ? "搜索" : (ch.protocol === "anthropic" ? "Anthropic 兼容" : "OpenAI 兼容");
+    return `<tr>
+      <td>${esc(ch.name)}${ch.apiKeySet ? ` <span class="badge">${ch.apiKeyCount > 1 ? `${ch.apiKeyCount} 把密钥` : `••••${esc(ch.apiKeyTail)}`}</span>` : ` <span class="tag">无密钥</span>`}</td>
+      <td>${esc(kindLabel)}</td>
+      <td class="mono">${esc(ch.baseUrl)}</td>
+      <td class="col-num">${(ch.models || []).length || "—"}</td>
+      <td class="col-num"><div class="row" style="gap:var(--space-2);justify-content:flex-end">
+        <button type="button" class="btn btn--sm btn--ghost" data-edit-channel="${esc(ch.id)}">${icon("edit", 13)} 编辑</button>
+        <button type="button" class="btn btn--sm btn--danger" data-delete-channel="${esc(ch.id)}">${icon("trash", 13)} 删除</button>
+      </div></td>
+    </tr>`;
+  }).join("");
+
+  return `<section class="card">
+  ${header}
+  <div class="card__body--table">
+    <div class="dt-wrap" style="border:0;border-radius:0">
+      <table class="dt">
+        <thead><tr><th>渠道名</th><th>类型</th><th>Base URL</th><th class="col-num">模型</th><th class="col-num"></th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>
+  </div>
+</section>`;
+}
+
+/** 新增 / 编辑表单（旧 customChannelForm L1708-1773） */
+function customChannelForm(s) {
+  const draft = s.channelDraft || null;
+  const isEdit = Boolean(draft?.id);
+  const editing = isEdit ? draft : null;
+  const kind = draft?.kind || "chat";
+  const protocol = draft?.protocol || "openai";
+  const auth = draft?.auth || "bearer";
+  const isAnthropic = protocol === "anthropic";
+  const title = editing ? `编辑自定义渠道 · ${editing.name}` : "新增自定义渠道";
+  const descByKind = {
+    chat: isAnthropic
+      ? "Anthropic Messages 兼容：Base URL 填到 /v1 即可，系统会自动追加 /messages。"
+      : "OpenAI Chat Completions 兼容：Base URL 填到 /v1 即可，系统会自动追加 /chat/completions。",
+    image: "生图：Base URL 填到 /v1，默认追加 /images/generations；上游路径不同时在「端点路径」里覆盖。",
+    search: "搜索：请求与响应原样透传，按上游文档填 Base URL、端点路径与鉴权头（如 Tavily 用 /search）。",
+  };
+  const desc = descByKind[kind] || descByKind.chat;
+  const endpointPlaceholder = kind === "image" ? "/images/generations（可留空）" : kind === "search" ? "/search（可留空）" : "留空按协议自动追加";
+
+  return `<section class="card">
+  <header class="card__head">
+    <div class="card__titles">
+      <div class="card__title">${esc(title)}</div>
+      <div class="card__desc">${esc(desc)}</div>
+    </div>
+  </header>
+  <div class="card__body">
+    ${fieldRow({ label: "渠道名", id: "ch-name", control: `<input class="input" id="ch-name" type="text" value="${esc(editing?.name || "")}" placeholder="my-gateway" autocomplete="off">` })}
+    ${fieldRow({ label: "渠道类型", id: "ch-kind", control: `<select class="select" id="ch-kind">
+      <option value="chat" ${kind === "chat" ? "selected" : ""}>对话（chat completions / messages）</option>
+      <option value="image" ${kind === "image" ? "selected" : ""}>生图（images/generations）</option>
+      <option value="search" ${kind === "search" ? "selected" : ""}>搜索（search）</option>
+    </select>` })}
+    ${fieldRow({ label: "Base URL", id: "ch-base", control: `<input class="input" id="ch-base" type="url" value="${esc(editing?.baseUrl || "")}" placeholder="${isAnthropic ? "https://api.anthropic.com/v1" : kind === "search" ? "https://api.tavily.com" : "https://api.openai.com/v1"}" autocomplete="off">` })}
+    ${fieldRow({ label: "端点路径（可选）", hint: "留空按类型默认：对话 /chat/completions 或 /messages、生图 /images/generations、搜索 /search。", id: "ch-endpoint", control: `<input class="input" id="ch-endpoint" type="text" value="${esc(editing?.endpoint || "")}" placeholder="${esc(endpointPlaceholder)}" autocomplete="off">` })}
+    ${fieldRow({ label: "鉴权头", id: "ch-auth", control: `<select class="select" id="ch-auth">
+      <option value="bearer" ${auth === "bearer" ? "selected" : ""}>Authorization: Bearer</option>
+      <option value="x-api-key" ${auth === "x-api-key" ? "selected" : ""}>x-api-key</option>
+      <option value="custom" ${auth === "custom" ? "selected" : ""}>自定义头名</option>
+    </select>` })}
+    ${fieldRow({ label: "自定义头名", hint: "auth=自定义头名时必填", id: "ch-auth-header", control: `<input class="input" id="ch-auth-header" type="text" value="${esc(editing?.authHeader || "")}" placeholder="X-Subscription-Token" autocomplete="off">` })}
+    ${fieldRow({ label: "出网通道", hint: "第三方网关在墙外时选中继；留空则跟随设置页的全局默认中继。", id: "ch-relay", control: `<select class="select" id="ch-relay">${relayOptions(editing?.relayId || null)}</select>` })}
+
+    <div class="field-row">
+      <div class="field-row__label">
+        <span class="field-row__text">API Keys</span>
+        <span class="field-row__hint">一个渠道可配置多把，按顺序尝试，失败自动换下一把</span>
+      </div>
+      <div class="field-row__control">
+        <div id="ch-keys">${channelKeyRows(editing)}</div>
+        <button type="button" class="btn btn--sm btn--ghost" data-add-channel-key style="margin-top:var(--space-2)">${icon("plus", 12)} 添加一个 key</button>
+      </div>
+    </div>
+
+    <div class="field-row">
+      <div class="field-row__label">
+        <span class="field-row__text">模型 id</span>
+        <span class="field-row__hint">逗号分隔${kind === "chat" ? "，对话渠道必填" : "，可留空"}</span>
+      </div>
+      <div class="field-row__control">
+        <div class="row" style="gap:var(--space-2);flex-wrap:nowrap">
+          <input class="input" id="ch-models" type="text" style="flex:1;min-width:0" value="${esc((editing?.models || []).join(","))}" placeholder="gpt-4o-mini,claude-sonnet-4-5" autocomplete="off">
+          <button type="button" class="btn btn--sm btn--ghost" data-fetch-models ${editing ? `data-fetch-id="${esc(editing.id)}"` : ""}>${icon("refresh", 13)} 拉取模型</button>
+        </div>
+        <p class="tiny muted" id="ch-models-hint" style="margin-top:var(--space-1)">点「拉取模型」从上游 /models 自动读取；上游不支持时会提示你手动填写。生图 / 搜索渠道可留空。</p>
+      </div>
+    </div>
+
+    <div class="form-actions">
+      <button type="button" class="btn btn--md btn--primary" data-create-channel>${icon("check", 14)} ${editing ? "保存修改" : "添加渠道"}</button>
+      ${editing ? `<button type="button" class="btn btn--md btn--ghost" data-cancel-channel>取消编辑</button>` : ""}
+    </div>
+  </div>
+</section>`;
+}
+
+// ════════════════════════════════════════════════════════════
+// 自定义渠道 CRUD handler（C2b-4，从旧 L3561-3771 搬）
+// ════════════════════════════════════════════════════════════
+
+/** 新建草稿（旧 L3561-3577）：必须整体替换，否则残留上一轮编辑态 */
+function newChannelDraft(el) {
+  const kind = el.dataset.newKind === "image" || el.dataset.newKind === "search" ? el.dataset.newKind : "chat";
+  state.channelDraft = {
+    id: null,
+    name: "",
+    baseUrl: "",
+    protocol: el.dataset.newChannel || "openai",
+    kind,
+    endpoint: "",
+    auth: "bearer",
+    authHeader: "",
+    models: [],
+  };
+  paint();
+}
+
+/** 编辑回填（旧 L3579-3598） */
+function editChannelDraft(id) {
+  const ch = state.customChannels.find((c) => c.id === id);
+  if (!ch) return;
+  state.channelDraft = {
+    id: ch.id,
+    name: ch.name,
+    baseUrl: ch.baseUrl,
+    protocol: ch.protocol,
+    kind: ch.kind || "chat",
+    endpoint: ch.endpoint || "",
+    auth: ch.auth,
+    authHeader: ch.authHeader || "",
+    apiKeySet: ch.apiKeySet,
+    apiKeyTail: ch.apiKeyTail,
+    apiKeys: Array.isArray(ch.apiKeys) ? ch.apiKeys : [],
+    models: [...(ch.models || [])],
+  };
+  paint();
+  container?.querySelector("#ch-name")?.scrollIntoView({ behavior: "smooth", block: "center" });
+}
+
+/** 追加密钥行（旧 L3602-3613） */
+function addChannelKeyRow() {
+  const list = container?.querySelector("#ch-keys");
+  if (!list) return;
+  const row = document.createElement("div");
+  row.className = "channel-key-row";
+  row.dataset.keyRow = "";
+  row.innerHTML = `<input class="input channel-key-input" type="password" placeholder="sk-..." autocomplete="off">
+    <input class="input channel-key-label" type="text" placeholder="备注（可选）" autocomplete="off">
+    <button type="button" class="btn btn--sm btn--danger" data-remove-key="" title="移除该密钥">×</button>`;
+  list.appendChild(row);
+  row.querySelector(".channel-key-input")?.focus();
+}
+
+/** 移除密钥行（旧 L3614-3616） */
+function removeChannelKeyRow(el) {
+  el.closest("[data-key-row]")?.remove();
+}
+
+/** 测试单把 key（旧 L3619-3671） */
+async function testChannelKey(el) {
+  const row = el.closest("[data-key-row]");
+  if (!row) return;
+  const draft = state.channelDraft || {};
+  const kind = container?.querySelector("#ch-kind")?.value || draft.kind || "chat";
+  if (kind !== "chat") {
+    toast.error(kind === "image"
+      ? "生图渠道请用 POST /v1/images/generations 实测（测试按钮只适用于对话渠道）"
+      : "搜索渠道请用 POST /v1/search 实测（测试按钮只适用于对话渠道）");
+    return;
+  }
+  const baseUrl = container?.querySelector("#ch-base")?.value.trim();
+  const auth = container?.querySelector("#ch-auth")?.value;
+  const keepTail = row.dataset.keyKeep || "";
+  const typed = row.querySelector(".channel-key-input")?.value.trim() || "";
+  if (!keepTail && !typed) {
+    toast.error("这行还没有填写 key");
+    return;
+  }
+  if (!baseUrl) {
+    toast.error("请先填写 Base URL");
+    return;
+  }
+  const original = el.textContent;
+  el.disabled = true;
+  el.textContent = "测试中…";
+  try {
+    const data = await apiPost("/api/custom-channels/test-key", {
+      ...(draft.id ? { id: draft.id } : {}),
+      baseUrl,
+      protocol: draft.protocol || "openai",
+      auth,
+      relayId: container?.querySelector("#ch-relay")?.value || "",
+      ...(keepTail ? { apiKeyTail: keepTail } : { apiKey: typed }),
+    });
+    if (data.ok) {
+      toast.success(keepTail ? `••••${keepTail} 可用${data.models ? `（${data.models} 个模型）` : ""}` : "该 key 可用");
+      el.textContent = "可用";
+    } else {
+      toast.error(`测试失败：${data.error || "未知原因"}`);
+      el.textContent = "失败";
+    }
+  } catch (err) {
+    toast.error(errorMessage(err));
+    el.textContent = "失败";
+  } finally {
+    el.disabled = false;
+    setTimeout(() => { el.textContent = original; }, 3000);
+  }
+}
+
+/** 拉取模型（旧 L3673-3712） */
+async function fetchChannelModels(el) {
+  const draft = state.channelDraft || {};
+  const baseUrl = container?.querySelector("#ch-base")?.value.trim();
+  const auth = container?.querySelector("#ch-auth")?.value;
+  const apiKey = collectChannelKeys(container).find((k) => k.apiKey)?.apiKey || "";
+  const hint = container?.querySelector("#ch-models-hint");
+  if (!baseUrl) {
+    toast.error("请先填写 Base URL");
+    return;
+  }
+  el.disabled = true;
+  if (hint) hint.textContent = "正在从上游拉取模型列表…";
+  try {
+    const data = await apiPost("/api/custom-channels/models", {
+      ...(draft.id ? { id: draft.id } : {}),
+      baseUrl,
+      protocol: draft.protocol || "openai",
+      auth,
+      relayId: container?.querySelector("#ch-relay")?.value || "",
+      ...(apiKey ? { apiKey } : {}),
+    });
+    if (data.ok && Array.isArray(data.models)) {
+      const input = container?.querySelector("#ch-models");
+      if (input) input.value = data.models.join(",");
+      if (hint) hint.textContent = `已拉取 ${data.models.length} 个模型，可按需增删后保存。`;
+      toast.success(`已拉取 ${data.models.length} 个模型`);
+    } else {
+      const reason = data.error || "上游未返回模型";
+      if (hint) hint.textContent = `${reason}。可手动填写模型 id。`;
+      toast.error(reason);
+    }
+  } catch (err) {
+    const msg = errorMessage(err);
+    if (hint) hint.textContent = `${msg}。可手动填写模型 id。`;
+    toast.error(msg);
+  } finally {
+    el.disabled = false;
+  }
+}
+
+/** 保存渠道（旧 L3713-3760） */
+async function saveChannel(el) {
+  const draft = state.channelDraft;
+  const name = container?.querySelector("#ch-name")?.value.trim();
+  const baseUrl = container?.querySelector("#ch-base")?.value.trim();
+  const kind = container?.querySelector("#ch-kind")?.value || "chat";
+  const endpoint = container?.querySelector("#ch-endpoint")?.value.trim() || "";
+  const auth = container?.querySelector("#ch-auth")?.value;
+  const authHeader = container?.querySelector("#ch-auth-header")?.value.trim() || "";
+  const apiKeys = collectChannelKeys(container);
+  const models = (container?.querySelector("#ch-models")?.value || "").split(",").map((m) => m.trim()).filter(Boolean);
+  if (!name || !baseUrl || (kind === "chat" && models.length === 0)) {
+    toast.error(kind === "chat"
+      ? "请填写渠道名、Base URL 和模型 id（可点「拉取模型」自动获取）"
+      : "请填写渠道名与 Base URL");
+    return;
+  }
+  if (auth === "custom" && !authHeader) {
+    toast.error("鉴权头选「自定义头名」时必须填写头名，例如 X-Subscription-Token");
+    return;
+  }
+  el.disabled = true;
+  try {
+    const relayId = container?.querySelector("#ch-relay")?.value || "";
+    const common = { name, baseUrl, kind, endpoint, auth, authHeader, models, relayId };
+    if (draft?.id) {
+      await apiPut(`/api/custom-channels/${draft.id}`, {
+        ...common, protocol: draft.protocol, apiKeys,
+      });
+      toast.success("自定义渠道已更新");
+    } else {
+      const protocol = draft?.protocol || "openai";
+      await apiPost("/api/custom-channels", {
+        ...common, protocol,
+        apiKeys: apiKeys.filter((k) => k.apiKey),
+      });
+      toast.success("自定义渠道已添加");
+    }
+    state.channelDraft = null;
+    await load();
+  } catch (err) {
+    toast.error(errorMessage(err));
+  } finally {
+    el.disabled = false;
+  }
+}
+
+/** 删除渠道（旧 L3761-3771） */
+async function deleteChannel(id) {
+  const ok = await confirmModal({ title: "删除自定义渠道", message: "使用该渠道的客户端会立即失效。", confirmText: "删除", danger: true });
+  if (!ok) return;
+  try {
+    await apiDelete(`/api/custom-channels/${id}`);
+    toast.success("渠道已删除");
     await load();
   } catch (err) {
     toast.error(errorMessage(err));
@@ -588,6 +1101,9 @@ function view() {
     </div>
     <footer class="card__foot" style="justify-content:center">${pager(page, totalPages, list.length)}</footer>
   </section>
+
+  ${isAll || cfg?.custom ? "" : taskPanel(state)}
+  ${cfg?.custom ? customChannelsPanel(state) + customChannelForm(state) : ""}
 </div>`;
 }
 
@@ -632,7 +1148,8 @@ export async function render(target) {
       }
 
       const el = e.target.closest(
-        "[data-family-tab], [data-channel-tab], [data-page], [data-act], [data-usage], [data-run-tasks], [data-refresh], [data-delete], [data-edit-account], [data-relogin], [data-account-logs], [data-od-save], [data-refresh-statuses], [data-probe-accounts]"
+        "[data-family-tab], [data-channel-tab], [data-page], [data-act], [data-usage], [data-run-tasks], [data-refresh], [data-delete], [data-edit-account], [data-relogin], [data-account-logs], [data-od-save], [data-refresh-statuses], [data-probe-accounts], " +
+        "[data-run-family-tasks], [data-new-channel], [data-edit-channel], [data-cancel-channel], [data-add-channel-key], [data-remove-key], [data-test-key], [data-fetch-models], [data-create-channel], [data-delete-channel]"
       );
       if (!el) return;
 
@@ -654,13 +1171,34 @@ export async function render(target) {
       if (el.dataset.refresh) { await handleRefresh(el.dataset.refresh); return; }
       if (el.dataset.delete) { await handleDelete(el.dataset.delete); return; }
       if (el.dataset.odSave) { await saveOdSession(el.dataset.odSave); return; }
+
+      // ── C2b-3 任务面板
+      if (el.dataset.runFamilyTasks !== undefined) { await runFamilyTasks(el); return; }
+
+      // ── C2b-4 自定义渠道 CRUD（9 个）
+      if (el.dataset.newChannel !== undefined) { newChannelDraft(el); return; }
+      if (el.dataset.editChannel) { editChannelDraft(el.dataset.editChannel); return; }
+      if (el.dataset.cancelChannel !== undefined) { state.channelDraft = null; paint(); return; }
+      if (el.dataset.addChannelKey !== undefined) { addChannelKeyRow(); return; }
+      if (el.dataset.removeKey !== undefined) { removeChannelKeyRow(el); return; }
+      if (el.dataset.testKey !== undefined) { await testChannelKey(el); return; }
+      if (el.dataset.fetchModels !== undefined) { await fetchChannelModels(el); return; }
+      if (el.dataset.createChannel !== undefined) { await saveChannel(el); return; }
+      if (el.dataset.deleteChannel) { await deleteChannel(el.dataset.deleteChannel); return; }
+
       // C1 未接的三个（显式提示，不静默）
-      if (el.dataset.accountLogs) { toast.info("调用记录：C2 接入"); return; }
-      if (el.dataset.editAccount) { toast.info("编辑：C2 接入"); return; }
-      if (el.dataset.relogin) { toast.info("重登：C2 接入"); return; }
+      if (el.dataset.accountLogs) { toast.info("调用记录：C2b-2 接入"); return; }
+      if (el.dataset.editAccount) { toast.info("编辑：C2b-2 接入"); return; }
+      if (el.dataset.relogin) { toast.info("重登：C2b-2 接入"); return; }
   }, sig);
 
   target.addEventListener("change", async (e) => {
+      // ── C2b-3 任务面板（2 个）
+      const taskAuto = e.target.closest("[data-task-auto]");
+      if (taskAuto) { await toggleAutoTask(taskAuto); return; }
+      const taskTime = e.target.closest("[data-task-time]");
+      if (taskTime) { await setAutoTaskTime(taskTime); return; }
+
       const plan = e.target.closest("[data-opencode-plan]");
       if (plan) { await saveOpencodePlan(plan.dataset.opencodePlan, plan.value, plan); return; }
       const relay = e.target.closest("[data-bind-relay]");
