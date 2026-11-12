@@ -1,0 +1,905 @@
+/**
+ * 调用记录页（pages-v2，C4 批 3）
+ *
+ * ── 页面类型：**列表型 + 统计型**（Lead 确认；不是「终端型」——
+ *    无 xterm / 无行流渲染 / 无前端 SSE。system-logs 才是终端型，在 console-pages.js）
+ *
+ * ── 从旧实现逐函数搬（语义不变，只换 store → 本地 state）
+ *   presetRange       L51-76    今天的日期快捷区间
+ *   statusClass       L84-90    2xx / 4xx / 5xx / other
+ *   statusBadge       L92-96
+ *   keyLabel          L99-103   调用方 key 展示
+ *   accountLabel      L106-111
+ *   rowHtml           L113-156  ★ 表格行（速度列 / 耗时两行 / 错误列 title+ellipsis）
+ *   genMsOf           L175-184  ★ 三条守卫
+ *   speedOf           L186-190  ★ speed = completionTokens / (latencyMs - ttfbMs) × 1000
+ *   fmtSpeed          L192-195
+ *   fmtDuration       L200-205  ★ 秒/毫秒自适应
+ *   fmtNum            L208-213
+ *   statsCard         L215-221
+ *   fmtRate           L224-227
+ *   tallyRows         L230-245  ★ 加权平均速度
+ *   usageSection      L264-435  数据带 7 格 + 筛选行 + 3 饼图 + 明细表 + 历史趋势 + 热力图
+ *   logsFilterBar     L438-468
+ *   providerLabelOf   L479-488  三种粒度 id 依次试
+ *   providerNameOf    L494-499
+ *   pieChart          L515-589  ★ SVG 手绘环形图（不引图表库）
+ *   totalPages/pageList/pagerHtml L591-631
+ *   familyTabs        L650-692  按请求量降序，前 8 个 + 「更多」下拉
+ *   view              L694-733
+ *   refresh           L735-773  ★ 三个请求共用一份 filterParams（口径一致）
+ *   syncAutoTimer     L871-884  15 秒静默刷新
+ *
+ * ── 3 个端点
+ *   GET /api/logs?limit&offset&family&group&keyId&statusClass&model&from&to
+ *   GET /api/logs/stats?<同 filterParams>
+ *   GET /api/logs/report?<同 filterParams>
+ *   ★ 统计/报表与列表**共用同一份 filterParams**（口径一致的前提）
+ *
+ * ── ★ 统计与列表的口径（Lead 的判据）
+ *   ① 无筛选时：统计卡「请求」=== 列表 total（不是当前页行数）
+ *   ② 有筛选时：统计卡「请求」=== 该筛选下的 total
+ *   ③ 翻页时：统计卡「请求」**不变**（它是全量）
+ */
+
+import { apiGet, errorMessage } from "../core/api.js";
+import { esc } from "../dom.js";
+import { icon } from "../icons.js";
+import {
+  familyMeta, PROVIDER_META, FAMILY_META, formatDateTime,
+} from "../ui.js";
+
+const PAGE_SIZES = [50, 100, 200];
+/** 速度守卫：生成时长 < 50ms 时首包抖动主导，不计算（与后端 gateway/request-log.js 同口径） */
+const SPEED_MIN_GEN_MS = 50;
+/** 渠道标签最多平铺 8 个，其余收进「更多」下拉 */
+const VISIBLE_TABS = 8;
+
+const state = {
+  logs: [],
+  total: 0,
+  loading: true,
+  error: null,
+  family: "all",
+  group: "all",
+  keyId: "all",
+  statusClass: "all",
+  model: "",
+  // 时间范围（YYYY-MM-DD，空串表示不限）。按业务时区由服务端换算后比较。
+  from: "",
+  to: "",
+  datePreset: "all",
+  page: 1,
+  pageSize: 50,
+  stats: null,
+  report: null,
+  families: [],
+  auto: false,
+};
+
+let container = null;
+let bindAbort = null;
+let searchDebounce = null;
+let autoTimer = null;
+
+// ════════════════════════════════════════════════════════════
+// 工具（旧 L51-245 逐字）
+// ════════════════════════════════════════════════════════════
+
+function presetRange(preset) {
+  const fmt = (d) => {
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  };
+  const today = new Date();
+  const daysAgo = (n) => {
+    const d = new Date(today);
+    d.setDate(d.getDate() - n);
+    return d;
+  };
+  switch (preset) {
+    case "today": return { from: fmt(today), to: fmt(today) };
+    case "yesterday": { const y = daysAgo(1); return { from: fmt(y), to: fmt(y) }; }
+    case "7d": return { from: fmt(daysAgo(6)), to: fmt(today) };
+    case "30d": return { from: fmt(daysAgo(29)), to: fmt(today) };
+    default: return { from: "", to: "" };
+  }
+}
+
+function statusClass(status) {
+  const n = Number(status);
+  if (n >= 200 && n < 300) return "2xx";
+  if (n >= 400 && n < 500) return "4xx";
+  if (n >= 500) return "5xx";
+  return "other";
+}
+
+function statusBadge(status) {
+  const cls = statusClass(status);
+  const tone = cls === "2xx" ? "pill-healthy" : cls === "4xx" ? "pill-misconfigured" : cls === "5xx" ? "pill-unreachable" : "pill-unknown";
+  return `<span class="pill ${tone}">${esc(status ?? "—")}</span>`;
+}
+
+/** 调用方 key 展示：优先名称，其次 id；未识别时标明。 */
+function keyLabel(row) {
+  if (row.apiKeyName) return row.apiKeyName;
+  if (row.apiKeyId) return String(row.apiKeyId).slice(0, 14);
+  return "未识别";
+}
+
+/** 账号展示：优先用户备注（label），否则 provider，否则 id 尾号。 */
+function accountLabel(row) {
+  if (row.accountLabel) return row.accountLabel;
+  if (row.provider) return row.provider;
+  if (row.accountId) return String(row.accountId).slice(0, 14);
+  return "—";
+}
+
+/**
+ * ★ 三条守卫（与后端逐条对齐，任一条不满足都返回 null → 页面显示「—」）：
+ *   ① completionTokens / latencyMs / ttfbMs 任一缺失（上游不报 usage）
+ *   ② latencyMs - ttfbMs <= 0（样本异常，会算出负速度）
+ *   ③ 生成时长 < 50ms（首包抖动主导，实测 out=5/gen=10ms 会得出 500 tok/s 的虚高值）
+ */
+function genMsOf(row) {
+  const ct = row?.completionTokens;
+  const lat = row?.latencyMs;
+  const ttfb = row?.ttfbMs;
+  if (ct == null || lat == null || ttfb == null) return null;
+  const gen = Number(lat) - Number(ttfb);
+  if (!Number.isFinite(gen) || gen <= 0 || gen < SPEED_MIN_GEN_MS) return null;
+  if (!Number.isFinite(Number(ct)) || Number(ct) <= 0) return null;
+  return gen;
+}
+
+/**
+ * ★ 输出速度（tok/s）：
+ *   speed = completionTokens / (latencyMs - ttfbMs) × 1000
+ *   减掉首字节等待：ttfb 是「等上游开始吐字」的时间，不产出 token。
+ *   生产实测最极端一例（deepseek-v4.1-flash，lat=6714 / ttfb=5727 / out=121）：
+ *     排除首字节 122.59 tok/s，含首字节 18.02 tok/s —— 差 6.8 倍。
+ */
+function speedOf(row) {
+  const gen = genMsOf(row);
+  if (gen == null) return null;
+  return Number(row.completionTokens) / gen * 1000;
+}
+
+function fmtSpeed(v) {
+  if (v == null || !Number.isFinite(Number(v))) return "—";
+  return `${Number(v).toFixed(1)}`;
+}
+
+/** 秒/毫秒自适应：日志里既有 120ms 也有 26000ms，统一按 ms 会变成「26000 ms」。 */
+function fmtDuration(ms) {
+  if (ms == null) return "—";
+  const n = Number(ms);
+  if (!Number.isFinite(n)) return "—";
+  return n >= 1000 ? `${(n / 1000).toFixed(1)}s` : `${Math.round(n)}ms`;
+}
+
+function fmtNum(value) {
+  const n = Number(value) || 0;
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+  if (n >= 10_000) return `${(n / 1_000).toFixed(1)}k`;
+  return String(n);
+}
+
+function statsCard(label, value, hint = "") {
+  return `<div class="card" style="padding:var(--space-3)">
+    <div class="tiny muted">${esc(label)}</div>
+    <div class="field-row__text" style="font-size:var(--font-lg)">${esc(value)}</div>
+    ${hint ? `<div class="tiny muted">${esc(hint)}</div>` : ""}
+  </div>`;
+}
+
+/** 命中率展示：后端无输入量时返回 null（不显示 0%，避免与「没有缓存」混淆）。 */
+function fmtRate(rate) {
+  if (rate == null || !Number.isFinite(Number(rate))) return "—";
+  return `${Number(rate).toFixed(1)}%`;
+}
+
+function rowHtml(row) {
+  const family = row.family || "";
+  const meta = family ? familyMeta(family) : { label: "—" };
+  // 自定义渠道的 provider 是 `ch-<hash>`，显示出来对用户没有意义：
+  // 有 channelName（用户自己起的渠道名）就用它，否则该位置留空。
+  const channelText = family === "custom" ? (row.channelName || "") : (row.provider || "");
+  const speed = speedOf(row);
+  return `<tr>
+    <td class="nowrap muted tiny">${esc(formatDateTime(row.ts))}</td>
+    <td><span class="tag">${esc(row.protocol || "openai")}</span></td>
+    <td>
+      <div class="tiny">${esc(row.model || "—")}${row.thinkingLevel ? ` <span class="tag" title="思考强度">💭${esc(row.thinkingLevel)}</span>` : ""}</div>
+      <div class="tiny muted">${esc(meta.label)}${channelText ? ` · ${esc(channelText)}` : ""}${row.groupName ? ` · 分组 ${esc(row.groupName)}` : ""}</div>
+    </td>
+    <td>
+      <div class="tiny">${esc(keyLabel(row))}</div>
+      ${row.apiKeyId ? `<div class="tiny muted mono">${esc(String(row.apiKeyId).slice(0, 12))}</div>` : ""}
+    </td>
+    <td>
+      <div class="tiny">${esc(accountLabel(row))}</div>
+      ${row.accountId ? `<div class="tiny muted mono">${esc(String(row.accountId).slice(0, 12))}</div>` : ""}
+    </td>
+    <td class="mono tiny">${esc(row.relayId ? String(row.relayId).slice(0, 12) : "直连")}${row.relayIp ? `<div class="muted">${esc(row.relayIp)}</div>` : ""}</td>
+    <td>${statusBadge(row.status)}</td>
+    ${/* ★ 耗时列两行：主行总耗时 + 副行首字节（历史修复 ⑤） */ ""}
+    <td class="mono tiny">${esc(fmtDuration(row.latencyMs))}<div class="muted" style="font-size:9.5px">首字 ${esc(fmtDuration(row.ttfbMs))}</div></td>
+    <td class="mono tiny logs-speed" title="${speed == null ? "无足够数据（缺 usage / 首字节，或生成时长过短）" : `${esc(fmtDuration(genMsOf(row)))} 生成 ${esc(row.completionTokens)} tokens`}">${esc(fmtSpeed(speed))}${speed == null ? "" : '<span class="muted" style="font-size:9.5px"> t/s</span>'}</td>
+    <td class="mono tiny">${row.promptTokens != null || row.completionTokens != null
+      ? `${esc(row.promptTokens ?? "—")} / ${esc(row.completionTokens ?? "—")}${
+          Number(row.cachedTokens) > 0 ? `<div class="muted" style="font-size:9.5px">缓存 ${esc(fmtNum(row.cachedTokens))}</div>` : ""
+        }`
+      : "—"}</td>
+    ${/* ★ 错误列（历史修复 ④）：title 全文 + CSS ellipsis（不换行，否则 50 行会撑成上百行） */ ""}
+    <td class="logs-err" title="${esc(row.error || "")}">${esc(row.error || "")}</td>
+  </tr>`;
+}
+
+const TALLY_HEAD = `<tr><th>名称</th><th>请求</th><th>成功</th><th>失败</th><th>输入 tokens</th><th>输出 tokens</th><th class="col-num">输出速度</th><th>缓存命中</th><th>命中率</th><th>合计</th></tr>`;
+
+/**
+ * ★ 加权平均速度：后端算的是 ∑completionTokens / ∑genMs × 1000（不是各行 tok/s 的算术平均）。
+ * 这里只负责展示后端给的 tokensPerSec，title 里写明样本数。
+ */
+function tallyRows(list, nameOf) {
+  return list
+    .map((item) => `<tr>
+      <td class="tiny">${esc(nameOf(item))}</td>
+      <td class="mono">${fmtNum(item.requests)}</td>
+      <td class="mono">${fmtNum(item.success)}</td>
+      <td class="mono">${fmtNum(item.failed)}</td>
+      <td class="mono">${fmtNum(item.promptTokens)}</td>
+      <td class="mono">${fmtNum(item.completionTokens)}</td>
+      <td class="mono" title="${item.speedSamples ? `${esc(item.speedSamples)} 条样本的加权平均` : "没有可参与计算的样本"}">${esc(fmtSpeed(item.tokensPerSec))}${item.tokensPerSec == null ? "" : '<span class="muted" style="font-size:9.5px"> t/s</span>'}</td>
+      <td class="mono">${fmtNum(item.cachedTokens)}</td>
+      <td class="mono">${esc(fmtRate(item.cacheHitRate))}</td>
+      <td class="mono">${fmtNum(item.totalTokens)}</td>
+    </tr>`)
+    .join("");
+}
+
+/**
+ * 渠道 id → 可读名。
+ * 日志里的 `provider` 列可能是**三种粒度**的 id，必须依次试：
+ *   1. provider id（`codebuddy-cn`）→ PROVIDER_META
+ *   2. family id（`loomy` / `trae`）→ FAMILY_META
+ *   3. 自定义渠道（`ch-xxxx`）→ 「自定义渠道」
+ * 只查 family 会把 `codebuddy-cn` 原样吐出来 —— 上次就是这么漏的。
+ */
+function providerLabelOf(provider) {
+  const id = String(provider || "");
+  if (!id || id === "unknown") return "未识别";
+  if (id.startsWith("ch-")) return "自定义渠道";
+  const providerEntry = PROVIDER_META[id];
+  if (providerEntry?.label) return providerEntry.label;
+  const familyEntry = FAMILY_META[id];
+  if (familyEntry?.label) return familyEntry.label;
+  return id;
+}
+
+function providerNameOf(item) {
+  const id = String(item?.provider || "");
+  const isCustom = id.startsWith("ch-") || id === "custom";
+  if (isCustom && item?.channelName) return item.channelName;
+  return providerLabelOf(id);
+}
+
+/**
+ * 饼图（SVG 手绘，不引图表库）。
+ * 占比按 `totalTokens` 算（不是请求数）：用户关心的是「额度花在哪」。
+ * 全部为 0 时返回空串 —— 画一个全是 0 的圆环会被读成「都差不多」。
+ */
+export function pieChart(items, nameOf, { size = 168, thickness = 30, field = "totalTokens", clickable = false, kind = "provider", filterOf = (item) => item?.provider } = {}) {
+  const values = items
+    .map((item) => ({ item, label: nameOf(item), value: Number(item[field]) || 0 }))
+    .filter((entry) => entry.value > 0)
+    .sort((a, b) => b.value - a.value);
+  const total = values.reduce((acc, entry) => acc + entry.value, 0);
+  if (total <= 0) return "";
+
+  // 超过 8 项时把尾部合并成「其他」：图例太长会让图看不清，也让扇区细得点不到
+  const MAX = 8;
+  let shown = values;
+  if (values.length > MAX) {
+    const head = values.slice(0, MAX - 1);
+    const tail = values.slice(MAX - 1);
+    const tailTotal = tail.reduce((acc, entry) => acc + entry.value, 0);
+    shown = [...head, { item: null, label: `其他（${tail.length} 项）`, value: tailTotal }];
+  }
+
+  const cx = size / 2;
+  const cy = size / 2;
+  const r = size / 2 - 2;
+  const inner = r - thickness;
+  const TONES = 8;
+
+  let angle = -Math.PI / 2;
+  const slices = shown.map((entry, index) => {
+    const sweep = (entry.value / total) * Math.PI * 2;
+    const from = angle;
+    const to = angle + sweep;
+    angle = to;
+    const large = sweep > Math.PI ? 1 : 0;
+    const x1 = cx + r * Math.cos(from);
+    const y1 = cy + r * Math.sin(from);
+    const x2 = cx + r * Math.cos(to);
+    const y2 = cy + r * Math.sin(to);
+    const ix1 = cx + inner * Math.cos(to);
+    const iy1 = cy + inner * Math.sin(to);
+    const ix2 = cx + inner * Math.cos(from);
+    const iy2 = cy + inner * Math.sin(from);
+    const path = shown.length === 1
+      ? `M ${cx} ${cy - r} A ${r} ${r} 0 1 1 ${cx} ${cy + r} A ${r} ${r} 0 1 1 ${cx} ${cy - r}`
+        + ` Z M ${cx} ${cy - inner} A ${inner} ${inner} 0 1 0 ${cx} ${cy + inner} A ${inner} ${inner} 0 1 0 ${cx} ${cy - inner} Z`
+      : `M ${x1.toFixed(2)} ${y1.toFixed(2)} A ${r} ${r} 0 ${large} 1 ${x2.toFixed(2)} ${y2.toFixed(2)}`
+        + ` L ${ix1.toFixed(2)} ${iy1.toFixed(2)} A ${inner} ${inner} 0 ${large} 0 ${ix2.toFixed(2)} ${iy2.toFixed(2)} Z`;
+    const pct = ((entry.value / total) * 100).toFixed(1);
+    const filterKey = clickable && entry.item ? String(filterOf(entry.item) ?? "") : "";
+    return `<path d="${path}" class="pie-slice tone-${index % TONES}" fill-rule="evenodd"
+        ${filterKey ? `data-pie-filter="${esc(filterKey)}" data-pie-kind="${esc(kind)}"` : ""}
+        data-pie-hit="${esc(entry.label)}|${fmtNum(entry.value)}|${pct}">
+        <title>${esc(entry.label)}：${fmtNum(entry.value)} tokens（${pct}%）</title>
+      </path>`;
+  }).join("");
+
+  const legend = shown.map((entry, index) => {
+    const pct = ((entry.value / total) * 100).toFixed(1);
+    const filterKey = clickable && entry.item ? String(filterOf(entry.item) ?? "") : "";
+    return `<div class="row"${filterKey ? ` data-pie-filter="${esc(filterKey)}" data-pie-kind="${esc(kind)}"` : ""} style="gap:var(--space-2);cursor:${filterKey ? "pointer" : "default"}">
+      <span class="pie-dot tone-${index % TONES}" style="width:8px;height:8px;border-radius:50%;flex:0 0 auto"></span>
+      <span class="tiny" title="${esc(entry.label)}" style="flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(entry.label)}</span>
+      <span class="tiny muted">${pct}%</span>
+      <span class="tiny mono">${fmtNum(entry.value)}</span>
+    </div>`;
+  }).join("");
+
+  return `<div class="row" style="gap:var(--space-3);align-items:flex-start;flex-wrap:wrap">
+    <svg class="pie" viewBox="0 0 ${size} ${size}" width="${size}" height="${size}" role="img" aria-label="用量占比">
+      ${slices}
+      <text x="${cx}" y="${cy - 4}" text-anchor="middle" class="tiny muted">总 tokens</text>
+      <text x="${cx}" y="${cy + 14}" text-anchor="middle" class="field-row__text">${fmtNum(total)}</text>
+    </svg>
+    <div style="flex:1 1 200px;min-width:180px;display:flex;flex-direction:column;gap:var(--space-1)">${legend}</div>
+  </div>`;
+}
+
+function totalPages() {
+  return Math.max(1, Math.ceil((state.total || 0) / state.pageSize));
+}
+
+/** 页码序列：始终显示首末页，当前页前后各 1 页，其余用 … 折叠。 */
+function pageList(current, total) {
+  if (total <= 7) return Array.from({ length: total }, (_, i) => i + 1);
+  const set = new Set([1, 2, current - 1, current, current + 1, total - 1, total]);
+  const pages = [...set].filter((p) => p >= 1 && p <= total).sort((a, b) => a - b);
+  const out = [];
+  let prev = 0;
+  for (const p of pages) {
+    if (p - prev > 1) out.push("…");
+    out.push(p);
+    prev = p;
+  }
+  return out;
+}
+
+function pagerHtml() {
+  const total = totalPages();
+  if (total <= 1) return "";
+  const btn = (page, label, { disabled = false, active = false } = {}) =>
+    `<button type="button" class="btn btn--sm ${active ? "btn--primary" : "btn--ghost"}" data-log-page="${page}" ${disabled ? "disabled" : ""}>${label}</button>`;
+  const items = pageList(state.page, total).map((p) =>
+    p === "…" ? `<span class="tiny muted" style="padding:0 2px">…</span>` : btn(p, String(p), { active: p === state.page })
+  );
+  const from = (state.page - 1) * state.pageSize + 1;
+  const to = Math.min(state.page * state.pageSize, state.total);
+  return `<div class="row" style="gap:var(--space-2);flex-wrap:wrap;margin-top:var(--space-3)">
+    <span class="tiny muted">第 ${from}–${to} 条 / 共 ${state.total} 条</span>
+    <div class="row" style="gap:var(--space-1);margin-left:auto">
+      ${btn(state.page - 1, "‹", { disabled: state.page <= 1 })}
+      ${items.join("")}
+      ${btn(state.page + 1, "›", { disabled: state.page >= total })}
+      <select class="select" id="log-page-size" style="width:auto;min-width:88px;margin-left:6px">
+        ${PAGE_SIZES.map((n) => `<option value="${n}" ${state.pageSize === n ? "selected" : ""}>${n} 条/页</option>`).join("")}
+      </select>
+    </div>
+  </div>`;
+}
+
+/**
+ * 渠道筛选标签：由服务端返回的「日志中出现过的 family」动态生成。
+ * 排序与收纳：按请求量降序 → 常用渠道永远最左；「未知」固定最后；前 8 个展示，其余进「更多」。
+ */
+function familyTabs() {
+  const list = (state.families || []).filter((item) => item.family !== "unknown");
+  const unknown = (state.families || []).find((item) => item.family === "unknown");
+  const sorted = [...list].sort((a, b) => {
+    const byCount = (Number(b.count) || 0) - (Number(a.count) || 0);
+    if (byCount !== 0) return byCount;
+    return String(a.family).localeCompare(String(b.family));
+  });
+  if (unknown) sorted.push(unknown);
+
+  const all = sorted.map((item) => ({
+    id: item.family,
+    label: item.family === "unknown" ? "未知" : item.label || familyMeta(item.family).label || item.family,
+    count: item.count,
+    custom: String(item.family).startsWith("custom:"),
+  }));
+
+  // 当前选中的渠道必须在可见列表里，否则用户切到「更多」里的项后标签会消失
+  const pinned = all.filter((t) => t.id === state.family);
+  const rest = all.filter((t) => t.id !== state.family);
+  const visible = [...pinned, ...rest].slice(0, VISIBLE_TABS);
+  const overflow = all.filter((t) => !visible.some((v) => v.id === t.id));
+
+  const renderTab = (tab) =>
+    `<button type="button" class="chip${state.family === tab.id ? " is-on" : ""}" data-log-family="${esc(tab.id)}" title="${esc(tab.label)}${tab.count ? `：${tab.count} 条` : ""}"><span>${esc(tab.label)}</span>${tab.count ? `<span class="tiny muted">${tab.count}</span>` : ""}</button>`;
+
+  const more = overflow.length
+    ? `<select class="select" data-log-family-select title="更多渠道" style="width:auto">
+        <option value="">更多（${overflow.length}）</option>
+        ${overflow.map((t) => `<option value="${esc(t.id)}" ${state.family === t.id ? "selected" : ""}>${esc(t.label)}${t.count ? ` (${t.count})` : ""}</option>`).join("")}
+      </select>`
+    : "";
+
+  const allTab = `<button type="button" class="chip${state.family === "all" ? " is-on" : ""}" data-log-family="all" title="全部：${state.total || 0} 条">全部</button>`;
+  return allTab + visible.map(renderTab).join("") + more;
+}
+
+function logsFilterBar() {
+  const selectedKeyLabel = state.stats?.byKey?.find((item) => item.keyId === state.keyId)?.keyName || state.keyId;
+  return `<div class="row" style="gap:var(--space-2);flex-wrap:wrap;align-items:center">
+    <select class="select" id="log-status" style="width:auto;min-width:120px">
+      <option value="all" ${state.statusClass === "all" ? "selected" : ""}>全部状态</option>
+      <option value="2xx" ${state.statusClass === "2xx" ? "selected" : ""}>成功 2xx</option>
+      <option value="4xx" ${state.statusClass === "4xx" ? "selected" : ""}>客户端 4xx</option>
+      <option value="5xx" ${state.statusClass === "5xx" ? "selected" : ""}>服务端 5xx</option>
+    </select>
+    <div class="search-box">
+      ${icon("search", 15)}
+      <input class="input" type="search" id="log-search" placeholder="按模型过滤…" value="${esc(state.model)}" autocomplete="off" aria-label="按模型过滤调用记录">
+    </div>
+    <div class="row" style="gap:var(--space-2);align-items:center;flex-wrap:wrap">
+      <input class="input" type="date" id="log-from" value="${esc(state.from)}" title="开始日期（含）" style="width:auto">
+      <span class="tiny muted">至</span>
+      <input class="input" type="date" id="log-to" value="${esc(state.to)}" title="结束日期（含）" style="width:auto">
+      <div class="row" style="gap:var(--space-1);flex-wrap:wrap">
+        ${[["today", "今天"], ["yesterday", "昨天"], ["7d", "近 7 天"], ["30d", "近 30 天"], ["all", "全部"]]
+          .map(([key, label]) => `<button type="button" class="chip${state.datePreset === key ? " is-on" : ""}" data-date-preset="${key}">${label}</button>`)
+          .join("")}
+      </div>
+    </div>
+    ${state.group !== "all" ? `<button type="button" class="chip is-on" data-log-clear-group title="取消分组筛选">分组：${esc(state.group === "unknown" ? "未分组" : state.group)} ×</button>` : ""}
+    ${state.keyId !== "all" ? `<button type="button" class="chip is-on" data-log-clear-key title="取消 API Key 筛选">Key：${esc(selectedKeyLabel)} ×</button>` : ""}
+    <label class="tiny muted" style="display:flex;align-items:center;gap:var(--space-1);white-space:nowrap">
+      <input type="checkbox" data-log-auto ${state.auto ? "checked" : ""}> 自动刷新
+    </label>
+  </div>`;
+}
+
+function usageSection() {
+  const stats = state.stats;
+  const report = state.report;
+  const t = stats?.totals || {};
+  const rt = report?.totals || {};
+  const successRate = t.requests > 0 ? ((t.success / t.requests) * 100).toFixed(1) : "0.0";
+  const reportSuccessRate = rt.requests > 0 ? ((rt.success / rt.requests) * 100).toFixed(1) : "0.0";
+
+  const table = (title, list, nameOf) => `<div>
+      <div class="tiny muted" style="margin-bottom:var(--space-1)">${esc(title)}</div>
+      ${list.length === 0
+        ? `<div class="tiny muted">暂无数据</div>`
+        : `<div class="dt-wrap"><table class="dt table-compact">
+            <thead>${TALLY_HEAD}</thead>
+            <tbody>${tallyRows(list, nameOf)}</tbody>
+          </table></div>`}
+    </div>`;
+
+  // 有饼图时表格折叠进 <details>：饼图回答「谁占大头」，表格回答「具体多少」
+  const tableLazy = (title, list, nameOf) => (list.length === 0
+    ? table(title, list, nameOf)
+    : `<details>
+        <summary class="tiny muted">${esc(title)}明细（${list.length} 项）</summary>
+        ${table(title, list, nameOf)}
+      </details>`);
+
+  const providerPie = pieChart(stats?.byProvider || [], providerNameOf, { clickable: true });
+  const groupPie = pieChart(stats?.byGroup || [], (item) => item.group || "未分组", {
+    clickable: true, kind: "group", filterOf: (item) => item.group || "unknown",
+  });
+  const keyPie = pieChart(stats?.byKey || [], (item) => item.keyName || item.keyId, {
+    clickable: true, kind: "key", filterOf: (item) => item.keyId || "unknown",
+  });
+
+  // ── 历史区间：趋势柱 + 热力图 ──
+  const trend = report?.dailyTrend || [];
+  const heatmap = report?.heatmap || [];
+  const maxDay = Math.max(1, ...trend.map((d) => d.requests));
+  const bars = trend.map((d) => {
+    const h = Math.max(2, Math.round((d.requests / maxDay) * 56));
+    const tone = d.failed > 0 && d.success === 0 ? "var(--color-danger)" : d.requests > 0 ? "var(--color-accent)" : "var(--color-line)";
+    return `<div class="trend-bar" style="height:${h}px;width:6px;background:${tone};border-radius:2px 2px 0 0" title="${esc(d.date)}：${d.requests} 请求 / ${fmtNum(d.tokens)} tokens"></div>`;
+  }).join("");
+  const maxHeat = Math.max(1, ...heatmap.map((d) => d.requests));
+  const levelOf = (n) => {
+    if (n <= 0) return 0;
+    const ratio = n / maxHeat;
+    if (ratio > 0.75) return 4;
+    if (ratio > 0.5) return 3;
+    if (ratio > 0.25) return 2;
+    return 1;
+  };
+  const HEAT_COLORS = ["var(--color-line-subtle)", "rgba(59,130,246,.25)", "rgba(59,130,246,.45)", "rgba(59,130,246,.7)", "var(--color-accent)"];
+  const cells = heatmap.map((d) =>
+    `<span class="heat-cell" style="display:inline-block;width:10px;height:10px;border-radius:2px;background:${HEAT_COLORS[levelOf(d.requests)]}" title="${esc(d.date)}：${d.requests} 请求 / ${fmtNum(d.tokens)} tokens"></span>`
+  ).join("");
+
+  if (!stats && !report) {
+    // 筛选行常驻（它驱动下方请求记录列表），统计区空数据时也不消失
+    return `<section class="card">
+      <header class="card__head"><div class="card__titles">
+        <div class="card__title">用量统计</div>
+        <div class="card__desc">统计 / 记录 / 趋势共用同一筛选与时间轴</div>
+      </div></header>
+      <div class="card__body">
+        ${logsFilterBar()}
+        <p class="tiny muted" style="margin-top:var(--space-2)">当前筛选下暂无用量数据。</p>
+      </div>
+    </section>`;
+  }
+
+  const cell = (label, value, sub, tone = "") => `<div class="strip__cell">
+    <div class="strip__label">${esc(label)}</div>
+    <div class="strip__value ${tone}">${value}</div>
+    <div class="strip__sub">${esc(sub)}</div>
+  </div>`;
+
+  const stripHtml = `<div class="strip">
+    ${cell("请求", fmtNum(t.requests), `成功 ${fmtNum(t.success)} · 失败 ${fmtNum(t.failed)}`, "is-primary")}
+    ${cell("成功率", `${successRate}%`, t.requests ? "当前筛选" : "无请求", `strip__value--secondary${Number(successRate) < 95 && t.requests ? " is-warn" : ""}`)}
+    ${cell("失败", fmtNum(t.failed), t.failed ? "下方筛失败可查" : "无失败", `strip__value--secondary${t.failed ? " is-bad" : ""}`)}
+    ${cell("输入 tokens", fmtNum(t.promptTokens), t.cachedTokens ? `缓存命中 ${fmtNum(t.cachedTokens)}` : "无缓存数据", "strip__value--secondary")}
+    ${cell("输出 tokens", fmtNum(t.completionTokens), stats?.recordsWithCache ? `${stats.recordsWithCache} 条有命中` : "上游未报缓存", "strip__value--secondary")}
+    ${cell("缓存命中率", fmtRate(stats?.cacheHitRate ?? t.cacheHitRate), "cached / prompt", "strip__value--secondary")}
+    ${cell("总 tokens", fmtNum(t.totalTokens), "入 + 出", "strip__value--secondary")}
+  </div>`;
+
+  return `${stripHtml}<section class="card">
+    <header class="card__head">
+      <div class="card__titles">
+        <div class="card__title">用量统计</div>
+        <div class="card__desc">统计 / 请求记录 / 历史趋势共用同一筛选与时间轴 · 历史来自按日聚合（明细清理后仍在）</div>
+      </div>
+      ${stats?.recordsWithoutUsage ? `<div class="card__actions"><span class="badge" title="部分上游 SSE 不返回 usage（如 loomy），这些请求不计 token">${esc(stats.recordsWithoutUsage)} 条无 usage</span></div>` : ""}
+    </header>
+    <div class="card__body">
+      ${logsFilterBar()}
+    </div>
+    <div class="card__body">
+      ${providerPie || groupPie || keyPie
+        ? `<div class="row" style="gap:var(--space-4);align-items:flex-start;flex-wrap:wrap">
+            ${providerPie ? `<div style="flex:1 1 320px"><div class="tiny muted">按渠道（token 占比）</div>${providerPie}</div>` : ""}
+            ${groupPie ? `<div style="flex:1 1 320px"><div class="tiny muted">按分组（token 占比）</div>${groupPie}</div>` : ""}
+            ${keyPie ? `<div style="flex:1 1 320px"><div class="tiny muted">按 API Key（token 占比）</div>${keyPie}</div>` : ""}
+          </div>`
+        : ""}
+      ${tableLazy("按 API Key", stats.byKey || [], (item) => item.keyName || item.keyId)}
+      ${tableLazy("按渠道", stats.byProvider || [], providerNameOf)}
+      ${tableLazy("按分组", stats.byGroup || [], (item) => item.group || "未分组")}
+
+      ${stats && report ? `<hr style="border:0;border-top:1px solid var(--color-line);margin:var(--space-4) 0">` : ""}
+
+      ${report ? `
+      <div class="row" style="gap:var(--space-2);align-items:center;margin-bottom:var(--space-3)">
+        <span class="badge">历史趋势</span>
+        <span class="tiny muted">${esc(report.startDate)} ~ ${esc(report.endDate)} · 跟随同一时间筛选 · 按日聚合</span>
+      </div>
+      <div class="row" style="gap:var(--space-2);flex-wrap:wrap">
+        ${statsCard("请求数", fmtNum(rt.requests), `成功 ${fmtNum(rt.success)} · 失败 ${fmtNum(rt.failed)}`)}
+        ${statsCard("成功率", `${reportSuccessRate}%`)}
+        ${statsCard("总 tokens", fmtNum(rt.totalTokens))}
+        ${statsCard("连续使用", `${report.streak || 0} 天`, "今天没请求不算断")}
+        ${statsCard("缓存命中率", fmtRate(report.cacheHitRate), "按区间内 cached/prompt")}
+        ${statsCard("主力模型", report.topModel || "—")}
+      </div>
+      <div style="margin-top:var(--space-3)">
+        <div class="tiny muted" style="margin-bottom:var(--space-1)">按日趋势</div>
+        ${trend.length ? `<div class="row" style="gap:1px;align-items:flex-end;height:60px;overflow-x:auto">${bars}</div>` : `<div class="tiny muted">这个区间还没有记录</div>`}
+      </div>
+      <div style="margin-top:var(--space-3)">
+        <div class="tiny muted" style="margin-bottom:var(--space-1)">365 天活跃热力图</div>
+        <div class="row" style="gap:2px;flex-wrap:wrap">${cells}</div>
+        <div class="row" style="gap:var(--space-1);align-items:center;margin-top:var(--space-1)">
+          <span class="tiny muted">少</span>
+          ${[0, 1, 2, 3, 4].map((lv) => `<span style="display:inline-block;width:10px;height:10px;border-radius:2px;background:${HEAT_COLORS[lv]}"></span>`).join("")}
+          <span class="tiny muted">多</span>
+        </div>
+      </div>
+      ` : ""}
+    </div>
+  </section>`;
+}
+
+function view() {
+  if (state.loading && state.logs.length === 0) {
+    return `<div class="page"><div class="card"><div class="card__body">${[0, 1, 2, 3, 4].map(() => `<div class="sk-row"><div class="sk sk--circle"></div><div class="sk sk--line"></div></div>`).join("")}</div></div></div>`;
+  }
+  if (state.error && state.logs.length === 0) {
+    return `<div class="page">
+      <div class="error">
+        <div class="error__title">日志加载失败</div>
+        <div class="error__text">${esc(state.error)}</div>
+        <button class="btn btn--md btn--primary" type="button" data-act="reload">${icon("refresh", 14)} 重试</button>
+      </div>
+    </div>`;
+  }
+
+  return `<div class="page">
+  <header class="page-head">
+    <div class="page-head__text">
+      <h1 class="page-head__title">调用记录</h1>
+      <p class="page-head__desc">JSONL 日志的只读视图（不含提示词 / 响应正文 / 凭据）</p>
+    </div>
+    <div class="page-head__actions">
+      <button class="btn btn--md btn--ghost" type="button" data-act="reload">${icon("refresh", 13)} 刷新</button>
+    </div>
+  </header>
+
+  <div class="row" style="gap:var(--space-1);flex-wrap:wrap">${familyTabs()}</div>
+
+  ${usageSection()}
+
+  <section class="card">
+    <header class="card__head">
+      <div class="card__titles">
+        <div class="card__title">请求记录</div>
+        <div class="card__desc">与上方统计共用同一筛选 · 只记录元数据，不保存提示词、响应正文或凭据 · 保留最近 30 天</div>
+      </div>
+      <div class="card__actions"><span class="badge num" data-log-total>${state.total} 条</span></div>
+    </header>
+    ${state.logs.length === 0
+      ? `<div class="card__body">
+          <div class="empty">
+            <div class="empty__icon" aria-hidden="true">${icon("activity", 22)}</div>
+            <div class="empty__title">暂无记录</div>
+            <div class="empty__text">发起一次 /v1/chat/completions 或 /v1/messages 请求后，这里会出现耗时、状态和账号信息。</div>
+          </div>
+        </div>`
+      : `<div class="card__body--table">
+          <div class="dt-wrap" style="border:0;border-radius:0">
+            <table class="dt logs-tbl">
+              <thead><tr>
+                <th>时间</th><th>协议</th><th>模型 / 渠道</th><th>API Key</th><th>账号</th><th>中继</th>
+                <th>状态</th><th class="col-num">耗时</th><th class="col-num">速度</th><th class="col-num">tokens 入/出</th><th>错误</th>
+              </tr></thead>
+              <tbody>${state.logs.map(rowHtml).join("")}</tbody>
+            </table>
+          </div>
+        </div>
+        <div class="card__foot">${pagerHtml()}</div>`}
+  </section>
+</div>`;
+}
+
+function paint() {
+  if (!container) return;
+  // 搜索框焦点保持（innerHTML 重建会让输入框失焦）
+  const active = document.activeElement;
+  const searchWasFocused = active && active.id === "log-search";
+  const caret = searchWasFocused ? active.selectionStart : 0;
+  container.innerHTML = view();
+  if (searchWasFocused) {
+    const next = container.querySelector("#log-search");
+    if (next) {
+      next.focus();
+      const pos = Math.min(caret, next.value.length);
+      next.setSelectionRange(pos, pos);
+    }
+  }
+}
+
+// ════════════════════════════════════════════════════════════
+// 数据
+// ════════════════════════════════════════════════════════════
+
+/** 当前筛选参数（统计与列表**共用同一份**，保证口径一致） */
+function filterParams() {
+  const p = new URLSearchParams();
+  if (state.family !== "all") p.set("family", state.family);
+  if (state.group !== "all") p.set("group", state.group);
+  if (state.keyId !== "all") p.set("keyId", state.keyId);
+  if (state.statusClass !== "all") p.set("statusClass", state.statusClass);
+  if (state.model) p.set("model", state.model);
+  // 时间范围同时作用于列表与统计
+  if (state.from) p.set("from", state.from);
+  if (state.to) p.set("to", state.to);
+  return p;
+}
+
+async function load() {
+  const offset = (state.page - 1) * state.pageSize;
+  const fp = filterParams();
+  const params = new URLSearchParams(fp);
+  params.set("limit", String(state.pageSize));
+  params.set("offset", String(offset));
+  try {
+    const [data, stats, report] = await Promise.all([
+      apiGet(`/api/logs?${params.toString()}`),
+      apiGet(`/api/logs/stats?${fp.toString()}`).catch(() => null),
+      // 报表跟随同一个时间区间（from/to 优先于 range）：明细/统计/历史三处一个时间轴
+      apiGet(`/api/logs/report?${fp.toString()}`).catch(() => null),
+    ]);
+    state.logs = data?.logs || [];
+    state.total = data?.total || 0;
+    state.loading = false;
+    state.error = null;
+    state.stats = stats;
+    state.report = report;
+    state.families = stats?.families || [];
+    // 数据收缩后当前页可能越界，拉回最后一页
+    state.page = Math.min(state.page, Math.max(1, Math.ceil((data?.total || 0) / state.pageSize)));
+  } catch (err) {
+    state.loading = false;
+    state.error = errorMessage(err);
+    // 旧实现这里 toast.error；新页保持同样行为
+    const { toast } = await import("../toast.js");
+    toast.error(errorMessage(err));
+  }
+}
+
+function syncAutoTimer(sig) {
+  if (autoTimer) {
+    clearInterval(autoTimer);
+    autoTimer = null;
+  }
+  if (container && state.auto) {
+    autoTimer = setInterval(() => {
+      // 用户正在输入筛选时跳过，避免打字被打断
+      const active = document.activeElement;
+      if (active && (active.id === "log-search" || active.id === "log-from" || active.id === "log-to")) return;
+      load().then(paint);
+    }, 15_000);
+  }
+}
+
+// ════════════════════════════════════════════════════════════
+// 生命周期
+// ════════════════════════════════════════════════════════════
+
+export const meta = {
+  title: "调用记录",
+  subtitle: "JSONL 日志的只读视图（不含提示词 / 响应正文）",
+  eyebrow: "LOGS",
+};
+
+export async function render(target) {
+  container = target;
+  state.loading = true;
+  state.error = null;
+  paint();
+
+  bindAbort?.abort();
+  bindAbort = new AbortController();
+  const sig = { signal: bindAbort.signal };
+
+  target.addEventListener("click", async (e) => {
+    const el = e.target.closest(
+      "[data-act], [data-log-family], [data-date-preset], [data-pie-filter], [data-log-clear-group], [data-log-clear-key], [data-log-page]"
+    );
+    if (!el) return;
+
+    if (el.dataset.act === "reload") { state.loading = true; paint(); await load(); paint(); return; }
+    // 切渠道 = 新过滤，回第 1 页并立即重拉
+    if (el.dataset.logFamily) {
+      state.family = el.dataset.logFamily;
+      state.page = 1;
+      state.loading = true;
+      paint();
+      await load();
+      paint();
+      return;
+    }
+    // 快捷日期
+    if (el.dataset.datePreset) {
+      const preset = el.dataset.datePreset;
+      const range = presetRange(preset);
+      // 先置 loading：否则立刻用旧数据重绘一次，用户看到「表格没变」以为没生效
+      Object.assign(state, range, { datePreset: preset, page: 1, loading: true });
+      paint();
+      await load();
+      paint();
+      return;
+    }
+    // 饼图扇区/图例点击 = 按渠道、分组或 API Key 筛选（再点一次取消）
+    if (el.dataset.pieFilter !== undefined) {
+      const kind = el.dataset.pieKind || "provider";
+      const stateKey = kind === "group" ? "group" : kind === "key" ? "keyId" : "family";
+      const value = el.dataset.pieFilter;
+      state[stateKey] = state[stateKey] === value ? "all" : value;
+      state.page = 1;
+      state.loading = true;
+      paint();
+      await load();
+      paint();
+      return;
+    }
+    if (el.dataset.logClearGroup !== undefined) {
+      state.group = "all"; state.page = 1; state.loading = true; paint();
+      await load(); paint(); return;
+    }
+    if (el.dataset.logClearKey !== undefined) {
+      state.keyId = "all"; state.page = 1; state.loading = true; paint();
+      await load(); paint(); return;
+    }
+    // 翻页
+    if (el.dataset.logPage) {
+      const page = Number(el.dataset.logPage);
+      if (!Number.isFinite(page) || page < 1 || page === state.page) return;
+      state.page = page;
+      paint();
+      await load();
+      paint();
+      return;
+    }
+  }, sig);
+
+  target.addEventListener("change", async (e) => {
+    if (e.target.id === "log-status") {
+      state.statusClass = e.target.value; state.page = 1; state.loading = true; paint();
+      await load(); paint(); return;
+    }
+    if (e.target.dataset.logFamilySelect !== undefined) {
+      if (!e.target.value) return;
+      state.family = e.target.value; state.page = 1; state.loading = true; paint();
+      await load(); paint(); return;
+    }
+    if (e.target.id === "log-page-size") {
+      state.pageSize = Number(e.target.value) || 50; state.page = 1; paint();
+      await load(); paint(); return;
+    }
+    if (e.target.dataset.logAuto !== undefined) {
+      state.auto = e.target.checked;
+      syncAutoTimer(sig);
+      return;
+    }
+  }, sig);
+
+  target.addEventListener("input", async (e) => {
+    // 时间范围：手动改日期后清掉预设高亮（用户已脱离快捷选项）
+    if (e.target.id === "log-from") {
+      state.from = e.target.value || ""; state.datePreset = ""; state.page = 1; state.loading = true; paint();
+      await load(); paint(); return;
+    }
+    if (e.target.id === "log-to") {
+      state.to = e.target.value || ""; state.datePreset = ""; state.page = 1; state.loading = true; paint();
+      await load(); paint(); return;
+    }
+    // 模型搜索防抖后回第 1 页重新拉取
+    if (e.target.id === "log-search") {
+      state.model = e.target.value;
+      if (searchDebounce) clearTimeout(searchDebounce);
+      searchDebounce = setTimeout(async () => {
+        state.page = 1;
+        await load();
+        paint();
+      }, 350);
+    }
+  }, sig);
+
+  syncAutoTimer(sig);
+  await load();
+  paint();
+}
+
+export function destroy() {
+  if (autoTimer) clearInterval(autoTimer);
+  autoTimer = null;
+  if (searchDebounce) clearTimeout(searchDebounce);
+  searchDebounce = null;
+  if (bindAbort) { bindAbort.abort(); bindAbort = null; }
+  container = null;
+}
+
+// 供验收脚本直接调用的纯函数
+export { genMsOf, speedOf, fmtDuration, fmtSpeed, presetRange, statusClass, providerLabelOf };

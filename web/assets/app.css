@@ -2228,3 +2228,23 @@ html[data-theme="light"] .channel-logo.has-image { background: #fff; border-colo
 .icon-x:hover { background: var(--color-bg-hover); color: var(--color-ink-1); }
 .icon-x.is-danger { border-color: var(--color-danger); color: var(--color-danger); }
 .slider { display: none; }
+
+/* ────────────────────────────────────────────────────────────
+   组件 26/26：调用记录的错误列（logs 页）
+   ────────────────────────────────────────────────────────────
+   ★ 历史修复（task-13 批 3b）：
+     改前 overflow:visible + white-space:nowrap —— 文本比列宽时不换行也不省略，
+     实测列宽 239px / scrollWidth 776px / title=null：
+     内容被单元格边界硬裁，而且没有 title，用户看不到完整错误
+     ——「找一条失败请求想看原因」这条路径是断的。
+     改后：hover 有 title 全文 + 超宽显示省略号（ellipsis）。
+     为什么不改成多行：错误列表里一行一个请求，多行会把 50 行撑成上百行。
+   ──────────────────────────────────────────────────────────── */
+.logs-err {
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--font-xs);
+  color: var(--color-danger);
+}

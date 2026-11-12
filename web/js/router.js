@@ -8,7 +8,7 @@ import * as accountsNew from "./pages-v2/accounts.js";
 import * as relaysNew from "./pages-v2/relays.js";
 import * as modelsNew from "./pages-v2/models.js";
 import * as groupsNew from "./pages-v2/groups.js";
-import { render as renderLogs, destroy as destroyLogs } from "./pages/logs.js";
+import * as logsNew from "./pages-v2/logs.js";
 import { createConsolePage } from "./pages/console-pages.js";
 import * as apiKeysNew from "./pages-v2/apikeys.js";
 import * as quotasNew from "./pages-v2/quotas.js";
@@ -70,8 +70,9 @@ const ROUTES = {
     eyebrow: "GROUPS",
   },
   logs: {
-    render: renderLogs,
-    destroy: destroyLogs,
+    // 迁移完成：旧 pages/logs.js 已删，直接指向新实现（C4 批 3，2026-11）
+    render: logsNew.render,
+    destroy: logsNew.destroy,
     title: "调用记录",
     subtitle: "请求耗时、渠道、账号与状态",
     eyebrow: "REQUEST LOG",
@@ -199,7 +200,7 @@ export async function navigate() {
   // ★ 已迁完的页（无 impls）也要走 syncRouteCss("new")，否则会挂回旧 CSS
   // 迁移期名单：已迁完的页用新 CSS，其余仍用旧 CSS。
   // 名单随逐页迁移增长；13 页全迁完后删掉这套机制、index.html 直接引 app.css。
-  const MIGRATED = new Set(["overview", "settings", "accounts", "apikeys", "quotas", "relays", "models", "groups"]);
+  const MIGRATED = new Set(["overview", "settings", "accounts", "apikeys", "quotas", "relays", "models", "groups", "logs"]);
   syncRouteCss(MIGRATED.has(name) || route.impls ? "new" : "old");
   setHeading(route);
   // 把当前路由写到 <html data-route>，供 CSS 按页面类型调整内容宽度：
