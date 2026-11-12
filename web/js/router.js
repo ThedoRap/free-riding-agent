@@ -5,7 +5,7 @@ import { $ } from "./dom.js";
 import { skeletonHtml } from "./frame.js";
 import * as overviewNew from "./pages-v2/overview.js";
 import * as accountsNew from "./pages-v2/accounts.js";
-import { render as renderRelays, destroy as destroyRelays } from "./pages/relays.js";
+import * as relaysNew from "./pages-v2/relays.js";
 import { render as renderModels, destroy as destroyModels } from "./pages/models.js";
 import { render as renderGroups, destroy as destroyGroups } from "./pages/groups.js";
 import { render as renderLogs, destroy as destroyLogs } from "./pages/logs.js";
@@ -46,8 +46,9 @@ const ROUTES = {
     eyebrow: "IDENTITIES",
   },
   relays: {
-    render: renderRelays,
-    destroy: destroyRelays,
+    // 迁移完成：旧 pages/relays.js 已删，直接指向新实现（C4 批 2，2026-11）
+    render: relaysNew.render,
+    destroy: relaysNew.destroy,
     title: "中继",
     subtitle: "VPS / Cloudflare / Vercel / SOCKS 出网通道",
     eyebrow: "RELAYS",
@@ -196,7 +197,7 @@ export async function navigate() {
   // ★ 已迁完的页（无 impls）也要走 syncRouteCss("new")，否则会挂回旧 CSS
   // 迁移期名单：已迁完的页用新 CSS，其余仍用旧 CSS。
   // 名单随逐页迁移增长；13 页全迁完后删掉这套机制、index.html 直接引 app.css。
-  const MIGRATED = new Set(["overview", "settings", "accounts", "apikeys", "quotas"]);
+  const MIGRATED = new Set(["overview", "settings", "accounts", "apikeys", "quotas", "relays"]);
   syncRouteCss(MIGRATED.has(name) || route.impls ? "new" : "old");
   setHeading(route);
   // 把当前路由写到 <html data-route>，供 CSS 按页面类型调整内容宽度：

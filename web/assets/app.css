@@ -1913,3 +1913,152 @@ body.nav-open { overflow: hidden; }
 
 /* MuseWeb 的「周额度 + 永久词元」双行块 —— ui.js 的 museWebCreditBlock 产出 */
 .museweb-credit { display: flex; flex-direction: column; gap: var(--space-2); }
+
+/* ────────────────────────────────────────────────────────────
+   组件 23/24：中继页的 3 个组件（clash-panel / deploy-progress / status-pill）
+   ────────────────────────────────────────────────────────────
+   ★ 这些类名来自 web/js/components/{clash-panel,deploy-progress,status-pill}.js。
+   旧 styles.css 里有定义，新页只加载 app.css → 必须补等价定义。
+   不改组件：clash-panel 352 行是独立组件，重写只是换 class 名，
+   重新引入 352 行风险而收益为零。
+   ──────────────────────────────────────────────────────────── */
+
+/* ── 旧版面板块（.panel 系）—— 只给未迁移的组件用，新页面用 .card ── */
+.panel {
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-lg);
+  background: var(--color-bg-elev);
+  overflow: hidden;
+}
+.panel-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-4) var(--space-5);
+  border-bottom: 1px solid var(--color-line-subtle);
+}
+.panel-body { padding: var(--space-5); }
+.panel-title { font-size: var(--font-lg); font-weight: var(--weight-semibold); color: var(--color-ink-1); }
+.panel-desc { margin-top: var(--space-1); font-size: var(--font-sm); color: var(--color-ink-3); }
+
+/* ── 表单行 / 两列网格（旧组件用）── */
+.form-row { display: flex; flex-direction: column; gap: var(--space-1); min-width: 0; }
+.form-row > label { font-size: var(--font-sm); color: var(--color-ink-2); }
+.form-row > input, .form-row > textarea, .form-row > select { width: 100%; }
+.grid { display: grid; gap: var(--space-3); }
+.grid-2 { grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); }
+
+/* ── 旧按钮形态（组件内部用 .btn-primary / .btn-danger，等价 .btn--primary / .btn--danger）── */
+.btn-primary { background: var(--color-accent); border-color: var(--color-accent); color: var(--color-on-accent, #fff); }
+.btn-primary:hover { filter: brightness(1.08); }
+.btn-danger { border-color: var(--color-danger); color: var(--color-danger); }
+.btn-danger:hover { background: var(--color-danger-soft, rgba(248, 113, 113, 0.12)); }
+
+/* ── 弹层内动作条 ── */
+.modal-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-2);
+  margin-top: var(--space-4);
+}
+
+/* ── Clash 面板里的中继行（.relay-row）── */
+.relay-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-3) 0;
+  border-bottom: 1px solid var(--color-line-subtle);
+}
+.relay-row:last-child { border-bottom: 0; }
+
+/* ── 部署进度：步骤条 ── */
+.stepper { display: flex; flex-direction: column; gap: var(--space-3); }
+.step {
+  display: grid;
+  grid-template-columns: 20px 1fr auto;
+  align-items: start;
+  gap: var(--space-2);
+}
+.step-dot {
+  width: 10px; height: 10px;
+  margin-top: 5px;
+  border-radius: var(--radius-pill);
+  background: var(--color-line);
+}
+.step.is-done .step-dot { background: var(--color-success); }
+.step.is-running .step-dot { background: var(--color-accent); }
+.step.is-error .step-dot { background: var(--color-danger); }
+.step-name { font-size: var(--font-sm); font-weight: var(--weight-medium); color: var(--color-ink-1); }
+.step-body { font-size: var(--font-xs); color: var(--color-ink-3); }
+.step-detail {
+  margin-top: 2px;
+  font-family: var(--font-mono);
+  font-size: var(--font-xs);
+  color: var(--color-ink-3);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.step-status { font-size: var(--font-xs); color: var(--color-ink-3); }
+.step-status.ok { color: var(--color-success); }
+.step-status.err { color: var(--color-danger); }
+
+/* ── 部署进度：头 + 结果 ── */
+.deploy-progress-head {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  margin-bottom: var(--space-3);
+}
+.deploy-progress-title { font-size: var(--font-md); font-weight: var(--weight-semibold); color: var(--color-ink-1); }
+.deploy-progress-sub { font-size: var(--font-xs); color: var(--color-ink-3); }
+
+.deploy-outcome {
+  margin-top: var(--space-4);
+  padding: var(--space-4);
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-lg);
+  background: var(--color-bg-soft);
+}
+.deploy-outcome.is-error { border-color: var(--color-danger); }
+.deploy-outcome-title { font-size: var(--font-md); font-weight: var(--weight-semibold); color: var(--color-ink-1); }
+.deploy-outcome-msg { margin-top: var(--space-1); font-size: var(--font-sm); color: var(--color-ink-2); word-break: break-word; }
+.deploy-outcome-url {
+  display: block;
+  margin-top: var(--space-2);
+  font-family: var(--font-mono);
+  font-size: var(--font-xs);
+  color: var(--color-accent);
+  word-break: break-all;
+}
+
+.ok { color: var(--color-success); }
+.err { color: var(--color-danger); }
+
+/* ── 状态胶囊：不可达 / mock 标记 / token 尾号 ── */
+.pill-unreachable { border-color: var(--color-danger); color: var(--color-danger); }
+.token-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 var(--space-1);
+  border-radius: var(--radius-sm);
+  background: var(--color-bg-soft);
+  font-family: var(--font-mono);
+  font-size: var(--font-xs);
+  color: var(--color-ink-3);
+}
+.badge-mock {
+  display: inline-flex;
+  align-items: center;
+  height: 16px;
+  margin-left: var(--space-1);
+  padding: 0 var(--space-1);
+  border-radius: var(--radius-sm);
+  border: 1px dashed var(--color-line);
+  font-size: var(--font-xs);
+  color: var(--color-ink-4);
+}
