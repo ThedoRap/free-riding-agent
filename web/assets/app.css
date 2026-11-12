@@ -2248,3 +2248,29 @@ html[data-theme="light"] .channel-logo.has-image { background: #fff; border-colo
   font-size: var(--font-xs);
   color: var(--color-danger);
 }
+
+/* ────────────────────────────────────────────────────────────
+   统计区折叠头（logs 页方案 B）
+   ────────────────────────────────────────────────────────────
+   ★ 为什么折叠：logs 页「用量统计」原始高度 2368px，
+     把「请求记录」表格推到 1118px（视口 900）→ 首屏看不到记录。
+     数据带留在外面（一眼概览），只折叠饼图/明细/统计卡/趋势/热力。
+   ★ 折叠头必须带摘要（「120 请求 · 98.5% 成功」），
+     折叠状态下也要能一眼看到关键数字。
+   ──────────────────────────────────────────────────────────── */
+.stats-fold > summary {
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: var(--size-control-md);
+  border-top: 1px solid var(--color-line-subtle);
+  color: var(--color-ink-2);
+  font-size: var(--font-sm);
+  list-style: none;
+}
+.stats-fold > summary::-webkit-details-marker { display: none; }
+.stats-fold > summary:hover { background: var(--color-bg-hover); }
+.stats-fold > summary svg { transition: transform var(--dur-fast) var(--ease); }
+.stats-fold[open] > summary svg { transform: rotate(90deg); }
+.stats-fold__label { font-weight: var(--weight-medium); color: var(--color-ink-1); }

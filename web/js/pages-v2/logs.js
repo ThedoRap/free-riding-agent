@@ -75,7 +75,28 @@ const state = {
   report: null,
   families: [],
   auto: false,
+  /**
+   * ★ 方案 B：用量统计详情默认折叠（数据带留在外面）。
+   * 记住用户的选择（localStorage），否则用户展开一次、翻页又收起 → 反复操作。
+   */
+  statsOpen: readStatsOpen(),
 };
+
+const STATS_OPEN_KEY = "fwg-logs-stats-open";
+
+function readStatsOpen() {
+  try {
+    return localStorage.getItem(STATS_OPEN_KEY) === "1";
+  } catch {
+    return false;   // localStorage 不可用（隐私模式）→ 默认折叠
+  }
+}
+
+function writeStatsOpen(open) {
+  try {
+    localStorage.setItem(STATS_OPEN_KEY, open ? "1" : "0");
+  } catch { /* 静默跳过 */ }
+}
 
 let container = null;
 let bindAbort = null;
@@ -496,7 +517,7 @@ function usageSection() {
           </table></div>`}
     </div>`;
 
-  // 有饼图时表格折叠进 <details>：饼图回答「谁占大头」，表格回答「具体多少」
+  // 有饼图时表格折叠进 details：饼图回答「谁占大头」，表格回答「具体多少」
   const tableLazy = (title, list, nameOf) => (list.length === 0
     ? table(title, list, nameOf)
     : `<details>
@@ -565,6 +586,11 @@ function usageSection() {
     ${cell("总 tokens", fmtNum(t.totalTokens), "入 + 出", "strip__value--secondary")}
   </div>`;
 
+  // ★ 方案 B（Lead 定）：数据带留在外面，只折叠「饼图 + 明细 + 统计卡 + 趋势 + 热力」。
+  //   理由：数据带是「一眼概览」，折叠它就失去意义；而折叠统计详情能让
+  //   「请求记录」回到首屏（用户 80% 的时候是来找某条失败请求的）。
+  //   折叠头带摘要（与 stats 同源），折叠状态下也能一眼看到关键数字。
+  const summary = `用量统计 · ${fmtNum(t.requests)} 请求 · ${successRate}% 成功${t.failed ? ` · ${fmtNum(t.failed)} 失败` : ""}`;
   return `${stripHtml}<section class="card">
     <header class="card__head">
       <div class="card__titles">
@@ -576,6 +602,8 @@ function usageSection() {
     <div class="card__body">
       ${logsFilterBar()}
     </div>
+    <details class="stats-fold" data-stats-fold ${state.statsOpen ? "open" : ""}>
+      <summary class="card__body" data-stats-summary>${icon("chevron", 14)}<span class="stats-fold__label">${esc(summary)}</span><span class="tiny muted">展开看详情</span></summary>
     <div class="card__body">
       ${providerPie || groupPie || keyPie
         ? `<div class="row" style="gap:var(--space-4);align-items:flex-start;flex-wrap:wrap">
@@ -618,6 +646,7 @@ function usageSection() {
       </div>
       ` : ""}
     </div>
+    </details>
   </section>`;
 }
 
@@ -784,6 +813,17 @@ export async function render(target) {
   const sig = { signal: bindAbort.signal };
 
   target.addEventListener("click", async (e) => {
+    // ★ 方案 B：折叠头被点 → 记住状态（原生 <details> 自己负责开合）
+    if (e.target.closest("[data-stats-summary]")) {
+      const details = container.querySelector("[data-stats-fold]");
+      // click 在 toggle 之前触发，所以下次状态是 !open
+      if (details) {
+        state.statsOpen = !details.open;
+        writeStatsOpen(state.statsOpen);
+      }
+      return;
+    }
+
     const el = e.target.closest(
       "[data-act], [data-log-family], [data-date-preset], [data-pie-filter], [data-log-clear-group], [data-log-clear-key], [data-log-page]"
     );
@@ -886,6 +926,15 @@ export async function render(target) {
       }, 350);
     }
   }, sig);
+
+  target.addEventListener("toggle", (e) => {
+    // <details> 的 toggle 事件不冒泡，用 capture 在 container 上接住
+    const el = e.target;
+    if (el?.matches?.("[data-stats-fold]")) {
+      state.statsOpen = el.open;
+      writeStatsOpen(el.open);
+    }
+  }, { capture: true, signal: bindAbort.signal });
 
   syncAutoTimer(sig);
   await load();
