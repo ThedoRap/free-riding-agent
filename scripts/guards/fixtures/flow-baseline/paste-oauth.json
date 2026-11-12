@@ -5,6 +5,7 @@
   {
    "op": "get",
    "sel": "`[data-paste-provider=\"${provider}\"] [data-paste-status=\"${provider}\"]`",
+   "selIsVar": false,
    "scope": null,
    "line": 69,
    "fn": "setStatus"
@@ -30,6 +31,7 @@
   {
    "op": "get",
    "sel": "\"#login-relay-select\"",
+   "selIsVar": false,
    "scope": null,
    "line": 84,
    "fn": "selectedRelayId"
@@ -50,6 +52,7 @@
   {
    "op": "get",
    "sel": "`[data-paste-provider=\"${provider}\"]`",
+   "selIsVar": false,
    "scope": null,
    "line": 111,
    "fn": "completePasteOAuth"
@@ -57,6 +60,7 @@
   {
    "op": "get",
    "sel": "`[data-paste-callback=\"${provider}\"]`",
+   "selIsVar": false,
    "scope": "scope",
    "line": 112,
    "fn": "completePasteOAuth"

@@ -66,6 +66,12 @@ export function legacyDom(root = document) {
     setDisabled: (el, disabled) => { if (el) el.disabled = !!disabled; },
     /** 设属性（对应旧代码 `image.src = data.qrDataUrl`；二维码图片唯一用途） */
     setAttr: (el, key, value) => { if (el) el.setAttribute(key, value); },
+    /**
+     * 整体设置 className（对应旧代码 `status.className = `login-status is-xxx``）。
+     * ★ 实测 7 处。它与 toggleClass 语义不同：整体替换而非增删一个类 ——
+     *   旧代码用「整体替换」保证状态行不会残留上一次的 tone 类。
+     */
+    setClassName: (el, cls) => { if (el) el.className = cls; },
   };
 }
 
@@ -103,5 +109,6 @@ export function spyDom(root, recorder) {
     focus: (el) => { rec("focus", { path: pathOf(el) }); dom.focus(el); },
     setDisabled: (el, disabled) => { rec("setDisabled", { path: pathOf(el), disabled }); dom.setDisabled(el, disabled); },
     setAttr: (el, key, value) => { rec("setAttr", { path: pathOf(el), key, value }); dom.setAttr(el, key, value); },
+    setClassName: (el, cls) => { rec("setClassName", { path: pathOf(el), cls }); dom.setClassName(el, cls); },
   };
 }

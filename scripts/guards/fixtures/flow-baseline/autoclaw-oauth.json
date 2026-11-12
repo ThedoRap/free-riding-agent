@@ -5,6 +5,7 @@
   {
    "op": "get",
    "sel": "\"[data-acl-status]\"",
+   "selIsVar": false,
    "scope": null,
    "line": 78,
    "fn": "setStatus"
@@ -30,6 +31,7 @@
   {
    "op": "get",
    "sel": "\"[data-acl-oauth]\"",
+   "selIsVar": false,
    "scope": null,
    "line": 86,
    "fn": "startAutoclawOauth"
@@ -37,6 +39,7 @@
   {
    "op": "get",
    "sel": "\"[data-acl-vendor]\"",
+   "selIsVar": false,
    "scope": "scope",
    "line": 87,
    "fn": "startAutoclawOauth"
@@ -50,6 +53,7 @@
   {
    "op": "get",
    "sel": "\"[data-acl-captcha]\"",
+   "selIsVar": false,
    "scope": "scope",
    "line": 88,
    "fn": "startAutoclawOauth"
@@ -70,6 +74,7 @@
   {
    "op": "get",
    "sel": "\"[data-acl-oauth]\"",
+   "selIsVar": false,
    "scope": null,
    "line": 116,
    "fn": "completeAutoclawOauth"
@@ -77,6 +82,7 @@
   {
    "op": "get",
    "sel": "\"[data-acl-callback]\"",
+   "selIsVar": false,
    "scope": "scope",
    "line": 117,
    "fn": "completeAutoclawOauth"

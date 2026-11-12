@@ -105,8 +105,69 @@ function functionSpans(src) {
 // 操作提取
 // ════════════════════════════════════════════════════════════
 
+/**
+ * 把「参数变量名当选择器」的情况内联成真实字面量列表。
+ *
+ * 背景：`statusOf(card, selector, text, tone)` 内部是
+ *   `card?.querySelector(selector)` —— 提取到的是变量名 `selector`。
+ * 真正的选择器字面量在调用点：`statusOf(card, "[data-mc-status]", ...)`。
+ *
+ * 第一版直接记 "selector"，基线里看不到真实选择器 →
+ * 改造后若换了选择器，序列比对发现不了（这是真漏洞）。
+ *
+ * 修法：找到该函数的所有调用点，取对应位置的字符串字面量，聚合成
+ *   `selector{"[data-mc-status]"|"[data-mc-sms-status]"|...}`
+ * 这样「换选择器」会让这个集合变化 → 比对能抓到。
+ */
+function resolveSelector(src, rawSel, fnName) {
+  // 只处理「纯标识符」（不带引号/反引号/点号）
+  if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(rawSel)) return rawSel;
+
+  const spans = functionSpans(src);
+  const target = spans.find((s) => s.name === fnName);
+  if (!target) return rawSel;
+
+  // 取该函数的参数名列表
+  const sig = new RegExp(`(?:async\\s+)?function\\s+${fnName}\\s*\\(([^)]*)\\)`).exec(src);
+  if (!sig) return rawSel;
+  const params = sig[1].split(",").map((p) => p.trim().replace(/=.*$/, "").trim());
+  const idx = params.indexOf(rawSel);
+  if (idx < 0) return rawSel;
+
+  // 扫全文找调用点 fnName( ... )，取第 idx 个实参
+  const found = new Set();
+  const callRe = new RegExp(`\\b${fnName}\\s*\\(`, "g");
+  let m;
+  while ((m = callRe.exec(src)) !== null) {
+    const open = m.index + m[0].length - 1;
+    // 跳过函数定义自身（后面跟的是参数声明而非实参）——用「后面紧邻 { 或 ) {」粗判
+    let depth = 0;
+    let end = -1;
+    const args = [];
+    let cur = "";
+    for (let k = open; k < src.length; k++) {
+      const c = src[k];
+      if (c === "(" || c === "[" || c === "{") { depth++; if (depth === 1) continue; }
+      else if (c === ")" || c === "]" || c === "}") {
+        depth--;
+        if (depth === 0) { end = k; break; }
+      }
+      if (c === "," && depth === 1) { args.push(cur.trim()); cur = ""; continue; }
+      cur += c;
+    }
+    if (end < 0) continue;
+    const arg = args[idx];
+    if (!arg) continue;
+    // 只收字面量（双引号 / 单引号 / 反引号，且不含 ${}）
+    if (/^["'`][^"'`]*["'`]$/.test(arg) && !arg.includes("${")) found.add(arg);
+  }
+
+  if (!found.size) return rawSel;
+  return `${rawSel}{${[...found].sort().join("|")}}`;
+}
+
 /** 提取一个函数体里的所有 DOM / fetch 操作（按源码顺序） */
-function extractOpsFromBody(body, startLine, fnName) {
+function extractOpsFromBody(body, startLine, fnName, src) {
   const ops = [];
   const lines = body.split("\n");
 
@@ -119,10 +180,14 @@ function extractOpsFromBody(body, startLine, fnName) {
 
     // ── get / getAll
     for (const m of line.matchAll(/(?:document|([A-Za-z0-9_$.?]+))\s*(?:\.|\?\.)\s*querySelector(All)?\s*\(\s*([^,\n]+?)\s*\)/g)) {
+      const rawSel = String(m[3]).trim();
+      // 作用域/参数变量名（"selector" / "selectId" 等）→ 内联真实字面量
+      const resolved = resolveSelector(src, rawSel, fnName);
       found.push({
         at: m.index,
         op: m[2] ? "getAll" : "get",
-        sel: String(m[3]).trim(),
+        sel: resolved,
+        selIsVar: resolved !== rawSel,
         scope: m[1] ? "scope" : null,
         line: lineNo,
         fn: fnName,
@@ -190,10 +255,15 @@ function extractOpsFromBody(body, startLine, fnName) {
 function extractOps(src) {
   const spans = functionSpans(src);
   const ops = [];
-  for (const s of spans) {
-    // 排除视觉层（render* / Render*）
-    if (/^render|^Render/.test(s.name)) continue;
-    ops.push(...extractOpsFromBody(s.body, s.startLine, s.name));
+  // 作用域查询的 selector 常量可能来自函数参数（如 statusOf(card, selector, ...)），
+  // 源码里是 `card?.querySelector(selector)` —— 提取到的是变量名 "selector"，
+  // 而真正的选择器字面量在调用点（statusOf(card, "[data-mc-status]", ...)）。
+  // 第一版直接记 "selector"，基线里看不到真实选择器 → 改造后若换了选择器，比对发现不了。
+  // 修法：收集函数参数名 → 扫全文找该函数的调用点 → 把字面量参数内联进序列。
+  let span;
+  for (span of spans) {
+    if (/^render|^Render/.test(span.name)) continue;
+    ops.push(...extractOpsFromBody(span.body, span.startLine, span.name, src));
   }
   return ops;
 }

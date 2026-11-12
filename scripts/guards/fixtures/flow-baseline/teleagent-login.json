@@ -5,6 +5,7 @@
   {
    "op": "get",
    "sel": "`[data-ta-card=\"${provider}\"]`",
+   "selIsVar": false,
    "scope": null,
    "line": 84,
    "fn": "card"
@@ -12,6 +13,7 @@
   {
    "op": "get",
    "sel": "\"[data-ta-status]\"",
+   "selIsVar": false,
    "scope": "scope",
    "line": 88,
    "fn": "setStatus"
@@ -44,6 +46,7 @@
   {
    "op": "get",
    "sel": "\"[data-ta-phone]\"",
+   "selIsVar": false,
    "scope": "scope",
    "line": 126,
    "fn": "sendTeleagent189Sms"
@@ -64,6 +67,7 @@
   {
    "op": "get",
    "sel": "\"[data-ta-phone]\"",
+   "selIsVar": false,
    "scope": "scope",
    "line": 180,
    "fn": "submitTeleagent189Login"
@@ -77,6 +81,7 @@
   {
    "op": "get",
    "sel": "\"[data-ta-code]\"",
+   "selIsVar": false,
    "scope": "scope",
    "line": 181,
    "fn": "submitTeleagent189Login"
@@ -97,6 +102,7 @@
   {
    "op": "get",
    "sel": "\"[data-ta-callback]\"",
+   "selIsVar": false,
    "scope": "scope",
    "line": 226,
    "fn": "submitTeleagent189Callback"
@@ -110,6 +116,7 @@
   {
    "op": "get",
    "sel": "\"[data-ta-auth-status]\"",
+   "selIsVar": false,
    "scope": "scope",
    "line": 228,
    "fn": "submitTeleagent189Callback"

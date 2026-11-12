@@ -19,6 +19,7 @@
   {
    "op": "get",
    "sel": "\"[data-oa-callback]\"",
+   "selIsVar": false,
    "scope": null,
    "line": 114,
    "fn": "poll"
@@ -26,6 +27,7 @@
   {
    "op": "get",
    "sel": "\"[data-oa-card]\"",
+   "selIsVar": false,
    "scope": null,
    "line": 134,
    "fn": "repaint"
@@ -33,6 +35,7 @@
   {
    "op": "get",
    "sel": "\"[data-oa-slot]\"",
+   "selIsVar": false,
    "scope": "scope",
    "line": 136,
    "fn": "repaint"
@@ -52,6 +55,7 @@
   {
    "op": "get",
    "sel": "\"[data-oa-callback]\"",
+   "selIsVar": false,
    "scope": null,
    "line": 168,
    "fn": "completeOfficeAceWithCallback"
@@ -72,6 +76,7 @@
   {
    "op": "get",
    "sel": "\"[data-oa-status]\"",
+   "selIsVar": false,
    "scope": null,
    "line": 200,
    "fn": "setStatus"

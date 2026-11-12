@@ -4,7 +4,8 @@
  "ops": [
   {
    "op": "get",
-   "sel": "selector",
+   "sel": "selector{\"[data-mc-sms-status]\"|\"[data-mc-status]\"|\"[data-mc-wechat-status]\"}",
+   "selIsVar": true,
    "scope": "scope",
    "line": 54,
    "fn": "statusOf"
@@ -30,6 +31,7 @@
   {
    "op": "get",
    "sel": "`[data-mc-provider=\"${provider}\"]`",
+   "selIsVar": false,
    "scope": null,
    "line": 68,
    "fn": "switchMonkeycodeTab"
@@ -37,6 +39,7 @@
   {
    "op": "getAll",
    "sel": "\"[data-mc-tab]\"",
+   "selIsVar": false,
    "scope": "scope",
    "line": 70,
    "fn": "switchMonkeycodeTab"
@@ -58,6 +61,7 @@
   {
    "op": "getAll",
    "sel": "\"[data-mc-pane]\"",
+   "selIsVar": false,
    "scope": "scope",
    "line": 71,
    "fn": "switchMonkeycodeTab"
@@ -78,6 +82,7 @@
   {
    "op": "get",
    "sel": "`[data-mc-provider=\"${provider}\"]`",
+   "selIsVar": false,
    "scope": null,
    "line": 75,
    "fn": "submitMonkeycodeLogin"
@@ -85,6 +90,7 @@
   {
    "op": "get",
    "sel": "\"[data-mc-email]\"",
+   "selIsVar": false,
    "scope": "scope",
    "line": 77,
    "fn": "submitMonkeycodeLogin"
@@ -98,6 +104,7 @@
   {
    "op": "get",
    "sel": "\"[data-mc-password]\"",
+   "selIsVar": false,
    "scope": "scope",
    "line": 78,
    "fn": "submitMonkeycodeLogin"
@@ -111,6 +118,7 @@
   {
    "op": "get",
    "sel": "\"[data-mc-submit]\"",
+   "selIsVar": false,
    "scope": "scope",
    "line": 80,
    "fn": "submitMonkeycodeLogin"
@@ -137,6 +145,7 @@
   {
    "op": "get",
    "sel": "'[data-mc-provider=\"monkeycode\"]'",
+   "selIsVar": false,
    "scope": null,
    "line": 98,
    "fn": "sendMonkeycodeSms"
@@ -144,6 +153,7 @@
   {
    "op": "get",
    "sel": "\"[data-mc-phone]\"",
+   "selIsVar": false,
    "scope": "scope",
    "line": 99,
    "fn": "sendMonkeycodeSms"
@@ -157,6 +167,7 @@
   {
    "op": "get",
    "sel": "\"[data-mc-sms-send]\"",
+   "selIsVar": false,
    "scope": "scope",
    "line": 101,
    "fn": "sendMonkeycodeSms"
@@ -183,6 +194,7 @@
   {
    "op": "get",
    "sel": "'[data-mc-provider=\"monkeycode\"]'",
+   "selIsVar": false,
    "scope": null,
    "line": 115,
    "fn": "submitMonkeycodeSmsLogin"
@@ -190,6 +202,7 @@
   {
    "op": "get",
    "sel": "\"[data-mc-phone]\"",
+   "selIsVar": false,
    "scope": "scope",
    "line": 116,
    "fn": "submitMonkeycodeSmsLogin"
@@ -203,6 +216,7 @@
   {
    "op": "get",
    "sel": "\"[data-mc-sms-code]\"",
+   "selIsVar": false,
    "scope": "scope",
    "line": 117,
    "fn": "submitMonkeycodeSmsLogin"
@@ -216,6 +230,7 @@
   {
    "op": "get",
    "sel": "\"[data-mc-sms-submit]\"",
+   "selIsVar": false,
    "scope": "scope",
    "line": 119,
    "fn": "submitMonkeycodeSmsLogin"
@@ -242,6 +257,7 @@
   {
    "op": "get",
    "sel": "'[data-mc-provider=\"monkeycode\"]'",
+   "selIsVar": false,
    "scope": null,
    "line": 136,
    "fn": "startMonkeycodeWechat"
@@ -256,6 +272,7 @@
   {
    "op": "get",
    "sel": "\"[data-mc-qr-wrap]\"",
+   "selIsVar": false,
    "scope": "scope",
    "line": 143,
    "fn": "startMonkeycodeWechat"
@@ -263,6 +280,7 @@
   {
    "op": "get",
    "sel": "\"[data-mc-qr]\"",
+   "selIsVar": false,
    "scope": "scope",
    "line": 144,
    "fn": "startMonkeycodeWechat"

@@ -5,6 +5,7 @@
   {
    "op": "get",
    "sel": "`#${selectId}`",
+   "selIsVar": false,
    "scope": null,
    "line": 86,
    "fn": "currentLoginRelayId"
