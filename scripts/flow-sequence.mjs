@@ -252,7 +252,112 @@ function extractOpsFromBody(body, startLine, fnName, src) {
   return ops;
 }
 
-function extractOps(src) {
+/**
+ * 把改造后的 dom.* 调用**文本归一化**回旧形态，再交给旧形态提取器。
+ *
+ * ★ 为什么走这条路（前三次失败的原因）
+ *   ① 让提取器同时认两种形态 → 重复计数（43 → 53）
+ *   ② 用「已消费区间」去重 → 区间吞掉嵌套调用（43 → 46，少了 data(mcTab)）
+ *   ③ 逐规则正则重写 → 正则不知道括号配对，dom.show 的 value 里含 dom.data 时切错
+ * 根因都是「让一套规则理解两种语法」或「用正则切嵌套调用」。
+ *
+ * 本方案：从最内层向外重写。每轮找最后一个 dom.<method>(，括号配对取实参，
+ * 顶层逗号切分，按映射表重写；重复直到行里没有 dom.*。
+ * dom.value(dom.get(...)) 会先重写 dom.get、再重写 dom.value —— 天然正确。
+ *
+ * ★ 限制：只处理单行调用。多行调用保持原样（改造前后都多行，比对仍一致）。
+ */
+function normalizeToOldForm(src) {
+  if (!/dom\./.test(src)) return src;   // 旧形态源码原样返回（零开销）
+  return src.split("\n").map(normalizeLine).join("\n");
+}
+
+/** 一行内的 dom.* 调用从内向外重写 */
+function normalizeLine(line) {
+  let out = line;
+  let guard = 0;
+  // 正则常量：直接写在源码里，不经模板字符串拼接（避免转义被吃掉）
+  const RE_CALL = /\bdom\.([A-Za-z]+)\s*\(/g;
+  const RE_ANY = /\bdom\.[A-Za-z]+\s*\(/;
+  while (RE_ANY.test(out) && guard++ < 50) {
+    // 找最后一个（最内层/最靠右）dom.<method>(
+    const matches = [...out.matchAll(RE_CALL)];
+    if (!matches.length) break;
+    const m = matches[matches.length - 1];
+    const method = m[1];
+    const openIdx = m.index + m[0].length - 1;
+    const closeIdx = findMatchParen(out, openIdx);
+    if (closeIdx < 0) break;
+    const inner = out.slice(openIdx + 1, closeIdx);
+    const args = splitTopLevel(inner);
+    const rewritten = rewrite(method, args);
+    if (rewritten === null) break;   // 未知方法：不再动，避免死循环
+    out = out.slice(0, m.index) + rewritten + out.slice(closeIdx + 1);
+  }
+  return out;
+}
+
+/** 找 openIdx 处 '(' 的配对 ')' */
+function findMatchParen(text, openIdx) {
+  let depth = 0;
+  let quote = null;
+  for (let i = openIdx; i < text.length; i++) {
+    const c = text[i];
+    if (quote) { if (c === quote && text[i - 1] !== "\\") quote = null; continue; }
+    if (c === '"' || c === "'" || c === "`") { quote = c; continue; }
+    if (c === "(") depth++;
+    else if (c === ")") { depth--; if (depth === 0) return i; }
+  }
+  return -1;
+}
+
+/** 按映射表把一次 dom.<method>(args) 重写成旧形态文本；未知方法返回 null */
+function rewrite(method, args) {
+  switch (method) {
+    case "get":      return `${args.length > 1 ? args[1] : "document"}?.querySelector(${args[0]})`;
+    case "getAll":   return `${args.length > 1 ? args[1] : "document"}?.querySelectorAll(${args[0]})`;
+    case "value":    return `${args[0]}?.value`;
+    case "setText":      return `${args[0]}.textContent = ${args[1]}`;
+    case "setHTML":      return `${args[0]}.innerHTML = ${args[1]}`;
+    case "show":         return `${args[0]}.hidden = ${args[1]}`;
+    case "setClassName": return `${args[0]}.className = ${args[1]}`;
+    case "setDisabled":  return `${args[0]}.disabled = ${args[1]}`;
+    case "setValue":     return `${args[0]}.value = ${args[1]}`;
+    case "setAttr":      return `${args[0]}.${stripQuotes(args[1])} = ${args[2]}`;
+    case "toggleClass":  return `${args[0]}.classList.toggle(${args[1]}, ${args[2]})`;
+    case "data":         return `${args[0]}.dataset[${args[1]}]`;
+    case "on":           return `${args[0]}.addEventListener(${args[1]}, ${args[2]})`;
+    default: return null;
+  }
+}
+
+function stripQuotes(s) {
+  const m = /^["'`]([A-Za-z0-9_-]+)["'`]/.exec(String(s).trim());
+  return m ? m[1] : String(s).trim();
+}
+
+/** 顶层逗号切分（忽略字符串/模板内与嵌套括号内的逗号） */
+function splitTopLevel(s) {
+  const out = [];
+  let depth = 0;
+  let cur = "";
+  let quote = null;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (quote) { cur += c; if (c === quote && s[i - 1] !== "\\") quote = null; continue; }
+    if (c === '"' || c === "'" || c === "`") { quote = c; cur += c; continue; }
+    if (c === "(" || c === "[" || c === "{") { depth++; cur += c; continue; }
+    if (c === ")" || c === "]" || c === "}") { depth--; cur += c; continue; }
+    if (c === "," && depth === 0) { out.push(cur.trim()); cur = ""; continue; }
+    cur += c;
+  }
+  out.push(cur.trim());
+  return out;
+}
+
+function extractOps(rawSrc) {
+  // ★ 先归一化：新形态 dom.* → 旧形态文本，然后再用同一套提取规则
+  const src = normalizeToOldForm(rawSrc);
   const spans = functionSpans(src);
   const ops = [];
   // 作用域查询的 selector 常量可能来自函数参数（如 statusOf(card, selector, ...)），

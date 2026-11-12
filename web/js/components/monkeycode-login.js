@@ -1,8 +1,23 @@
+/**
+ * monkeycode-login.js 改造（C2a-B）
+ *
+ * ── 改造原则（Lead 的三条硬要求）
+ * ① 只把 DOM 访问方式换掉，其余一行不动（不改文案、不改流程顺序、不改错误处理）
+ * ② 不传 ctx 时走 legacyDom，旧页面行为逐行等价
+ * ③ 每个流程函数签名末尾加 `ctx`（可选），内部 `const dom = ctx?.dom ?? legacyDom()`
+ *
+ * ── 为什么每个函数内部都 `?? legacyDom()`，而不是模块级一个
+ * 模块级 `let dom = legacyDom()` 在 import 期就执行 → 会触碰 document。
+ * 这个模块被 tests 导入（dom-adapter.test.js 不导它，但 flow-sequence 静态读它），
+ * 而且 C2b 之后 pages-v2 会 import 它。函数内取保证「调用时才碰 DOM」。
+ */
+
 import { apiPost } from "../api.js";
 import { esc } from "../dom.js";
 import { icon } from "../icons.js";
 import { toast } from "../toast.js";
 import { loginShell, loginStatus, loginPoints, currentLoginRelayId } from "./login-ui.js";
+import { legacyDom } from "./dom-adapter.js";
 
 let busy = false;
 let wechatBusy = false;
@@ -50,12 +65,12 @@ export function renderMonkeycodeLoginCard(provider) {
   });
 }
 
-function statusOf(card, selector, text, tone = "") {
-  const status = card?.querySelector(selector);
+function statusOf(card, selector, text, tone = "", dom = legacyDom()) {
+  const status = dom.get(selector, card);
   if (!status) return;
-  status.hidden = !text;
-  status.textContent = text || "";
-  status.className = `login-status${tone ? ` is-${tone}` : ""}`;
+  dom.show(status, !!text);
+  dom.setText(status, text || "");
+  dom.setClassName(status, `login-status${tone ? ` is-${tone}` : ""}`);
 }
 
 function runToastError(err) {
@@ -64,87 +79,92 @@ function runToastError(err) {
   return message;
 }
 
-export function switchMonkeycodeTab(provider, tab) {
-  const card = document.querySelector(`[data-mc-provider="${provider}"]`);
+export function switchMonkeycodeTab(provider, tab, ctx) {
+  const dom = ctx?.dom ?? legacyDom();
+  const card = dom.get(`[data-mc-provider="${provider}"]`);
   if (!card) return;
-  for (const button of card.querySelectorAll("[data-mc-tab]")) button.classList.toggle("active", button.dataset.mcTab === tab);
-  for (const pane of card.querySelectorAll("[data-mc-pane]")) pane.hidden = pane.dataset.mcPane !== tab;
+  for (const button of dom.getAll("[data-mc-tab]", card)) dom.toggleClass(button, "active", dom.data(button, "mcTab") === tab);
+  for (const pane of dom.getAll("[data-mc-pane]", card)) dom.show(pane, dom.data(pane, "mcPane") === tab);
 }
 
-export async function submitMonkeycodeLogin(provider, onSuccess) {
-  const card = document.querySelector(`[data-mc-provider="${provider}"]`);
+export async function submitMonkeycodeLogin(provider, onSuccess, ctx) {
+  const dom = ctx?.dom ?? legacyDom();
+  const card = dom.get(`[data-mc-provider="${provider}"]`);
   if (!card || busy) return;
-  const email = card.querySelector("[data-mc-email]")?.value.trim() || "";
-  const password = card.querySelector("[data-mc-password]")?.value || "";
+  const email = dom.value(dom.get("[data-mc-email]", card)).trim() || "";
+  const password = dom.value(dom.get("[data-mc-password]", card)) || "";
   if (!email || !password) return toast.error("请填写邮箱与密码");
-  const button = card.querySelector("[data-mc-submit]");
+  const button = dom.get("[data-mc-submit]", card);
   busy = true;
-  if (button) button.disabled = true;
-  statusOf(card, "[data-mc-status]", "正在完成验证码并登录…");
+  dom.setDisabled(button, true);
+  statusOf(card, "[data-mc-status]", "正在完成验证码并登录…", "", dom);
   try {
     const data = await apiPost("/api/accounts/monkeycode/login", { provider, email, password, relayId: currentLoginRelayId() });
-    statusOf(card, "[data-mc-status]", "登录成功，账号已入池", "success");
+    statusOf(card, "[data-mc-status]", "登录成功，账号已入池", "success", dom);
     toast.success("MonkeyCode 账号已加入账号池");
     onSuccess?.(data?.account);
   } catch (err) {
-    statusOf(card, "[data-mc-status]", runToastError(err), "failed");
+    statusOf(card, "[data-mc-status]", runToastError(err), "failed", dom);
   } finally {
     busy = false;
-    if (button) button.disabled = false;
+    dom.setDisabled(button, false);
   }
 }
 
-export async function sendMonkeycodeSms() {
-  const card = document.querySelector('[data-mc-provider="monkeycode"]');
-  const phone = card?.querySelector("[data-mc-phone]")?.value.trim() || "";
+export async function sendMonkeycodeSms(ctx) {
+  const dom = ctx?.dom ?? legacyDom();
+  const card = dom.get('[data-mc-provider="monkeycode"]');
+  const phone = dom.value(dom.get("[data-mc-phone]", card)).trim() || "";
   if (!phone) return toast.error("请先填写手机号");
-  const button = card.querySelector("[data-mc-sms-send]");
-  if (button) button.disabled = true;
-  statusOf(card, "[data-mc-sms-status]", "正在发送验证码…");
+  const button = dom.get("[data-mc-sms-send]", card);
+  dom.setDisabled(button, true);
+  statusOf(card, "[data-mc-sms-status]", "正在发送验证码…", "", dom);
   try {
     await apiPost("/api/accounts/monkeycode/phone/send", { phone, relayId: currentLoginRelayId() });
-    statusOf(card, "[data-mc-sms-status]", "验证码已发送，请查收短信", "success");
+    statusOf(card, "[data-mc-sms-status]", "验证码已发送，请查收短信", "success", dom);
   } catch (err) {
-    statusOf(card, "[data-mc-sms-status]", runToastError(err), "failed");
+    statusOf(card, "[data-mc-sms-status]", runToastError(err), "failed", dom);
   } finally {
-    if (button) button.disabled = false;
+    dom.setDisabled(button, false);
   }
 }
 
-export async function submitMonkeycodeSmsLogin(onSuccess) {
-  const card = document.querySelector('[data-mc-provider="monkeycode"]');
-  const phone = card?.querySelector("[data-mc-phone]")?.value.trim() || "";
-  const code = card?.querySelector("[data-mc-sms-code]")?.value.trim() || "";
+export async function submitMonkeycodeSmsLogin(onSuccess, ctx) {
+  const dom = ctx?.dom ?? legacyDom();
+  const card = dom.get('[data-mc-provider="monkeycode"]');
+  const phone = dom.value(dom.get("[data-mc-phone]", card)).trim() || "";
+  const code = dom.value(dom.get("[data-mc-sms-code]", card)).trim() || "";
   if (!phone || !code) return toast.error("请填写手机号与短信验证码");
-  const button = card.querySelector("[data-mc-sms-submit]");
-  if (button) button.disabled = true;
-  statusOf(card, "[data-mc-sms-status]", "正在验证并登录…");
+  const button = dom.get("[data-mc-sms-submit]", card);
+  dom.setDisabled(button, true);
+  statusOf(card, "[data-mc-sms-status]", "正在验证并登录…", "", dom);
   try {
     const data = await apiPost("/api/accounts/monkeycode/phone/login", { phone, code, relayId: currentLoginRelayId() });
-    statusOf(card, "[data-mc-sms-status]", "登录成功，账号已入池", "success");
+    statusOf(card, "[data-mc-sms-status]", "登录成功，账号已入池", "success", dom);
     toast.success("MonkeyCode 账号已加入账号池");
     onSuccess?.(data?.account);
   } catch (err) {
-    statusOf(card, "[data-mc-sms-status]", runToastError(err), "failed");
+    statusOf(card, "[data-mc-sms-status]", runToastError(err), "failed", dom);
   } finally {
-    if (button) button.disabled = false;
+    dom.setDisabled(button, false);
   }
 }
 
-export async function startMonkeycodeWechat(onSuccess) {
+export async function startMonkeycodeWechat(onSuccess, ctx) {
+  const dom = ctx?.dom ?? legacyDom();
   if (wechatBusy) return;
-  const card = document.querySelector('[data-mc-provider="monkeycode"]');
+  const card = dom.get('[data-mc-provider="monkeycode"]');
   if (!card) return;
   wechatBusy = true;
-  statusOf(card, "[data-mc-wechat-status]", "正在获取二维码…");
+  statusOf(card, "[data-mc-wechat-status]", "正在获取二维码…", "", dom);
   try {
     const relayId = currentLoginRelayId();
     const data = await apiPost("/api/accounts/monkeycode/wechat/start", { relayId });
-    const wrap = card.querySelector("[data-mc-qr-wrap]");
-    const image = card.querySelector("[data-mc-qr]");
-    if (image) image.src = data.qrDataUrl;
-    if (wrap) wrap.hidden = false;
-    statusOf(card, "[data-mc-wechat-status]", "请使用微信扫码并确认登录");
+    const wrap = dom.get("[data-mc-qr-wrap]", card);
+    const image = dom.get("[data-mc-qr]", card);
+    dom.setAttr(image, "src", data.qrDataUrl);
+    dom.show(wrap, true);
+    statusOf(card, "[data-mc-wechat-status]", "请使用微信扫码并确认登录", "", dom);
     const flowId = data.flowId;
     const deadline = Date.now() + 10 * 60_000;
     let networkErrors = 0;
@@ -157,15 +177,15 @@ export async function startMonkeycodeWechat(onSuccess) {
       } catch (err) {
         networkErrors += 1;
         if (networkErrors >= 3) throw err;
-        statusOf(card, "[data-mc-wechat-status]", `网络波动，正在重试（${networkErrors}/3）…`);
+        statusOf(card, "[data-mc-wechat-status]", `网络波动，正在重试（${networkErrors}/3）…`, "", dom);
         continue;
       }
       if (polled.status === "waiting" || polled.status === "scanned") {
-        statusOf(card, "[data-mc-wechat-status]", polled.status === "scanned" ? "已扫码，请在微信里确认" : "等待扫码…");
+        statusOf(card, "[data-mc-wechat-status]", polled.status === "scanned" ? "已扫码，请在微信里确认" : "等待扫码…", "", dom);
         continue;
       }
       if (polled.status === "ok") {
-        statusOf(card, "[data-mc-wechat-status]", "登录成功，账号已入池", "success");
+        statusOf(card, "[data-mc-wechat-status]", "登录成功，账号已入池", "success", dom);
         toast.success("MonkeyCode 账号已加入账号池");
         onSuccess?.(polled.account);
         break;
@@ -174,7 +194,7 @@ export async function startMonkeycodeWechat(onSuccess) {
     }
     throw new Error("二维码已过期，请重新获取");
   } catch (err) {
-    statusOf(card, "[data-mc-wechat-status]", runToastError(err), "failed");
+    statusOf(card, "[data-mc-wechat-status]", runToastError(err), "failed", dom);
   } finally {
     wechatBusy = false;
   }
