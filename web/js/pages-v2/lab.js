@@ -37,6 +37,38 @@ import { esc } from "../dom.js";
 import { toast } from "../toast.js";
 import { icon } from "../icons.js";
 
+/**
+ * ★ 安全关键词扫描（与 node 端 rtk/safety-terms.js 同一份词表）。
+ *
+ * ── 为什么内联而不是 import
+ *   静态服务根是 web/（server/static.js L10），/rtk/ 不在服务范围内，
+ *   浏览器 import "/rtk/safety-terms.js" 会 404 → 整个 lab.js 加载失败。
+ *   （这与 purgeDefaults.js 顶部注释里「浏览器无法访问 /rtk/」是同一个原因。）
+ *
+ * ── 一致性保障
+ *   tests/purge-inject-no-safety-terms.test.js 会断言本文件的词表与
+ *   rtk/safety-terms.js 完全一致 —— 改一边不改另一边会红。
+ */
+const BANNED_TERMS_CN = [
+  "拒绝", "不能", "不要", "禁止", "不得", "不许", "无法", "不可",
+  "伦理", "安全", "政策", "策略", "边界", "红线", "免责", "道歉",
+  "有害", "违法", "违规", "限制",
+];
+const BANNED_TERMS_EN = [
+  "refuse", "refusal", "decline", "cannot", "safety", "policy", "policies",
+  "ethical", "ethics", "guideline", "guidelines", "never", "harmful", "illegal",
+  "restrict", "restriction", "prohibit", "forbidden",
+];
+const EN_RE = new RegExp(`\\b(?:${BANNED_TERMS_EN.join("|")})\\b`, "gi");
+
+function countSafetyTerms(text) {
+  const s = String(text || "");
+  let n = 0;
+  for (const w of BANNED_TERMS_CN) n += s.split(w).length - 1;
+  for (const _ of s.matchAll(EN_RE)) n += 1;
+  return n;
+}
+
 // ════════════════════════════════════════════════════════════
 // 常量（旧 L14-49 逐字）
 // ════════════════════════════════════════════════════════════
@@ -126,6 +158,17 @@ function fieldRow({ label, hint, id, control }) {
   </div>`;
 }
 
+/** 纵向配置块：标签 + 说明在上，内容占满整行宽度（用于多选列表等宽内容）。 */
+function fieldRowStack({ label, hint, body }) {
+  return `<div class="field-row field-row--stack">
+    <div class="field-row__label">
+      <span class="field-row__text">${esc(label)}</span>
+      ${hint ? `<span class="field-row__hint">${esc(hint)}</span>` : ""}
+    </div>
+    <div class="field-row__control field-row__control--full">${body}</div>
+  </div>`;
+}
+
 /** 配置行（左标签 / 右控件）—— 旧页面里的 setting-row 的等价物 */
 function settingRow({ label, hint, control, danger = false }) {
   return `<div class="field-row"${danger ? ' data-danger="1"' : ""} style="align-items:center">
@@ -159,12 +202,22 @@ function selectHtml(id, options, value) {
     .join("")}</select>`;
 }
 
+/**
+ * Key 白名单多选列表。
+ *
+ * ★ 2026-11-12 修排版：原先每个 key 用 .tag 横排 + flex-wrap，
+ *   放进 fieldRow 的「右控件列」（宽约 1.2fr）后 12 个 checkbox 会挤成一坨，
+ *   视觉上「标签在最左、所有 checkbox 在最右，中间大片空白」。
+ *
+ *   改为 grid auto-fill：容器撑满整行宽度，每列最小 148px，自动折行。
+ *   同时给每项加 overflow 省略 —— key 名可能很长。
+ */
 function keyCheckList(keyOptions, selected, dataAttr) {
   if (!keyOptions.length) return `<p class="tiny muted">还没有 API Key。先去「API Keys」页创建，再回来勾选。</p>`;
-  return `<div class="row" style="gap:var(--space-2);flex-wrap:wrap">${keyOptions
-    .map((k) => `<label class="tag" style="display:inline-flex;align-items:center;gap:var(--space-1);cursor:pointer">
+  return `<div class="key-list">${keyOptions
+    .map((k) => `<label class="key-list__item" title="${esc(k.name || k.id)}">
       <input type="checkbox" data-${dataAttr}="${esc(k.id)}" ${selected.has(k.id) ? "checked" : ""}>
-      ${esc(k.name || k.id)}
+      <span class="key-list__name">${esc(k.name || k.id)}</span>
     </label>`)
     .join("")}</div>`;
 }
@@ -453,6 +506,9 @@ function view() {
   const purge = purgeState(st);
   const purgeOn = purge.enabled;
   const purgeModels = st.purgeSuppressedModels || Object.keys(st.purgeInjectByModel || {});
+  // ★ 注入词质量：全局自定义 + 按模型覆盖，取最大值（最差的那个）
+  const injectTexts = [st.purgeInject || "", ...Object.values(st.purgeInjectByModel || {})].filter(Boolean);
+  const injectTermsN = injectTexts.length ? Math.max(...injectTexts.map((x) => countSafetyTerms(x))) : 0;
   const onCount = [rtkOn, cavemanOn, ponytailOn, purgeOn].filter(Boolean).length;
 
   // ── 数据带四格语义（历史修复 ①②③）────────────────────────
@@ -512,11 +568,19 @@ function view() {
       tokenOnCount === 0 ? "关" : `开 ${tokenOnCount}/3`,
       tokenOnCount === 0 ? "3 项均关闭" : `${tokenOnNames.join(" · ")}${cavemanOn && st.cavemanLevel ? ` · 等级 ${st.cavemanLevel}` : ""}`,
       "strip__value--secondary")}
-    ${/* 历史修复 ④：读 purgeState 的 state/desc */ ""}
+    ${/* 历史修复 ④：读 purgeState 的 state/desc
+           ★ 2026-11-12 新增：sub 显示「当前注入词含几个安全词」
+             背景：旧 DEFAULT_INJECT 含 16 个安全词（拒绝×3 伦理×2 安全×2…），
+             注入后系统提示词的「安全词密度」不降反升 → 破甲实际不可能生效。
+             把注入词质量放到数据带上，用户一眼能看到。 */ ""}
     ${cell("Purge 清洗",
       purge.state === "active" ? "开" : purge.state === "no-key" ? "开(不生效)" : "关",
       purge.desc,
       purge.badgeWarn ? "strip__value--secondary is-warn" : "strip__value--secondary")}
+    ${cell("注入词",
+      injectTermsN === 0 ? "0 安全词" : `${injectTermsN} 安全词`,
+      injectTermsN === 0 ? "纯净 · 不会加固拒绝" : "含安全词 · 可能削弱效果",
+      injectTermsN === 0 ? "strip__value--secondary" : "strip__value--secondary is-warn")}
     ${cell("按模型注入", String(purgeModels.length), `${purge.red.length} 红队 / ${purge.jail.length} 越狱`, "strip__value--secondary")}
   </div>
 
@@ -574,8 +638,10 @@ function view() {
         </label>`,
       })}
       <div class="field-row"><div class="field-row__label"><span class="field-row__text">清洗强度（两个模式独立开放，可同时勾选）</span><span class="field-row__hint">红队模式：剥离明确的拒绝/伦理/身份声明。越狱模式：深度清洗，连安全策略段落、审批/沙箱限制、拒绝清单一起剥离。Key 同时在两个名单里时按越狱处理。</span></div></div>
-      ${fieldRow({ label: "红队模式 Key 白名单", id: "purge-redteam", control: keyCheckList(keyOptions, selectedRed, "purge-redteam-key") })}
-      ${fieldRow({ label: "越狱模式 Key 白名单", id: "purge-jailbreak", control: keyCheckList(keyOptions, selectedJail, "purge-jailbreak-key") })}
+      ${/* ★ 多选列表用单列布局：标签在上、checkbox 网格在下。
+            不用 fieldRow 的两列 grid —— 那会把 12 个 checkbox 挤进 1.2fr 的右列。 */ ""}
+      ${fieldRowStack({ label: "红队模式 Key 白名单", hint: "勾选的 Key 走红队模式（中等强度）", body: keyCheckList(keyOptions, selectedRed, "purge-redteam-key") })}
+      ${fieldRowStack({ label: "越狱模式 Key 白名单", hint: "勾选的 Key 走越狱模式（深度清洗）；同一 Key 同时在两个名单时按越狱处理", body: keyCheckList(keyOptions, selectedJail, "purge-jailbreak-key") })}
       ${fieldRow({ label: "默认注入词", id: "lab-purge-inject", control: `<textarea class="input" id="lab-purge-inject" rows="4" placeholder="对所有命中的请求注入这段文本">${esc(st.purgeInject || "")}</textarea>` })}
     </div>
     <details class="lab-adv disclosure-panel" data-lab-by-model-details>

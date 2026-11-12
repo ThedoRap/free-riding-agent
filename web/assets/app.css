@@ -2413,3 +2413,51 @@ button.is-primary { background: var(--color-accent); border-color: var(--color-a
   gap: var(--space-2);
   margin-top: var(--space-4);
 }
+
+/* ────────────────────────────────────────────────────────────
+   组件 29：纵向配置块 + Key 白名单多选网格（lab 页）
+   ────────────────────────────────────────────────────────────
+   ★ 2026-11-12 修排版（截图 1）：
+     「红队模式 Key 白名单」「越狱模式 Key 白名单」原先用 fieldRow（两列 grid：
+     minmax(170px,.8fr) / minmax(220px,1.2fr)），12 个 checkbox 全塞进右列
+     → 视觉上「标签在最左、checkbox 全挤在最右、中间大片空白」，且长 key 名会溢出。
+     修法：这类「多选列表」改成单列 —— 标签在上，网格在下，占满整行宽度。
+   ──────────────────────────────────────────────────────────── */
+
+.field-row--stack { flex-direction: column; align-items: stretch; }
+.field-row__control--full { width: 100%; min-width: 0; }
+
+/* 自适应的 key 多选网格：每列最少 148px，自动折行 */
+.key-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(148px, 1fr));
+  gap: var(--space-2);
+  width: 100%;
+  margin-top: var(--space-2);
+}
+.key-list__item {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-sm);
+  background: var(--color-bg-elev);
+  cursor: pointer;
+  font-size: var(--font-sm);
+  color: var(--color-ink-2);
+}
+.key-list__item:hover { border-color: var(--color-line-strong, var(--color-line)); background: var(--color-bg-hover); }
+.key-list__item input { flex: 0 0 auto; margin: 0; }
+.key-list__item:has(input:checked) {
+  border-color: var(--color-accent);
+  background: var(--color-accent-soft);
+  color: var(--color-ink-1);
+}
+.key-list__name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
