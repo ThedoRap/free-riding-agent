@@ -2062,3 +2062,169 @@ body.nav-open { overflow: hidden; }
   font-size: var(--font-xs);
   color: var(--color-ink-4);
 }
+
+/* ────────────────────────────────────────────────────────────
+   组件 25/26：模型目录（models 页）
+   ────────────────────────────────────────────────────────────
+   ★ 三个已知问题的 CSS 依据（styles.css 原文搬入，task-13 修过，重写会回归）
+     ① 折叠头必须 32px —— channelLogo(family, 20) 返回 34px 盒子会把它撑到 34；
+        用 --logo-size:30px !important + padding:4px 把盒压到 30（图标仍是 20px）
+     ② 图标 20×20（channelLogo 的 size 参数传 20）
+     ③ 渠道列单渠道行带 logo（size 14 → 28px 盒），多渠道行纯文本
+   ──────────────────────────────────────────────────────────── */
+
+/* 渠道 logo（channel-logos.js 的产物；旧 styles.css L1374-1401） */
+.channel-logo {
+  display: inline-grid;
+  place-items: center;
+  flex: 0 0 auto;
+  border-radius: var(--radius-md);
+  background: var(--logo-bg, rgba(148, 163, 184, 0.12));
+  border: 1px solid color-mix(in srgb, var(--logo-color, #94a3b8) 30%, transparent);
+  color: var(--logo-color, #94a3b8);
+  line-height: 0;
+  overflow: hidden;
+}
+.channel-logo svg { display: block; }
+.channel-logo.has-image {
+  width: var(--logo-size);
+  height: var(--logo-size);
+  background: rgba(255, 255, 255, 0.9);
+  border-color: rgba(255, 255, 255, 0.16);
+  padding: 5px;
+  box-sizing: border-box;
+}
+.channel-logo.has-image img { width: 100%; height: 100%; object-fit: contain; display: block; }
+html[data-theme="light"] .channel-logo.has-image { background: #fff; border-color: rgba(15, 23, 42, 0.08); }
+
+/* ★★ 已知问题 ①：折叠头 32px，logo 盒必须压到 30
+   channelLogo(family, 20) 返回 size+14 = 34px 的盒子，会把 32px 折叠头撑到 34。
+   实测四种写法：
+     --logo-size 28（icon 20 + pad 4）→ 折叠头 32、盒 28 ✓
+     --logo-size 24（icon 16 + pad 4）→ 折叠头 32、盒 24
+     padding 归零（盒仍是 34）        → 折叠头 34 ✗ 没用
+   只缩 padding 不改盒子没用（盒子尺寸由 --logo-size 决定），所以必须覆盖 --logo-size。
+   尺寸推导（目标：图标仍是 20px，只缩小白边）：
+     盒 34 / padding 5 / border 1 → 图标 22px（加 logo 之前的样子）
+     盒 28 / padding 5 / border 1 → 图标 16px（第一版修过头）
+     盒 30 / padding 4 / border 1 → 图标 20px  ← 目标
+   盒 30 < 折叠头 min-height 32 → 折叠头回到 32。
+   --logo-size 必须 !important：channelLogo() 把它写在元素内联 style 上。 */
+.disclosure .channel-logo,
+.mdl-fold .channel-logo { --logo-size: 30px !important; }
+.disclosure .channel-logo.has-image,
+.mdl-fold .channel-logo.has-image { padding: 4px; }
+
+/* ★ 已知问题 ③：渠道列 —— 单渠道行带 logo（14 → 28px 盒），行高 44 不撑高 */
+.mdl-ch { font-size: var(--font-xs); color: var(--color-ink-2); white-space: nowrap; }
+.mdl-ch .channel-logo { vertical-align: middle; margin-right: 6px; }
+.mdl-ch-name { vertical-align: middle; }
+
+/* 模型表 */
+.mdl-tbl tbody td { height: 44px; }
+.mdl-name { width: 320px; max-width: 320px; }
+.mdl-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mdl-id {
+  font-family: var(--font-mono);
+  font-size: var(--font-xs);
+  color: var(--color-ink-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mdl-rate .num { font-family: var(--font-mono); }
+.mdl-tags { white-space: nowrap; }
+.mdl-none { color: var(--color-ink-3); }
+.mdl-hint { font-size: var(--font-xs); color: var(--color-ink-3); opacity: 0.9; }
+.mdl-caret { width: 12px; flex: 0 0 auto; font-size: var(--font-xs); color: var(--color-ink-3); }
+.mdl-sec { margin-bottom: var(--space-3); }
+.mdl-search { display: flex; align-items: center; gap: var(--space-2); }
+
+/* 标签筛选栏 */
+.model-tagbar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  padding: var(--space-2) 0;
+}
+.model-tagbar-label { display: inline-flex; align-items: center; gap: var(--space-1); font-size: var(--font-xs); color: var(--color-ink-3); }
+.tab-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  height: var(--size-control-sm);
+  padding: 0 var(--space-2);
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-pill);
+  background: var(--color-bg-elev);
+  font-size: var(--font-xs);
+  color: var(--color-ink-2);
+  cursor: pointer;
+}
+.tab-chip.active { border-color: var(--color-accent); background: var(--color-accent-soft); color: var(--color-accent); }
+.tab-chip .tab-count { color: var(--color-ink-3); }
+.model-filter-echo { display: inline-flex; align-items: center; gap: var(--space-1); font-size: var(--font-xs); color: var(--color-ink-2); }
+.model-filter-echo.is-idle { color: var(--color-ink-4); }
+.model-filter-echo-label { color: var(--color-ink-3); }
+.tag-active-filter { border-color: var(--color-accent); color: var(--color-accent); }
+.model-sort { display: inline-flex; align-items: center; gap: var(--space-1); }
+.model-channel-tabs { display: flex; gap: var(--space-1); flex-wrap: wrap; }
+
+/* 旧 tabs 组（models 页的 tabHtml 用它） */
+.tabs { display: flex; gap: var(--space-1); flex-wrap: wrap; }
+.tab {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  height: var(--size-control-sm);
+  padding: 0 var(--space-2);
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-elev);
+  font-size: var(--font-xs);
+  color: var(--color-ink-2);
+  cursor: pointer;
+}
+.tab.active { border-color: var(--color-accent); background: var(--color-accent-soft); color: var(--color-accent); }
+.tab .tab-count { color: var(--color-ink-3); }
+
+/* 分组 CRUD 里的成员 chip / 账户卡（groupPanel 用） */
+.tag-cu { border-color: var(--color-line); }
+.tag { display: inline-flex; align-items: center; gap: 2px; height: 18px; padding: 0 var(--space-1); border-radius: var(--radius-sm); border: 1px solid var(--color-line); background: var(--color-bg-soft); font-size: var(--font-xs); color: var(--color-ink-2); }
+.bdg { display: inline-flex; align-items: center; height: 20px; padding: 0 var(--space-2); border-radius: var(--radius-pill); border: 1px solid var(--color-line); background: var(--color-bg-soft); font-size: var(--font-xs); color: var(--color-ink-2); }
+.bdg.is-plain { background: transparent; }
+.bdg.is-muted { color: var(--color-ink-3); }
+.account-card { border: 1px solid var(--color-line); border-radius: var(--radius-lg); background: var(--color-bg-elev); display: flex; gap: var(--space-3); }
+.account-main { flex: 1 1 auto; min-width: 0; }
+.account-top { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; }
+.account-name { font-size: var(--font-sm); font-weight: var(--weight-semibold); color: var(--color-ink-1); }
+.account-meta { margin-top: var(--space-1); display: flex; gap: var(--space-1); flex-wrap: wrap; }
+.account-side { display: flex; align-items: center; gap: var(--space-2); padding: 0 var(--space-3) 0 0; }
+
+/* 刷新结果弹层里的表格 + modal-message */
+.modal-message { font-size: var(--font-sm); color: var(--color-ink-2); margin-bottom: var(--space-3); }
+.table { width: 100%; border-collapse: collapse; font-size: var(--font-sm); }
+.table thead th { padding: var(--space-2); text-align: left; font-size: var(--font-xs); color: var(--color-ink-3); border-bottom: 1px solid var(--color-line); }
+.table tbody td { padding: var(--space-2); border-bottom: 1px solid var(--color-line-subtle); }
+
+/* 搜索框 / 堆叠容器 / 旧 pnl（groupPanel 仍用） */
+.search-box { display: flex; align-items: center; gap: var(--space-2); flex: 1 1 240px; min-width: 0; }
+.search-box input { flex: 1 1 auto; min-width: 0; }
+.stack { display: flex; flex-direction: column; gap: var(--space-4); }
+.is-sm { height: var(--size-control-sm); padding: 0 var(--space-2); font-size: var(--font-xs); }
+.is-primary { background: var(--color-accent); border-color: var(--color-accent); color: var(--color-on-accent, #fff); }
+.icon-x {
+  display: inline-grid;
+  place-items: center;
+  width: 28px; height: 28px;
+  padding: 0;
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-sm);
+  background: var(--color-bg-elev);
+  color: var(--color-ink-2);
+  cursor: pointer;
+}
+.icon-x:hover { background: var(--color-bg-hover); color: var(--color-ink-1); }
+.icon-x.is-danger { border-color: var(--color-danger); color: var(--color-danger); }
+.slider { display: none; }
