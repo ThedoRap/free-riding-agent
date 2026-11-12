@@ -2313,3 +2313,103 @@ button.is-primary { background: var(--color-accent); border-color: var(--color-a
 .lab-adv > summary::-webkit-details-marker { display: none; }
 .lab-adv > summary:hover { background: var(--color-bg-hover); }
 .stats-fold__label { font-weight: var(--weight-medium); color: var(--color-ink-1); }
+
+/* ────────────────────────────────────────────────────────────
+   组件 28：弹层（components/modal.js）
+   ────────────────────────────────────────────────────────────
+   ★ 2026-11-12 修复：app.css 里**整套 modal 样式都不存在**
+     （.modal-overlay / .modal / .modal-header / .modal-title / .modal-body
+       / .modal-close / .modal-sub / .modal-actions / .modal-message 全部缺失）
+
+   实测症状（截图 3）：添加账号弹层打开后
+     · 背景页面完全没有变暗（没有遮罩）
+     · 弹层是白底直接贴在页面上，右侧页面内容仍可见
+
+   根因：modal.js 生成的 DOM 结构是对的（class 名都对），
+        但 app.css 没有对应样式 → 浏览器按块级元素默认渲染。
+        task-8 曾在 styles.css 里修过，重写新设计语言时整套漏了。
+
+   z-index：overlay 必须高于侧栏（--z-header）与 toast 之下。
+   ──────────────────────────────────────────────────────────── */
+
+.modal-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-modal, 1000);
+  display: grid;
+  place-items: center;
+  padding: var(--space-4);
+  background: rgba(2, 6, 23, 0.55);
+  backdrop-filter: blur(2px);
+  animation: modal-fade-in var(--dur-fast) var(--ease);
+}
+@keyframes modal-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+.modal {
+  display: flex;
+  flex-direction: column;
+  width: min(560px, 100%);
+  max-height: calc(100vh - 2 * var(--space-4));
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-lg);
+  background: var(--color-bg-elev);
+  box-shadow: var(--shadow-3);
+  overflow: hidden;
+}
+.modal--md { width: min(800px, 100%); }
+.modal--lg { width: min(1240px, 100%); }
+
+.modal-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-4) var(--space-5);
+  border-bottom: 1px solid var(--color-line-subtle);
+}
+.modal-title {
+  font-size: var(--font-lg);
+  font-weight: var(--weight-semibold);
+  color: var(--color-ink-1);
+}
+.modal-sub {
+  margin-top: var(--space-1);
+  font-size: var(--font-sm);
+  color: var(--color-ink-3);
+}
+.modal-close {
+  display: inline-grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  flex: 0 0 auto;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-ink-3);
+  cursor: pointer;
+}
+.modal-close:hover { background: var(--color-bg-hover); color: var(--color-ink-1); }
+
+.modal-body {
+  padding: var(--space-5);
+  overflow-y: auto;
+  min-height: 0;
+}
+.modal-message {
+  font-size: var(--font-sm);
+  color: var(--color-ink-2);
+  line-height: 1.6;
+}
+
+.modal-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-2);
+  margin-top: var(--space-4);
+}
