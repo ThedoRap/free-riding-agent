@@ -148,18 +148,67 @@ export function openLink(text, href, attrs = "") {
  * data-card-kind="import" 让「数卡片」不依赖 class（旧代码 renderImportCard
  * 也带 login-card class，导致「登录卡数出来是 2」）。
  */
-export function importCard({ title, desc = "", provider, tokenLabel = "API Key", placeholder = "", extraFields = "" }) {
+export function importCard({
+  title,
+  desc = "",
+  provider,
+  tokenLabel = "API Key",
+  placeholder = "",
+  extraFields = "",
+  apiKeyOnly = false,
+  hideRefresh = false,
+  deviceIdField = false,
+}) {
+  // ★ 新旧锚点并存（C3 迁移期要求）
+  //   旧锚点：data-provider / data-import-field / data-import-submit
+  //           —— 旧组件的 import handler 与测试读它们（DOM 契约，不是视觉）
+  //   新锚点：data-act="import-submit" + data-import-provider
+  //           —— 新弹层的 dispatch 读它们
+  //   ★ 并存依赖「单一接线方」：迁移期只有新弹层在跑，旧 handler 不在页面里，
+  //     不会双发 POST。
+  const tokenField = `<div class="field-row">
+    <div class="field-row__label"><label class="field-row__text" for="import-token-${esc(provider)}">${esc(tokenLabel)}</label></div>
+    <div class="field-row__control">
+      <textarea class="input" id="import-token-${esc(provider)}" rows="3" data-import-field="accessToken" placeholder="${esc(placeholder || "粘贴凭据")}"></textarea>
+    </div>
+  </div>`;
+
+  const refreshField = (apiKeyOnly || hideRefresh) ? "" : `<div class="field-row">
+    <div class="field-row__label">
+      <label class="field-row__text" for="import-refresh-${esc(provider)}">refresh_token</label>
+      <span class="field-row__hint">可选，提供后可自动续期</span>
+    </div>
+    <div class="field-row__control">
+      <textarea class="input" id="import-refresh-${esc(provider)}" rows="2" data-import-field="refreshToken" placeholder="粘贴 refresh_token"></textarea>
+    </div>
+  </div>`;
+
+  const deviceField = deviceIdField ? `<div class="field-row">
+    <div class="field-row__label">
+      <label class="field-row__text" for="import-device-${esc(provider)}">device_id</label>
+      <span class="field-row__hint">可选，AutoClaw 设备 ID，留空自动派生</span>
+    </div>
+    <div class="field-row__control">
+      <input class="input" id="import-device-${esc(provider)}" type="text" data-import-field="deviceId" placeholder="留空自动派生">
+    </div>
+  </div>` : "";
+
+  const labelField = `<div class="field-row">
+    <div class="field-row__label">
+      <label class="field-row__text" for="import-label-${esc(provider)}">备注名</label>
+      <span class="field-row__hint">可选</span>
+    </div>
+    <div class="field-row__control">
+      <input class="input" id="import-label-${esc(provider)}" type="text" data-import-field="label" maxlength="64" placeholder="例如：主账号">
+    </div>
+  </div>`;
+
   return loginCardShell({
     title,
     desc,
     kind: "import",
-    body: `${inputRow({
-      id: `import-token-${provider}`,
-      label: tokenLabel,
-      placeholder,
-      type: "password",
-      autocomplete: "off",
-    })}${extraFields}`,
-    actions: `${primaryBtn("导入", "import-submit", `data-import-provider="${esc(provider)}"`)}`,
+    attrs: `data-provider="${esc(provider)}"`,
+    body: `${tokenField}${refreshField}${deviceField}${labelField}${extraFields}`,
+    actions: `${primaryBtn("导入", "import-submit", `data-import-provider="${esc(provider)}" data-import-submit="${esc(provider)}"`)}`,
   });
 }

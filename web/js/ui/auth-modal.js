@@ -63,6 +63,35 @@ export function providerTabsHtml(family, activeProvider) {
 }
 
 /**
+ * 导入卡的附加字段（按 provider 定制）
+ *
+ * ★ 只有 OpenDesign 有：它聊天用 API Key，但查额度需要控制台 Cookie。
+ *   旧实现在 renderImportCard 的 options.extraFields 里放这两个字段，
+ *   这里逐字保留 name —— opendesign.test.js 断言的就是它们。
+ */
+function importExtraFieldsOf(provider) {
+  if (provider !== "opendesign") return "";
+  return `<div class="field-row">
+    <div class="field-row__label">
+      <label class="field-row__text" for="import-od-session-${esc(provider)}">控制台 Cookie</label>
+      <span class="field-row__hint">可选，查额度用；不填也能聊天</span>
+    </div>
+    <div class="field-row__control">
+      <textarea class="input" id="import-od-session-${esc(provider)}" rows="2" data-import-field="odSession" placeholder="登录 open-design.ai/cloud 后 F12 → Request Headers → Cookie 整段粘贴"></textarea>
+    </div>
+  </div>
+  <div class="field-row">
+    <div class="field-row__label">
+      <label class="field-row__text" for="import-od-workspace-${esc(provider)}">workspaceId</label>
+      <span class="field-row__hint">可选，留空自动取 workspaces/current</span>
+    </div>
+    <div class="field-row__control">
+      <input class="input" id="import-od-workspace-${esc(provider)}" type="text" data-import-field="odWorkspaceId" placeholder="留空自动取 workspaces/current">
+    </div>
+  </div>`;
+}
+
+/**
  * 弹层 B 的完整内容。
  *
  * @param {string} family
@@ -95,7 +124,10 @@ export function authModalHtml(family, provider, flow = {}) {
       title: `${meta?.familyLabel || active} · 导入 API Key`,
       desc: "该渠道只支持粘贴 API Key 导入，没有浏览器登录流程",
       provider: active,
+      tokenLabel: "API Key",
       placeholder: "粘贴 API Key",
+      apiKeyOnly: true,
+      extraFields: importExtraFieldsOf(active),
     });
   } else {
     card = loginCardFor(active, flow);
@@ -107,7 +139,9 @@ export function authModalHtml(family, provider, flow = {}) {
       title: "或手动粘贴凭据",
       desc: "登录流程走不通时，可直接粘贴 accessToken / Cookie",
       provider: active,
+      tokenLabel: "accessToken",
       placeholder: "粘贴凭据",
+      extraFields: importExtraFieldsOf(active),
     })
     : "";
 

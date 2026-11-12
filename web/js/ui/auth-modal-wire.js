@@ -21,6 +21,9 @@ import { catalogHtml, authModalHtml, defaultProviderOf } from "../ui/auth-modal.
 import { providerMeta, FAMILIES } from "../data/channels.js";
 import { adapterDom } from "../data/dom-compat.js";
 import { toast } from "../toast.js";
+import { apiPost } from "../core/api.js";
+import { API_KEY_ONLY } from "../data/channels.js";
+import { currentLoginRelayId, IMPORT_RELAY_SELECT_ID } from "../components/login-ui.js";
 
 // 7 个有真实流程的 provider 的流程函数（动态 import 避免循环依赖）
 const FLOW_MODULES = {
@@ -113,6 +116,55 @@ async function dispatch(act, btn, onLogin) {
       }
       for (const pane of card.querySelectorAll("[data-mc-pane]")) dom.show(pane, dom.data(pane, "mcPane") === mode);
       for (const pane of card.querySelectorAll("[data-orca-pane]")) dom.show(pane, dom.data(pane, "orcaPane") === mode);
+    }
+    return;
+  }
+
+  // ══════════════════════════════════════════════════════
+  // 导入（import-submit）：所有 provider 通用，不走 FLOW_MODULES
+  // ══════════════════════════════════════════════════════
+  // ★ 这是「act 白名单里有、dispatch 里没有」的缺口（C3 前补齐）。
+  //   body 与旧 pages/accounts.js L3490-3510 逐字一致。
+  if (act === "import-submit") {
+    const dom = adapterDom();
+    const card = dom.get(`[data-provider="${provider}"]`);
+    const field = (name) => dom.value(dom.get(`[data-import-field="${name}"]`, card)).trim() || "";
+    const accessToken = field("accessToken");
+    const refreshToken = field("refreshToken");
+    const deviceId = field("deviceId");
+    const odSession = field("odSession");
+    const odWorkspaceId = field("odWorkspaceId");
+    const label = field("label");
+    const apiKeyOnly = API_KEY_ONLY.has(provider);
+    if (!accessToken) {
+      toast.error("凭据不能为空");
+      return;
+    }
+    btn.disabled = true;
+    try {
+      await apiPost("/api/accounts", {
+        provider,
+        accessToken,
+        refreshToken: refreshToken || undefined,
+        label: label || undefined,
+        relayId: currentLoginRelayId() || currentLoginRelayId(IMPORT_RELAY_SELECT_ID),
+        ...((deviceId || apiKeyOnly || odSession || odWorkspaceId) ? {
+          meta: {
+            ...(deviceId ? { deviceId } : {}),
+            ...(apiKeyOnly ? { authStyle: "x-api-key", loginVia: "manual-apikey" } : {}),
+            ...(odSession ? { session: odSession } : {}),
+            ...(odWorkspaceId ? { workspaceId: odWorkspaceId } : {}),
+          },
+        } : {}),
+      });
+      toast.success("账号已导入");
+      // 清空导入表单，方便紧接着导入第二个号（无需刷新页面）
+      for (const f of card.querySelectorAll("[data-import-field]")) f.value = "";
+      onLogin?.(null, provider);
+    } catch (err) {
+      toast.error(err?.message || "导入失败");
+    } finally {
+      btn.disabled = false;
     }
     return;
   }
