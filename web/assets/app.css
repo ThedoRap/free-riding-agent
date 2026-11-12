@@ -2213,7 +2213,14 @@ html[data-theme="light"] .channel-logo.has-image { background: #fff; border-colo
 .search-box input { flex: 1 1 auto; min-width: 0; }
 .stack { display: flex; flex-direction: column; gap: var(--space-4); }
 .is-sm { height: var(--size-control-sm); padding: 0 var(--space-2); font-size: var(--font-xs); }
-.is-primary { background: var(--color-accent); border-color: var(--color-accent); color: var(--color-on-accent, #fff); }
+/* ★ 2026-11-12 修复：原先这里是一条裸的 .is-primary 规则
+     .is-primary { background: accent; color: #fff; }
+   它会命中**任何**带 is-primary 的元素 —— 包括 .strip__value.is-primary
+   （数据带主指标格）→ 实测总览页「账号 47」「服务 在线」两格被整格刷成色块，
+   值文本变成白字压在色块上，"覆盖 20 个渠道" 等 sub 也被挤进色块。
+   修法：限定到按钮（这是它原本唯一正当的用途）。 */
+.btn.is-primary,
+button.is-primary { background: var(--color-accent); border-color: var(--color-accent); color: var(--color-on-accent, #fff); }
 .icon-x {
   display: inline-grid;
   place-items: center;
