@@ -4,7 +4,7 @@ import { $ } from "./dom.js";
 // （router 已 import pages，pages 再 import router 就成环）。
 import { skeletonHtml } from "./frame.js";
 import * as overviewNew from "./pages-v2/overview.js";
-import { render as renderAccounts, destroy as destroyAccounts } from "./pages/accounts.js";
+import * as accountsNew from "./pages-v2/accounts.js";
 import { render as renderRelays, destroy as destroyRelays } from "./pages/relays.js";
 import { render as renderModels, destroy as destroyModels } from "./pages/models.js";
 import { render as renderGroups, destroy as destroyGroups } from "./pages/groups.js";
@@ -38,8 +38,9 @@ const ROUTES = {
     eyebrow: "WORKSPACE",
   },
   accounts: {
-    render: renderAccounts,
-    destroy: destroyAccounts,
+    // 迁移完成：旧 pages/accounts.js 已删，直接指向新实现（C3，2026-11）
+    render: accountsNew.render,
+    destroy: accountsNew.destroy,
     title: "账号",
     subtitle: "管理各 provider 账号、渠道与登录",
     eyebrow: "IDENTITIES",
@@ -193,7 +194,7 @@ export async function navigate() {
   // ★ 已迁完的页（无 impls）也要走 syncRouteCss("new")，否则会挂回旧 CSS
   // 迁移期名单：已迁完的页用新 CSS，其余仍用旧 CSS。
   // 名单随逐页迁移增长；13 页全迁完后删掉这套机制、index.html 直接引 app.css。
-  const MIGRATED = new Set(["overview", "settings"]);
+  const MIGRATED = new Set(["overview", "settings", "accounts"]);
   syncRouteCss(MIGRATED.has(name) || route.impls ? "new" : "old");
   setHeading(route);
   // 把当前路由写到 <html data-route>，供 CSS 按页面类型调整内容宽度：

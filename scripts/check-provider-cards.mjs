@@ -44,10 +44,86 @@ const getArg = (name, dflt) => {
   return i >= 0 && argv[i + 1] ? argv[i + 1] : dflt;
 };
 const BASE = getArg("base", "http://127.0.0.1:8799");
-const MODE = getArg("mode", "old");   // old | demo
+const MODE = getArg("mode", "demo");   // 只支持 demo（见下方 --mode old 的处理）
 const JSON_OUT = argv.includes("--json");
 const OUT = getArg("out", "");
 const CHROME = getArg("chrome", "C:/Program Files/Google/Chrome/Application/chrome.exe");
+
+// ══════════════════════════════════════════════════════════
+// ★ --mode old 已删除（C3，2026-11）
+// ──────────────────────────────────────────────────────────
+// 删 pages/accounts.js 后，「旧实现」这个被测对象不存在了。
+// 如果保留分支，--mode old 会永远 exit 2（页面打不开），而没人知道为什么。
+// 所以：显式报「旧实现已删除」并 exit 2（工具失败，不是产品缺陷）。
+if (MODE === "old") {
+  console.error("★ 旧的 --mode old 已删除（C3 完成时移除）");
+  console.error("");
+  console.error("  原因：web/js/pages/accounts.js 已在 C3 删除，");
+  console.error("        ROUTES.accounts.impl 指向 pages-v2/accounts.js。");
+  console.error("        「旧实现」不再是被测对象，保留分支只会永远 exit 2。");
+  console.error("");
+  console.error("  现在只有 --mode demo（真实 #/accounts 页面 + 弹层）。用法：");
+  console.error("    node scripts/check-provider-cards.mjs --base http://127.0.0.1:8799 --mode demo");
+  console.error("");
+  console.error("  ★ 这是工具失败（exit 2），不是产品缺陷（exit 1）。");
+  process.exit(2);
+}
+if (MODE !== "demo") {
+  console.error(`★ 未知 mode="${MODE}"（只支持 demo）`);
+  process.exit(2);
+}
+
+// ══════════════════════════════════════════════════════════
+// 登录可用分派表（静态读取，不点页面）
+// ──────────────────────────────────────────────────────────
+// ★ 为什么需要这一列
+//   「卡片可达」只验渲染（有 data-card-kind / 有 login-start 按钮）。
+//   实测教训：codebuddy-cn 卡片可达 ✓，但它一度不在任何分派表中
+//   → 点「登录」只 toast「暂未接入」，是功能缺失，而旧检查报「✓ 达标」。
+//   → 指标名与判据必须写明「验的是哪一层」。
+//
+// 判定来源（三处，取自代码事实）：
+//   ① FLOW_MODULES 的 key（ui/auth-modal-wire.js）—— 11 个精细流程
+//   ② START_ENDPOINTS 的 key（accounts/login-actions.js）—— 17 个通用调度
+//   ③ wire 里显式的 provider === "..." 分支 —— 多步端点 / 独立组件
+// ══════════════════════════════════════════════════════════
+const WIRE_SRC = existsSync(join(ROOT, "web/js/ui/auth-modal-wire.js"))
+  ? readFileSync(join(ROOT, "web/js/ui/auth-modal-wire.js"), "utf8").replace(/\r\n/g, "\n")
+  : "";
+const ACTIONS_SRC = existsSync(join(ROOT, "web/js/accounts/login-actions.js"))
+  ? readFileSync(join(ROOT, "web/js/accounts/login-actions.js"), "utf8").replace(/\r\n/g, "\n")
+  : "";
+
+/** 从源码块里抓 key（形如 key: () => … 或 key: { path: … }） */
+function keysOf(src, startMark, endMark) {
+  if (!src) return [];
+  const a = src.indexOf(startMark);
+  if (a < 0) return [];
+  const b = endMark ? src.indexOf(endMark, a) : -1;
+  const seg = src.slice(a, b > 0 ? b : a + 4000);
+  return [...new Set([...seg.matchAll(/["']?([a-z0-9-]+)["']?\s*:\s*(?:\(\)\s*=>|\{)/g)].map((m) => m[1]))];
+}
+
+const FLOW_KEYS = keysOf(WIRE_SRC, "const FLOW_MODULES = {", "};");
+const ENDPOINT_KEYS = keysOf(ACTIONS_SRC, "export const START_ENDPOINTS = Object.freeze({", "});");
+const OAUTH_PROVIDERS = ["codebuddy-cn", "codebuddy-intl"];
+// wire 里的显式 provider 分支（多步 / 独立组件）
+const EXPLICIT = [...new Set([...WIRE_SRC.matchAll(/provider\s*===\s*"([a-z0-9-]+)"/g)].map((m) => m[1]))];
+
+/**
+ * 该 provider 是否「登录可用」。
+ * @returns {"ok" | "n/a" | "missing"}  n/a = apiKeyOnly（只走导入）
+ */
+function loginAvailableOf(provider, apiKeyOnly) {
+  // custom 是「渠道管理」不是「添加账号」，没有登录流程也不该有
+  if (provider === "custom") return "excluded";
+  if (apiKeyOnly) return "n/a";
+  if (FLOW_KEYS.includes(provider)) return "ok";
+  if (ENDPOINT_KEYS.includes(provider)) return "ok";
+  if (OAUTH_PROVIDERS.includes(provider)) return "ok";
+  if (EXPLICIT.includes(provider)) return "ok";
+  return "missing";
+}
 
 // ══════ 从旧代码提取 FAMILIES（family → providers + 标记）
 // 新 demo 也复用这份清单：它是一个「声明」，不是「从 DOM 猜」。
@@ -72,11 +148,12 @@ if (MODE === "demo") {
     return `  ${fam}: {\n    label: "${v.label}",\n    channels: [${v.chans.join(", ")}],\n    ${apiKeyOnly ? "apiKeyOnly: true," : ""}\n    ${fam === "custom" ? "custom: true," : ""}\n  },`;
   }).join("\n");
 } else {
-  const ACC_PATH = join(ROOT, "web/js/pages/accounts.js");
-  const ACC = readFileSync(ACC_PATH, "utf8").replace(/\r\n/g, "\n");
-  const famStart = ACC.indexOf("const FAMILIES");
-  const famEnd = ACC.indexOf("\nconst ", famStart + 20);
-  famSeg = ACC.slice(famStart, famEnd > 0 ? famEnd : famStart + 20000);
+  // ★ C3：旧 pages/accounts.js 已删除，这条分支是死代码。
+  //   保留它会在删文件后 readFileSync 抛 ENOENT（看起来像工具坏了）。
+  //   MODE 现在只有 demo，永远走不到这里；显式报错以免将来有人重新引入 old 模式。
+  console.error("★ 内部错误：MODE 不是 demo 却走到了「读旧 FAMILIES」分支");
+  console.error("   旧 pages/accounts.js 已在 C3 删除。这不该发生，请报 bug。");
+  process.exit(2);
 }
 
 const FAMILIES = [];
@@ -219,8 +296,8 @@ const BASELINE = Object.freeze({
   //   而那不是产品退化 —— 会驱使人去查一个不存在的问题。
   //   这正是本 commit 要防的「假阳性」，只是换了个位置。
   reachableByMode: Object.freeze({
-    demo: 41,        // 新实现（auth-demo.html）：41/41 全达标
-    old: 31,         // 旧实现（pages/accounts.js）：✓31 / ✗9 / ⚠1（已知缺陷，未修）
+    // ★ C3：old 基线已随旧实现一起删除（删了被测对象，基线就失去意义）
+    demo: 41,
   }),
 });
 
@@ -326,6 +403,8 @@ async function run() {
         verdict = "✓ 达标";
       }
 
+      const loginAvail = loginAvailableOf(provider, factApiKeyOnly);
+
       rows.push({
         provider,
         family: f.family,
@@ -338,6 +417,7 @@ async function run() {
         markedApiKeyOnly,
         factApiKeyOnly,
         verdict,
+        loginAvail,
         note: f.providers.length > 1 ? `弹层 tab ${tabCount}/${f.providers.length}` : "",
       });
     }
@@ -353,6 +433,16 @@ async function run() {
   const noEntry = rows.filter((r) => r.verdict === "✗ 无任何入口").length;
   const notExposed = rows.filter((r) => r.verdict === "✗ 多provider未暴露").length;
   const mismatched = rows.filter((r) => r.verdict === "⚠ 标记与事实不一致").length;
+  // ★ 三层指标必须分开报（Lead 拍板的判据）
+  const apiKeyOnlyRows = rows.filter((r) => r.factApiKeyOnly);
+  // ★ custom 不是 provider（它是「渠道管理」页，没有登录流程也不该有）
+  //   把它算进「登录可用」分母会造成永久假阴性。
+  const loginRows = rows.filter((r) => !r.factApiKeyOnly && r.provider !== "custom");
+  const cardOkRows = rows.filter((r) => r.verdict !== "✗ 无任何入口");
+  const loginOk = loginRows.filter((r) => r.loginAvail === "ok").length;
+  const loginMissing = loginRows.filter((r) => r.loginAvail === "missing");
+  // 「卡片可达 ✓ 但登录可用 ✗ 且非 apiKeyOnly」= 功能缺失（不是通过）
+  const functionalGap = loginMissing.filter((r) => cardOkRows.includes(r));
 
   // ── 假阳性兜底：全部 ✗ 不可能是真实产品状态
   //   ★ 即使加载阶段那条漏了，这条也能兜住。
@@ -403,21 +493,35 @@ async function run() {
       mode: MODE, base: BASE,
       baseline: { providers: BASELINE.providers, reachable: BASELINE.reachableByMode[MODE], mode: MODE },
       total, ok, noEntry, notExposed, mismatched,
+      cardOk: cardOkRows.length, loginOk, loginTotal: loginRows.length,
+      apiKeyOnlyTotal: apiKeyOnlyRows.length, functionalGap: functionalGap.map((r) => r.provider),
       baselineOk: baselineProblems.length === 0,
       rows, pageErrs,
     }, null, 1));
   } else {
     console.log(`provider 卡片可达性检查  mode=${MODE}  base=${BASE}`);
     console.log("─".repeat(104));
-    console.log("provider              family         登录卡 导入卡 登录按钮 弹层tab  判定");
+    console.log("provider              family         卡片可达  登录可用  登录卡 导入卡 弹层tab  判定");
     for (const r of rows) {
+      const cardOk = r.verdict === "✓ 达标" ? "✓" : "✗";
+      const loginCell = r.loginAvail === "ok" ? "✓" : (r.loginAvail === "n/a" ? "n/a" : (r.loginAvail === "excluded" ? "—" : "✗"));
       const tab = r.tabCount != null ? `${r.tabFound && r.tabCount ? "✓" : r.tabCount > 1 ? "?" : "-"}${r.note ? " " + r.note : ""}` : "-";
       console.log(
-        `${String(r.provider).padEnd(21)} ${String(r.family).padEnd(15)} ${String(r.loginCards ?? "-").padStart(5)} ${String(r.importForms ?? "-").padStart(6)} ${String(r.loginBtns ?? "-").padStart(8)} ${String(tab).padStart(10)}  ${r.verdict}`
+        `${String(r.provider).padEnd(21)} ${String(r.family).padEnd(15)} ${cardOk.padStart(8)} ${loginCell.padStart(9)} ${String(r.loginCards ?? "-").padStart(7)} ${String(r.importForms ?? "-").padStart(7)} ${String(tab).padStart(10)}  ${r.verdict}`
       );
     }
     console.log("─".repeat(104));
-    console.log(`provider ${total} 个：✓ ${ok}   ✗ 无入口 ${noEntry}   ✗ 多provider未暴露 ${notExposed}   ⚠ 标记不一致 ${mismatched}`);
+    console.log(`provider ${total} 个：✓ 卡片可达 ${ok}   ✗ 无入口 ${noEntry}   ✗ 多provider未暴露 ${notExposed}   ⚠ 标记不一致 ${mismatched}`);
+    console.log("");
+    console.log("★ 三层指标（必须分开读，不能把它们合并成「通过」）：");
+    console.log(`  ① 卡片可达（验渲染：有 data-card-kind 元素）        ${cardOkRows.length} / ${total}`);
+    console.log(`  ② 登录可用（验流程：在分派表里有对应分支）          ${loginOk} / ${loginRows.length}（apiKeyOnly ${apiKeyOnlyRows.length} 个标 n/a）`);
+    console.log(`  ③ 导入可用（apiKeyOnly 渠道必须有 importCard）      ${apiKeyOnlyRows.filter((r) => r.importForms > 0).length} / ${apiKeyOnlyRows.length}`);
+    if (functionalGap.length) {
+      console.log("");
+      console.log("★ 功能缺失（卡片可达 ✓ 但登录可用 ✗，且不是 apiKeyOnly）：");
+      for (const r of functionalGap) console.log(`    ${String(r.provider).padEnd(20)} 有入口但点了没有流程 —— 这是功能缺失，不是通过`);
+    }
     if (baselineProblems.length) {
       for (const p of baselineProblems) {
         console.log("");
@@ -444,8 +548,12 @@ async function run() {
 
   if (OUT) writeFileSync(OUT, JSON.stringify({ mode: MODE, base: BASE, total, ok, noEntry, notExposed, mismatched, rows }, null, 1), "utf8");
 
+  // ★ 总判据（Lead 拍板）：
+  //   任一 provider「卡片可达 ✓ 但登录可用 ✗ 且非 apiKeyOnly」→ exit 1
   process.exit(
-    noEntry > 0 || notExposed > 0 || baselineProblems.length > 0 ? EXIT_PRODUCT : EXIT_OK
+    noEntry > 0 || notExposed > 0 || baselineProblems.length > 0 || functionalGap.length > 0
+      ? EXIT_PRODUCT
+      : EXIT_OK
   );
 }
 

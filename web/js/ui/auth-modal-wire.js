@@ -22,6 +22,15 @@ import { providerMeta, FAMILIES } from "../data/channels.js";
 import { adapterDom } from "../data/dom-compat.js";
 import { toast } from "../toast.js";
 import { apiPost } from "../core/api.js";
+import {
+  startProviderLogin, stopProviderLogin, loginStateOf, configureLoginActions,
+  startOauthLogin, isOauthProvider,
+  startBaiduLogin, startClineLogin,
+  startLoomyPassword, sendLoomySmsCode, verifyLoomySmsCode, startLoomyWechat,
+  startKimiworkQr, sendKimiworkSms, verifyKimiworkSms,
+  sendAutoclawSms, verifyAutoclawSms,
+  sendMusewebOtp, verifyMusewebOtp,
+} from "../accounts/login-actions.js";
 import { API_KEY_ONLY } from "../data/channels.js";
 import { currentLoginRelayId, IMPORT_RELAY_SELECT_ID } from "../components/login-ui.js";
 
@@ -47,6 +56,20 @@ const modalState = { family: null, provider: null };
 export function openCatalog(onPick, onLogin) {
   modalState.family = null;
   modalState.provider = null;
+  // ★ 通用登录调度的状态变化要反映到卡片上（authUrl / userCode / 等待文案）
+  configureLoginActions({
+    onState: () => {
+      // 重渲染弹层 body（轻量：只换 body，不动弹层壳）
+      const overlay = document.querySelector("#modal-root .modal-overlay");
+      const body = overlay?.querySelector(".modal-body");
+      if (!body || !modalState.family || !modalState.provider) return;
+      const prevScroll = body.scrollTop;
+      body.innerHTML = authModalHtml(modalState.family, modalState.provider, loginStateOf(modalState.provider) || {});
+      body.scrollTop = prevScroll;
+      bindBodyHandlers(body, modalState.family, modalState.provider, onLogin);
+    },
+  });
+
   const handle = openModal(catalogHtml(), { title: "添加账号", subtitle: "选择一个渠道" });
   handle.overlay.addEventListener("click", (e) => {
     const card = e.target.closest('[data-act="pick-family"]');
@@ -64,8 +87,16 @@ export function openCatalog(onPick, onLogin) {
 function renderAuthBody(handle, family, provider, onLogin) {
   const body = handle.overlay.querySelector(".modal-body");
   if (!body) return;
-  body.innerHTML = authModalHtml(family, provider, {});
+  body.innerHTML = authModalHtml(family, provider, loginStateOf(provider) || {});
+  bindBodyHandlers(body, family, provider, onLogin);
+}
 
+/**
+ * 给弹层 body 绑 handlers。
+ * ★ 抽成独立函数是因为「登录状态变化 → 重渲染 body」时也要重新绑
+ *   （innerHTML 替换会丢掉旧监听）。
+ */
+function bindBodyHandlers(body, family, provider, onLogin) {
   // provider tab 切换
   body.addEventListener("click", (e) => {
     const chip = e.target.closest('[data-act="pick-provider"]');
@@ -73,7 +104,7 @@ function renderAuthBody(handle, family, provider, onLogin) {
     e.preventDefault();
     const nextProvider = chip.dataset.provider;
     modalState.provider = nextProvider;
-    renderAuthBody(handle, family, nextProvider, onLogin);
+    renderAuthBody({ overlay: body.closest(".modal-overlay") }, family, nextProvider, onLogin);
   });
 
   // 登录动作分发
@@ -81,12 +112,9 @@ function renderAuthBody(handle, family, provider, onLogin) {
     const btn = e.target.closest("[data-act]");
     if (!btn) return;
     const act = btn.dataset.act;
-    if (act === "pick-provider" || act === "pick-family") return;   // 上面已处理
-    if (act === "open-auth") return;                                 // <a> 自己会开
-    if (act === "copy") {
-      // 交给上层（复制逻辑在 v2 页面）
-      return;
-    }
+    if (act === "pick-provider" || act === "pick-family") return;
+    if (act === "open-auth") return;
+    if (act === "copy") return;
     if (!["login-start", "sms-send", "login-complete", "sms-submit", "wechat-start", "qr-start", "cancel", "import-submit", "login-mode"].includes(act)) return;
 
     e.preventDefault();
@@ -147,7 +175,7 @@ async function dispatch(act, btn, onLogin) {
         accessToken,
         refreshToken: refreshToken || undefined,
         label: label || undefined,
-        relayId: currentLoginRelayId() || currentLoginRelayId(IMPORT_RELAY_SELECT_ID),
+        relayId: currentLoginRelayId(IMPORT_RELAY_SELECT_ID) || currentLoginRelayId(),
         ...((deviceId || apiKeyOnly || odSession || odWorkspaceId) ? {
           meta: {
             ...(deviceId ? { deviceId } : {}),
@@ -169,9 +197,77 @@ async function dispatch(act, btn, onLogin) {
     return;
   }
 
+  // ══════════════════════════════════════════════════════
+  // 两级分发（C3 前置）：
+  //   ① FLOW_MODULES —— 11 个有专用组件的精细流程
+  //   ② login-actions —— 17 个通用调度（oauth / platform / device-code / qr-poll）
+  //   ③ apiKeyOnly —— 只有导入卡，登录按钮不存在
+  // ══════════════════════════════════════════════════════
+  // ★ 为什么必须有 ②：旧 pages/accounts.js 的 startProviderLogin 覆盖 17 个
+  //   provider。只接 ① 时这 17 个点「登录」只会 toast「暂未接入」= 功能消失。
+  // ══════════════════════════════════════════════════════
+  // C 类：多步端点的按钮（在 FLOW_MODULES 之外单独分派）
+  // ══════════════════════════════════════════════════════
+  const multiStepCtx = { dom: adapterDom() };
+  if (provider === "loomy") {
+    if (act === "login-start") return void (await startLoomyPassword(multiStepCtx));
+    if (act === "sms-send") return void (await sendLoomySmsCode(multiStepCtx));
+    if (act === "sms-submit" || act === "login-complete") return void (await verifyLoomySmsCode(multiStepCtx));
+    if (act === "wechat-start") return void (await startLoomyWechat());
+    return;
+  }
+  if (provider === "kimiwork") {
+    if (act === "login-start") return void (await startKimiworkQr());
+    if (act === "sms-send") return void (await sendKimiworkSms(multiStepCtx));
+    if (act === "sms-submit" || act === "login-complete") return void (await verifyKimiworkSms(multiStepCtx));
+    return;
+  }
+  if (provider === "autoclaw-cn") {
+    if (act === "login-start" || act === "sms-send") return void (await sendAutoclawSms(multiStepCtx));
+    if (act === "sms-submit" || act === "login-complete") return void (await verifyAutoclawSms(multiStepCtx));
+    return;
+  }
+  if (provider === "museweb") {
+    if (act === "login-start" || act === "sms-send") return void (await sendMusewebOtp(multiStepCtx));
+    if (act === "sms-submit" || act === "login-complete") return void (await verifyMusewebOtp(multiStepCtx));
+    return;
+  }
+
+  // ══════════════════════════════════════════════════════
+  // A 类：OAuth + SSE
+  // ══════════════════════════════════════════════════════
+  if (isOauthProvider(provider)) {
+    if (act === "login-start") return void (await startOauthLogin(provider));
+    return;
+  }
+
+  // ══════════════════════════════════════════════════════
+  // B 类：独立组件（组件已存在，只缺调用）
+  // ══════════════════════════════════════════════════════
+  if (provider === "kuku") {
+    if (act === "login-start") return void (await startBaiduLogin(provider, () => onLogin?.()));
+    return;
+  }
+  if (provider === "cline-free" || provider === "cline-pass") {
+    if (act === "login-start") return void (await startClineLogin(provider, () => onLogin?.()));
+    return;
+  }
+
   const loader = FLOW_MODULES[provider];
   if (!loader) {
-    toast.info(`${provider}：该渠道的登录流程暂未接入弹层（C2b-2 范围外）`);
+    // ③ 通用调度（17 个 platform / qr-poll / device-code / sms）
+    if (startProviderLogin && typeof startProviderLogin === "function") {
+      const { handlesProvider } = await import("../accounts/login-actions.js");
+      if (handlesProvider(provider)) {
+        await startProviderLogin(provider);
+        return;
+      }
+    }
+    if (API_KEY_ONLY.has(provider)) {
+      toast.info(`${provider}：该渠道只支持粘贴凭据导入，没有浏览器登录流程`);
+      return;
+    }
+    toast.info(`${provider}：该渠道的登录流程暂未接入弹层`);
     return;
   }
 

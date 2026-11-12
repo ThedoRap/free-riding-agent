@@ -112,31 +112,35 @@ function buildQrPoll({ provider, flow = {} }) {
 }
 
 /** ④ 短信验证码（loomy / autoclaw / kimiwork / monkeycode…） */
-function buildSmsOtp({ provider, flow = {} }) {
+function buildSmsOtp({ provider, flow = {}, phoneAnchor = "", codeAnchor = "", statusAnchor = "", phoneId = "", codeId = "", phoneLabel = "手机号", phoneType = "tel", placeholder = "13800000000" }) {
   const name = displayName(provider);
+  // ★ phoneAnchor / codeAnchor / statusAnchor：某些 provider 的流程函数按旧锚点取值
+  //   （autoclaw-cn 的 sendAutoclawSms 查 [data-acl-phone]）。
+  //   传了就带锚点，不传等于原行为 —— 对其它使用者零影响。
   return loginCardShell({
     title: `${name} · 短信验证`,
     desc: "先发验证码，再填手机号与验证码",
     kind: "login",
+    attrs: `data-sms-provider="${esc(provider)}"`,
     body: `${stepList(["填手机号", "获取验证码", "验证并登录"], flow.step ?? 0)}
-      ${inputRow({
-        id: `sms-phone-${provider}`,
-        label: "手机号",
-        placeholder: "13800000000",
-        inputmode: "tel",
+      ${aInput({
+        id: phoneId || `sms-phone-${provider}`,
+        anchor: phoneAnchor || undefined,
+        label: phoneLabel,
+        placeholder,
+        type: phoneType,
+        inputmode: phoneType === "email" ? "" : "tel",
         autocomplete: "username",
       })}
-      ${flow.sent ? inputRow({
-        id: `sms-code-${provider}`,
+      ${flow.sent ? aInput({
+        id: codeId || `sms-code-${provider}`,
+        anchor: codeAnchor || undefined,
         label: "验证码",
         placeholder: "6 位验证码",
         inputmode: "numeric",
         autocomplete: "one-time-code",
       }) : ""}
-      ${flow.status ? statusLine({ text: flow.status, tone: flow.tone || "pending" }) : ""}`,
-    // 「发送验证码」是该渠道登录的起点 → 带 login-start 锚点；
-    // 已发送后「验证并登录」也属于 login-start（同一条路径的下一步）。
-    // 具体动作类型用 data-step 区分，锚点保持统一（文案会变，锚点不会）。
+      ${statusAnchor ? aStatus({ anchor: statusAnchor, text: flow.status || "" }) : (flow.status ? statusLine({ text: flow.status, tone: flow.tone || "pending" }) : "")}`,
     actions: `${flow.sent
       ? `${primaryBtn("验证并登录", ACT_LOGIN_START, `data-provider="${provider}" data-step="login-complete"`)}
          ${ghostBtn("重新发送", "sms-send", `data-provider="${provider}"`)}`
@@ -389,6 +393,58 @@ function buildOfficeAceV2({ provider, flow = {} }) {
 }
 
 /** ⑮ orcaterm：邮箱密码 + 微信/企业微信扫码 + 模式 tab（旧组件 9 项） */
+/** ⑯ loomy：密码 / 短信 / 微信扫码 三模式（旧页面 L1400-1475 的三种登录） */
+function buildLoomy({ provider, flow = {} }) {
+  const name = displayName(provider);
+  const mode = flow.mode || "password";
+  const modes = [
+    { id: "password", label: "手机号密码" },
+    { id: "sms", label: "短信验证码" },
+    { id: "wechat", label: "微信扫码" },
+  ];
+  const tabs = `<div class="mode-strip" role="tablist">
+  ${modes.map((m) => `<button type="button" class="chip${m.id === mode ? " is-on" : ""}"
+    role="tab" aria-selected="${m.id === mode ? "true" : "false"}"
+    data-act="login-mode" data-mode="${esc(m.id)}">${esc(m.label)}</button>`).join("")}
+</div>`;
+
+  const panePassword = aBox({
+    anchor: "loomy-pane", anchorVal: "password", cls: "auth-pane", hidden: mode !== "password",
+    inner: `${aInput({ id: "loomy-phone", label: "手机号", placeholder: "11 位手机号", inputmode: "tel", autocomplete: "username" })}
+      ${aInput({ id: "loomy-password", label: "密码", placeholder: "Loomy 密码", type: "password", autocomplete: "current-password" })}
+      ${aBtn("登录 Loomy", ACT_LOGIN_START, { step: "password", mode: "password" })}`,
+  });
+
+  const paneSms = aBox({
+    anchor: "loomy-pane", anchorVal: "sms", cls: "auth-pane", hidden: mode !== "sms",
+    inner: `${aInput({ id: "loomy-sms-phone", label: "手机号", placeholder: "11 位手机号", inputmode: "tel", autocomplete: "username" })}
+      ${aBtn("发送验证码", "sms-send", { tone: "ghost" })}
+      ${aInput({ id: "loomy-sms-code", label: "验证码", placeholder: "6 位验证码", inputmode: "numeric", autocomplete: "one-time-code" })}
+      ${aBtn("验证并登录", "sms-submit", { step: "sms-verify", mode: "sms" })}`,
+  });
+
+  const paneWechat = aBox({
+    anchor: "loomy-pane", anchorVal: "wechat", cls: "auth-pane", hidden: mode !== "wechat",
+    inner: `${aBtn("获取微信二维码", "wechat-start", { mode: "wechat" })}
+      ${aQr({ anchorWrap: "loomy-qr-wrap", anchorImg: "loomy-qr", src: flow.qrUrl || "", hint: "扫码后在微信里确认登录" })}`,
+  });
+
+  const status = aStatus({ anchor: "loomy-status", text: flow.message || "", tone: flow.status === "failed" ? "danger" : "pending" });
+
+  return loginCardShell({
+    title: `${name} · 自动登录`,
+    desc: "手机号密码 / 短信验证码 / 微信扫码",
+    kind: "login",
+    attrs: `data-loomy-card`,
+    body: `${tabs}
+      ${panePassword}
+      ${paneSms}
+      ${paneWechat}
+      ${status}
+      ${hintBox({ lines: ["扫码后若提示未绑定手机号，按提示补一步绑定即可", "登录态由网关保存，无需重复登录"] })}`,
+  });
+}
+
 function buildOrcaterm({ provider, flow = {} }) {
   const name = displayName(provider);
   const mode = flow.mode || "email";
@@ -529,7 +585,7 @@ const KIND_BY_PROVIDER = {
   // ⑥ OfficeAce（V2 补 slot 容器）
   "officeace": "officeace-v2",
   // ⑦ 多模式
-  "loomy": "multi-mode",
+  "loomy": "loomy",
   // ⑧ 平台二选一
   "zcode-bigmodel": "platform", "zcode-zai": "platform",
   "qoder-cn": "platform", "qoder-intl": "platform",
@@ -540,6 +596,7 @@ const KIND_BY_PROVIDER = {
 
 const BUILDERS = {
   oauth: buildOAuth,
+  loomy: buildLoomy,
   "device-code": buildDeviceCode,
   "qr-poll": buildQrPoll,
   "sms-otp": buildSmsOtp,
@@ -568,6 +625,19 @@ export function loginCardFor(provider, flow = {}) {
   if (API_KEY_ONLY.has(provider)) return "";   // 由 importCard 负责
   const kind = KIND_BY_PROVIDER[provider] || "generic";
   const builder = BUILDERS[kind] || buildGeneric;
+  // ★ autoclaw-cn 的流程函数按旧锚点取值（sendAutoclawSms 查 [data-acl-phone]）
+  if (provider === "autoclaw-cn") {
+    return buildSmsOtp({ provider, flow, phoneAnchor: "acl-phone", codeAnchor: "acl-code", statusAnchor: "acl-status" });
+  }
+  // museweb 是邮箱验证码（不是手机）：复用 sms-otp 卡形态，但换 id / label / type
+  // 流程函数读 #museweb-email / #museweb-code（旧实现的选择器）
+  if (provider === "museweb") {
+    return buildSmsOtp({
+      provider, flow,
+      phoneId: "museweb-email", codeId: "museweb-code",
+      phoneLabel: "邮箱", phoneType: "email", placeholder: "you@example.com",
+    });
+  }
   return builder({ provider, flow });
 }
 
