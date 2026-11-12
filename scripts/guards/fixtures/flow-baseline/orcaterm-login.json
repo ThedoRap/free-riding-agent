@@ -1,6 +1,6 @@
 {
  "file": "orcaterm-login.js",
- "count": 29,
+ "count": 34,
  "ops": [
   {
    "op": "get",
@@ -103,6 +103,12 @@
    "fn": "startOrcatermQr"
   },
   {
+   "op": "setDisabled",
+   "target": "target",
+   "line": 94,
+   "fn": "startOrcatermQr"
+  },
+  {
    "op": "fetch",
    "method": "post",
    "path": "`/api/accounts/tencent/${kind}/start`",
@@ -124,6 +130,13 @@
    "fn": "startOrcatermQr"
   },
   {
+   "op": "setAttr",
+   "target": "target",
+   "key": "\"src\"",
+   "line": 101,
+   "fn": "startOrcatermQr"
+  },
+  {
    "op": "show",
    "target": "target",
    "line": 102,
@@ -134,6 +147,12 @@
    "method": "post",
    "path": "`/api/accounts/tencent/${kind}/poll`",
    "line": 110,
+   "fn": "startOrcatermQr"
+  },
+  {
+   "op": "setDisabled",
+   "target": "target",
+   "line": 144,
    "fn": "startOrcatermQr"
   },
   {
@@ -177,6 +196,12 @@
    "fn": "submitOrcatermEmail"
   },
   {
+   "op": "setDisabled",
+   "target": "target",
+   "line": 159,
+   "fn": "submitOrcatermEmail"
+  },
+  {
    "op": "fetch",
    "method": "post",
    "path": "\"/api/accounts/tencent/email/login\"",
@@ -194,6 +219,12 @@
    "op": "setValue",
    "target": "target",
    "line": 164,
+   "fn": "submitOrcatermEmail"
+  },
+  {
+   "op": "setDisabled",
+   "target": "target",
+   "line": 172,
    "fn": "submitOrcatermEmail"
   }
  ]

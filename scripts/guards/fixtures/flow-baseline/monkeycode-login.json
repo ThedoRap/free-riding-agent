@@ -1,6 +1,6 @@
 {
  "file": "monkeycode-login.js",
- "count": 36,
+ "count": 43,
  "ops": [
   {
    "op": "get",
@@ -116,10 +116,22 @@
    "fn": "submitMonkeycodeLogin"
   },
   {
+   "op": "setDisabled",
+   "target": "target",
+   "line": 82,
+   "fn": "submitMonkeycodeLogin"
+  },
+  {
    "op": "fetch",
    "method": "post",
    "path": "\"/api/accounts/monkeycode/login\"",
    "line": 85,
+   "fn": "submitMonkeycodeLogin"
+  },
+  {
+   "op": "setDisabled",
+   "target": "target",
+   "line": 93,
    "fn": "submitMonkeycodeLogin"
   },
   {
@@ -150,10 +162,22 @@
    "fn": "sendMonkeycodeSms"
   },
   {
+   "op": "setDisabled",
+   "target": "target",
+   "line": 102,
+   "fn": "sendMonkeycodeSms"
+  },
+  {
    "op": "fetch",
    "method": "post",
    "path": "\"/api/accounts/monkeycode/phone/send\"",
    "line": 105,
+   "fn": "sendMonkeycodeSms"
+  },
+  {
+   "op": "setDisabled",
+   "target": "target",
+   "line": 110,
    "fn": "sendMonkeycodeSms"
   },
   {
@@ -197,10 +221,22 @@
    "fn": "submitMonkeycodeSmsLogin"
   },
   {
+   "op": "setDisabled",
+   "target": "target",
+   "line": 120,
+   "fn": "submitMonkeycodeSmsLogin"
+  },
+  {
    "op": "fetch",
    "method": "post",
    "path": "\"/api/accounts/monkeycode/phone/login\"",
    "line": 123,
+   "fn": "submitMonkeycodeSmsLogin"
+  },
+  {
+   "op": "setDisabled",
+   "target": "target",
+   "line": 130,
    "fn": "submitMonkeycodeSmsLogin"
   },
   {
@@ -229,6 +265,13 @@
    "sel": "\"[data-mc-qr]\"",
    "scope": "scope",
    "line": 144,
+   "fn": "startMonkeycodeWechat"
+  },
+  {
+   "op": "setAttr",
+   "target": "target",
+   "key": "\"src\"",
+   "line": 145,
    "fn": "startMonkeycodeWechat"
   },
   {

@@ -135,6 +135,16 @@ function extractOpsFromBody(body, startLine, fnName) {
       found.push({ at: m.index, op: "classNameSet", target: "target", line: lineNo, fn: fnName });
     }
 
+    // ── disabled（按钮忙碌态，实测 10 处）
+    for (const m of line.matchAll(/([A-Za-z0-9_$.?]+)\s*(?:\.|\?\.)\s*disabled\s*=(?!=)/g)) {
+      found.push({ at: m.index, op: "setDisabled", target: "target", line: lineNo, fn: fnName });
+    }
+
+    // ── src（二维码图片地址，实测 2 处）
+    for (const m of line.matchAll(/([A-Za-z0-9_$.?]+)\s*(?:\.|\?\.)\s*src\s*=(?!=)/g)) {
+      found.push({ at: m.index, op: "setAttr", target: "target", key: '"src"', line: lineNo, fn: fnName });
+    }
+
     // ── textContent / innerHTML / hidden / value
     for (const m of line.matchAll(/([A-Za-z0-9_$.?]+)\s*(?:\.|\?\.)\s*(textContent|innerHTML|hidden|value)\s*(=)?/g)) {
       const prop = m[2];

@@ -59,6 +59,13 @@ export function legacyDom(root = document) {
     on: (el, type, fn) => { if (el) el.addEventListener(type, fn); },
     /** 聚焦（暂无使用者；保留接口以免后续改造时再改签名） */
     focus: (el) => { if (el && typeof el.focus === "function") el.focus(); },
+    /**
+     * 设按钮禁用态（对应旧代码 `if (button) button.disabled = true`）。
+     * ★ 实测 10 处 —— 只统计 DOM 增删会漏掉「按钮忙碌态」，那是可见的交互反馈。
+     */
+    setDisabled: (el, disabled) => { if (el) el.disabled = !!disabled; },
+    /** 设属性（对应旧代码 `image.src = data.qrDataUrl`；二维码图片唯一用途） */
+    setAttr: (el, key, value) => { if (el) el.setAttribute(key, value); },
   };
 }
 
@@ -94,5 +101,7 @@ export function spyDom(root, recorder) {
     data: (el, key) => { const v = dom.data(el, key); rec("data", { path: pathOf(el), key, value: v }); return v; },
     on: (el, type) => { rec("on", { path: pathOf(el), type }); dom.on(el, type, () => {}); },
     focus: (el) => { rec("focus", { path: pathOf(el) }); dom.focus(el); },
+    setDisabled: (el, disabled) => { rec("setDisabled", { path: pathOf(el), disabled }); dom.setDisabled(el, disabled); },
+    setAttr: (el, key, value) => { rec("setAttr", { path: pathOf(el), key, value }); dom.setAttr(el, key, value); },
   };
 }
