@@ -156,3 +156,5 @@ protocol/kimi-desktop/evidence-bundle.json
 # 规则：**能锚定到根级的一律用 `/name/`**；只有真正的产物目录
 # （node_modules / coverage / 明确不在源码树里的目录）才用裸名。
 !scripts/verify-purge-retry-prod.mjs
+!scripts/verify-purge-retry-prod.sh
+!scripts/verify-purge-retry-selftest.sh
