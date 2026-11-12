@@ -78,11 +78,13 @@ const TESTS_DIR = join(ROOT, "tests");
 const KNOWN_DYNAMIC = [
   {
     source: "zcode-borrow.test.js:87",
-    webFile: "web/js/pages/console-pages.js",
+    // ★ C4 批 4：console-pages.js 已拆成 console-utils.js + 三个独立页。
+    //   状态分组口径唯一来源是 console-utils.js 的 statusGroup()。
+    webFile: "web/js/console-utils.js",
     // 断言形态是 includes(`"${status}"`)，即「文件里出现 "值"（带双引号）」
     wrap: (v) => `"${v}"`,
     values: ["quota-exhausted", "inactive", "unconfirmed"],
-    note: "三个任务状态必须被 console-pages.js 认识，否则显示成「配置异常」色",
+    note: "三个任务状态必须被 console-utils.js 的 statusGroup 认识，否则显示成「配置异常」色",
   },
 ];
 
@@ -111,8 +113,8 @@ const KNOWN_DYNAMIC = [
  * ══════════════════════════════════════════════════════════════
  */
 const BASELINE = Object.freeze({
-  parsed: 49,     // tests/*.test.js 里解析到的前端契约总数
-  passed: 49,     // 其中通过的条数
+  parsed: 52,     // tests/*.test.js 里解析到的前端契约总数
+  passed: 52,     // 其中通过的条数
 });
 
 const argv = process.argv.slice(2);
@@ -148,6 +150,14 @@ function collectBindings(src) {
   const reC = /const\s+([A-Za-z_$][\w$]*)\s*=\s*readFileSync\s*\(\s*join\s*\(\s*root\s*,\s*"([^"]+)"\s*\)/g;
   for (const m of src.matchAll(reC)) {
     if (m[2].startsWith("web/")) out.push({ name: m[1], path: m[2], idx: m.index });
+  }
+
+  // ★ C4 批 4 新增：变量名不叫 readFileSync 的等价写法
+  //   const X = loadFile(new URL("../<path>", import.meta.url)…)
+  const reD = /const\s+([A-Za-z_$][\w$]*)\s*=\s*(?!readFileSync\b)[A-Za-z_$][\w$]*\s*\(\s*new URL\s*\(\s*"([^"]+)"\s*,\s*import\.meta\.url\s*\)/g;
+  for (const m of src.matchAll(reD)) {
+    const p = m[2].replace(/^\.\.\//, "");
+    if (p.startsWith("web/")) out.push({ name: m[1], path: p, idx: m.index });
   }
 
   return out.sort((a, b) => a.idx - b.idx);

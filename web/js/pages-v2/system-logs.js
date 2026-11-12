@@ -1,0 +1,388 @@
+/**
+ * 系统日志页（pages-v2，C4 批 4）
+ *
+ * ── 页面类型：**终端型**（SSE 实时行流）
+ *   判据：
+ *     ① 终端行渲染：推送 N 条 → DOM 里有 N 行
+ *     ② 实时推送开关：断开 → 不再有新行；重连 → 恢复
+ *     ③ ★ 暂停：暂停 → 新行**入队但不上屏**（计数仍增加）→ 恢复 → 队列 flush 出来
+ *     ④ 级别过滤：选 error → 只有 error；选 warn → warn + error
+ *     ⑤ 跟随底部：滚到底 → 新行自动滚；滚到中间 → 新行不打断
+ *     ⑥ 清空：点清空 → 0 行，且之后新行正常
+ *
+ * ── 从 console-pages.js 拆出（原工厂 mode="system"）
+ *   systemShell         L333-394（62 行）
+ *   termLineHtml        L396-404（9 行）
+ *   levelMatches        L407-412（6 行）→ 已移至 console-utils.js（含 fatal 修正）
+ *   termEls / setTermStatus / updateTermEmpty / updateTermCounters
+ *   redrawTerminal / scrollTermToBottom / termAtBottom
+ *   scheduleTermFlush / pushTermEntry / startTerminal / systemHandlers
+ *
+ * ── 端点
+ *   SSE /api/system-logs/events?since=0   （since=0 让服务端补发环形缓冲历史，最多 2000 条）
+ *
+ * ── ★ 关键设计（旧注释保留）
+ *   ① termHistory = 已渲染的完整窗口（切换筛选时按它重绘）
+ *      termQueue   = 待渲染队列（每帧批量 flush 一次）
+ *      ★ 重绘必须用 termHistory，不能用 termQueue —— 后者 flush 后是空的，会清空白
+ *   ② 一次事件循环最多刷一帧：建连补发历史时可能一次进来上千条，逐条 innerHTML 会卡主线程
+ *   ③ ★ 暂停时不入缓冲，但 termTotalSeen 仍 +1 —— 用户能看到「暂停期间还在产生」
+ *   ④ 空态文案随连接状态变化：connecting/offline → 「等待日志…」；live 且 0 行 → 「暂无系统日志」
+ *   ⑤ scroll 事件不冒泡，必须 capture 才能在容器上捕获内部终端窗口的滚动
+ */
+
+import { subscribeSse } from "../core/api.js";
+import { esc } from "../dom.js";
+import { icon } from "../icons.js";
+import { levelMatches } from "../console-utils.js";
+
+const TERM_MAX_LINES = 4000;
+const TERM_STICK_PX = 48;
+const SSE_URL = "/api/system-logs/events?since=0";
+
+const state = {
+  level: "all",
+  follow: true,
+  paused: false,
+};
+
+let container = null;
+let bindAbort = null;
+
+/** 已渲染进 DOM 的完整窗口（切换筛选时按它重绘） */
+let termHistory = [];
+/** 待渲染队列（每帧批量 flush 一次） */
+let termQueue = [];
+let termSubscription = null;
+let termFlushQueued = false;
+/** 本会话累计收到的条数（暂停也计数） */
+let termTotalSeen = 0;
+
+// ════════════════════════════════════════════════════════════
+// DOM 引用与状态
+// ════════════════════════════════════════════════════════════
+
+function termEls() {
+  if (!container) return null;
+  return {
+    body: container.querySelector("[data-term-body]"),
+    status: container.querySelector("[data-term-status]"),
+    statusText: container.querySelector("[data-term-status-text]"),
+    count: container.querySelector("[data-term-count]"),
+    total: container.querySelector("[data-term-total]"),
+    pauseText: container.querySelector("[data-term-pause-text]"),
+  };
+}
+
+/**
+ * 连接状态 → 文案 + class。
+ * ★ 空态文案随连接状态变化：「连接中」和「已连接但还没有日志」是两件事，
+ *   用同一句「等待日志…」会让用户分不清是「连不上」还是「真的没有日志」。
+ */
+function setTermStatus(connState, text) {
+  const els = termEls();
+  if (!els?.status) return;
+  els.status.classList.toggle("is-live", connState === "live");
+  els.status.classList.toggle("is-offline", connState === "offline");
+  if (els.statusText) els.statusText.textContent = text;
+  updateTermEmpty(connState);
+}
+
+function updateTermEmpty(connState) {
+  const els = termEls();
+  if (!els?.body) return;
+  const empty = els.body.querySelector(".term-empty");
+  if (!empty) return;   // 已有日志行，不干预
+  const connecting = connState === "connecting" || connState === "offline" || connState === undefined;
+  empty.textContent = connecting ? "等待日志…" : "暂无系统日志";
+}
+
+/**
+ * 更新「N 行 / 共 M 行」计数与数据带 4 格。
+ * N 必须数 DOM —— 缓冲会被 flush 清空。
+ */
+function updateTermCounters() {
+  const els = termEls();
+  const lines = els?.body ? [...els.body.querySelectorAll(".term-line")] : [];
+  const visible = lines.length;
+  if (els?.count) els.count.textContent = String(visible);
+  if (els?.total) els.total.textContent = String(termTotalSeen);
+  const setStat = (sel, n) => {
+    const el = container?.querySelector(sel);
+    if (el) el.textContent = String(n);
+  };
+  setStat("[data-stat-total]", termTotalSeen);
+  setStat("[data-stat-visible]", visible);
+  setStat("[data-stat-warn]", lines.filter((l) => l.dataset.level === "warn").length);
+  setStat("[data-stat-error]", lines.filter((l) => l.dataset.level === "error").length);
+}
+
+function termLineHtml(entry) {
+  const level = String(entry.level || "info");
+  const time = String(entry.ts || "").slice(11, 19);
+  return `<div class="term-line lv-${esc(level)}" data-level="${esc(level)}" data-source="${esc(entry.source || "")}">`
+    + `<span class="term-time">${esc(time)}</span>`
+    + `<span class="term-source">${esc(entry.source || "system")}</span>`
+    + `<span class="term-msg">${esc(entry.message || "")}</span>`
+    + `</div>`;
+}
+
+function scrollTermToBottom() {
+  const els = termEls();
+  if (!els?.body) return;
+  els.body.scrollTop = els.body.scrollHeight;
+}
+
+/** 是否已滚到底部（粘性跟随判定） */
+function termAtBottom() {
+  const els = termEls();
+  if (!els?.body) return true;
+  const { scrollTop, scrollHeight, clientHeight } = els.body;
+  return scrollHeight - scrollTop - clientHeight <= TERM_STICK_PX;
+}
+
+/**
+ * 整体重绘（切换级别筛选 / 清屏时用）。
+ * ★ 数据源必须是 termHistory，不能是 termQueue —— 后者 flush 后是空的。
+ */
+function redrawTerminal() {
+  const els = termEls();
+  if (!els?.body) return;
+  if (termHistory.length === 0) {
+    els.body.innerHTML = `<div class="term-empty">等待日志…</div>`;
+    updateTermCounters();
+    return;
+  }
+  const visible = termHistory.filter((entry) => levelMatches(entry.level, state.level));
+  els.body.innerHTML = visible.length === 0
+    ? `<div class="term-empty">当前筛选下没有日志。</div>`
+    : visible.map(termLineHtml).join("");
+  updateTermCounters();
+  if (state.follow) scrollTermToBottom();
+}
+
+/**
+ * 追加式渲染：一次事件循环里最多刷一帧。
+ * 建连补发历史时可能一次进来上千条，逐条 innerHTML 拼接会卡住主线程。
+ */
+function scheduleTermFlush() {
+  if (termFlushQueued) return;
+  termFlushQueued = true;
+  const run = () => {
+    termFlushQueued = false;
+    const els = termEls();
+    if (!els?.body) return;
+    const pending = termQueue.splice(0, termQueue.length);
+    if (pending.length === 0) return;
+
+    // 历史窗口与 DOM 行数同步裁剪，避免长时间挂机把内存/DOM 撑爆
+    termHistory.push(...pending);
+    const overflow = termHistory.length - TERM_MAX_LINES;
+    if (overflow > 0) termHistory.splice(0, overflow);
+
+    const visible = pending.filter((entry) => levelMatches(entry.level, state.level));
+    const empty = els.body.querySelector(".term-empty");
+    if (empty) empty.remove();
+    if (visible.length > 0) {
+      const stick = state.follow && termAtBottom();
+      els.body.insertAdjacentHTML("beforeend", visible.map(termLineHtml).join(""));
+      let excess = els.body.querySelectorAll(".term-line").length - TERM_MAX_LINES;
+      while (excess > 0) {
+        const first = els.body.querySelector(".term-line");
+        if (!first) break;
+        first.remove();
+        excess -= 1;
+      }
+      if (stick) scrollTermToBottom();
+    }
+    updateTermCounters();
+  };
+  if (typeof requestAnimationFrame === "function") requestAnimationFrame(run);
+  else setTimeout(run, 16);
+}
+
+/**
+ * ★ 暂停时不入缓冲，但 termTotalSeen 仍 +1 ——
+ *   用户能看到「暂停期间还在产生」，恢复后新行才上屏。
+ */
+function pushTermEntry(entry) {
+  termTotalSeen += 1;
+  if (state.paused) {
+    updateTermCounters();
+    return;
+  }
+  termQueue.push(entry);
+  scheduleTermFlush();
+}
+
+// ════════════════════════════════════════════════════════════
+// 视图
+// ════════════════════════════════════════════════════════════
+
+function systemShell() {
+  // 数据带的计数由 pushTermEntry / updateTermCounters 在运行时更新，初始值均为 0
+  const cell = (label, sub, attr) => `<div class="strip__cell">
+    <div class="strip__label">${esc(label)}</div>
+    <div class="strip__value" ${attr}>0</div>
+    <div class="strip__sub">${esc(sub)}</div>
+  </div>`;
+
+  return `<div class="page">
+  <header class="page-head">
+    <div class="page-head__text">
+      <h1 class="page-head__title">系统日志</h1>
+      <p class="page-head__desc">进程内网关、任务、OAuth、部署与 API 事件；实时追加，可向上滚动查看历史</p>
+    </div>
+  </header>
+
+  <div class="strip">
+    ${cell("总行数", "本会话累计", "data-stat-total")}
+    ${cell("当前可见", "受级别筛选", "data-stat-visible")}
+    ${cell("警告", "level=warn", "data-stat-warn")}
+    ${cell("错误", "level=error", "data-stat-error")}
+  </div>
+
+  <div class="row" style="gap:var(--space-2);flex-wrap:wrap;align-items:center">
+    <select class="select" id="term-level" style="width:auto;min-width:120px">
+      <option value="all">全部级别</option>
+      <option value="warn">警告 + 错误</option>
+      <option value="error">仅错误</option>
+    </select>
+    <label class="tiny muted" style="display:flex;align-items:center;gap:var(--space-1)">
+      <input type="checkbox" id="term-follow" checked aria-label="自动滚动到最新日志"> 自动滚动
+    </label>
+    <button class="btn btn--sm btn--ghost" type="button" data-term-pause>${icon("activity", 12)} <span data-term-pause-text>暂停</span></button>
+    <button class="btn btn--sm btn--ghost" type="button" data-term-clear>${icon("trash", 12)} 清屏</button>
+    <span class="bar-spacer"></span>
+    <span class="tiny muted"><span class="num" data-term-count>0</span> 行可见 · 共 <span class="num" data-term-total>0</span> 行</span>
+  </div>
+
+  <section class="card" data-block="terminal">
+    <div class="card__body">
+      <div class="term">
+        <div class="row" style="gap:var(--space-2);align-items:center;padding:var(--space-2) var(--space-3);border-bottom:1px solid var(--color-line-subtle)">
+          <span class="row" style="gap:4px" aria-hidden="true">
+            <span style="width:10px;height:10px;border-radius:50%;background:var(--color-danger);display:inline-block"></span>
+            <span style="width:10px;height:10px;border-radius:50%;background:var(--color-warn,orange);display:inline-block"></span>
+            <span style="width:10px;height:10px;border-radius:50%;background:var(--color-success);display:inline-block"></span>
+          </span>
+          <span class="tiny muted mono">freeload-gateway · system log</span>
+          <span class="tiny muted" data-term-status><span data-term-status-text>连接中</span></span>
+        </div>
+        <div class="term-body" data-term-body role="log" aria-live="polite"
+             style="height:520px;overflow-y:auto;font-family:var(--font-mono);font-size:var(--font-xs);padding:var(--space-2) var(--space-3)">
+          <div class="term-empty tiny muted">等待日志…</div>
+        </div>
+      </div>
+    </div>
+  </section>
+</div>`;
+}
+
+function paint() {
+  if (container) container.innerHTML = systemShell();
+}
+
+// ════════════════════════════════════════════════════════════
+// SSE 订阅
+// ════════════════════════════════════════════════════════════
+
+function startTerminal() {
+  if (termSubscription) termSubscription.abort();
+  setTermStatus("connecting", "连接中");
+  // since=0：让服务端把环形缓冲里的历史一次性补发（最多 2000 条）
+  termSubscription = subscribeSse(SSE_URL, {
+    onOpen: () => setTermStatus("live", "实时"),
+    onEvent: (eventName, data) => {
+      if (eventName === "log" && data && typeof data === "object") pushTermEntry(data);
+    },
+    onError: () => setTermStatus("offline", "已断开，重连中"),
+  });
+}
+
+// ════════════════════════════════════════════════════════════
+// 生命周期
+// ════════════════════════════════════════════════════════════
+
+export const meta = {
+  title: "系统日志",
+  subtitle: "进程内网关、任务、OAuth、部署与 API 事件（实时追加）",
+  eyebrow: "SYSTEM LOGS",
+};
+
+export async function render(target) {
+  container = target;
+  // 每次进入重置会话状态
+  termHistory = [];
+  termQueue = [];
+  termTotalSeen = 0;
+  termFlushQueued = false;
+  state.paused = false;
+
+  bindAbort?.abort();
+  bindAbort = new AbortController();
+  const sig = { signal: bindAbort.signal };
+
+  paint();
+  redrawTerminal();
+
+  target.addEventListener("change", (e) => {
+    if (e.target.id === "term-level") {
+      state.level = e.target.value;
+      redrawTerminal();
+      return;
+    }
+    if (e.target.id === "term-follow") {
+      state.follow = e.target.checked;
+      if (state.follow) scrollTermToBottom();
+    }
+  }, sig);
+
+  target.addEventListener("click", (e) => {
+    if (e.target.closest("[data-term-pause]")) {
+      state.paused = !state.paused;
+      const text = termEls()?.pauseText;
+      if (text) text.textContent = state.paused ? "继续" : "暂停";
+      e.target.closest("[data-term-pause]").classList.toggle("btn--primary", state.paused);
+      if (!state.paused) setTermStatus("live", "实时");
+      else setTermStatus("idle", "已暂停");
+      return;
+    }
+    if (e.target.closest("[data-term-clear]")) {
+      termHistory = [];
+      termQueue = [];
+      termTotalSeen = 0;
+      redrawTerminal();
+    }
+  }, sig);
+
+  // ★ 用户往上翻看历史 → 取消自动滚动；滚回底部 → 自动恢复跟随。
+  //   scroll 事件不冒泡，必须 capture 才能在容器上捕获内部终端窗口的滚动。
+  target.addEventListener("scroll", () => {
+    const follow = container?.querySelector("#term-follow");
+    if (!follow) return;
+    const atBottom = termAtBottom();
+    if (follow.checked === atBottom) return;
+    follow.checked = atBottom;
+    state.follow = atBottom;
+  }, { capture: true, signal: bindAbort.signal });
+
+  startTerminal();
+}
+
+export function destroy() {
+  if (termSubscription) termSubscription.abort();
+  termSubscription = null;
+  if (bindAbort) { bindAbort.abort(); bindAbort = null; }
+  termHistory = [];
+  termQueue = [];
+  termTotalSeen = 0;
+  termFlushQueued = false;
+  state.paused = false;
+  container = null;
+}
+
+// 供验收脚本调用的内部状态读取
+export function __termDebug() {
+  return { history: termHistory.length, queue: termQueue.length, totalSeen: termTotalSeen, paused: state.paused, level: state.level };
+}

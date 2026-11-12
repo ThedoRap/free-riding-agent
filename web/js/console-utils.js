@@ -23,13 +23,18 @@
  *   success / ok / signed / done  → success（签到成功也算）
  *   failed / error / fail          → failed
  *   skipped / skip                 → skipped
+ *   quota-exhausted                → failed（额度耗尽也是失败，需排查）
+ *   inactive / unconfirmed         → failed（账号不可用 / 未确认，需要人工处理）
  *   其它（含空）                    → other
+ *
+ * ★ 后三类是 zcode-borrow 的状态语义：如果不归进 failed，前端会显示成
+ *   「配置异常」色的 other 档，用户看不出问题是「额度没了」还是「账号没激活」。
  */
 export function statusGroup(status) {
   const s = String(status ?? "").toLowerCase();
   if (!s) return "other";
   if (["success", "ok", "signed", "done", "healthy"].includes(s)) return "success";
-  if (["failed", "error", "fail", "unhealthy"].includes(s)) return "failed";
+  if (["failed", "error", "fail", "unhealthy", "quota-exhausted", "inactive", "unconfirmed"].includes(s)) return "failed";
   if (["skipped", "skip"].includes(s)) return "skipped";
   return "other";
 }

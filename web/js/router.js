@@ -10,8 +10,8 @@ import * as modelsNew from "./pages-v2/models.js";
 import * as groupsNew from "./pages-v2/groups.js";
 import * as tasksLogsNew from "./pages-v2/tasks-logs.js";
 import * as tasksScheduleNew from "./pages-v2/tasks-schedule.js";
+import * as systemLogsNew from "./pages-v2/system-logs.js";
 import * as logsNew from "./pages-v2/logs.js";
-import { createConsolePage } from "./pages/console-pages.js";
 import * as apiKeysNew from "./pages-v2/apikeys.js";
 import * as quotasNew from "./pages-v2/quotas.js";
 import * as settingsNew from "./pages-v2/settings.js";
@@ -22,7 +22,6 @@ import * as labNew from "./pages-v2/lab.js";
  * 控制台三页共用同一个数据引擎实例组（2026-10-27 从单一控制台页拆出）。
  */
 
-const consoleSystem = createConsolePage("system");
 
 /** 新旧两套样式表路径（迁移期按 impl 互斥加载） */
 const STYLE_OLD = "/assets/styles.css?v=20261109-ds1";
@@ -94,8 +93,9 @@ const ROUTES = {
     eyebrow: "TASK LOG",
   },
   "system-logs": {
-    render: consoleSystem.render,
-    destroy: consoleSystem.destroy,
+    // 迁移完成：C4 批 4 拆出独立页（终端型）
+    render: systemLogsNew.render,
+    destroy: systemLogsNew.destroy,
     title: "系统日志",
     subtitle: "网关、任务、OAuth 与 API 的进程事件",
     eyebrow: "SYSTEM",
@@ -203,7 +203,7 @@ export async function navigate() {
   // ★ 已迁完的页（无 impls）也要走 syncRouteCss("new")，否则会挂回旧 CSS
   // 迁移期名单：已迁完的页用新 CSS，其余仍用旧 CSS。
   // 名单随逐页迁移增长；13 页全迁完后删掉这套机制、index.html 直接引 app.css。
-  const MIGRATED = new Set(["overview", "settings", "accounts", "apikeys", "quotas", "relays", "models", "groups", "logs", "lab"]);
+  const MIGRATED = new Set(["overview", "settings", "accounts", "apikeys", "quotas", "relays", "models", "groups", "logs", "lab", "tasks-schedule", "tasks-logs", "system-logs"]);
   syncRouteCss(MIGRATED.has(name) || route.impls ? "new" : "old");
   setHeading(route);
   // 把当前路由写到 <html data-route>，供 CSS 按页面类型调整内容宽度：
