@@ -269,34 +269,59 @@ function extractOpsFromBody(body, startLine, fnName, src) {
  */
 function normalizeToOldForm(src) {
   if (!/dom\./.test(src)) return src;   // 旧形态源码原样返回（零开销）
-  return src.split("\n").map(normalizeLine).join("\n");
+  // ★ 必须对整份源码归一化，不能逐行：
+  //   dom.setHTML(slot, `<div ...多行模板...`) 是跨行调用，逐行处理匹配不到
+  //   → 少 2 条 setHTML（officeace 基线 13 / 当前 11 的根因）。
+  return normalizeText(src);
 }
 
-/** 一行内的 dom.* 调用从内向外重写 */
-function normalizeLine(line) {
-  let out = line;
+/** 整段文本内的 dom.* 调用从内向外重写（跨行安全） */
+function normalizeText(text) {
+  let out = text;
   let guard = 0;
-  // 正则常量：直接写在源码里，不经模板字符串拼接（避免转义被吃掉）
   const RE_CALL = /\bdom\.([A-Za-z]+)\s*\(/g;
-  const RE_ANY = /\bdom\.[A-Za-z]+\s*\(/;
-  while (RE_ANY.test(out) && guard++ < 50) {
-    // 找最后一个（最内层/最靠右）dom.<method>(
-    const matches = [...out.matchAll(RE_CALL)];
-    if (!matches.length) break;
-    const m = matches[matches.length - 1];
-    const method = m[1];
-    const openIdx = m.index + m[0].length - 1;
-    const closeIdx = findMatchParen(out, openIdx);
-    if (closeIdx < 0) break;
-    const inner = out.slice(openIdx + 1, closeIdx);
+  // ★ 未知方法不能 break 整段：那会让后面的 dom 调用全部漏归一化
+  //   （实测 officeace 少了 poll 里那条 get，基线 13 / 当前 12）。
+  //   记下跳过的位置，继续处理其它的。
+  const skipped = new Set();
+  while (guard++ < 300) {
+    RE_CALL.lastIndex = 0;
+    let target = null;
+    let m;
+    while ((m = RE_CALL.exec(out)) !== null) {
+      if (inStringOrComment(out, m.index)) continue;
+      if (skipped.has(m.index)) continue;
+      target = { index: m.index, method: m[1], openIdx: m.index + m[0].length - 1 };
+    }
+    if (!target) break;
+    const closeIdx = findMatchParen(out, target.openIdx);
+    if (closeIdx < 0) { skipped.add(target.index); continue; }
+    const inner = out.slice(target.openIdx + 1, closeIdx);
     const args = splitTopLevel(inner);
-    const rewritten = rewrite(method, args);
-    if (rewritten === null) break;   // 未知方法：不再动，避免死循环
-    out = out.slice(0, m.index) + rewritten + out.slice(closeIdx + 1);
+    const rewritten = rewrite(target.method, args);
+    if (rewritten === null) { skipped.add(target.index); continue; }
+    out = out.slice(0, target.index) + rewritten + out.slice(closeIdx + 1);
+    skipped.clear();   // 文本已变，旧偏移失效
   }
   return out;
 }
 
+/** idx 是否落在字符串 / 模板 / 注释内（跳过源码里的 dom. 文本与注释示例） */
+function inStringOrComment(text, idx) {
+  let quote = null;
+  let inLine = false;
+  let inBlock = false;
+  for (let i = 0; i < idx; i++) {
+    const c = text[i];
+    if (inLine) { if (c === "\n") inLine = false; continue; }
+    if (inBlock) { if (c === "*" && text[i + 1] === "/") { inBlock = false; i++; } continue; }
+    if (quote) { if (c === quote && text[i - 1] !== "\\") quote = null; continue; }
+    if (c === "/" && text[i + 1] === "/") { inLine = true; i++; continue; }
+    if (c === "/" && text[i + 1] === "*") { inBlock = true; i++; continue; }
+    if (c === '"' || c === "'" || c === "`") { quote = c; continue; }
+  }
+  return quote !== null || inLine || inBlock;
+}
 /** 找 openIdx 处 '(' 的配对 ')' */
 function findMatchParen(text, openIdx) {
   let depth = 0;
@@ -327,6 +352,7 @@ function rewrite(method, args) {
     case "toggleClass":  return `${args[0]}.classList.toggle(${args[1]}, ${args[2]})`;
     case "data":         return `${args[0]}.dataset[${args[1]}]`;
     case "on":           return `${args[0]}.addEventListener(${args[1]}, ${args[2]})`;
+    case "focus":        return `${args[0]}?.focus()`;   // 旧形态，提取器不计入序列（与基线一致）
     default: return null;
   }
 }
