@@ -3,6 +3,7 @@ import { esc } from "../dom.js";
 import { icon } from "../icons.js";
 import { toast } from "../toast.js";
 import { loginShell, loginStatus, loginPoints, currentLoginRelayId } from "./login-ui.js";
+import { legacyDom } from "./dom-adapter.js";
 
 /**
  * AutoClaw 国际版 OAuth 卡片（Zai / Google）。
@@ -74,23 +75,24 @@ export function renderAutoclawOauthCard() {
   });
 }
 
-function setStatus(message, tone = "") {
-  const el = document.querySelector("[data-acl-status]");
+function setStatus(message, tone = "", dom = legacyDom()) {
+  const el = dom.get("[data-acl-status]");
   if (!el) return;
-  el.hidden = !message;
-  el.textContent = message || "";
-  el.className = `login-status${tone ? ` is-${tone}` : ""}`;
+  dom.show(el, !!message);
+  dom.setText(el, message || "");
+  dom.setClassName(el, `login-status${tone ? ` is-${tone}` : ""}`);
 }
 
-export async function startAutoclawOauth(onRerender) {
-  const card = document.querySelector("[data-acl-oauth]");
-  const vendor = card?.querySelector("[data-acl-vendor]")?.value || "zai";
-  const captchaParam = card?.querySelector("[data-acl-captcha]")?.value.trim() || "";
+export async function startAutoclawOauth(onRerender, ctx) {
+  const dom = ctx?.dom ?? legacyDom();
+  const card = dom.get("[data-acl-oauth]");
+  const vendor = dom.value(dom.get("[data-acl-vendor]", card)) || "zai";
+  const captchaParam = dom.value(dom.get("[data-acl-captcha]", card)).trim() || "";
   if (!captchaParam) {
     toast.error("请先填入阿里云验证码参数");
     return;
   }
-  setStatus("正在向 AutoClaw 申请授权地址…");
+  setStatus("正在向 AutoClaw 申请授权地址…", "", dom);
   try {
     const relayId = currentLoginRelayId();
     const data = await apiPost("/api/accounts/autoclaw/oauth/start", {
@@ -107,31 +109,32 @@ export async function startAutoclawOauth(onRerender) {
     window.open(data.authUrl, "_blank", "noopener,noreferrer");
     toast.info("请在打开的页面完成授权，然后把地址栏链接粘回来");
   } catch (err) {
-    setStatus(err?.message || "获取授权地址失败", "failed");
+    setStatus(err?.message || "获取授权地址失败", "failed", dom);
     toast.error(err?.message || "获取授权地址失败");
   }
 }
 
-export async function completeAutoclawOauth(onSuccess) {
-  const card = document.querySelector("[data-acl-oauth]");
-  const callbackUrl = card?.querySelector("[data-acl-callback]")?.value.trim() || "";
+export async function completeAutoclawOauth(onSuccess, ctx) {
+  const dom = ctx?.dom ?? legacyDom();
+  const card = dom.get("[data-acl-oauth]");
+  const callbackUrl = dom.value(dom.get("[data-acl-callback]", card)).trim() || "";
   if (!callbackUrl) {
     toast.error("请粘贴浏览器地址栏里的回调链接");
     return;
   }
-  setStatus("正在换取凭证…");
+  setStatus("正在换取凭证…", "", dom);
   try {
     const data = await apiPost("/api/accounts/autoclaw/oauth/complete", {
       flowId: state.flowId,
       callbackUrl,
       relayId: state.relayId || currentLoginRelayId(),
     });
-    setStatus("登录成功，账号已入池", "success");
+    setStatus("登录成功，账号已入池", "success", dom);
     toast.success("AutoClaw 国际版账号已加入账号池");
     stopAutoclawOauth();
     if (onSuccess) onSuccess(data?.account);
   } catch (err) {
-    setStatus(err?.message || "登录失败", "failed");
+    setStatus(err?.message || "登录失败", "failed", dom);
     toast.error(err?.message || "登录失败");
   }
 }
