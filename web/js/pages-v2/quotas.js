@@ -1,0 +1,553 @@
+/**
+ * 额度页（pages-v2，C4 批 1）
+ *
+ * ── 页面类型：列表型（分组卡 + 组内账号行）
+ *   验收：首屏可见行数（桌面 ≥10 / 移动 ≥1）+ 每个操作按钮点一次有副作用
+ *   ★ 本页的「行」= 渠道分组卡内的账号行；首屏行数按「账号行」计。
+ *
+ * ── 从旧实现逐函数搬（语义不变，只换 store → 本地 state）
+ *   fmtNumber / creditTotals      L47-65   积分口径（优先后端 creditSummary）
+ *   planDetailsBlock              L77-85   套餐明细：只显示开始 / 到期
+ *   accountLine                   L88-132  一行账号摘要（6 种口径分支）
+ *   familyCard                    L142-277 渠道合并卡（museweb 特例 + 5 类口径求和 + 分页）
+ *   aggregateQuotaItems           L279-327 顶部汇总（真分母 / 每日 / 余额 / 百分比分别统计）
+ *   view                          L329-455 5 格数据带 + 来源筛选 + 折叠分组
+ *   refresh                       L457-465 GET /api/quotas
+ *   bind                          L467-501 4 个委托（reload / refresh-quotas / collapse / page / source）
+ *
+ * ── 视觉
+ *   .pnl → .card / .strip-cell → .strip__cell / .btn-x → .btn
+ *   ui.js 的 creditHeadline / quotaBars / museWebCreditBlock 保留调用
+ *   （它们的 class 已在 app.css 补齐，见「组件 20/22」注释块）
+ *
+ * ★ 零假功能：所有渲染出的按钮都有 handler（4 个委托 + 分页 + 折叠 + 来源筛选）
+ */
+
+import { apiGet, errorMessage } from "../core/api.js";
+import { esc } from "../dom.js";
+import { toast } from "../toast.js";
+import { icon } from "../icons.js";
+import { channelLogo } from "../channel-logos.js";
+import {
+  familyMeta,
+  emptyState,
+  creditHeadline,
+  museWebCreditBlock,
+  quotaBars,
+  fmtCredit,
+  fmtToken,
+  formatDateTime,
+} from "../ui.js";
+
+const PER_PAGE = 50;
+
+const state = {
+  quotas: [],
+  loading: true,
+  error: null,
+  source: "all",
+  collapsed: null,
+  quotaPages: {},
+};
+
+let container = null;
+let bindAbort = null;
+
+// ════════════════════════════════════════════════════════════
+// 积分口径（旧 L47-65 逐字）
+// ════════════════════════════════════════════════════════════
+
+function fmtNumber(value) {
+  return fmtCredit(value);
+}
+
+/**
+ * 账号积分口径：优先用后端归一后的 creditSummary（所有渠道同一个算法），
+ * 后端没给（老数据）时才在本地按「Total Points 优先、否则 credits 当剩余」兜底。
+ */
+function creditTotals(item) {
+  if (item.creditSummary) return item.creditSummary;
+  const totalPoints = item.quotas?.["Total Points"];
+  const total = Number(totalPoints?.total) || 0;
+  if (total > 0) {
+    const used = Math.min(Math.max(0, Number(totalPoints?.used) || 0), total);
+    return { remaining: Math.max(0, total - used), total, used, hasTotal: true, hasTrueTotal: true, percentMode: false };
+  }
+  // 兜底路径同样要标 hasTrueTotal:false —— 没有真分母，不能画比例条
+  return { remaining: Number(item.credits) || 0, total: 0, used: 0, hasTotal: false, hasTrueTotal: false, percentMode: false };
+}
+
+/**
+ * 套餐明细：**只显示「开始 / 到期」**。
+ *
+ * 时间必须走 formatDateTime 转成本地时间：上游给的是 ISO，直接 esc() 出来
+ * 就是那一串原始字符串。
+ */
+function planDetailsBlock(item) {
+  const details = Array.isArray(item.planDetails) ? item.planDetails : [];
+  if (details.length === 0) return "";
+  const date = (value) => (value ? esc(formatDateTime(value)) : "上游未提供");
+  return details.map((detail) => `<div class="credit-note">
+    <span class="field-row__text">${esc(detail.name)}</span> <span class="tiny muted">${esc(detail.channel || detail.provider || "")}</span>
+    <div class="tiny muted">开始 ${date(detail.startedAt)} · 到期 ${date(detail.expiresAt)}</div>
+  </div>`).join("");
+}
+
+/** 一个账号的一行摘要：剩余 N（积分）/ 剩余 N%（比例）/ 每日配额 / 查询失败 / 备注。 */
+function accountLine(item) {
+  const name = item.label || "未命名账号";
+  if (item.error) {
+    return `<div class="usage-top"><span class="field-row__text">${esc(name)}</span><span class="tiny" style="color:var(--color-danger)">${esc(item.error)}</span></div>`;
+  }
+  const t = creditTotals(item);
+  const tag = item.plan ? ` <span class="tiny muted">${esc(item.plan)}</span>` : "";
+  if (item.creditSummary?.displayKind === "museweb") {
+    return `<div class="usage-top"><span class="field-row__text">${esc(name)}${tag}</span><span>${museWebCreditBlock(item.creditSummary)}</span></div>`;
+  }
+  // 每日配额渠道（Loomy 每天 5000）：展示「今日剩余 / 日额」，不说「余额」。
+  if (t.dailyQuota) {
+    const quota = Number(t.dailyQuota.quota) || 0;
+    const rem = Math.max(0, Math.min(Number(t.remaining) || 0, quota));
+    const pct = quota > 0 ? (rem / quota) * 100 : 0;
+    const cls = pct <= 10 ? "color:var(--color-danger)" : "";
+    return `<div class="usage-top"><span class="field-row__text">${esc(name)}${tag}</span><span class="tiny" style="${cls}">今日剩余 ${esc(fmtNumber(rem))} / ${esc(fmtNumber(quota))}（${pct.toFixed(0)}%）</span></div>`;
+  }
+  const bars = `${planDetailsBlock(item)}${quotaBars(item, { maxVisible: 4 })}`;
+  if (bars) {
+    return `<div class="usage-top"><span class="field-row__text">${esc(name)}${tag}</span><span>${bars}</span></div>`;
+  }
+  if (t.percentMode) {
+    const pct = Math.max(0, Math.min(100, Number(t.remaining) || 0));
+    const cls = pct <= 10 ? "color:var(--color-danger)" : "";
+    return `<div class="usage-top"><span class="field-row__text">${esc(name)}${tag}</span><span class="tiny" style="${cls}">剩余 ${pct.toFixed(0)}%</span></div>`;
+  }
+  // 只报余额的渠道：显示「余额 N」。**0 分也要显示成 0**，不能退化成
+  // 「上游未提供余额接口」——那是完全不同的事实（旧实现把两者混为一谈）。
+  const hasBalance = item.quotas && Object.values(item.quotas).some((q) => q && q.balance != null);
+  if (!t.hasTrueTotal) {
+    if (t.remaining > 0 || hasBalance) {
+      return `<div class="usage-top"><span class="field-row__text">${esc(name)}${tag}</span><span class="tiny" style="${t.remaining > 0 ? "" : "color:var(--color-danger)"}">余额 ${esc(fmtNumber(t.remaining))}</span></div>`;
+    }
+    const note = item.note || (item.quotas && Object.keys(item.quotas).length ? "上游未返回可用余额字段" : "上游未提供余额接口");
+    return `<div class="usage-top"><span class="field-row__text">${esc(name)}${tag}</span><span class="tiny muted">${esc(note)}</span></div>`;
+  }
+  if (t.hasTotal && t.total > 0) {
+    const pct = (t.remaining / t.total) * 100;
+    const cls = pct <= 10 ? "color:var(--color-danger)" : "";
+    return `<div class="usage-top"><span class="field-row__text">${esc(name)}${tag}</span><span class="tiny" style="${cls}">剩余 ${esc(fmtNumber(t.remaining))} / ${esc(fmtNumber(t.total))}</span></div>`;
+  }
+  return `<div class="usage-top"><span class="field-row__text">${esc(name)}${tag}</span><span class="tiny">余额 ${esc(fmtNumber(t.remaining))}</span></div>`;
+}
+
+/**
+ * 渠道合并卡：组内所有账号汇成一个总量口径。
+ *   真总额度账号 → remaining/total/used 求和（可算比例）；
+ *   每日配额账号 → 日额求和、今日剩余求和（分母固定，可算比例）；
+ *   仅余额账号   → 余额求和，**不参与比例**（没有分母，画条只会永远满格）；
+ *   百分比轴账号 → 取最紧窗口的剩余比例；
+ *   多种并存     → 主数字用额度轴，另起行标注其它口径。
+ */
+function familyCard(family, items, s) {
+  if (family === "museweb") {
+    const valid = items.filter((item) => !item.error && item.creditSummary?.displayKind === "museweb");
+    let weeklyRemaining = null;
+    let weeklyResetAt = null;
+    let weeklyNote = null;
+    let total = 0;
+    let remaining = 0;
+    let used = 0;
+    let extraNote = "";
+    for (const item of valid) {
+      const detail = item.creditSummary.museweb;
+      const pct = Number(detail.weekly?.remaining);
+      if (Number.isFinite(pct)) weeklyRemaining = weeklyRemaining === null ? pct : Math.min(weeklyRemaining, pct);
+      weeklyResetAt ||= detail.weekly?.resetAt || null;
+      weeklyNote ||= detail.weekly?.note || null;
+      const displayValue = Number(detail.extraTokens?.displayValue ?? detail.extraTokens?.remaining) || 0;
+      const usedPercent = Number(detail.extraTokens?.usedPercent);
+      total += displayValue;
+      remaining += displayValue;
+      used += Number.isFinite(usedPercent) ? displayValue * usedPercent / 100 : (Number(detail.extraTokens?.used) || 0);
+      extraNote ||= detail.extraTokens?.note || "";
+    }
+    const summary = {
+      displayKind: "museweb",
+      museweb: {
+        weekly: {
+          used: weeklyRemaining === null ? null : 100 - weeklyRemaining,
+          total: 100,
+          remaining: weeklyRemaining,
+          resetAt: weeklyResetAt,
+          note: weeklyNote,
+          percent: true,
+        },
+        extraTokens: { used, total, remaining, unit: "词元", note: extraNote },
+      },
+    };
+    const errors = items.filter((item) => item.error).length;
+    return `<div class="credit-block">
+      ${valid.length ? museWebCreditBlock(summary) : `<div class="tiny muted">暂无额度数据</div>`}
+      ${errors ? `<div class="tiny" style="color:var(--color-danger)">${errors} 个账号查询失败</div>` : ""}
+      <div class="credit-block">${items.map(accountLine).join("")}</div>
+    </div>`;
+  }
+  const rows = items.map((item) => ({ item, t: creditTotals(item) }));
+  const daily = rows.filter((r) => !r.item.error && r.t.dailyQuota);
+  const numeric = rows.filter((r) => !r.item.error && r.t.hasTotal && r.t.hasTrueTotal !== false && !r.t.percentMode && !r.t.dailyQuota);
+  const balanceOnly = rows.filter((r) => !r.item.error && !r.t.percentMode && !r.t.dailyQuota && r.t.hasTrueTotal === false);
+  const percent = rows.filter((r) => !r.item.error && r.t.percentMode);
+  const errors = rows.filter((r) => r.item.error).length;
+
+  let sumRemain = 0;
+  let sumTotal = 0;
+  let sumUsed = 0;
+  for (const r of numeric) {
+    sumRemain += Number(r.t.remaining) || 0;
+    sumTotal += Number(r.t.total) || 0;
+    sumUsed += Number(r.t.used) || 0;
+  }
+  // 每日配额：日额与今日剩余分别求和，分母是「所有账号的日额之和」
+  let dailyRemain = 0;
+  let dailyQuota = 0;
+  for (const r of daily) {
+    const quota = Number(r.t.dailyQuota?.quota) || 0;
+    dailyQuota += quota;
+    dailyRemain += Math.max(0, Math.min(Number(r.t.remaining) || 0, quota));
+  }
+  let balanceSum = 0;
+  for (const r of balanceOnly) balanceSum += Number(r.t.remaining) || 0;
+  let minPct = null;
+  for (const r of percent) {
+    const pct = Math.max(0, Math.min(100, Number(r.t.remaining) || 0));
+    minPct = minPct === null ? pct : Math.min(minPct, pct);
+  }
+
+  const parts = [];
+  if (numeric.length > 0) {
+    parts.push(creditHeadline({ remaining: sumRemain, total: sumTotal, used: sumUsed, hasTotal: true, hasTrueTotal: true }));
+  }
+  if (daily.length > 0) {
+    parts.push(creditHeadline({
+      remaining: dailyRemain,
+      total: dailyQuota,
+      used: Math.max(0, dailyQuota - dailyRemain),
+      hasTotal: true,
+      hasTrueTotal: true,
+      dailyQuota: { quota: dailyQuota, label: "每日积分" },
+    }));
+  }
+  if (balanceOnly.length > 0) {
+    // 只有余额：给数字不给条（旧实现画 100% 满格条，用户以为额度没消耗）
+    parts.push(`<div class="credit-head">
+      <span class="credit-main">${esc(fmtNumber(balanceSum))}</span>
+      <span class="credit-unit">剩余积分（余额口径）</span>
+    </div>
+    <div class="credit-foot">上游只返回当前余额，没有总额度，无法计算占比</div>`);
+  }
+  if (percent.length > 0) {
+    parts.push(
+      numeric.length > 0 || daily.length > 0 || balanceOnly.length > 0
+        ? `<div class="tiny muted">另有 ${percent.length} 个比例口径账号 · 最紧窗口剩余 <strong>${minPct.toFixed(0)}%</strong></div>`
+        : creditHeadline({ remaining: minPct ?? 0, total: 100, used: 100 - (minPct ?? 0), hasTotal: true, percentMode: true }),
+    );
+  }
+  if (numeric.length === 0 && daily.length === 0 && balanceOnly.length === 0 && percent.length === 0 && errors === 0) {
+    parts.push(`<div class="tiny muted">暂无额度数据</div>`);
+  }
+  if (errors > 0) {
+    parts.push(`<div class="tiny" style="color:var(--color-danger)">${errors} 个账号查询失败</div>`);
+  }
+  // 组内账号明细（一行一个），**分页渲染**。
+  const totalPages = Math.max(1, Math.ceil(items.length / PER_PAGE));
+  const curPage = Math.min(Math.max(1, s?.quotaPages?.[family] || 1), totalPages);
+  const pageItems = totalPages > 1 ? items.slice((curPage - 1) * PER_PAGE, curPage * PER_PAGE) : items;
+  parts.push(`<div class="credit-block">${pageItems.map(accountLine).join("")}</div>`);
+  if (totalPages > 1) {
+    parts.push(`<div class="pager">
+      <button type="button" class="pg-btn" data-quota-page="${esc(family)}" data-quota-page-dir="prev" ${curPage <= 1 ? "disabled" : ""} aria-label="上一页">上一页</button>
+      <span class="pg-total">第 <span class="num">${curPage}</span> / ${totalPages} 页 · 共 <span class="num">${items.length}</span> 个账号</span>
+      <button type="button" class="pg-btn" data-quota-page="${esc(family)}" data-quota-page-dir="next" ${curPage >= totalPages ? "disabled" : ""} aria-label="下一页">下一页</button>
+    </div>`);
+  }
+
+  return `<div class="credit-block">
+    ${channelLogo(family, 22)}
+    <div>${parts.join("")}</div>
+  </div>`;
+}
+
+export function aggregateQuotaItems(items) {
+  return items.reduce((acc, item) => {
+    if (item.error) {
+      acc.errors += 1;
+      return acc;
+    }
+    const t = creditTotals(item);
+    if (t.displayKind === "museweb") {
+      acc.tokenOnly += Number(t.museweb?.extraTokens?.displayValue ?? t.museweb?.extraTokens?.remaining) || 0;
+      const pct = Number(t.museweb?.weekly?.remaining);
+      if (Number.isFinite(pct)) {
+        const bounded = Math.max(0, Math.min(100, pct));
+        acc.minPct = acc.minPct === null ? bounded : Math.min(acc.minPct, bounded);
+        acc.percentAccounts += 1;
+      }
+      acc.tokenAccounts += 1;
+    } else if (t.dailyQuota) {
+      const quota = Number(t.dailyQuota.quota) || 0;
+      acc.remain += Math.max(0, Math.min(Number(t.remaining) || 0, quota));
+      acc.total += quota;
+      acc.accounts += 1;
+      acc.dailyAccounts += 1;
+    } else if (t.percentMode) {
+      const pct = Math.max(0, Math.min(100, Number(t.remaining) || 0));
+      acc.minPct = acc.minPct === null ? pct : Math.min(acc.minPct, pct);
+      acc.percentAccounts += 1;
+    } else if (t.hasTrueTotal !== false && t.hasTotal) {
+      acc.remain += Number(t.remaining) || 0;
+      acc.total += Number(t.total) || 0;
+      acc.accounts += 1;
+    } else {
+      acc.balanceOnly += Number(t.remaining) || 0;
+      acc.balanceAccounts += 1;
+    }
+    return acc;
+  }, {
+    remain: 0,
+    total: 0,
+    accounts: 0,
+    minPct: null,
+    percentAccounts: 0,
+    balanceOnly: 0,
+    balanceAccounts: 0,
+    dailyAccounts: 0,
+    tokenOnly: 0,
+    tokenAccounts: 0,
+    errors: 0,
+  });
+}
+
+// ════════════════════════════════════════════════════════════
+// 视图（旧 L329-455 逐字搬，class 换新设计语言）
+// ════════════════════════════════════════════════════════════
+
+function view() {
+  if (state.loading && state.quotas.length === 0) {
+    return `<div class="page">
+      <div class="card"><div class="card__body">
+        ${[0, 1, 2, 3].map(() => `<div class="sk-row"><div class="sk sk--circle"></div><div class="sk sk--line"></div></div>`).join("")}
+      </div></div>
+    </div>`;
+  }
+  if (state.error && state.quotas.length === 0) {
+    return `<div class="page">
+      <div class="error">
+        <div class="error__title">积分数据加载失败</div>
+        <div class="error__text">${esc(state.error)}</div>
+        <button class="btn btn--md btn--primary" type="button" data-act="reload">${icon("refresh", 14)} 重试</button>
+      </div>
+    </div>`;
+  }
+  const families = [...new Set(state.quotas.map((item) => item.family))];
+  const filtered = state.source === "all" ? state.quotas : state.quotas.filter((item) => item.family === state.source);
+  // 按渠道归组，**一页全展示**：14 个渠道一页完全放得下，还有折叠按钮兜底，不分页。
+  const groups = new Map();
+  for (const item of filtered) {
+    if (!groups.has(item.family)) groups.set(item.family, []);
+    groups.get(item.family).push(item);
+  }
+  // 顶部汇总：真分母 + 每日配额账号求和；纯余额与比例口径分别单列。
+  //
+  // 旧实现把「只有余额」的账号也算进 total 分母（余额当分母），于是
+  // 这批账号的 used 恒为 0、比例恒 100%，整页汇总条被拉满
+  // ——用户看到的就是「进度条好像永远都是百分百」。
+  const agg = aggregateQuotaItems(filtered);
+  const remainLabel = [
+    agg.accounts > 0 ? `${fmtNumber(agg.remain)}${agg.total > 0 ? ` / ${fmtNumber(agg.total)}` : ""}` : null,
+    agg.balanceAccounts > 0 ? `余额 ${fmtNumber(agg.balanceOnly)}（${agg.balanceAccounts} 个仅余额渠道）` : null,
+    agg.tokenAccounts > 0 ? `永久词元 ${fmtToken(agg.tokenOnly)}` : null,
+    agg.minPct !== null ? `最紧 ${agg.minPct.toFixed(0)}%` : null,
+  ].filter(Boolean).join(" · ") || "—";
+  // 失败态标记：749 个账号全查询失败时（本地环境常见），
+  // 「剩余总额 —」是无效信息 —— 显示「不可用 / 全部查询失败」比一个孤立的
+  // 短横线明确，用户能立刻判断是「没数据」还是「后端挂了」。
+  const allFailed = filtered.length > 0 && agg.errors >= filtered.length;
+  const remainEmpty = remainLabel === "—";
+  // 汇总进度条：只有存在真分母（额度轴）时才画。
+  const overallPct = agg.total > 0
+    ? Math.max(0, Math.min(100, (agg.remain / agg.total) * 100))
+    : agg.minPct !== null
+      ? agg.minPct
+      : null;
+  const pctColor = overallPct === null
+    ? "var(--color-ink-3)"
+    : overallPct <= 10 ? "var(--color-danger)" : overallPct <= 30 ? "var(--color-warning)" : "var(--color-success)";
+  const sourceOptions = [
+    `<option value="all">全部来源（${state.quotas.length}）</option>`,
+    ...families.map((family) => {
+      const meta = familyMeta(family);
+      const count = state.quotas.filter((item) => item.family === family).length;
+      return `<option value="${esc(family)}" ${state.source === family ? "selected" : ""}>${esc(meta.label)}（${count}）</option>`;
+    }),
+  ].join("");
+
+  const cell = (label, value, sub, tone = "") => `<div class="strip__cell">
+    <div class="strip__label">${esc(label)}</div>
+    <div class="strip__value ${tone}">${value}</div>
+    <div class="strip__sub">${esc(sub)}</div>
+  </div>`;
+
+  return `<div class="page">
+  <header class="page-head">
+    <div class="page-head__text">
+      <h1 class="page-head__title">额度</h1>
+      <p class="page-head__desc">按渠道合并展示积分、套餐与额度窗口</p>
+    </div>
+    <div class="page-head__actions">
+      <button class="btn btn--md btn--ghost" type="button" data-act="refresh-quotas">${icon("refresh", 14)} 刷新全部</button>
+    </div>
+  </header>
+
+  <div class="strip">
+    ${cell("账号", String(filtered.length), "当前来源", "is-primary")}
+    ${cell("剩余总额",
+      remainEmpty
+        ? `<span class="tiny muted">不可用</span>`
+        : `<span style="color:${pctColor};font-size:var(--font-lg)">${esc(remainLabel)}</span>`,
+      remainEmpty
+        ? (allFailed ? "全部查询失败" : "无额度数据")
+        : `${families.length} 个渠道${overallPct !== null ? ` · ${overallPct.toFixed(0)}%` : ""}`,
+      "strip__value--text")}
+    ${cell("渠道", String(families.length), agg.percentAccounts ? `${agg.percentAccounts} 个按最紧窗口` : agg.balanceAccounts ? `${agg.balanceAccounts} 个仅余额` : "积分类", "strip__value--secondary")}
+    ${cell("查询失败", String(agg.errors), agg.errors ? (allFailed ? "请检查上游凭据" : "需重试") : "全部成功", agg.errors ? "strip__value--secondary is-bad" : "strip__value--secondary")}
+    ${cell("可用账号", String(filtered.length - agg.errors), agg.errors ? `${agg.errors} 个不可查询` : "全部可查询", "strip__value--secondary")}
+  </div>
+
+  <div class="bar">
+    <label class="tiny muted" for="quota-source">来源</label>
+    <select id="quota-source" class="input" style="width:auto">${sourceOptions}</select>
+  </div>
+
+  ${filtered.length === 0
+    ? `<section class="card"><div class="card__body">
+        <div class="empty">
+          <div class="empty__icon" aria-hidden="true">${icon("database", 22)}</div>
+          <div class="empty__title">该来源暂无账号</div>
+          <div class="empty__text">切换来源或添加账号后，这里会显示积分、套餐与额度窗口。</div>
+        </div>
+      </div></section>`
+    : [...groups.entries()].map(([family, items]) => {
+        const meta = familyMeta(family);
+        // collapsed 为 null = 首屏态：只展开第一个分组。
+        // 609 个账号的额度卡全展开实测 13866px（15 屏），只展开首组保证首屏有内容且不无限长。
+        const firstFamily = groups.keys().next().value;
+        const isCollapsed = state.collapsed === null || state.collapsed === undefined
+          ? family !== firstFamily
+          : Boolean(state.collapsed?.[family]);
+        return `<section class="card" data-quota-group="${esc(family)}">
+          <header class="card__head">
+            <button type="button" class="btn btn--md btn--ghost" data-quota-collapse="${esc(family)}" aria-expanded="${isCollapsed ? "false" : "true"}" style="gap:var(--space-2)">
+              <span aria-hidden="true">${isCollapsed ? "▸" : "▾"}</span>
+              <span class="card__title">${esc(meta.label)}</span>
+              <span class="badge">${items.length} 个账号</span>
+              <span class="tiny muted">${isCollapsed ? "展开" : "收起"}</span>
+            </button>
+          </header>
+          <div class="card__body" ${isCollapsed ? "hidden" : ""}>
+            ${familyCard(family, items, state)}
+          </div>
+        </section>`;
+      }).join("")}
+</div>`;
+}
+
+function paint() {
+  if (container) container.innerHTML = view();
+}
+
+async function load() {
+  try {
+    const data = await apiGet("/api/quotas");
+    state.quotas = data?.quotas || [];
+    state.loading = false;
+    state.error = null;
+  } catch (err) {
+    state.loading = false;
+    state.error = errorMessage(err);
+    toast.error(errorMessage(err));
+  }
+}
+
+// ════════════════════════════════════════════════════════════
+// 生命周期
+// ════════════════════════════════════════════════════════════
+
+export const meta = {
+  title: "额度",
+  subtitle: "按渠道合并展示积分、套餐与额度窗口",
+  eyebrow: "QUOTAS",
+};
+
+export async function render(target) {
+  container = target;
+  state.loading = true;
+  state.error = null;
+  paint();
+
+  bindAbort?.abort();
+  bindAbort = new AbortController();
+  const sig = { signal: bindAbort.signal };
+
+  target.addEventListener("click", async (e) => {
+    const el = e.target.closest("[data-act], [data-quota-collapse], [data-quota-page]");
+    if (!el) return;
+    if (el.dataset.act === "reload") { await load(); paint(); return; }
+    if (el.dataset.act === "refresh-quotas") {
+      el.disabled = true;
+      const original = el.innerHTML;
+      el.innerHTML = `${icon("refresh", 14)} 刷新中…`;
+      await load();
+      paint();
+      // paint 重建了 DOM，原按钮已不在；无需恢复
+      return;
+    }
+    if (el.dataset.quotaCollapse) {
+      const family = el.dataset.quotaCollapse;
+      // collapsed 为 null 表示「只展开首组」，点任意组头时先物化成显式集合
+      // （除首组外全部折叠），再 toggle 目标组，否则点首组会变成全折叠。
+      const groupKeys = [...container.querySelectorAll("[data-quota-collapse]")].map((b) => b.dataset.quotaCollapse);
+      const first = groupKeys[0];
+      const base = state.collapsed && typeof state.collapsed === "object"
+        ? { ...state.collapsed }
+        : Object.fromEntries(groupKeys.filter((g) => g !== first).map((g) => [g, true]));
+      base[family] = !base[family];
+      state.collapsed = base;
+      paint();
+      return;
+    }
+    if (el.dataset.quotaPage) {
+      const family = el.dataset.quotaPage;
+      const dir = el.dataset.quotaPageDir;
+      const cur = state.quotaPages?.[family] || 1;
+      const next = Math.max(1, cur + (dir === "next" ? 1 : -1));
+      state.quotaPages = { ...(state.quotaPages || {}), [family]: next };
+      paint();
+      return;
+    }
+  }, sig);
+
+  target.addEventListener("change", (e) => {
+    if (e.target.id !== "quota-source") return;
+    // 换来源时重置页码，否则会停在上一来源的第 N 页而在新来源里显示空
+    state.source = e.target.value || "all";
+    state.quotaPages = {};
+    paint();
+  }, sig);
+
+  await load();
+  paint();
+}
+
+export function destroy() {
+  if (bindAbort) { bindAbort.abort(); bindAbort = null; }
+  container = null;
+}
