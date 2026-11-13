@@ -1,5 +1,6 @@
 import { createHash, randomUUID, randomBytes } from "node:crypto";
 import { directFetch } from "../net/direct-fetch.js";
+import { execFile } from "node:child_process";
 import { logInfo, logWarn } from "./logbuf.js";
 
 /**
@@ -1155,6 +1156,62 @@ function buildQrUrl(base, extra = {}) {
 }
 
 /**
+ * 可选：外部签名命令（等价于参考实现的 `upstream.sign_command`）。
+ *
+ * ── 为什么需要它
+ *   豆包 Passport 出码带 **sign / a_bogus / x-tt-passport-aid-sign 三层签名**，
+ *   无签名请求「能出码、但 App 确认环节被风控拒绝」（用户实测话术：
+ *   「服务繁忙，请重启客户端或重装后重试」）。参考实现同样没有内置签名算法，
+ *   只留了两个口子：config 里的固定 a_bogus（调试用）与 sign_command（外部命令）。
+ *   这里实现后者：**stdin = 完整 URL，stdout = 一行 a_bogus**，追加进 query。
+ *
+ * ── 约定
+ *   DOUBAO_QR_SIGN_CMD="node /opt/sign/a_bogus.js"（允许带参数，按空白切分）
+ *   超时 3s；命令不存在 / 非零退出 / 超时 / 输出为空 → 一律**降级为不签名**并记 warn，
+ *   绝不因为签名器坏了而让整个扫码流程报错。
+ */
+const QR_SIGN_CMD = String(process.env.DOUBAO_QR_SIGN_CMD || "").trim();
+const QR_SIGN_TIMEOUT_MS = 3000;
+
+function runQrSign(url) {
+  if (!QR_SIGN_CMD) return Promise.resolve("");
+  const parts = QR_SIGN_CMD.split(/\s+/).filter(Boolean);
+  const file = parts.shift();
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (v) => { if (!settled) { settled = true; resolve(v); } };
+    try {
+      const child = execFile(file, parts, { timeout: QR_SIGN_TIMEOUT_MS, maxBuffer: 64 * 1024 }, (err, stdout) => {
+        if (err) {
+          logWarn("doubao-work", `DOUBAO_QR_SIGN_CMD 执行失败，降级为无签名请求：${err.message}`);
+          finish("");
+          return;
+        }
+        finish(String(stdout || "").trim());
+      });
+      // stdin 传完整 URL（参考实现同约定）；命令不读 stdin 也能正常工作
+      // ★ 先挂 error 监听再写：命令若立刻退出（不读 stdin / 秒退），write 会触发
+      //   EPIPE 且**没有监听器时 Node 直接抛未捕获异常、把进程打挂**。
+      child.stdin?.on("error", () => { /* 命令不读 stdin 或提前退出：忽略 EPIPE */ });
+      child.stdin?.end(url);
+    } catch (err) {
+      logWarn("doubao-work", `DOUBAO_QR_SIGN_CMD 无法启动，降级为无签名请求：${err?.message || err}`);
+      finish("");
+    }
+  });
+}
+
+/** 按需追加 a_bogus；没配签名命令时原样返回（保持现状行为）。 */
+async function signedQrUrl(base, extra = {}) {
+  const raw = buildQrUrl(base, extra);
+  const sig = await runQrSign(raw);
+  if (!sig) return raw;
+  const u = new URL(raw);
+  u.searchParams.set("a_bogus", sig);
+  return u.toString();
+}
+
+/**
  * 把响应里的 Set-Cookie 拼成请求头格式（参考实现 collectCookies 的等价物）。
  *
  * ★ Node 的 fetch 头合并规则：`headers.get("set-cookie")` 会把多条用 ", " 连起来，
@@ -1200,7 +1257,7 @@ function collectSetCookies(res) {
  * data URL（上游 `base64_image` / `qrcode` 字段本身就是 `data:image/png;base64,…`）。
  */
 export async function doubaoWorkQrStart() {
-  const url = buildQrUrl(QR_GET_URL);
+  const url = await signedQrUrl(QR_GET_URL);
   let res;
   try {
     res = await directFetch(url, { headers: qrHeaders(), signal: AbortSignal.timeout(20_000) });
@@ -1252,7 +1309,7 @@ export async function pollDoubaoWorkQr(flowId) {
     throw new Error("二维码已过期（expired），请重新生成");
   }
 
-  const url = buildQrUrl(QR_CHECK_URL, { token: sess.token });
+  const url = await signedQrUrl(QR_CHECK_URL, { token: sess.token });
   let res;
   try {
     res = await directFetch(url, { headers: qrHeaders(), signal: AbortSignal.timeout(20_000) });
@@ -1279,6 +1336,21 @@ export async function pollDoubaoWorkQr(flowId) {
   const status = mapped || sess.lastStatus || "waiting";
   if (mapped) sess.lastStatus = mapped;
   const description = String(data.description || payload?.message || "").trim();
+  // ★ 1a：识别「上游风控拒绝了无签名扫码请求」的实测话术，转成可执行的指引。
+  //   参考实现 README 的已知限制：Passport 扫码带 sign/a_bogus/x-tt-passport-aid-sign
+  //   三层签名，无签名请求能出码、但 App 确认环节会被拒（典型话术：
+  //   「服务繁忙，请重启客户端或重装后重试」）。用户看到这句只会以为是自己客户端坏了，
+  //   所以这里**判为终态失败**并给出两条明确出路（换 Cookie 导入 / 配好签名命令）。
+  //   文案里带「拒绝」——login-poller 的终态正则认它，能立刻失败并露出「重新生成二维码」，
+  //   而不是空转重试 3 次后仍显示同一句话。
+  const riskHint = `${description} ${String(data.redirect_url || "")}`;
+  if (/服务繁忙|重启客户端|重装后重试|\brisk\b|风控/i.test(riskHint)) {
+    qrSessions.delete(key);
+    throw new Error(
+      "豆包暂不信任无签名的扫码请求（上游风控拒绝）。请改用下方「粘贴 Cookie 导入」，"
+      + "或配置 DOUBAO_QR_SIGN_CMD 环境变量接入外部签名后重试",
+    );
+  }
   // redirect_url 与 message 都透出给前端（Lead 要求），存在会话上供 pollResultHandler 读取
   if (data.redirect_url) sess.message = String(data.redirect_url);
   else if (description) sess.message = description;

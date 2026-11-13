@@ -164,7 +164,11 @@ function buildDeviceCode({ provider, flow = {} }) {
   const verifyUrl = flow.verificationUri || flow.verificationUriComplete || flow.authUrl || "";
   return loginCardShell({
     title: `${name} · 设备码登录`,
-    desc: "不需要回调端口，服务器部署也能用",
+    // desc 分叉：已有设备码 → 讲「接下来做什么」；还没有码 → 讲「点按钮后会怎样」
+    // （后者更准确：设备码就在授权页链接里，用户不需要自己抄码再输）
+    desc: flow.userCode
+      ? "点「获取设备码」→ 在打开的授权页输入设备码并确认 → 网关自动完成登录（无需回调端口，服务器部署可用）"
+      : "开始后打开授权页即可完成确认，设备码已包含在链接中；网关自动完成登录（无需回调端口）",
     kind: "login",
     body: `${codeDisplay({
       label: "设备码",
@@ -180,18 +184,25 @@ function buildDeviceCode({ provider, flow = {} }) {
   });
 }
 
-/** ③ 扫码 + 轮询（loomy 微信 / orcaterm / kimiwork / huawei-qr…） */
+/** ③ 扫码 + 轮询（doubao-work / xiaohuanxiong 曾用 / orcaterm 另有专用卡） */
 function buildQrPoll({ provider, flow = {} }) {
   const name = displayName(provider);
+  // ★ 必须始终留一条「重新发起」的主动作。
+  //   旧实现：`actions: flow.qrUrl ? "" : primaryBtn("生成二维码")` —— 一旦有二维码，
+  //   底部按钮区就空了；轮询失败时 qrUrl 仍在 → 用户看到「失败」却**没有任何主按钮**，
+  //   只有二维码框里一个小小的 ghost「刷新二维码」，于是反馈「重新登录按钮不见了」。
+  const failed = flow.status === "failed" || flow.tone === "danger";
+  const hasQr = Boolean(flow.qrUrl);
   return loginCardShell({
     title: `${name} · 扫码登录`,
-    desc: "用手机 App 扫码确认",
+    desc: hasQr ? "用手机 App 扫码，并在手机上确认" : "点下方按钮生成二维码，再用手机 App 扫码确认",
     kind: "login",
     body: `${qrFrame({
       src: flow.qrUrl,
       alt: `${name} 登录二维码`,
-      hint: flow.qrUrl ? "扫码后在手机上确认" : "点下方按钮生成二维码",
-      refreshAction: flow.qrUrl ? ghostBtn("刷新二维码", "login-start", `data-provider="${provider}"`) : "",
+      hint: hasQr ? "扫码后在手机上确认" : "点下方按钮生成二维码",
+      // 失败时不再给帧内 ghost（避免与底部主按钮重复）；进行中才提供「刷新二维码」
+      refreshAction: hasQr && !failed ? ghostBtn("刷新二维码", "login-start", `data-provider="${provider}"`) : "",
     })}
       ${authStatusLine(flow)}
       ${flow.needsBind ? inputRow({
@@ -200,7 +211,10 @@ function buildQrPoll({ provider, flow = {} }) {
         placeholder: "13800000000",
         inputmode: "tel",
       }) : ""}`,
-    actions: `${flow.qrUrl ? "" : primaryBtn("生成二维码", "login-start", `data-provider="${provider}"`)}`,
+    // 失败 → 「重新生成二维码」；无码 → 「生成二维码」；进行中（已有码）→ 交给帧内 ghost，不重复
+    actions: (!hasQr || failed)
+      ? primaryBtn(failed ? "重新生成二维码" : "生成二维码", "login-start", `data-provider="${provider}"`)
+      : "",
   });
 }
 
@@ -250,7 +264,7 @@ function buildPasteOAuth({ provider, flow = {} }) {
   //   映射表一条通配规则即可覆盖全部 [data-KEY="V"] 形态。
   return loginCardShell({
     title: `${name} · 粘贴授权码`,
-    desc: "回调指向本机，需要手动粘贴 code",
+    desc: "点「打开授权页」在浏览器完成登录；回调会跳到一个打不开的本机地址，把地址栏整段链接粘回下面即可",
     kind: "login",
     attrs: `data-paste-provider="${esc(provider)}"`,
     body: `<div></div>
@@ -373,19 +387,45 @@ function buildKimiwork({ provider, flow = {} }) {
   });
 }
 
+/**
+ * platform 卡的 per-provider desc。
+ *
+ * ★ 为什么必须分开写：这八家共用「浏览器登录 + 导入凭据」的卡壳，但**登录方式并不相同**，
+ *   统一文案「登录后自动发现该账号持有的全部套餐」只对 zcode 成立 ——
+ *   对 catpaw（Passport 授权 + 回环回调）、trae（把 127.0.0.1 回调链接粘回）、
+ *   qoder（授权页选账号）、dumate（服务器上的受控浏览器窗口）都是错的，
+ *   用户照着 desc 操作会卡住。desc 只讲「怎么完成登录、要点是什么」，不讲内部实现。
+ *   证据：各自 start 端点的返回形态见 server/api/login.js 与 accounts/login-flows.js。
+ */
+const PLATFORM_DESC = {
+  // zcode：官方 CLI 轮询登录，登录后列出账号持有的全部套餐（唯一符合通用文案的渠道）
+  "zcode-bigmodel": "浏览器完成登录，网关轮询入池，并自动列出该账号持有的全部套餐",
+  "zcode-zai": "浏览器完成登录，网关轮询入池，并自动列出该账号持有的全部套餐",
+  // qoder：授权页选择账号（/device/selectAccounts），另有 pt- PAT 导入
+  "qoder-cn": "打开 Qoder 授权页并选择账号完成登录；也可直接导入 pt- 开头的 PAT",
+  "qoder-intl": "打开 Qoder 授权页并选择账号完成登录；也可直接导入 pt- 开头的 PAT",
+  // trae：授权完成后浏览器跳到 127.0.0.1:18080，需要把那条链接粘回来
+  "trae": "打开授权页登录，完成后把浏览器地址栏里的 127.0.0.1 回调链接粘回下方",
+  "trae-intl": "打开授权页登录，完成后把浏览器地址栏里的 127.0.0.1 回调链接粘回下方",
+  // catpaw：Passport 授权页 + 本机回环回调（127.0.0.1:37890），网关自动收码
+  "catpaw": "打开 CatPaw 授权页完成登录，网关自动接收回调；也可直接粘贴凭据",
+  // dumate：登录窗口开在**服务器**上（受控浏览器），需 SSH 隧道 + VNC 或改用粘贴 Cookie
+  "dumate": "登录窗口开在服务器上（需 SSH 隧道 + VNC 操作），或改用下方「粘贴 Cookie」导入",
+  // kuku：百度通行证扫码 / 短信（详见 buildPlatformChoice 上方的说明）
+  "kuku": "百度扫码登录 · 弹窗内出码，或短信验证码",
+};
+
+function platformDescOf(provider) {
+  return PLATFORM_DESC[provider] || "在浏览器完成登录；也可在下方直接粘贴凭据";
+}
+
 /** ⑧ 平台二选一（zcode 的 BigModel / Z.AI，qoder 国内/国际…） */
 function buildPlatformChoice({ provider, flow = {} }) {
   const name = displayName(provider);
   return loginCardShell({
     title: `${name} · 登录`,
-    // ★ kuku 的真实链路是**百度通行证扫码 / 短信**（wire 的 kuku 分支 → startBaiduLogin
-    //   → gateway/baidu-qr.js 返回 qrUrl、baidu-sms.js 发短信），不是「发现套餐」。
-    //   卡型（platform）暂沿用，只把 desc 说准 —— 真正的专用卡（内嵌 .baidu-qr-slot
-    //   容器 + 短信入口）成本较大，留待单独任务；改造前不能只换 KIND，
-    //   因为 platform 卡里没有 baidu-qr.js 需要的挂载容器。
-    desc: provider === "kuku"
-      ? "百度扫码登录 · 弹窗内出码，或短信验证码"
-      : "登录后自动发现该账号持有的全部套餐",
+    // desc 按渠道写准（见 PLATFORM_DESC 的说明：八家共用卡壳但登录方式不同）
+    desc: platformDescOf(provider),
     kind: "login",
     body: `${inputRow({
       id: `platform-token-${provider}`,
@@ -405,7 +445,7 @@ function buildGeneric({ provider, flow = {} }) {
   const name = displayName(provider);
   return loginCardShell({
     title: `${name} · 登录`,
-    desc: "按该渠道的登录方式完成授权；也可在下方直接粘贴凭据",
+    desc: "该渠道的登录方式由适配器决定：点「开始登录」走浏览器 / 扫码流程，或直接在下方粘贴凭据",
     kind: "login",
     body: `${inputRow({
       id: `generic-token-${provider}`,

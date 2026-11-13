@@ -166,11 +166,19 @@ export function authModalHtml(family, provider, flow = {}) {
   // ★ 豆包工作模式靠这张兜底卡提供「第二种加号方式」（扫码 / 粘贴 Cookie）：
   //   它的登录卡是扫码（qr-poll），凭据形态是整段 Cookie，所以文案按 Cookie 定制。
   const fallbackIsCookie = COOKIE_IMPORT_PROVIDERS.has(active);
+  // ★ 1c：扫码失败时把「粘贴 Cookie」这张卡**提到推荐位**。
+  //   上游风控拒绝无签名扫码（豆包 Passport 三层签名）时，扫码这条基本走不通，
+  //   用户此刻最需要的是「换一条路」的明确指路，而不是自己去理解失败文案。
+  const qrFailed = flow?.status === "failed";
   const fallbackImport = (!API_KEY_ONLY.has(active) && !CUSTOM_FAMILIES.has(family))
     ? importCard({
-      title: fallbackIsCookie ? "或粘贴 Cookie 导入" : "或手动粘贴凭据",
+      title: fallbackIsCookie
+        ? (qrFailed ? "推荐：粘贴 Cookie 导入" : "或粘贴 Cookie 导入")
+        : "或手动粘贴凭据",
       desc: fallbackIsCookie
-        ? "扫码确认失败时用这条：登录 www.doubao.com 后，F12 → Network → 任一请求 → Request Headers → 复制整段 Cookie"
+        ? (qrFailed
+          ? "扫码被上游风控拒绝时改用这条：登录 www.doubao.com 后，F12 → Network → 任一请求 → Request Headers → 复制整段 Cookie"
+          : "扫码确认失败时用这条：登录 www.doubao.com 后，F12 → Network → 任一请求 → Request Headers → 复制整段 Cookie")
         : "登录流程走不通时，可直接粘贴 accessToken / Cookie",
       provider: active,
       tokenLabel: fallbackIsCookie ? "Cookie" : "accessToken",
