@@ -231,6 +231,18 @@ async function dispatch(act, btn, onLogin) {
       return;
     }
 
+    // ★ loomy 三模式卡（password / sms / wechat）：
+    //   它同样是「按 flow.mode 渲染互斥 pane」的卡，但**没有** data-mc-provider /
+    //   data-orca-card 外壳，下面那套 DOM toggle 找不到卡 → 点 tab 静默无反应
+    //   （用户报「Loomy 点其他登录渠道没反应」就是这个）。
+    //   这里走状态持久化（与 kimiwork 一致）：setLoomyMode 落 mode → onStateChange
+    //   → 整卡按新 mode 重渲染，且刷新后/发完验证码后不会弹回默认 pane。
+    if (provider === "loomy") {
+      const { setLoomyMode } = await import("../accounts/login-actions.js");
+      setLoomyMode(provider, mode);
+      return;
+    }
+
     const family = modalState.family;
     const handle = { overlay: document.getElementById("modal-root").lastElementChild };
     // 直接改 hidden（比整卡重渲染更轻，且不丢已填值）

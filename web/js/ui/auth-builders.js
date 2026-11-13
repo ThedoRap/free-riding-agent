@@ -98,11 +98,18 @@ function buildOAuth({ provider, flow = {} }) {
     });
   }
 
-  // 有授权链接时，「打开授权页」退成 ghost（真实入口是下面那条链接）；
-  // 没有链接时保持主按钮 —— 它是唯一动作。
-  const primaryAction = hasAuthUrl
+  // ★ 两步式按钮分级（与 buildSmsOtp / buildPasteOAuth / buildOfficeAceV2 同一规则）：
+  //   同一时刻只允许**一个**主按钮，且主按钮指向「当前该做的那一步」。
+  //   旧实现里「用回调链接完成」恒为 primary，于是在「还没拿到 authUrl」和
+  //   「success 无 authUrl」这些状态下会出现两个 btn--primary
+  //   （冒烟脚本 ⑤ 抓到的 claude / devin）。
+  const openBtn = hasAuthUrl
     ? ghostBtn("重新打开授权页", "login-start", `data-provider="${provider}"`)
     : primaryBtn("打开授权页", "login-start", `data-provider="${provider}"`);
+  // 拿到授权链接后，用户的「当前该做的那步」变成粘贴回调 → 完成按钮升为主按钮
+  const completeBtn = hasAuthUrl
+    ? primaryBtn("用回调链接完成", "login-complete", `data-provider="${provider}"`)
+    : ghostBtn("用回调链接完成", "login-complete", `data-provider="${provider}"`);
   return loginCardShell({
     title: `${name} · 授权登录`,
     desc: "在浏览器完成授权后，把回调链接粘回来",
@@ -117,8 +124,8 @@ function buildOAuth({ provider, flow = {} }) {
         autocomplete: "off",
       })}
       ${hintBox({ lines: ["授权链接一次有效，过期请重新获取", "回调链接包含授权码，请勿分享"] })}`,
-    actions: `${primaryAction}
-      ${primaryBtn("用回调链接完成", "login-complete", `data-provider="${provider}"`)}`,
+    actions: `${openBtn}
+      ${completeBtn}`,
   });
 }
 
@@ -283,24 +290,6 @@ function buildPasteOAuth({ provider, flow = {} }) {
   });
 }
 
-/** ⑦ 密码 + 短信 / 扫码 多模式（loomy 三模式、kimiwork 双模式） */
-function buildMultiMode({ provider, flow = {}, modes = [] }) {
-  const name = displayName(provider);
-  const active = flow.mode || modes[0]?.id;
-  const activeBody = modes.find((m) => m.id === active)?.body || "";
-  return loginCardShell({
-    title: `${name} · 选择登录方式`,
-    desc: modes.map((m) => m.label).join(" / "),
-    kind: "login",
-    body: `${tabStrip(modes, active, "login-mode")}
-      ${activeBody}
-      ${authStatusLine(flow)}`,
-    // 多模式卡也必须有一个 login-start 锚点：
-    // 模式 tab 是「切换方式」，不是「开始登录」，两者不能混用同一个锚点。
-    actions: `${primaryBtn("开始登录", ACT_LOGIN_START, `data-provider="${provider}" data-mode="${active}"`)}`,
-  });
-}
-
 /**
  * ㉑ kimiwork：扫码 + 短信 双模式（原来错映射到 qr-poll，只有扫码、且没有短信入口）
  *
@@ -419,7 +408,20 @@ function platformDescOf(provider) {
   return PLATFORM_DESC[provider] || "在浏览器完成登录；也可在下方直接粘贴凭据";
 }
 
-/** ⑧ 平台二选一（zcode 的 BigModel / Z.AI，qoder 国内/国际…） */
+/**
+ * ⑧ 平台登录卡（zcode 的 BigModel / Z.AI，qoder 国内/国际，trae，catpaw，dumate，kuku）
+ *
+ * ★ 2026-11-14 修：这张卡原来还带一个 `#platform-token-<provider>` 输入框和一个
+ *   「导入 Key」按钮（act=login-complete），但两者**都没有落点**：
+ *     · `#platform-token-*` 全仓无人读取（grep 只命中这里自己）；
+ *     · `login-complete` 对这 8 家没有 provider 级处理 → 掉进通用调度
+ *       → 对 zcode/qoder/trae/catpaw/dumate 会**重新发起一次登录**（误导），
+ *         对 kuku 则弹「该渠道的登录流程暂未接入弹层」。
+ *   即「粘了 Key、点了导入，结果又开了一次登录」。而真正能导入的那张卡
+ *   （authModalHtml 自动并排的 fallback import 卡）本来就在旁边。
+ *   所以这里删掉重复且失效的输入框与按钮，只保留唯一的浏览器登录主动作，
+ *   并在提示里明确指向旁边的导入卡。
+ */
 function buildPlatformChoice({ provider, flow = {} }) {
   const name = displayName(provider);
   return loginCardShell({
@@ -427,16 +429,12 @@ function buildPlatformChoice({ provider, flow = {} }) {
     // desc 按渠道写准（见 PLATFORM_DESC 的说明：八家共用卡壳但登录方式不同）
     desc: platformDescOf(provider),
     kind: "login",
-    body: `${inputRow({
-      id: `platform-token-${provider}`,
-      label: "API Key / OAuth token",
-      placeholder: "粘贴 Key，或点下方按钮走 OAuth 登录",
-      type: "password",
-    })}
-      ${authStatusLine(flow)}
-      ${hintBox({ lines: ["一个账号可能有多个套餐，登录后自动获取", "登录成功时会立即尝试领取一次免费套餐"] })}`,
-    actions: `${primaryBtn("浏览器登录", "login-start", `data-provider="${provider}"`)}
-      ${ghostBtn("导入 Key", "login-complete", `data-provider="${provider}"`)}`,
+    body: `${authStatusLine(flow)}
+      ${hintBox({ lines: [
+        "要直接粘贴 API Key / token 导入，请用旁边（窄屏为下方）的「或手动粘贴凭据」卡",
+        "浏览器登录成功后会自动发现该账号持有的全部套餐",
+      ] })}`,
+    actions: `${primaryBtn("浏览器登录", "login-start", `data-provider="${provider}"`)}`,
   });
 }
 
@@ -445,22 +443,21 @@ function buildGeneric({ provider, flow = {} }) {
   const name = displayName(provider);
   return loginCardShell({
     title: `${name} · 登录`,
-    desc: "该渠道的登录方式由适配器决定：点「开始登录」走浏览器 / 扫码流程，或直接在下方粘贴凭据",
+    desc: "点「开始登录」走该渠道的浏览器 / 扫码流程；要直接粘贴凭据请用旁边的导入卡",
     kind: "login",
-    body: `${inputRow({
-      id: `generic-token-${provider}`,
-      label: "凭据",
-      placeholder: "粘贴 accessToken / session / Cookie",
-      type: "password",
-    })}
-      ${authStatusLine(flow)}`,
-    actions: `${primaryBtn("开始登录", "login-start", `data-provider="${provider}"`)}
-      ${ghostBtn("用凭据完成", "login-complete", `data-provider="${provider}"`)}`,
+    body: `${authStatusLine(flow)}
+      ${hintBox({ lines: [
+        "这张卡是兜底：该渠道没有专属登录卡，流程由通用调度按 provider 决定",
+        "粘贴 accessToken / session / Cookie 请用旁边（窄屏为下方）的「或手动粘贴凭据」卡",
+      ] })}`,
+    // ★ 原「用凭据完成」act=login-complete 同样没有落点（会掉进通用调度）→ 删掉，
+    //   只留唯一的 login-start 主动作；导入路径统一由并排的导入卡承担。
+    actions: `${primaryBtn("开始登录", "login-start", `data-provider="${provider}"`)}`,
   });
 }
 
 // 6 个专用 builder（C2b-2 commit 1 的主体）
-// 放在 buildGeneric 之后、tabStrip 之前
+// 放在 buildGeneric 之后（专用构造器集中区，便于对照）
 
 /** ⑩ monkeycode 国内版：密码 / 短信 / 微信扫码 三模式（旧组件 12 项元素） */
 function buildMonkeycode({ provider, flow = {} }) {
@@ -510,7 +507,12 @@ function buildMonkeycode({ provider, flow = {} }) {
       ${paneSms}
       ${paneWechat}
       ${hintBox({ lines: ["登录态有效期 30 天，且上游不提供续期，过期需重新登录", "登录成功会自动发现 imageId（无历史任务的账号需手动补）"] })}`,
-    actions: `${aBtn("登录并加入账号池", ACT_LOGIN_START, { anchor: "mc-submit", provider, mode })}`,
+    // ★ 主按钮唯一化（冒烟脚本 ⑤）：footer 的「登录并加入账号池」只在**密码模式**下是主按钮；
+    //   sms / wechat 两个 pane 各自带自己的主动作（「验证并加入账号池」/「获取微信二维码」），
+    //   三处同时是 primary 会让可见区出现 2 个主按钮。
+    //   这里把非密码模式下的 footer 降为 ghost（**保留锚点 data-mc-submit**，避免旧流程
+    //   依赖该锚点存在时读不到 → 又变成「点了没反应」），主按钮交给该模式自己的动作。
+    actions: `${aBtn("登录并加入账号池", ACT_LOGIN_START, { anchor: "mc-submit", provider, mode, tone: mode === "password" ? "primary" : "ghost" })}`,
   });
 }
 
@@ -567,7 +569,7 @@ function buildAutoclaw({ provider, flow = {} }) {
       ${aInput({ id: `acl-captcha-${provider}`, anchor: "acl-captcha", label: "阿里云验证码参数", placeholder: "ali_captcha_verify_param", provider })}
       ${aBtn("申请授权地址", ACT_LOGIN_START, { anchor: "acl-start", provider, step: "oauth-start" })}
       ${aInput({ id: `acl-callback-${provider}`, anchor: "acl-callback", label: "回调链接", placeholder: "粘贴地址栏整条链接", type: "url", provider })}
-      ${aBtn("用这条链接完成登录", "login-complete", { anchor: "acl-complete", provider })}
+      ${aBtn("用这条链接完成登录", "login-complete", { anchor: "acl-complete", provider, tone: "ghost" })}
       ${aStatus({ anchor: "acl-status" })}
       ${hintBox({ lines: ["第 1 步要过阿里云验证码：在浏览器里过一次，把参数复制回来", "回调跳到 localhost:18432（打不开是正常的），把地址栏整条链接粘回来"] })}`,
   });
@@ -613,20 +615,20 @@ function buildLoomy({ provider, flow = {} }) {
     anchor: "loomy-pane", anchorVal: "password", cls: "auth-pane", hidden: mode !== "password",
     inner: `${aInput({ id: "loomy-phone", label: "手机号", placeholder: "11 位手机号", inputmode: "tel", autocomplete: "username" })}
       ${aInput({ id: "loomy-password", label: "密码", placeholder: "Loomy 密码", type: "password", autocomplete: "current-password" })}
-      ${aBtn("登录 Loomy", ACT_LOGIN_START, { step: "password", mode: "password" })}`,
+      ${aBtn("登录 Loomy", ACT_LOGIN_START, { provider, step: "password", mode: "password" })}`,
   });
 
   const paneSms = aBox({
     anchor: "loomy-pane", anchorVal: "sms", cls: "auth-pane", hidden: mode !== "sms",
     inner: `${aInput({ id: "loomy-sms-phone", label: "手机号", placeholder: "11 位手机号", inputmode: "tel", autocomplete: "username" })}
-      ${aBtn("发送验证码", "sms-send", { tone: "ghost" })}
+      ${aBtn("发送验证码", "sms-send", { provider, tone: "ghost" })}
       ${aInput({ id: "loomy-sms-code", label: "验证码", placeholder: "6 位验证码", inputmode: "numeric", autocomplete: "one-time-code" })}
-      ${aBtn("验证并登录", "sms-submit", { step: "sms-verify", mode: "sms" })}`,
+      ${aBtn("验证并登录", "sms-submit", { provider, step: "sms-verify", mode: "sms" })}`,
   });
 
   const paneWechat = aBox({
     anchor: "loomy-pane", anchorVal: "wechat", cls: "auth-pane", hidden: mode !== "wechat",
-    inner: `${aBtn("获取微信二维码", "wechat-start", { mode: "wechat" })}
+    inner: `${aBtn("获取微信二维码", "wechat-start", { provider, mode: "wechat" })}
       ${aQr({ anchorWrap: "loomy-qr-wrap", anchorImg: "loomy-qr", src: flow.qrUrl || "", hint: "扫码后在微信里确认登录" })}`,
   });
 
@@ -753,15 +755,6 @@ function aCardRoot(anchor, anchorVal) {
   return `<div ${a} hidden></div>`;
 }
 
-/** 模式切换 tab（登录卡内部，不是弹层 B 的 provider tab） */
-function tabStrip(items, active, actPrefix) {
-  return `<div class="mode-strip" role="tablist">
-  ${items.map((m) => `<button type="button" class="chip${m.id === active ? " is-on" : ""}"
-    role="tab" aria-selected="${m.id === active ? "true" : "false"}"
-    data-act="${esc(actPrefix)}" data-mode="${esc(m.id)}">${esc(m.label)}</button>`).join("")}
-</div>`;
-}
-
 // ════════════════════════════════════════════════════════════
 // 32 个需要登录卡的 provider → 构造器映射
 // ════════════════════════════════════════════════════════════
@@ -825,7 +818,6 @@ const BUILDERS = {
   "sms-otp": buildSmsOtp,
   "paste-oauth": buildPasteOAuth,
   "officeace-v2": buildOfficeAceV2,
-  "multi-mode": buildMultiMode,
   platform: buildPlatformChoice,
   generic: buildGeneric,
   // C2b-2：6 个专用 builder（元素齐 + 带旧锚点）
@@ -890,27 +882,6 @@ export function cardKindOf(provider) {
   if (CUSTOM_FAMILIES.has(provider)) return "custom";
   if (API_KEY_ONLY.has(provider)) return "import";
   return KIND_BY_PROVIDER[provider] || "generic";
-}
-
-/** 登录卡内需要的多模式定义（loomy / kimiwork 这类） */
-export function modesFor(provider) {
-  if (provider === "loomy") {
-    return [
-      { id: "sms", label: "短信验证码", body: buildSmsOtp({ provider: "loomy" }).match(/<div class="card__body">([\s\S]*?)<\/div>\s*<footer/)?.[1] || "" },
-      { id: "password", label: "密码登录", body: "" },
-      { id: "wechat", label: "微信扫码", body: "" },
-    ];
-  }
-  if (provider === "kimiwork") {
-    // ★ 模式标签与 buildKimiwork 的 tab 保持一致（qr 在前，与卡片默认模式对齐）。
-    //   body 留空是有意的：kimiwork 卡不是「一个卡里塞多份 DOM」，
-    //   而是按 flow.mode 渲染互斥主体，多模式定义这里只用于文案/顺序。
-    return [
-      { id: "qr", label: "扫码登录", body: "" },
-      { id: "sms", label: "短信验证", body: "" },
-    ];
-  }
-  return [];
 }
 
 /** 供测试/验收用：所有需要登录卡的 provider 都能渲染出非空 HTML */

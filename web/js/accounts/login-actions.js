@@ -554,6 +554,11 @@ export async function sendMusewebOtp(ctx) {
       status: "pending",
       message: `验证码已发送到 ${email}，请查收邮件并填入下方`,
       flowId: `otp-${email}`,
+      // ★ sent: true 是**必需**的：buildSmsOtp 只在 flow.sent 为真时才渲染
+      //   「验证码」输入框与「验证并登录」按钮。旧实现不写这个标记 →
+      //   用户发完验证码后卡上仍然只有「发送验证码」，**永远无法完成登录**
+      //   （表现为「点了没反应」）。冒烟脚本 ⑥ 抓到的 #museweb-code 缺失即此。
+      sent: true,
     });
     toast.success("验证码已发送");
     return { ok: true };
@@ -601,7 +606,9 @@ export async function sendAutoclawSms(ctx) {
   if (!phone) { toast.error("请输入手机号"); return { ok: false }; }
   try {
     const res = await apiPost("/api/accounts/autoclaw/sms/send", { phone, relayId: currentLoginRelayId() });
-    setLogin("autoclaw-cn", { status: "pending", message: "验证码已发送", phone, deviceId: res.deviceId });
+    // ★ sent: true 必需，理由同 sendMusewebOtp：buildSmsOtp 的验证码输入框与
+    //   「验证并登录」按钮都由 flow.sent 门控，不写这个标记就永远只显示「发送验证码」。
+    setLogin("autoclaw-cn", { status: "pending", message: "验证码已发送", phone, deviceId: res.deviceId, sent: true });
     toast.success("验证码已发送");
     return { ok: true };
   } catch (err) {
@@ -826,6 +833,26 @@ function bumpPollSeq(provider) {
 /** 该 provider 当前轮询是否仍然有效（供内部 tick 与外部调试使用） */
 function pollAlive(provider, seq) {
   return (pollSeq.get(provider) || 0) === seq;
+}
+
+/**
+ * 切换 loomy 卡的登录模式（password / sms / wechat）。
+ *
+ * ★ 与 setKimiworkMode 同一套路，原因也相同：buildLoomy 是按 `flow.mode`
+ *   渲染**互斥 pane** 的（三个 pane 各自 hidden），而 wire 里 monkeycode/orcaterm
+ *   那套「只 toggle DOM 的 is-on / hidden」对 loomy 卡匹配不到（它没有
+ *   data-mc-provider / data-orca-card 外壳）→ 用户点 tab 完全没反应。
+ *   ★ 而且不能只补 DOM 切换：登录状态一旦更新（发完验证码 → setLogin），
+ *   弹层会整卡重渲染，`flow.mode` 没落状态就会**弹回默认的 password pane**，
+ *   用户刚点的「短信验证码」自己跳回去了。所以 mode 必须写进登录状态。
+ */
+export function setLoomyMode(provider = "loomy", mode = "password") {
+  const current = logins.get(provider) || {};
+  const next = ["password", "sms", "wechat"].includes(String(mode)) ? String(mode) : "password";
+  if (current.mode === next) return;
+  // 只改 mode：状态行/已填内容不动（切 tab 不该清掉「验证码已发送」这类提示的上下文）
+  logins.set(provider, { ...current, mode: next });
+  onStateChange?.(provider, logins.get(provider));
 }
 
 /** 轮询登录状态（旧 L2699-2750 逐字搬） */
