@@ -758,6 +758,11 @@ const KIND_BY_PROVIDER = {
   // ③ 扫码轮询
   "orcaterm": "orcaterm",
   "xiaohuanxiong": "qr-poll", "minimax": "qr-poll",
+  // 豆包工作模式：扫码（Passport get_qrcode）+ 粘贴 Cookie 双方式。
+  // 扫码走 qr-poll 卡（二维码 + 生成/刷新），Cookie 那条由弹层的「导入卡」
+  // 承担 —— authModalHtml 对非 API_KEY_ONLY 渠道会自动补一张 fallback import 卡，
+  // 两者并排就是「扫码 或 粘贴 Cookie」两种加号方式（详见 auth-modal.js 的说明）。
+  "doubao-work": "qr-poll",
   // kimiwork 走专用双模式卡（扫码 + 短信），不再借用 qr-poll：
   //   qr-poll 只有扫码，短信链路的 sms-send / sms-submit 锚点在卡里没有落脚点。
   "kimiwork": "kimiwork",

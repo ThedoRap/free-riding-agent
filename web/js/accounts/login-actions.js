@@ -67,6 +67,7 @@ export function pollPathOf(provider, flowId, web = false) {
   if (provider === "teleagent") return `/api/accounts/teleagent/${enc}`;
   if (provider === "grok" || provider === "kimicode" || provider === "muse") return `/api/accounts/cpa/${enc}`;
   if (provider === "kimiwork") return `/api/accounts/kimiwork/qr/${enc}`;
+  if (provider === "doubao-work") return `/api/accounts/doubao-work/qr/${enc}`;
   if (provider === "minimax" && web) return `/api/accounts/minimax/web/${enc}`;
   return `/api/accounts/minimax/${enc}`;
 }
@@ -466,6 +467,36 @@ export async function startKimiworkQr() {
     // 同上：失败也只在仍处于扫码模式时落到 UI，避免污染短信卡
     if ((logins.get("kimiwork") || {}).mode === "sms") return { ok: false, discarded: true };
     setLogin("kimiwork", { mode: "qr", status: "failed", message: errorMessage(err), tone: "danger" });
+    toast.error(errorMessage(err));
+    return { ok: false };
+  }
+}
+
+/**
+ * 豆包工作模式：扫码登录（Passport get_qrcode → check_qrconnect 轮询）。
+ *
+ * 与 kimiwork 扫码同一套机制：后端 start 建 flow 并拿到 base64 二维码，
+ * 服务端后台轮询，confirmed 时把 Set-Cookie 拼成 Cookie 入库；
+ * 前端只渲染二维码 + 读轮询结果（pollLogin + 代际守卫）。
+ *
+ * ★ 上游出码带 sign / a_bogus 三层签名，内置参数能出码但 App 确认环节可能失败 ——
+ *   失败时后端已把「请改用 Cookie 导入」写进 message，这里原样透出。
+ */
+export async function startDoubaoWorkQr() {
+  try {
+    setLogin("doubao-work", { status: "pending", message: "正在生成二维码…", qrUrl: null });
+    const data = await apiPost("/api/accounts/doubao-work/qr/start", { relayId: currentLoginRelayId() });
+    if (!data?.flowId) throw new Error("二维码生成失败：未返回 flowId");
+    setLogin("doubao-work", {
+      status: "pending",
+      message: data.qrUrl ? "用豆包 App 扫码，然后在手机上确认" : "上游未返回二维码图片，请改用 Cookie 导入",
+      qrUrl: data.qrUrl || null,
+      flowId: data.flowId,
+    });
+    pollLogin("doubao-work", data.flowId);
+    return { ok: true };
+  } catch (err) {
+    setLogin("doubao-work", { status: "failed", message: errorMessage(err), tone: "danger" });
     toast.error(errorMessage(err));
     return { ok: false };
   }

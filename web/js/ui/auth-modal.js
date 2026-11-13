@@ -163,13 +163,20 @@ export function authModalHtml(family, provider, flow = {}) {
   }
 
   // 双卡布局（登录卡 + 导入卡兜底），与旧页面 auth-grid 语义一致但用新组件
+  // ★ 豆包工作模式靠这张兜底卡提供「第二种加号方式」（扫码 / 粘贴 Cookie）：
+  //   它的登录卡是扫码（qr-poll），凭据形态是整段 Cookie，所以文案按 Cookie 定制。
+  const fallbackIsCookie = COOKIE_IMPORT_PROVIDERS.has(active);
   const fallbackImport = (!API_KEY_ONLY.has(active) && !CUSTOM_FAMILIES.has(family))
     ? importCard({
-      title: "或手动粘贴凭据",
-      desc: "登录流程走不通时，可直接粘贴 accessToken / Cookie",
+      title: fallbackIsCookie ? "或粘贴 Cookie 导入" : "或手动粘贴凭据",
+      desc: fallbackIsCookie
+        ? "扫码确认失败时用这条：登录 www.doubao.com 后，F12 → Network → 任一请求 → Request Headers → 复制整段 Cookie"
+        : "登录流程走不通时，可直接粘贴 accessToken / Cookie",
       provider: active,
-      tokenLabel: "accessToken",
-      placeholder: "粘贴凭据",
+      tokenLabel: fallbackIsCookie ? "Cookie" : "accessToken",
+      placeholder: fallbackIsCookie
+        ? "sessionid=...; sid_tt=...; ttwid=...; s_v_web_id=...; odin_tt=...; passport_csrf_token=..."
+        : "粘贴凭据",
       extraFields: importExtraFieldsOf(active),
     })
     : "";

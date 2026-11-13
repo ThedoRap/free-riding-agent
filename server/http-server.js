@@ -254,6 +254,9 @@ export function registerApiRoutes(router) {
   router.addRoute("POST", "/api/accounts/museweb/otp/verify", (p, ctx, body) => loginApi.musewebOtpVerifyHandler(body));  router.addRoute("POST", "/api/accounts/kimiwork/qr/start", () => loginApi.kimiworkQrStartHandler());
   router.addRoute("GET", "/api/accounts/kimiwork/qr/image", (p, ctx, body, req, res, sp) => loginApi.kimiworkQrImageHandler(p, ctx, body, req, res, sp));
   router.addRoute("GET", "/api/accounts/kimiwork/qr/:flowId", (p) => loginApi.kimiworkQrPollHandler(p));
+  // 豆包工作模式扫码登录（Passport get_qrcode / check_qrconnect）
+  router.addRoute("POST", "/api/accounts/doubao-work/qr/start", () => loginApi.doubaoWorkQrStartHandler());
+  router.addRoute("GET", "/api/accounts/doubao-work/qr/:flowId", (p) => loginApi.doubaoWorkQrPollHandler(p));
   router.addRoute("POST", "/api/accounts/kimiwork/browser/start", () => loginApi.kimiworkBrowserStartHandler());
   // 易盾透明代理：SDK 在面板浏览器里跑，请求被 shim 改写到这条同源路径
   router.addRoute("GET", "/api/accounts/kimiwork/captcha/:host/:s1", (p, ctx, body, req, res, sp) => loginApi.kimiworkCaptchaProxyHandler(p, ctx, body, req, res, sp));

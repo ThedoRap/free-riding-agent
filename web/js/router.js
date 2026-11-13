@@ -23,9 +23,12 @@ import * as labNew from "./pages-v2/lab.js";
  */
 
 
-/** 新旧两套样式表路径（迁移期按 impl 互斥加载） */
+/** 新旧两套样式表路径（迁移期按 impl 互斥加载）
+ *  ★ 两者都要带版本号：styles.css 一直有（20261109-ds1），app.css 此前**没有**，
+ *    于是改动 app.css 后，已访问过的浏览器会继续用缓存里的旧文件 ——
+ *    「改了 CSS 但页面上没变」的经典假象。2026-11-14 修 .term-* 时补上版本号。 */
 const STYLE_OLD = "/assets/styles.css?v=20261109-ds1";
-const STYLE_NEW = "/assets/app.css";
+const STYLE_NEW = "/assets/app.css?v=20261114-term";
 
 const ROUTES = {
   overview: {

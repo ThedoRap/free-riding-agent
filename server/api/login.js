@@ -28,6 +28,7 @@ import { autoclawSendSms, autoclawVerifySms } from "../../gateway/autoclaw.js";
 import { kimiworkSendSms, kimiworkVerifySms, kimiworkQrStart, kimiworkQrImage, pollKimiworkQr } from "../../gateway/kimiwork.js";
 import { startKimiworkBrowserLogin, pollKimiworkBrowserLogin } from "../../gateway/kimiwork-login.js";
 import { kimiworkCaptchaProxyHandler } from "../../gateway/kimiwork-captcha.js";
+import { doubaoWorkQrStart, pollDoubaoWorkQr } from "../../gateway/doubao-work.js";
 import { importAccount } from "../services/accounts-service.js";
 import {
   startLoginPolling,
@@ -533,6 +534,34 @@ export async function kimiworkBrowserPollHandler(params) {
 
 // 易盾透明代理实现在 gateway/kimiwork-captcha.js，这里 re-export 供 http-server 路由表引用
 export { kimiworkCaptchaProxyHandler };
+
+/** GET /api/accounts/doubao-work/qr/:flowId */
+export async function doubaoWorkQrPollHandler(params) {
+  return pollResultHandler(params.flowId, "doubao_qr_failed", "豆包扫码登录失败，请改用 Cookie 导入");
+}
+
+/**
+ * POST /api/accounts/doubao-work/qr/start
+ *
+ * 豆包（Passport）扫码登录：服务端后台轮询 check_qrconnect，confirmed 时
+ * 从 Set-Cookie 拼出完整 Cookie 入库（与 kimiwork 同一套 login-poller 机制）。
+ * ★ 上游出码带 sign/a_bogus 三层签名，内置参数能出码但 App 确认环节可能失败；
+ *   失败文案统一引导用户改用「粘贴 Cookie 导入」。
+ */
+export async function doubaoWorkQrStartHandler() {
+  try {
+    const data = await doubaoWorkQrStart();
+    startLoginPolling({
+      flowId: data.flowId,
+      poll: pollDoubaoWorkQr,
+      intervalMs: 1500,   // 扫码状态变化快，比 kimiwork 的 1200 略慢一档即可
+      label: "豆包工作 扫码",
+    });
+    return { ok: true, data };
+  } catch (e) {
+    return err(502, "doubao_qr_failed", e.message || "豆包二维码生成失败");
+  }
+}
 
 /** POST /api/accounts/loomy/sms/send { phone } */
 export async function loomySmsSendHandler(body) {

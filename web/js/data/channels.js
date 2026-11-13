@@ -51,8 +51,10 @@ export const PROVIDERS = [
   { family: "qoder", familyLabel: "Qoder", provider: "qoder-cn", label: "国内版" },
   { family: "qoder", familyLabel: "Qoder", provider: "qoder-intl", label: "国际版" },
   { family: "dumate", familyLabel: "DuMate", provider: "dumate", label: "百度搭子" },
-  // 豆包「工作模式」：纯 Cookie 渠道（扫码登录有三层签名，官方与 doubao2api
-  // 都推荐抓包导入），所以本版只做「粘贴 Cookie 导入」。
+  // 豆包「工作模式」：扫码（Passport get_qrcode）+ 粘贴 Cookie 双方式。
+  // 扫码走登录卡（qr-poll），Cookie 走弹层自动并排的导入卡 —— 见 auth-modal.js。
+  // ★ 上游出码带 sign / a_bogus 三层签名，能出码但 App 确认环节可能失败，
+  //   所以 Cookie 导入保留为等价入口，失败文案也会引导到它。
   { family: "doubao", familyLabel: "豆包工作", provider: "doubao-work", label: "Doubao Work" },
   { family: "teleagent", familyLabel: "TeleAgent", provider: "teleagent", label: "天翼 AI" },
   { family: "cline", familyLabel: "Cline", provider: "cline-free", label: "Free" },
@@ -100,10 +102,6 @@ export const API_KEY_ONLY = new Set([
   "opencode-go",
   "opendesign",
   "commandcode",
-  // 豆包工作模式：v1 只做 Cookie 粘贴导入（扫码登录需 sign / a_bogus /
-  // x-tt-passport-aid-sign 三层签名，客户端侧才好过；上游文档也推荐抓包导入）。
-  // 标记为「仅导入」= 只渲染导入卡，不渲染登录卡。
-  "doubao-work",
 ]);
 
 /** 渠道 CRUD（不是「添加账号」，是「渠道管理」）*/

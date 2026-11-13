@@ -28,6 +28,7 @@ import {
   startBaiduLogin, startClineLogin,
   startLoomyPassword, sendLoomySmsCode, verifyLoomySmsCode, startLoomyWechat,
   startKimiworkQr, sendKimiworkSms, verifyKimiworkSms,
+  startDoubaoWorkQr,
   sendAutoclawSms, verifyAutoclawSms,
   sendMusewebOtp, verifyMusewebOtp,
 } from "../accounts/login-actions.js";
@@ -325,6 +326,11 @@ async function dispatch(act, btn, onLogin) {
     if (act === "login-start") return void (await startKimiworkQr());
     if (act === "sms-send") return void (await sendKimiworkSms(multiStepCtx));
     if (act === "sms-submit" || act === "login-complete") return void (await verifyKimiworkSms(multiStepCtx));
+    return;
+  }
+  // 豆包工作模式：扫码登录（二维码 + 服务端轮询）；粘贴 Cookie 由并排的导入卡承担
+  if (provider === "doubao-work") {
+    if (act === "login-start") return void (await startDoubaoWorkQr());
     return;
   }
   if (provider === "autoclaw-cn") {
