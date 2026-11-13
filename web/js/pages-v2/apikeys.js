@@ -41,6 +41,8 @@ const state = {
   loading: true,
   error: null,
   busy: {},
+  /** 环境变量 GATEWAY_API_KEY 是否也生效（面板无法管理它，但它是数据面鉴权的来源之一） */
+  envKeySet: false,
 };
 
 /** 创建表单的模型限制状态（勾选「全部模型」= ["*"]；否则按所选分组） */
@@ -80,12 +82,16 @@ async function load() {
     // 不能给每个请求单独 .catch(() => 空结构) —— 那样 Promise.all 永远不抛错，
     // 下面的 catch 分支形同虚设，API 500 时会静默渲染成「还没有 API Key」。
     // groups 是辅助数据，它失败不该让整页报错，所以只给它兜底。
-    const [keysData, groupsData] = await Promise.all([
+    const [keysData, groupsData, settingsData] = await Promise.all([
       apiGet("/api/api-keys"),
       apiGet("/api/groups").catch(() => ({ groups: [] })),
+      // settings 只用来读鉴权的另一个来源（env key）。失败不该让整页报错，
+      // 兜底成「没有 env key」，此时判定退化为「看本页 Key」。
+      apiGet("/api/settings").catch(() => null),
     ]);
     state.apiKeys = keysData?.keys || [];
     state.groups = groupsData?.groups || [];
+    state.envKeySet = settingsData?.gatewayEnvKeySet === true;
     state.loading = false;
     state.error = null;
   } catch (err) {
@@ -102,6 +108,10 @@ async function load() {
 function dataStrip(keys) {
   const enabledN = keys.filter((k) => k.enabled !== false).length;
   const restrictedN = keys.filter((k) => !(k.models || []).includes("*")).length;
+  // ★ 「鉴权」与首页（overview 的 authState）必须同一口径，否则两页说法打架：
+  //   判定 = 有启用的 Key 或环境变量 KEY 生效。原来用 `keys.length`，
+  //   会把「全部 Key 都停用」也算成已启用，与首页的「未启用」冲突。
+  const authOn = enabledN > 0 || state.envKeySet;
   const cell = (label, value, sub, tone = "") => `<div class="strip__cell">
     <div class="strip__label">${esc(label)}</div>
     <div class="strip__value ${tone}">${esc(String(value))}</div>
@@ -111,7 +121,7 @@ function dataStrip(keys) {
     ${cell("API Key", keys.length, "客户端鉴权", "is-primary")}
     ${cell("启用", enabledN, `已停用 ${keys.length - enabledN}`, "strip__value--secondary")}
     ${cell("限制模型", restrictedN, `${keys.length - restrictedN} 个全部放行`, "strip__value--secondary")}
-    ${cell("鉴权", keys.length ? "已启用" : "未配置", "/v1/* 请求头", "strip__value--text")}
+    ${cell("鉴权", authOn ? "已启用" : "未配置", state.envKeySet ? "含环境变量 Key" : "/v1/* 请求头", "strip__value--text")}
   </div>`;
 }
 

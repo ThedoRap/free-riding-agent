@@ -68,11 +68,24 @@ function serviceHealth(d, now = Date.now()) {
   return { label: "在线", tone: "is-primary", primaryTone: "is-primary", detail: formatUptime(d.service?.uptimeSec) };
 }
 
-/** 鉴权状态：显示实际状态，不写「如已配置」这种把不确定性丢给用户的文案 */
+/**
+ * 鉴权状态：显示实际状态，不写「如已配置」这种把不确定性丢给用户的文案。
+ *
+ * ★ 判定源必须与后端数据面口径一致（settings.gatewayApiKeySet 现在是
+ *   env key / config 哈希 / 任一启用的多 Key 三者取或，见 settings-service.js）。
+ *   原来只看 config.gatewayApiKeyHash，在「API Keys」页建的 Key 不计入，
+ *   首页就误报「未启用 / /v1/* 不校验 Key」——实际上鉴权是开着的。
+ */
 function authState(settings) {
   if (!settings) return { text: "读取失败", cls: "badge--danger", hint: "" };
   if (settings.gatewayApiKeySet) {
-    return { text: "已启用", cls: "badge--success", hint: settings.gatewayApiKeyHint || "" };
+    // hint 说清是哪些来源生效：环境变量不显示在 API Keys 页，
+    // 只报「N 个 Key」会让用户去 Key 列表里找不到对应的那条。
+    const parts = [];
+    if (settings.gatewayEnvKeySet) parts.push("环境变量");
+    const stored = Number(settings.authKeyCount) || 0;
+    if (stored > 0) parts.push(`${stored} 个 Key`);
+    return { text: "已启用", cls: "badge--success", hint: parts.join(" + ") || settings.gatewayApiKeyHint || "" };
   }
   return { text: "未启用", cls: "badge--danger", hint: "/v1/* 不校验 Key" };
 }

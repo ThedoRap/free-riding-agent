@@ -91,3 +91,28 @@ export function verifyApiKey(candidate, config, envKey) {
 export function apiKeyConfigured(config, envKey) {
   return Boolean(envKey || config.gatewayApiKeyHash);
 }
+
+/**
+ * 数据面（`/v1/*`）鉴权是否启用。
+ *
+ * ★ 与 apiKeyConfigured 的口径**有意不同**，别合并：
+ *   · apiKeyConfigured（上面那个）只管 `/api/*` 控制面守卫，只看 env key 与
+ *     config.gatewayApiKeyHash；
+ *   · 本条是 `/v1/*` 数据面的口径 —— http-server.js 的 hasGatewayKey（L557-561）
+ *     与 gatewayDeps 的 hasKeys（L675-679）都是「env key 或 config 哈希或
+ *     **任一启用的多 Key**」。用户在「API Keys」页建的 Key 属于后者。
+ *   若把 apiKeyConfigured 也改成含多 Key，会让 `/api/*` 开始要求网关 Key，
+ *   属于控制面行为变更（可能把只配了多 Key 的用户挡在面板外），超出本次修复范围。
+ */
+export function gatewayAuthEnabled(config, envKey) {
+  return Boolean(
+    envKey ||
+    config?.gatewayApiKeyHash ||
+    (Array.isArray(config?.apiKeys) && config.apiKeys.some((key) => key.enabled !== false)),
+  );
+}
+
+/** 已启用的多 Key 数量（不含 env key，也不含 legacy 哈希 —— 那两者单独报）。 */
+export function enabledApiKeyCount(config) {
+  return Array.isArray(config?.apiKeys) ? config.apiKeys.filter((key) => key.enabled !== false).length : 0;
+}

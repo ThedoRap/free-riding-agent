@@ -1,4 +1,4 @@
-import { readConfig, writeConfig, hashApiKey } from "../../config/settings-store.js";
+import { readConfig, writeConfig, hashApiKey, gatewayAuthEnabled, enabledApiKeyCount } from "../../config/settings-store.js";
 import { tokenTail } from "../../util/token.js";
 import { readRelays } from "../../store/relays-store.js";
 import { applyPanelAuthPatch } from "./panel-auth-service.js";
@@ -58,9 +58,24 @@ export async function getSettings() {
     if (isLegacyDefaultTime(key, time)) continue;
     autoTaskTimes[key] = time;
   }
+  // ── 鉴权状态（2026-11-14 修复：首页误报「未启用」）
+  // 原来只看 config.gatewayApiKeyHash，于是「在 API Keys 页建的 Key」不进判定，
+  // 首页显示「未启用 / /v1/* 不校验 Key」—— 而数据面其实是校验的（http-server
+  // 的 hasGatewayKey 含多 Key），服务又常绑在公网，误报会让人以为在裸奔。
+  // 这里统一成数据面口径（env key / config 哈希 / 任一启用的多 Key）。
+  const envKey = process.env.GATEWAY_API_KEY || null;
+  const envKeySet = Boolean(envKey);
+  const legacyKeySet = Boolean(config.gatewayApiKeyHash);
+  const apiKeyCount = enabledApiKeyCount(config);
   return {
-    gatewayApiKeySet: Boolean(config.gatewayApiKeyHash),
-    gatewayApiKeyHint: config.gatewayApiKeyHash ? `****${config.gatewayApiKeyHint || ""}` : null,
+    // 语义已扩为「数据面鉴权是否启用」（含多 Key 与 env key），见 config/settings-store.js
+    gatewayApiKeySet: gatewayAuthEnabled(config, envKey),
+    gatewayApiKeyHint: legacyKeySet ? `****${config.gatewayApiKeyHint || ""}` : null,
+    // 新增字段（只加不删，向后兼容）：env key 是否生效、以及可管理的已启用 Key 数量。
+    // authKeyCount 只数「面板里能看到的 Key」（legacy + 多 Key），env key 单独用布尔表达，
+    // 否则首页会显示一个 API Keys 页里根本不存在的数量。
+    gatewayEnvKeySet: envKeySet,
+    authKeyCount: apiKeyCount + (legacyKeySet ? 1 : 0),
     defaultRelayId: config.defaultRelayId || null,
     defaultProvider: config.defaultProvider || "auto",
     groupOnly: config.groupOnly === true,
