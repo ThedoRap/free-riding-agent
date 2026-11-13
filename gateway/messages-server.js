@@ -710,6 +710,36 @@ export async function handleMessages(req, res, deps) {
   const loopGuard = createLoopGuard({ enabled: await loopGuardEnabledFor(req, deps) });
   let loopTruncated = false;
   let ttfbMs = null;
+  /**
+   * 把一段上游 OpenAI 形 SSE 文本过完整出站管线（DSML → 复读 → translator）写出。
+   *
+   * ★ 2026-11-14 事故修复：流式拒绝守卫放行缓冲时曾把原始帧直写 res——
+   *   那是 OpenAI 形 SSE，Anthropic 客户端认不出、整段丢弃；tool_call 起始帧
+   *   （带 name/id + arguments 前缀）一旦落在这段缓冲里就永远丢失，translator
+   *   只能从续帧开始、合成 name="" 的 tool_use 块 → 客户端报
+   *   「Tool call ""」+ 残缺 arguments。缓冲放行与正常透传必须走同一条管线。
+   * @param {string} text 上游 OpenAI 形 SSE 文本（可含多个事件 / 截断在帧中间）
+   * @returns {boolean} false = 复读守卫已截断（调用方应停止读上游）
+   */
+  const emitUpstream = (text) => {
+    const guarded = dsmlGuard.push(text);
+    const contentBefore = loopGuard.content().length;
+    if (loopGuard.push(guarded).tripped) {
+      loopTruncated = true;
+      // 整段（含正常前缀）同 chunk 送达时先补前缀，避免客户端拿到空回答
+      if (contentBefore === 0) {
+        const prefix = truncateLoopContent(loopGuard.content()).content;
+        if (prefix) {
+          res.write(translator.push(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: prefix } }] })}\n\n`));
+        }
+      }
+      res.write(translator.push(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "length" }] })}\n\n`));
+      return false;
+    }
+    const out = translator.push(guarded);
+    if (out) res.write(out);
+    return true;
+  };
   try {
     while (true) {
       const { done, value } = await reader.read();
@@ -753,10 +783,12 @@ export async function handleMessages(req, res, deps) {
             continue;   // 重新读第二路流（第二路不再判拒绝，直接透传）
           } catch (err) {
             logWarn("gateway", `[PURGE] 流式拒绝重试失败：${err?.message || err}，原样返回第一次的拒绝内容`);
-            // 重试失败 → 把已缓冲的原样吐出去（不是 502）
+            // 重试失败 → 把已缓冲的吐出去（不是 502）。
+            // ★ 同样必须过 translator（见 emitUpstream 注释）：直写 OpenAI 形帧
+            //   会让客户端丢掉缓冲期内的全部内容，包括 tool_call 起始帧。
             ensureHead();
             const flushed = refusalGuard.takeBuffered();
-            if (flushed) res.write(flushed);
+            if (flushed) emitUpstream(flushed);
             break;
           }
         }
@@ -767,29 +799,22 @@ export async function handleMessages(req, res, deps) {
         }
         ensureHead();
         const flushed = verdict.flushed ?? refusalGuard.takeBuffered();
-        if (flushed) res.write(flushed);
+        // ★ 缓冲是上游 OpenAI 形 SSE，必须过 emitUpstream 管线（DSML → 复读 → translator）
+        //   再写。曾经直写原始帧（2026-11-14 事故）：Anthropic 客户端认不出 OpenAI 形、
+        //   整段丢弃，tool_call 起始帧丢失 → translator 从续帧合成 name="" 的 tool_use。
+        if (flushed && !emitUpstream(flushed)) {
+          try { await reader.cancel(); } catch { /* 忽略 */ }
+          break;
+        }
         continue;   // 当前 chunk 已写，后续走正常路径
       }
 
       // 非拒绝检测路径（关闭 / 已放行）
       if (!headWritten && !streamRefusalOn) ensureHead();
-      const guarded = dsmlGuard.push(asText);
-      const contentBefore = loopGuard.content().length;
-      if (loopGuard.push(guarded).tripped) {
-        loopTruncated = true;
-        // 整段（含正常前缀）同 chunk 送达时先补前缀，避免客户端拿到空回答
-        if (contentBefore === 0) {
-          const prefix = truncateLoopContent(loopGuard.content()).content;
-          if (prefix) {
-            res.write(translator.push(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: prefix } }] })}\n\n`));
-          }
-        }
-        res.write(translator.push(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "length" }] })}\n\n`));
-        try { await reader.cancel(); } catch { /* ignore */ }
+      if (!emitUpstream(asText)) {
+        try { await reader.cancel(); } catch { /* 忽略 */ }
         break;
       }
-      const out = translator.push(guarded);
-      if (out) res.write(out);
     }
     ensureHead();
     const flushed = dsmlGuard.flush();

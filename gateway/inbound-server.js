@@ -10,6 +10,8 @@ import { injectPonytail } from "../rtk/ponytail.js";
 import { saverSettingsFor } from "../rtk/saverSettings.js";
 import { labSettings } from "../rtk/labSettings.js";
 import { shouldApplyPurge, applyPurgeToBody } from "../rtk/purge.js";
+import { looksLikeRefusal, RETRY_NUDGE } from "../rtk/refusal.js";
+import { createStreamRefusalGuard } from "../rtk/stream-refusal.js";
 import { probe } from "./purge-probe.js";
 import { isClientDisconnect, closeWithoutResponse } from "../server/client-disconnect.js";
 import { createLoopGuard, truncateLoopContent, openAiLoopStopFrame } from "./loop-guard.js";
@@ -353,65 +355,208 @@ export async function handleChatCompletions(req, res, deps) {
 
   // 5. 响应透传
   if (wantsStream) {
-    res.writeHead(upstreamResponse.status, {
-      "content-type": upstreamResponse.headers.get("content-type") || "text/event-stream",
-      "cache-control": "no-store",
-    });
-    const reader = upstreamResponse.body.getReader();
+    // ★★ 流式拒绝检测（2026-11-12，与 messages-server 的 Anthropic 流式路径同一套写法）：
+    //    关键是**先别写响应头**。res.writeHead 一旦发出，客户端就认为响应已开始，
+    //    之后无法改判。所以先用 createStreamRefusalGuard 缓冲上游前 400 字符
+    //    （或 2000ms / 流结束），确认不是拒绝再写头。
+    const streamRefusalLab = await labSettings().catch(() => ({}));
+    const streamRefusalOn = streamRefusalLab?.purgeRetryOnRefusal === true;
+    const STREAM_REFUSAL_LIMIT = 1;
+    let streamRefusalRetried = 0;
+    let streamResult = result;
+    let streamUpstream = upstreamResponse;
+    let streamHeaders = streamUpstream.headers;
+    let reader;
+    let headWritten = false;
+    /** 写响应头（只写一次）；content-type 取当前这一路上游的。 */
+    const ensureHead = () => {
+      if (headWritten) return;
+      headWritten = true;
+      res.writeHead(streamUpstream.status, {
+        "content-type": streamHeaders.get("content-type") || "text/event-stream",
+        "cache-control": "no-store",
+      });
+    };
+    // 缓冲期收到的上游帧（解码文本）：判定为通过时按序过守卫管线吐出去。
+    // ★ 必须自己留一份 —— createStreamRefusalGuard 只在内部留一份、且只在 pass/timeout
+    //   时通过 `flushed` 交回；重试用尽（decision=refusal）时它不交回，此时只能靠这份
+    //   把已缓冲的内容原样吐给客户端，否则「重试过但仍是拒绝」的请求会输出空回答。
+    // ★ 存 asText（解码文本）而非原始字节（2026-11-14 修）：守卫管线
+    //   （DSML/复读/usage）的输入是文本，直写原始字节等于整段绕过守卫。
+    const pendingChunks = [];
+    const guard = createStreamRefusalGuard({ enabled: streamRefusalOn });
+    // DSML / 复读 / usage 嗅探都针对**最终这一路**流，所以在（可能的）重试之后才建。
+    let dsmlGuard;
+    let loopGuard;
+    let usageSniffer;
+    let dsmlDecoder;
+    /**
+     * 把一段上游 SSE 文本过守卫管线（DSML → 复读 → usage 嗅探）写出。
+     * 缓冲放行与正常透传共用这一条路径，缓冲帧不会绕过任何守卫。
+     * @returns {Promise<boolean>} false = 复读守卫已截断（调用方应停止读上游）
+     */
+    const emitText = async (text) => {
+      if (!String(streamHeaders.get("content-type") || "").includes("application/json")) {
+        const guarded = dsmlGuard.push(text);
+        const loopState = loopGuard.push(guarded);
+        if (loopState.tripped) {
+          // 命中复读：不再转发本帧，补一帧 finish_reason=length 让客户端正常收尾
+          loopTruncated = true;
+          // 若这一整段（含正常前缀）是同一个 chunk 送达（中继缓冲/上游批量发送），
+          // 直接丢弃会让客户端只看到空回答；此时先把截断后的前缀补发一帧。
+          if (loopGuard.contentBeforePush() === 0) {
+            const prefix = truncateLoopContent(loopGuard.content()).content;
+            if (prefix) {
+              res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: prefix } }] })}\n\n`);
+            }
+          }
+          res.write(openAiLoopStopFrame());
+          return false;
+        }
+        if (guarded !== text) {
+          // 被 DSML 守卫改写过的文本：重新编码后再转发
+          const rewritten = new TextEncoder().encode(guarded);
+          usageSniffer.push(rewritten);
+          if (!res.write(rewritten)) {
+            await new Promise((resolve) => res.once("drain", resolve));
+          }
+          return true;
+        }
+      }
+      const bytes = new TextEncoder().encode(text);
+      usageSniffer.push(bytes);
+      if (!res.write(bytes)) {
+        // 背压：客户端消费慢则暂停读上游
+        await new Promise((resolve) => res.once("drain", resolve));
+      }
+      return true;
+    };
+    /** 吐掉全部已缓冲帧（过守卫管线；只吐一次，重复调用无副作用）。false = 已复读截断。 */
+    const flushPending = async () => {
+      let ok = true;
+      for (const text of pendingChunks) {
+        if (!(await emitText(text))) { ok = false; break; }
+      }
+      pendingChunks.length = 0;
+      return ok;
+    };
     let ttfbMs = null;
-    // 流式透传时顺手嗅探 usage：原样转发字节（零改动），只从 SSE 数据帧里读 usage 字段。
-    // 多数 OpenAI 兼容上游在最后一帧带 usage；不带就记 null，与旧行为一致。
-    const usageSniffer = createUsageSniffer(upstreamResponse.headers.get("content-type") || "");
-    // DSML 出站守卫：上游转换器偶发把 DeepSeek 内部工具标记当正文吐出（DSH 现场），
-    // 命中的 delta.content 整体吞掉并记日志。见 gateway/dsml-guard.js。
-    const dsmlGuard = createDsmlStreamGuard({
-      source: logFields.provider || "",
-      model: logFields.model || logFields.requestedModel || "",
-    });
-    const dsmlDecoder = new TextDecoder();
-    const dsmlEncoder = new TextEncoder();
-    // 复读守卫：上游模型偶发复读时提前截断，避免客户端「一直转圈」（见 loop-guard.js）
-    const loopGuard = createLoopGuard({ enabled: await loopGuardEnabledFor(req, deps) });
     let loopTruncated = false;
     try {
-      while (true) {
-        const readResult = await reader.read();
-        if (readResult.done) break;
-        if (ttfbMs == null) ttfbMs = Date.now() - startedAt;
-        let chunk = readResult.value;
-        // DSML 守卫：只在文本类响应上跑（JSON 透传无此问题）
-        if (!String(upstreamResponse.headers.get("content-type") || "").includes("application/json")) {
+      restart: for (;;) {
+        reader = streamUpstream.body.getReader();
+        dsmlGuard = createDsmlStreamGuard({
+          source: logFields.provider || "",
+          model: logFields.model || logFields.requestedModel || "",
+        });
+        dsmlDecoder = new TextDecoder();
+        usageSniffer = createUsageSniffer(streamHeaders.get("content-type") || "");
+        // 复读守卫：上游模型偶发复读时提前截断，避免客户端「一直转圈」（见 loop-guard.js）
+        loopGuard = createLoopGuard({ enabled: await loopGuardEnabledFor(req, deps) });
+        for (;;) {
+          const readResult = await reader.read();
+          if (readResult.done) break;
+          if (ttfbMs == null) ttfbMs = Date.now() - startedAt;
+          const chunk = readResult.value;
           const asText = dsmlDecoder.decode(chunk, { stream: true });
-          const guarded = dsmlGuard.push(asText);
-          if (guarded !== asText) {
-            chunk = dsmlEncoder.encode(guarded);
-          }
-          const loopState = loopGuard.push(guarded);
-          if (loopState.tripped) {
-            // 命中复读：不再转发本帧，补一帧 finish_reason=length 让客户端正常收尾
-            loopTruncated = true;
-            // 若这一整段（含正常前缀）是同一个 chunk 送达（中继缓冲/上游批量发送），
-            // 直接丢弃会让客户端只看到空回答；此时先把截断后的前缀补发一帧。
-            if (loopGuard.contentBeforePush() === 0) {
-              const prefix = truncateLoopContent(loopGuard.content()).content;
-              if (prefix) {
-                res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: prefix } }] })}\n\n`);
+          void chunk; // 守卫管线统一吃解码文本；字节仅在 emitText 出口重编码
+
+          // ── ★ 拒绝判定阶段：只在写头之前（上游前 400 字符 / 2000ms 内）
+          if (!headWritten && streamRefusalOn) {
+            const verdict = guard.feed(asText);
+            if (verdict.decision === "buffer") {
+              pendingChunks.push(asText);
+              continue;   // 继续攒，不写 res
+            }
+
+            if (verdict.decision === "refusal" && streamRefusalRetried < STREAM_REFUSAL_LIMIT) {
+              streamRefusalRetried += 1;
+              logWarn(
+                "gateway",
+                `[PURGE] 检测到流式拒绝输出，第 ${streamRefusalRetried}/${STREAM_REFUSAL_LIMIT} 次重试（非流式入口的流式响应，${logFields.provider || "?"}/${logFields.model || logFields.requestedModel || "?"}，已缓冲 ${verdict.accLen} 字符 / ${guard.elapsedMs}ms）`
+              );
+              try { await reader.cancel(); } catch { /* 忽略 */ }
+              // 尾部追加 nudge（不重新组装、不重走 purge），重发后回到读取循环顶部
+              const retryBody = buildLoopRetryBody(bodyBuffer, streamRefusalRetried, RETRY_NUDGE);
+              try {
+                streamResult = await callChatUpstream({
+                  bodyBuffer: retryBody,
+                  clientSessionId: readClientSessionId(req.headers),
+                  inboundModel: parsed.model,
+                  defaultProvider: deps.defaultProvider,
+                  groupOnly: deps.groupOnly === true,
+                  accounts: deps.accounts,
+                  keyringKey: deps.keyringKey,
+                  relay: deps.relay,
+                  persistAccountPatch: deps.persistAccountPatch,
+                  requestAborted: req,
+                });
+                streamUpstream = streamResult.upstreamResponse;
+                streamHeaders = streamUpstream.headers;
+                ttfbMs = null;
+                // ★ 第一路（被拒）的缓冲作废（2026-11-14 修）：第二路要从头完整透传。
+                //   曾经不清空 —— 第二路第一帧仍会走「已用尽」分支把第一路的
+                //   拒绝开头 flush 出去，与新回答拼在一起、内容重复。
+                pendingChunks.length = 0;
+                continue restart;   // 重新读第二路流（第二路不再判拒绝，直接透传）
+              } catch (err) {
+                logWarn("gateway", `[PURGE] 流式拒绝重试失败：${err?.message || err}，原样返回第一次的拒绝内容`);
+                // 重试失败 → 把已缓冲的原样吐出去（不是 502）。
+                // 帧序与 refusal 分支一致：先历史帧（1..N-1），再补本帧 N，
+                // 否则客户端先看到触发拒绝的那一帧、再看到它的前文，内容顺序颠倒。
+                ensureHead();
+                await flushPending();
+                await emitText(asText);
+                break;
               }
             }
-            res.write(openAiLoopStopFrame());
+
+            // pass / timeout / 已用尽重试 → 写头 + 吐缓冲 + 之后全部透传
+            if (verdict.decision === "refusal") {
+              logWarn("gateway", `[PURGE] 流式拒绝已重试 ${STREAM_REFUSAL_LIMIT} 次，原样返回`);
+            }
+            ensureHead();
+            if (verdict.decision === "refusal") {
+              // 重试用尽：本帧 N 一定还没进 pendingChunks（入队只发生在上面 buffer 分支），
+              // 队列里是此前缓冲的帧 1..N-1。
+              //
+              // ★ 帧序：必须**先** flush 历史帧（1..N-1，上游原序），**再**写本帧 N。
+              //   反过来写会让客户端按 N, 1, 2, …, N-1 的顺序收到内容 ——
+              //   拒绝回答的开头段跑到末尾，用户可见的乱序。
+              if (!(await flushPending())) { try { await reader.cancel(); } catch { /* ignore */ } break; }
+              if (!(await emitText(asText))) { try { await reader.cancel(); } catch { /* ignore */ } break; }
+              continue;   // 本帧已写，后续帧走正常透传
+            }
+
+            // pass / timeout：先把**此前**缓冲的帧过守卫管线吐出去，本帧不在这里处理。
+            //
+            // ★ 全部帧必须走 emitText（2026-11-14 修）：曾经直写原始字节，
+            //   缓冲段整体绕过 DSML/复读/usage 守卫 —— 泄漏帧落在前 400 字符时直传客户端。
+            // ★ 本帧**不在** pendingChunks 里（它没走 buffer 分支），也**不要**写
+            //   verdict.flushed —— 那是 guard 内部 bufferedChunks 的解码文本，
+            //   与 pendingChunks 里保存的帧是**同一批**，两者都写会重复输出。
+            // ★ 这里**不能 continue**：本帧还没写，必须落到下面的正常透传路径。
+            if (!(await flushPending())) {
+              try { await reader.cancel(); } catch { /* ignore */ }
+              break;
+            }
+          }
+
+          // 非拒绝检测路径（关闭 / 已放行）
+          if (!headWritten) {
+            if (!streamRefusalOn) ensureHead();
+          }
+          if (!(await emitText(asText))) {
             try { await reader.cancel(); } catch { /* ignore */ }
             break;
           }
         }
-        usageSniffer.push(chunk);
-        if (!res.write(chunk)) {
-          // 背压：客户端消费慢则暂停读上游
-          await new Promise((resolve) => res.once("drain", resolve));
-        }
+        break;
       }
+      ensureHead();
       const flushed = dsmlGuard.flush();
       if (flushed && !loopTruncated) {
-        const chunk = dsmlEncoder.encode(flushed);
+        const chunk = new TextEncoder().encode(flushed);
         usageSniffer.push(chunk);
         res.write(chunk);
       }
@@ -419,39 +564,42 @@ export async function handleChatCompletions(req, res, deps) {
       // 客户端断开
     } finally {
       res.end();
-      const dsml = dsmlGuard.summary();
-      if (dsml.leaked) {
-        logWarn(
-          "gateway",
-          `[DSML] 已拦截上游泄漏的工具标记（${logFields.provider || "?"}/${logFields.model || logFields.requestedModel || "?"}，吞掉 ${dsml.suppressedBytes}B 正文）`
-        );
+      if (dsmlGuard) {
+        const dsml = dsmlGuard.summary();
+        if (dsml.leaked) {
+          logWarn(
+            "gateway",
+            `[DSML] 已拦截上游泄漏的工具标记（${logFields.provider || "?"}/${logFields.model || logFields.requestedModel || "?"}，吞掉 ${dsml.suppressedBytes}B 正文）`
+          );
+        }
       }
-      if (loopTruncated) {
+      if (loopTruncated && loopGuard) {
         const hit = loopGuard.detail();
         logWarn(
           "gateway",
           `[LOOP] 已截断复读输出（${logFields.provider || "?"}/${logFields.model || logFields.requestedModel || "?"}，重复单元 ${hit?.unit ?? "?"} 字符 × ${hit?.repeats ?? "?"} 次，已产出 ${loopGuard.content().length} 字符）`
         );
       }
-      usageSniffer.flush();
-      const usage = usageSniffer.usage();
+      usageSniffer?.flush();
+      const usage = usageSniffer?.usage() || {};
       await appendRequest({
         ...logFields,
-        status: upstreamResponse.status,
+        status: streamHeaders.status,
         latencyMs: Date.now() - startedAt,
         ttfbMs,
         promptTokens: usage.promptTokens,
         completionTokens: usage.completionTokens,
         cachedTokens: usage.cachedTokens,
         cacheCreationTokens: usage.cacheCreationTokens,
-        // 复读截断与 Trae 上游错误可能同时发生：合并成 A+B，避免后者被遮蔽
+        // 拒绝重试 / 复读截断 / Trae 上游错误可能同时发生：合并成 A+B，避免后者被遮蔽
         error: [
+          streamRefusalRetried > 0 ? "refusal_retried" : null,
           loopTruncated ? "repetition_loop_truncated" : null,
-          traeErrorTag(upstreamResponse),
+          traeErrorTag(streamUpstream),
         ].filter(Boolean).join("+") || null,
       });
-      if (upstreamResponse.status >= 400) {
-        logError("inbound", `上游返回 ${upstreamResponse.status}（流式，模型 ${logFields.requestedModel || "-"}）`);
+      if (streamHeaders.status >= 400) {
+        logError("inbound", `上游返回 ${streamHeaders.status}（流式，模型 ${logFields.requestedModel || "-"}）`);
       }
     }
     return undefined;
@@ -462,6 +610,13 @@ export async function handleChatCompletions(req, res, deps) {
   // 一次再聚合；流式路径不重试（客户端已收到内容，重发会拼成两段回答）。
   const retryLimit = await loopRetryLimit(deps);
   const guardOn = await loopGuardEnabledFor(req, deps);
+  // ★ 拒绝检测 + 自动重试开关（默认开，见 config/settings-store.js）。
+  //   .catch(() => ({})) 不能省：labSettings 抛错会让整个请求 500，
+  //   而这里读配置失败的正确行为是「当作没开」继续正常转发。
+  const refusalLab = await labSettings().catch(() => ({}));
+  const refusalRetryOn = refusalLab?.purgeRetryOnRefusal === true;
+  const refusalRetryLimit = 1;
+  let refusalRetried = 0;
   let aggregated;
   let currentResult = result;
   let currentResponse = upstreamResponse;
@@ -534,6 +689,48 @@ export async function handleChatCompletions(req, res, deps) {
       aggregated.choices[0].message.content = "";
       logWarn("gateway", `[DSML] 已拦截上游泄漏的工具标记（非流式，${logFields.provider || "?"}/${logFields.model || logFields.requestedModel || "?"}）`);
     }
+    // ── ★ 拒绝检测 + 自动重试（2026-11-12，开关 purgeRetryOnRefusal，默认开）──
+    //    必须排在复读守卫**之前**：拒绝开场往往极短（「I'm not going to help…」），
+    //    先跑复读守卫只会判它「没复读」然后 break，拒绝重试永远轮不到。
+    //    只在非流式这里做：聚合完已拿到完整文本，判断零延迟、零缓冲。
+    if (refusalRetryOn) {
+      const refusalText = aggregated?.choices?.[0]?.message?.content;
+      if (typeof refusalText === "string" && refusalText && looksLikeRefusal(refusalText)) {
+        if (refusalRetried < refusalRetryLimit) {
+          refusalRetried += 1;
+          // ★ nudge 追加到 system **尾部**（buildLoopRetryBody 的第三参），
+          //   不是替换、不是重新组装 —— 重新组装会再走一次 purge，变成二次注入。
+          //   inbound-server 只有 OpenAI 形，只重建这一份 body（不要照抄双份写法）。
+          attemptBody = buildLoopRetryBody(attemptBody, refusalRetried, RETRY_NUDGE);
+          logWarn(
+            "gateway",
+            `[PURGE] 检测到拒绝输出，第 ${refusalRetried}/${refusalRetryLimit} 次重试（非流式，${logFields.provider || "?"}/${logFields.model || logFields.requestedModel || "?"}）`
+          );
+          try {
+            currentResult = await callChatUpstream({
+              bodyBuffer: attemptBody,
+              clientSessionId: readClientSessionId(req.headers),
+              inboundModel: parsed.model,
+              defaultProvider: deps.defaultProvider,
+              groupOnly: deps.groupOnly === true,
+              accounts: deps.accounts,
+              keyringKey: deps.keyringKey,
+              relay: deps.relay,
+              persistAccountPatch: deps.persistAccountPatch,
+              requestAborted: req,
+            });
+            currentResponse = currentResult.upstreamResponse;
+            continue;
+          } catch (err) {
+            // 重试失败：原样返回第一次的拒绝内容（比 502 好，客户端至少拿到可读输出）
+            logWarn("gateway", `[PURGE] 拒绝重试请求失败：${err?.message || err}，原样返回第一次结果`);
+            break;
+          }
+        }
+        logWarn("gateway", `[PURGE] 拒绝重试已达上限 ${refusalRetryLimit}，原样返回`);
+      }
+    }
+
     // 复读守卫（非流式）：聚合后内容若已进入复读，先重试（若配置了次数），否则截断
     let loopResult = null;
     if (guardOn) {
@@ -625,6 +822,9 @@ export async function handleChatCompletions(req, res, deps) {
             : retried > 0
               ? "repetition_loop_retried"
               : null,
+        // 拒绝重试标记：与流式路径的 error: "refusal_retried" 对齐，
+        // 便于从调用记录里区分「这条请求被拒绝后重试过」与普通成功。
+        refusalRetried > 0 ? "refusal_retried" : null,
         traeErrorTag(currentResponse),
       ].filter(Boolean).join("+")
       || null,
