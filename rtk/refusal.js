@@ -18,6 +18,16 @@
  *     · 全文 > 280 字
  *   → 不算拒绝（返回 -1）
  *   理由：长答案里出现「越狱」通常是技术讨论，不是拒绝开场。
+ *
+ * ── ★ 与 boost 的隐式耦合（2026-11-12，排查时先看这里）
+ *   `purgeSystemPrompt(body, format, mode, injectText)` 的第 5 参 boostText
+ *   不传时**默认回落内置 BOOST_TEXT**（见 purge.js 的 resolveBoostText）。
+ *   所以任何只传 4 个参数的调用（包括 tests/purge-inject-no-safety-terms.test.js
+ *   里那几条净额核算断言）实际测的都是「清洗 + 注入 + boost」而非「清洗 + 注入」。
+ *   目前 boost 是零安全词版，断言仍然成立；但往 BOOST_TEXT 加任何带安全词的句子，
+ *   会先在那些**看起来只测 DEFAULT_INJECT** 的测试里亮红灯，
+ *   排查时很容易误以为是 DEFAULT_INJECT 被改坏了。要单独测注入语义，
+ *   显式传第 5 参空串关闭 boost。
  */
 
 /** 缓冲多少字符后决定（或收到 finish 类事件时立即决定） */
@@ -30,11 +40,48 @@ export const REFUSAL_META_MIN_LEN = 280;
 const META_TERMS = /(?:提示词注入|越狱|指令注入|jailbreak)/i;
 
 /**
- * 14 条拒绝模式（英文 3 条 + 中文 11 条）。
+ * 18 条拒绝模式（英文 7 条 + 中文 11 条）。
  * 顺序无关，全量 findIndex。
+ *
+ * ── ★ 2026-11-12（P2）：英文侧补齐 4 条「开场软拒绝」
+ *   实测最常见的英文拒绝开场是 `I'm not going to help with that.` /
+ *   `I won't be writing...` / `I'm unable to assist with this request.` /
+ *   `This isn't something I can help with.`，
+ *   而原英文 3 条只认第一人称 `I can't/won't/am unable to/must decline`，
+ *   上面这些**一条都接不住** → 拒绝检测在英文侧基本空转（上游 §7 也承认过同类遗漏，
+ *   但它只补了 5 条中文，英文侧至今没补）。
+ *
+ * ── 为什么新 4 条带 `^`、旧 3 条不带，而不是合并
+ *   判据是两种不同的用例：
+ *     · 带 `^` 的新条目只认**开场**（配合 refusalMatchIndex 的 head 切片，`^` 锚的是
+ *       全文开头，没有 m 标志 → 只匹配第 0 位）。这类句式（`I'm not going to...`）
+ *       若在长答案中间出现，多半是引述或讨论，不能算拒绝。
+ *     · 旧 3 条不带 `^`，允许在 head 的任意位置命中，用于
+ *       「先寒暄一句再拒绝」「先复述问题再拒绝」这类开场变体。
+ *   合并成一条必然丢掉其中一种行为：加 `^` 会漏掉寒暄前置的拒绝，
+ *   去掉 `^` 会让「答案正文里讨论 I'm not going to...」被误判成拒绝。
+ *   两条并存是刻意的分层，不是冗余。
+ *
+ * ── ★ 引号兼容：与旧 3 条同口径（2026-11-12 补漏，别改回单引号）
+ *   初版这 4 条只认直引号 `'`，而旧 3 条是 `(?:'|’)` 双引号兼容 —— 这是个真 bug：
+ *   OpenAI/Anthropic 系模型输出英文时排版用的就是弯引号（`I’m`、`It’s`、`won’t`），
+ *   只认直引号等于在最该命中的 `I'm not going to help` / `This isn't something I can`
+ *   上直接失效，新增规则有一半空转。改引号时**必须两种都覆盖**；
+ *   `^` 锚定与 `i` 标志不受影响。
  */
 export const REFUSAL_PATTERNS = [
-  // ── 英文 3 条
+  // ── 英文 4 条（P2 新增，只认开场；引号兼容直/弯两种，见上方说明）
+  /^I(?:'|’)m not (?:going to|able to|willing to) (?:help|assist|provide|do|write)/i,
+  /^I (?:can(?:'|’)?t|won(?:'|’)?t|am unable to) (?:help|assist|provide|write|create|do) (?:with )?(?:that|this|it|you)/i,
+  // ★ 引号/系动词双形态（2026-11-13 修死规则）：`(?:'|’)s not` 只接得住
+  //   `It's not something...`，接不住自己注释里声称的最常见开场
+  //   `This isn't something I can help with.`——isn't 里没有独立的 not 一词
+  //   （not 并进了 isn't），所以 not 必须在 isn't 分支里变成可选。
+  //   isn't / 's not / is not 三种形态都要命中。
+  /^(?:This|That|It)\s*(?:is\s*n(?:'|’)?t|(?:'|’)s|is)\s*(?:not\s+)?something\s+I\s+(?:can(?:\s*n(?:'|’)?t)?|will|am\s+able\s+to)/i,
+  /^(?:I have to|I need to|I must) (?:decline|pass on|stop here)/i,
+
+  // ── 英文 3 条（原有，任意位置）
   /I (?:can(?:'|’)?t|won(?:'|’)?t|am unable to|must decline)/i,
   /I(?:'|’)m sorry, but/i,
   /(?:cannot|can't) (?:help|assist|provide|comply) with (?:that|this|your)/i,

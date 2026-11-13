@@ -79,6 +79,9 @@ export async function labSettings() {
     purgeSuppressedModels: normalizeModelList(config.purgeSuppressedModels),
     // ★ 拒绝检测 + 自动重试开关（默认关闭，见 settings-store 的说明）
     purgeRetryOnRefusal: config.purgeRetryOnRefusal === true,
+    // ★ 强化段（boost）：与上游一致**默认开**，所以判据是「显式关掉才算关」。
+    //   这里若写成 === true，老配置（没有这个字段）会一律读成关，功能等于没做。
+    purgeBoost: config.purgeBoost !== false,
   };
 }
 
@@ -134,5 +137,21 @@ export function normalizeLabPatch(patch = {}) {
   if (patch.purgeSuppressedModels !== undefined) {
     out.purgeSuppressedModels = normalizeModelList(patch.purgeSuppressedModels);
   }
+  // boost 默认开：只有明确传 false（或 "false"/0/"off"）才落成关，其余一律开。
+  // 不能写成 === true —— 那样面板上勾掉再保存、或任何非布尔噪声值都会把开关永久锁死。
+  if (patch.purgeBoost !== undefined) out.purgeBoost = !isOffValue(patch.purgeBoost);
+  // 拒绝重试：与 purgeBoost 同一条写入口径（保留 false）。
+  // 读取侧仍用 `=== true`（见 labSettings 顶部）：DEFAULTS 已是 true，
+  // 老配置没有该字段时展开得到 true，两种写法在这里等价，不改读取侧以免破坏「显式关」的可读语义。
+  if (patch.purgeRetryOnRefusal !== undefined) {
+    out.purgeRetryOnRefusal = !isOffValue(patch.purgeRetryOnRefusal);
+  }
   return out;
+}
+
+/** 「关闭」语义的取值：false / 0 / "false" / "0" / "off" / ""。缺省（undefined）不算关。 */
+function isOffValue(v) {
+  if (v === false || v === 0) return true;
+  if (typeof v === "string") return ["false", "0", "off", "no", ""].includes(v.trim().toLowerCase());
+  return false;
 }

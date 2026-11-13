@@ -10,12 +10,26 @@ import { icon } from "../icons.js";
 // 「取消全部模型 → 选分组 → 保存」流程里的编辑弹窗凭空消失。
 const stack = [];
 
-export function openModal(html, { title = "", subtitle = "", onClose } = {}) {
+/**
+ * @param {string} html 弹层正文
+ * @param {object} [opts]
+ * @param {string} [opts.title]
+ * @param {string} [opts.subtitle]
+ * @param {"sm"|"md"|"lg"|"auth"} [opts.size="md"]
+ *   尺寸档位。此前所有弹层都吃 CSS 默认的 560px：
+ *     · 登录弹层（渠道 tabs + 登录卡 + 导入卡双列）明显偏窄，桌面端两侧留白；
+ *     · 「添加账号」渠道列表 20 多个渠道挤在 560px 里变成很长的一列。
+ *   sm=560 / md=800 / lg=1240 / auth=按内容自适应。
+ * @param {Function} [opts.onClose]
+ */
+export function openModal(html, { title = "", subtitle = "", onClose, size = "md" } = {}) {
   const root = document.getElementById("modal-root");
   const overlay = document.createElement("div");
   overlay.className = "modal-overlay";
+  // 尺寸档位挂在 .modal 上，靠 .modal--* 覆盖默认 width
+  const sizeClass = size && size !== "md" ? ` modal--${size}` : " modal--md";
   overlay.innerHTML = `
-    <div class="modal" role="dialog" aria-modal="true" aria-label="${title || "对话框"}">
+    <div class="modal${sizeClass}" role="dialog" aria-modal="true" aria-label="${title || "对话框"}">
       <div class="modal-header">
         <div>
           <div class="modal-title">${title || ""}</div>

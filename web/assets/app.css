@@ -849,6 +849,11 @@ button, input, select, textarea {
      两者行数相同，选强制 2 列是因为「每行 2 格」比「4 格里最后一格独占一行」整齐。 */
   .strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .strip__value { font-size: var(--font-xl); }
+  /* ★ 奇数格时最后一格跨两列，避免右下角留一块空洞。
+     12 个页面都用 .strip，格数是 5/6/7 不等，靠 :last-child 统一兜住，
+     不需要每页手动补占位格。nth-child(odd) 保证只在「奇数个」时生效：
+     偶数个时最后一格是 even，不会误跨列。 */
+  .strip > .strip__cell:nth-child(odd):last-child { grid-column: 1 / -1; }
 }
 
 /* ────────────────────────────────────────────────────────────
@@ -984,36 +989,17 @@ button, input, select, textarea {
 }
 .overlay[hidden] { display: none; }
 
-.modal {
-  position: relative;
-  z-index: var(--z-modal);
-  display: flex;
-  flex-direction: column;
-  width: min(800px, 100%);
-  max-height: min(85vh, 900px);
-  border-radius: var(--radius-lg);
-  background: var(--color-bg-elev2);
-  box-shadow: var(--shadow-3);
-  overflow: hidden;
-}
-.modal--sm { width: min(560px, 100%); }
-.modal--lg { width: min(1240px, 100%); }
-/* 登录/导入弹层：宽度随内容走（不固定档位）
-   ── 为什么不用固定 lg
-   单 provider 渠道只有「1 张登录卡 + 1 张导入兜底卡」，
-   固定 1240 会让两张 400px 的卡之间出现 440px 空隙 —— 又回到「右侧一片空」。
-   fit-content + auth-grid 的 auto-fit(minmax(320px,400px)) 让宽度自然收紧：
-     1 张卡  → 约 440px
-     2 张卡  → 约 840px
-     3 张以上 → 换行，上限 1240
-   ── 为什么 max-width 用 92vw 而不是 100%
-   留出 overlay 的 padding，避免在窄屏贴边。 */
-.modal--auth { width: fit-content; max-width: min(1240px, 92vw); }
-/* fit-content 在「列数由 data-cards 固定」后能算出正确宽度：
-   1 卡 → 400 + 左右 padding 32 = 432
-   2 卡 → 400×2 + gap 16 + padding 32 = 848 */
-.modal--auth .modal__body { width: 100%; }
+/* ★ 2026-11-12：这里曾有一整套 `.modal` / `.modal--md` / `.modal--auth` 定义，
+   与文件末尾「组件 28：弹层」那一套**同名重复**，且完全没有 JS 在用。
+   实测后果：两套 `.modal` 同时命中，后定义的 width/max-height 覆盖前一套，
+   登录弹窗的 fit-content 自适应完全失效，全站弹窗都被压成固定宽度。
+   已删除，生产弹层只认组件 28 那一份。
+   ── 教训：组件级样式只能有一份定义；新增前先 grep 同名类。 */
 
+/* ── 以下 `modal__*`（BEM 写法）只服务静态预览页 ──
+   auth-demo.html / preview.html 是设计稿预览，直接用这套类名手写 DOM，
+   不经过 components/modal.js。生产页面（index.html → modal.js）**不用**它们。
+   ★ 不要在新的真实页面里用 modal__*：请用 openModal() 的 size 档位。 */
 .modal__head {
   display: flex;
   align-items: flex-start;
@@ -1024,9 +1010,7 @@ button, input, select, textarea {
 }
 .modal__title { font-size: var(--font-lg); font-weight: var(--weight-semibold); color: var(--color-ink-1); }
 .modal__desc { font-size: var(--font-xs); color: var(--color-ink-3); margin-top: 2px; }
-
 .modal__body { padding: var(--space-4); overflow-y: auto; flex: 1 1 auto; }
-
 .modal__foot {
   display: flex;
   align-items: center;
@@ -2359,8 +2343,22 @@ button.is-primary { background: var(--color-accent); border-color: var(--color-a
   box-shadow: var(--shadow-3);
   overflow: hidden;
 }
+.modal--sm { width: min(560px, 100%); }
 .modal--md { width: min(800px, 100%); }
 .modal--lg { width: min(1240px, 100%); }
+/* 登录/导入弹层：宽度随内容走（不固定档位）
+   ── 为什么需要 auth 档
+   单 provider 渠道只有「1 张登录卡 + 1 张导入兜底卡」，
+   固定 1240 会让两张 400px 的卡之间出现 440px 空隙；
+   而固定 800 又会让 2 卡挤在一起、按钮文字换行。
+   fit-content + auth-grid 的 auto-fit(minmax(320px,400px)) 让宽度自然收紧：
+     1 张卡  → 约 440px
+     2 张卡  → 约 840px
+     3 张以上 → 换行，上限 1240
+   ── 为什么 max-width 用 92vw
+   留出 overlay 的 padding，避免在窄屏贴边。 */
+.modal--auth { width: fit-content; max-width: min(1240px, 92vw); }
+.modal--auth .modal-body { width: 100%; }
 
 .modal-header {
   display: flex;
@@ -2412,6 +2410,26 @@ button.is-primary { background: var(--color-accent); border-color: var(--color-a
   justify-content: flex-end;
   gap: var(--space-2);
   margin-top: var(--space-4);
+}
+
+/* ── 手机端弹层（2026-11-12 补）
+   此前只有 560px 一档宽度 + overlay 的 space-4 内边距，
+   375px 屏幕上弹层只剩 ~343px，登录卡里的按钮与 tabs 会被挤到换行。
+   窄屏改成「贴边铺满 + 收紧内边距」，把宽度还给内容。 */
+@media (max-width: 720px) {
+  .modal-overlay { padding: var(--space-2); }
+  .modal--sm,
+  .modal--md,
+  .modal--lg,
+  .modal--auth {
+    width: 100%;
+    max-width: 100%;
+    max-height: calc(100dvh - var(--space-4));
+  }
+  .modal-header { padding: var(--space-3) var(--space-4); }
+  .modal-body { padding: var(--space-3) var(--space-4); }
+  .modal-actions { justify-content: stretch; }
+  .modal-actions .btn { flex: 1 1 auto; }
 }
 
 /* ────────────────────────────────────────────────────────────

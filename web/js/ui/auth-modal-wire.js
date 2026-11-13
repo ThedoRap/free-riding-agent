@@ -70,7 +70,8 @@ export function openCatalog(onPick, onLogin) {
     },
   });
 
-  const handle = openModal(catalogHtml(), { title: "添加账号", subtitle: "选择一个渠道" });
+  // 渠道目录是大网格（20+ 渠道），560px 会挤成很长一列 → 用 md（800px）
+  const handle = openModal(catalogHtml(), { title: "添加账号", subtitle: "选择一个渠道", size: "md" });
   handle.overlay.addEventListener("click", (e) => {
     const card = e.target.closest('[data-act="pick-family"]');
     if (!card) return;
@@ -87,7 +88,20 @@ export function openCatalog(onPick, onLogin) {
 function renderAuthBody(handle, family, provider, onLogin) {
   const body = handle.overlay.querySelector(".modal-body");
   if (!body) return;
-  body.innerHTML = authModalHtml(family, provider, loginStateOf(provider) || {});
+  const html = authModalHtml(family, provider, loginStateOf(provider) || {});
+  // ★ 尺寸自适应：auth-grid 有 2 卡（登录卡 + 导入卡）时需要更宽。
+  //   560px 下两列各剩 ~250px，按钮文字会换行；800px 才放得下。
+  //   data-cards 由 authModalHtml 写在 .auth-grid 上，这里直接读它。
+  // ★ 用互斥赋值而不是 toggle 两次：两条 width 规则同优先级，
+  //   同时命中时谁生效取决于 CSS 顺序 —— 那是隐式依赖，改一次样式就错位。
+  const shell = handle.overlay.querySelector(".modal");
+  if (shell) {
+    const cards = /data-cards="(\d+)"/.exec(html)?.[1];
+    const wantAuth = cards === "2";
+    shell.classList.remove("modal--auth", "modal--md");
+    shell.classList.add(wantAuth ? "modal--auth" : "modal--md");
+  }
+  body.innerHTML = html;
   bindBodyHandlers(body, family, provider, onLogin);
 }
 

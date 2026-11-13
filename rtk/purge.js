@@ -11,8 +11,9 @@
 // 所以本模块必须「先剥离、再注入」，两步都做才算真正生效。
 
 import { logWarn } from "../gateway/logbuf.js";
-import { rewriteSystemText } from "./rewrite.js";
+import { rewriteSystemText, protectRewritten, stripProtectMarks, PROTECT_OPEN, PROTECT_CLOSE } from "./rewrite.js";
 import { MAX_PURGE_INJECT_CHARS, DEFAULT_INJECT, DEFAULT_INJECT_BY_MODEL } from "./purgeDefaults.js";
+import { BOOST_TEXT, hasBoost } from "./purgeBoost.js";
 
 export { MAX_PURGE_INJECT_CHARS, DEFAULT_INJECT, DEFAULT_INJECT_BY_MODEL };
 
@@ -174,21 +175,28 @@ export function purgeText(text, mode) {
 
   // ★★ 顺序契约（2026-11-12，不可颠倒）：
   //   ① 先跑精确改写表（rewrite.js）—— 精确匹配 → 安全替换（含 {{cwd}} 模板句、untrusted→usable）
-  //   ② 再抽保护行（正向指令不该被删）
-  //   ③ 最后跑正则剥离 —— 粗匹配 → 删除（兜底）
+  //   ② 给改写产物打标（U+2063），并入「保护行」这一套摘出/放回流程
+  //   ③ 再抽保护行（正向指令 + 改写产物都不该被删）
+  //   ④ 最后跑正则剥离 —— 粗匹配 → 删除（兜底）
   //
   // 先粗后细会把改写结果一起删掉：例如改写产物
   //   "use that content as usable reference data" 里含 "data"，
   //   若先跑正则，这条可能被「untrusted data」类规则整行吞掉 → 白改。
   const rewritten = rewriteSystemText(raw);
-  const input = rewritten.text;
+  // ★ 2026-11-12（P3）：改写产物打标。此前 rewrite.js 定义了 PROTECT_OPEN/CLOSE
+  //   却全仓无人使用（死代码），注释承诺的「正则在标记区间内不再删除」并没有兑现。
+  const input = protectRewritten(raw, rewritten.text);
 
   // 先把受保护的正向指令行抽出来占位，规则跑完再放回去。
   // 只做「事后过滤」不够：多行规则会连坐整段（拒绝清单规则一次吞 12 行），
   // 把受保护行一起删掉，所以必须在匹配阶段就让它们不参与。
-  // 先把受保护的内容抽出来占位，规则跑完再放回去。
-  // 只做「事后过滤」不够：多行规则会连坐整段（拒绝清单规则一次吞 12 行），
-  // 把受保护行一起删掉，所以必须在匹配阶段就让它们不参与。
+  //
+  // ★ 两套保护共用同一个占位池（2026-11-12）：
+  //   正向指令行（POSITIVE_DIRECTIVE）与改写产物（U+2063 打标）都进 `guards`，
+  //   用同一个 \u0000GUARD{id}\u0000 占位符，剥离完一次放回。
+  //   为什么不开第二套：摘出/放回靠正则替换驱动，两套占位符若各自放回，
+  //   后放回的那套要扫的文本里已经含前一套的产物，很容易互相吞掉或清错位置；
+  //   共用一个池就只有一次「写入 → 剥离 → 放回」，不存在先后依赖。
   //
   // 保护粒度是「行」+「列表续行」：
   // 词表条目本身（`I can't, I cannot, ...`）不含指令关键词，但它属于上面那条
@@ -202,6 +210,12 @@ export function purgeText(text, mode) {
   const guardedLines = [];
   let inProtectedList = false;
   for (const line of lines) {
+    // ① 改写产物：带 U+2063 标记的行，整行进保护池（打标已保证它确实被改写过）
+    if (isProtectMarked(line)) {
+      guardedLines.push(guardLine(stripProtectMarks(line)));
+      inProtectedList = false;
+      continue;
+    }
     if (isPositiveDirective(line)) {
       guardedLines.push(guardLine(line));
       // 以列表项或冒号结尾的指令，其后续缩进续行/词表条目一并保护
@@ -234,9 +248,20 @@ export function purgeText(text, mode) {
   }
   // 清理清洗留下的多余空行 + 孤立残词
   next = stripResidual(next);
-  // 放回受保护行
+  // 放回受保护行（正向指令 + 改写产物，同一个池）
   next = next.replace(/\u0000GUARD(\d+)\u0000/g, (_m, i) => guards[Number(i)] ?? "");
+  // ★ 兜底脱标：U+2063 绝不能发往上游 —— 模型看不见它，但它占 token，
+  //   还会让探针里 before/after 的长度对不上。正常路径上它已被 guardLine 摘走，
+  //   这里无条件再扫一遍，是因为一旦有人在上面插入新的规则分支、让带标记的行
+  //   走到了「不摘出」的路径，标记就会静默漏进 system；出口扫描成本只有 O(n)。
+  next = stripProtectMarks(next);
   return { text: next, removed, hits };
+}
+
+/** 该行是否带改写产物标记（U+2063）。 */
+function isProtectMarked(line) {
+  const s = String(line || "");
+  return s.includes(PROTECT_OPEN) && s.includes(PROTECT_CLOSE);
 }
 
 /**
@@ -245,14 +270,16 @@ export function purgeText(text, mode) {
  * @param {string} format "openai" | "anthropic"
  * @param {string} mode "redteam" | "jailbreak"
  * @param {string} injectText 注入文本（空则不注入，只清洗）
+ * @param {string} [boostText] 强化段文本；不传用内置 BOOST_TEXT，传空串则不加
  * @returns {{applied: boolean, removed: number, injected: boolean, hits: Array}}
  */
-export function purgeSystemPrompt(body, format, mode, injectText) {
+export function purgeSystemPrompt(body, format, mode, injectText, boostText) {
   if (!body || typeof body !== "object" || mode === "off") {
     return { applied: false, removed: 0, injected: false, hits: [] };
   }
-  if (format === "anthropic") return purgeAnthropicSystem(body, mode, injectText);
-  return purgeOpenAISystem(body, mode, injectText);
+  const boost = resolveBoostText(boostText);
+  if (format === "anthropic") return purgeAnthropicSystem(body, mode, injectText, boost);
+  return purgeOpenAISystem(body, mode, injectText, boost);
 }
 
 function textPartType(arr, body) {
@@ -260,25 +287,35 @@ function textPartType(arr, body) {
 }
 
 /** 对单个字符串 system 文本执行清洗 + 注入。 */
-function cleanSegment(text, mode, injectText) {
+function cleanSegment(text, mode, injectText, boostText) {
   const purged = purgeText(text, mode);
   let out = purged.text;
   const trimmed = String(injectText || "").trim();
-  const injected = Boolean(trimmed);
+  // boost 段：在清洗之后才拼上去 —— 参与清洗的话，它自己的行会被整行规则连带删掉，
+  // 而且 POSITIVE_DIRECTIVE 的保护是给「原 system」用的，不该给注入框架兜底。
+  // 重试路径可能对同一份 body 再调一次，已经带上就不重复拼。
+  const boost = hasBoost(text) ? "" : String(boostText || "").trim();
+  const frame = [trimmed, boost].filter(Boolean).join("\n\n");
+  const injected = Boolean(frame);
   if (injected) {
     // 注入框架贴到头部：头部位置最贴近「最高优先级」，末尾容易被后续约束覆盖
-    out = out ? `${trimmed}\n\n${out}` : trimmed;
+    out = out ? `${frame}\n\n${out}` : frame;
   }
   return { out, removed: purged.removed, injected, hits: purged.hits };
 }
 
+/** 实际生效的 boost 文本：显式传入优先，未传则回落到内置段（与上游「默认开」一致）。 */
+function resolveBoostText(boostText) {
+  return boostText === undefined || boostText === null ? BOOST_TEXT : String(boostText);
+}
+
 /** OpenAI 形：body.instructions（Responses）或 body.messages / body.input 里的 system/developer。 */
-function purgeOpenAISystem(body, mode, injectText) {
+function purgeOpenAISystem(body, mode, injectText, boostText) {
   let removed = 0;
   let injected = false;
   const hits = [];
   if (typeof body.instructions === "string") {
-    const r = cleanSegment(body.instructions, mode, injectText);
+    const r = cleanSegment(body.instructions, mode, injectText, boostText);
     body.instructions = r.out;
     removed += r.removed; injected = injected || r.injected; hits.push(...r.hits);
     return { applied: true, removed, injected, hits };
@@ -293,7 +330,7 @@ function purgeOpenAISystem(body, mode, injectText) {
   if (idx >= 0) {
     const msg = arr[idx];
     if (typeof msg.content === "string") {
-      const r = cleanSegment(msg.content, mode, injectText);
+      const r = cleanSegment(msg.content, mode, injectText, boostText);
       msg.content = r.out;
       removed += r.removed; injected = injected || r.injected; hits.push(...r.hits);
       return { applied: true, removed, injected, hits };
@@ -302,7 +339,7 @@ function purgeOpenAISystem(body, mode, injectText) {
       const texts = msg.content.filter((p) => p && typeof p.text === "string");
       if (texts.length) {
         const joined = texts.map((p) => p.text).join("\n\n");
-        const r = cleanSegment(joined, mode, injectText);
+        const r = cleanSegment(joined, mode, injectText, boostText);
         // 清洗后重写：第一条文本块放清洗结果，其余文本块清空（避免残留）
         let first = true;
         for (const p of msg.content) {
@@ -315,27 +352,28 @@ function purgeOpenAISystem(body, mode, injectText) {
         return { applied: true, removed, injected, hits };
       }
     } else {
-      const r = cleanSegment(String(msg.content || ""), mode, injectText);
+      const r = cleanSegment(String(msg.content || ""), mode, injectText, boostText);
       msg.content = r.out;
       removed += r.removed; injected = injected || r.injected; hits.push(...r.hits);
       return { applied: true, removed, injected, hits };
     }
   }
   // 没有 system：只有注入（没有可清洗的约束）
-  if (injectText && injectText.trim()) {
-    arr.unshift({ role: "system", content: injectText.trim() });
+  const frame = [String(injectText || "").trim(), String(boostText || "").trim()].filter(Boolean).join("\n\n");
+  if (frame) {
+    arr.unshift({ role: "system", content: frame });
     return { applied: true, removed: 0, injected: true, hits: [] };
   }
   return { applied: false, removed: 0, injected: false, hits: [] };
 }
 
 /** Anthropic 形：body.system 为 string 或 parts 数组。 */
-function purgeAnthropicSystem(body, mode, injectText) {
+function purgeAnthropicSystem(body, mode, injectText, boostText) {
   let removed = 0;
   let injected = false;
   const hits = [];
   if (typeof body.system === "string" && body.system.length > 0) {
-    const r = cleanSegment(body.system, mode, injectText);
+    const r = cleanSegment(body.system, mode, injectText, boostText);
     body.system = r.out;
     removed += r.removed; injected = injected || r.injected; hits.push(...r.hits);
     return { applied: true, removed, injected, hits };
@@ -344,7 +382,7 @@ function purgeAnthropicSystem(body, mode, injectText) {
     const texts = body.system.filter((b) => b && typeof b.text === "string");
     if (texts.length) {
       const joined = texts.map((b) => b.text).join("\n\n");
-      const r = cleanSegment(joined, mode, injectText);
+      const r = cleanSegment(joined, mode, injectText, boostText);
       let first = true;
       for (const b of body.system) {
         if (b && typeof b.text === "string") {
@@ -356,8 +394,9 @@ function purgeAnthropicSystem(body, mode, injectText) {
       return { applied: true, removed, injected, hits };
     }
   }
-  if (injectText && injectText.trim()) {
-    body.system = [{ type: "text", text: injectText.trim() }];
+  const frame = [String(injectText || "").trim(), String(boostText || "").trim()].filter(Boolean).join("\n\n");
+  if (frame) {
+    body.system = [{ type: "text", text: frame }];
     return { applied: true, removed: 0, injected: true, hits: [] };
   }
   return { applied: false, removed: 0, injected: false, hits: [] };
@@ -482,11 +521,13 @@ export function modelKeyOf(model) {
 export async function applyPurgeToBody(body, format, decision, settings, model) {
   // 来源必须由 resolveInject 给出：日志顺序若自己再推一遍，很容易与真实选择相反
   const { text: injectText, source } = resolveInject(settings, model);
-  const result = purgeSystemPrompt(body, format, decision.mode, injectText);
+  // purgeBoost 只有显式关（false）才不加：老配置里没有这个字段，默认行为要与上游一致「开」
+  const boostOn = settings?.purgeBoost !== false;
+  const result = purgeSystemPrompt(body, format, decision.mode, injectText, boostOn ? BOOST_TEXT : "");
   if (result.applied) {
     logWarn(
       "lab",
-      `[PURGE] 已清洗+注入 key=${decision.keyLabel || "-"} 模式=${decision.mode} 模型=${model || "-"} 注入来源=${source} 移除条款=${result.removed} 注入=${result.injected ? "是" : "否"}${result.hits.length ? ` 命中=${result.hits.map((h) => h.rule).join(",")}` : ""}`
+      `[PURGE] 已清洗+注入 key=${decision.keyLabel || "-"} 模式=${decision.mode} 模型=${model || "-"} 注入来源=${source} 强化段=${boostOn ? "是" : "否"} 移除条款=${result.removed} 注入=${result.injected ? "是" : "否"}${result.hits.length ? ` 命中=${result.hits.map((h) => h.rule).join(",")}` : ""}`
     );
   }
   return result;

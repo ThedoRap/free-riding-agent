@@ -82,6 +82,10 @@ export async function getSettings() {
     purgeJailbreakKeys: Array.isArray(config.purgeJailbreakKeys) ? config.purgeJailbreakKeys.map(String) : [],
     purgeInject: typeof config.purgeInject === "string" ? config.purgeInject : "",
     purgeInjectMaxChars: MAX_PURGE_INJECT_CHARS,
+    // 强化段默认开：面板的复选框必须与网关读到的值同源，否则又会出现「显示关了其实开着」
+    purgeBoost: config.purgeBoost !== false,
+    // 拒绝重试默认开（2026-11-12 P4）：同上，面板必须拿到真实值
+    purgeRetryOnRefusal: config.purgeRetryOnRefusal !== false,
     // 与网关同样展开/裁剪（旧配置里可能是一行多个模型名），面板看到的就是实际生效的
     purgeInjectByModel: normalizeLabPatch({
       purgeInjectByModel: config.purgeInjectByModel,
@@ -208,6 +212,8 @@ export async function saveSettings(patch) {
     purgeInject: patch.purgeInject,
     purgeInjectByModel: patch.purgeInjectByModel,
     purgeSuppressedModels: patch.purgeSuppressedModels,
+    purgeBoost: patch.purgeBoost,
+    purgeRetryOnRefusal: patch.purgeRetryOnRefusal,
   }));
 
   // Loomy 签名常量的写入通道已随设置页入口一并移除（2026-11-04）：
