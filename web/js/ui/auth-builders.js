@@ -124,10 +124,12 @@ function buildOAuth({ provider, flow = {} }) {
 
 /**
  * 「服务端轮询、无需粘贴回调」的 OAuth 渠道。
- * codebuddy-cn / codebuddy-intl 是唯一的两个（server/api/accounts.js 的
- * oauthStartHandler 也只接受这两个 provider）。
+ * codebuddy-cn / codebuddy-intl：server/api/accounts.js 的 oauthStartHandler 只收这两个。
+ * xiaohuanxiong：gateway/xiaohuanxiong.js 的登录返回 `mode: "loopback"`
+ *   （本机回环回调，网关自己收 code），配合 `/api/accounts/xiaohuanxiong/exchange`
+ *   兜底，因此卡片只需要「打开授权页 + 等待入池」，不需要粘贴框。
  */
-const SERVER_POLLED_OAUTH = new Set(["codebuddy-cn", "codebuddy-intl"]);
+const SERVER_POLLED_OAUTH = new Set(["codebuddy-cn", "codebuddy-intl", "xiaohuanxiong"]);
 
 /**
  * 登录状态 → 状态行 HTML（审计要求：status 是枚举、message 才是文案）。
@@ -231,7 +233,7 @@ function buildSmsOtp({ provider, flow = {}, phoneAnchor = "", codeAnchor = "", s
         inputmode: "numeric",
         autocomplete: "one-time-code",
       }) : ""}
-      ${statusAnchor ? aStatus({ anchor: statusAnchor, text: flow.status || "" }) : (flow.status ? statusLine({ text: flow.status, tone: flow.tone || "pending" }) : "")}`,
+      ${statusAnchor ? aStatus({ anchor: statusAnchor, text: flow.message || "" }) : authStatusLine(flow)}`,
     actions: `${flow.sent
       ? `${primaryBtn("验证并登录", ACT_LOGIN_START, `data-provider="${provider}" data-step="login-complete"`)}
          ${ghostBtn("重新发送", "sms-send", `data-provider="${provider}"`)}`
@@ -264,31 +266,6 @@ function buildPasteOAuth({ provider, flow = {} }) {
       ${hintBox({ lines: ["授权页在浏览器打开后会跳转到本机地址", "把地址栏内容整段粘回来即可"] })}`,
     actions: `${aBtn("打开授权页", ACT_LOGIN_START, { anchor: "paste-start", provider })}
       ${aBtn("用授权码完成", "login-complete", { anchor: "paste-complete", provider, tone: "ghost" })}`,
-  });
-}
-
-/** ⑥ OfficeAce（OAuth + URL / 卡密二选一） */
-function buildOfficeAce({ provider, flow = {} }) {
-  const name = displayName(provider);
-  return loginCardShell({
-    title: `${name} · 授权登录`,
-    desc: "粘贴授权 URL 或输入卡密",
-    kind: "login",
-    body: `${inputRow({
-      id: `oa-url-${provider}`,
-      label: "授权 URL",
-      placeholder: "粘贴授权完成后跳转的地址",
-      autocomplete: "off",
-    })}
-      ${inputRow({
-        id: `oa-card-${provider}`,
-        label: "或卡密",
-        placeholder: "输入卡密（与上方二选一）",
-        autocomplete: "off",
-      })}
-      ${flow.status ? statusLine({ text: flow.status, tone: flow.tone || "pending" }) : ""}`,
-    actions: `${primaryBtn("打开授权页", "login-start", `data-provider="${provider}"`)}
-      ${ghostBtn("用 URL / 卡密完成", "login-complete", `data-provider="${provider}"`)}`,
   });
 }
 
@@ -401,7 +378,14 @@ function buildPlatformChoice({ provider, flow = {} }) {
   const name = displayName(provider);
   return loginCardShell({
     title: `${name} · 登录`,
-    desc: "登录后自动发现该账号持有的全部套餐",
+    // ★ kuku 的真实链路是**百度通行证扫码 / 短信**（wire 的 kuku 分支 → startBaiduLogin
+    //   → gateway/baidu-qr.js 返回 qrUrl、baidu-sms.js 发短信），不是「发现套餐」。
+    //   卡型（platform）暂沿用，只把 desc 说准 —— 真正的专用卡（内嵌 .baidu-qr-slot
+    //   容器 + 短信入口）成本较大，留待单独任务；改造前不能只换 KIND，
+    //   因为 platform 卡里没有 baidu-qr.js 需要的挂载容器。
+    desc: provider === "kuku"
+      ? "百度扫码登录 · 弹窗内出码，或短信验证码"
+      : "登录后自动发现该账号持有的全部套餐",
     kind: "login",
     body: `${inputRow({
       id: `platform-token-${provider}`,
@@ -409,7 +393,7 @@ function buildPlatformChoice({ provider, flow = {} }) {
       placeholder: "粘贴 Key，或点下方按钮走 OAuth 登录",
       type: "password",
     })}
-      ${flow.status ? statusLine({ text: flow.status, tone: flow.tone || "pending" }) : ""}
+      ${authStatusLine(flow)}
       ${hintBox({ lines: ["一个账号可能有多个套餐，登录后自动获取", "登录成功时会立即尝试领取一次免费套餐"] })}`,
     actions: `${primaryBtn("浏览器登录", "login-start", `data-provider="${provider}"`)}
       ${ghostBtn("导入 Key", "login-complete", `data-provider="${provider}"`)}`,
@@ -429,7 +413,7 @@ function buildGeneric({ provider, flow = {} }) {
       placeholder: "粘贴 accessToken / session / Cookie",
       type: "password",
     })}
-      ${flow.status ? statusLine({ text: flow.status, tone: flow.tone || "pending" }) : ""}`,
+      ${authStatusLine(flow)}`,
     actions: `${primaryBtn("开始登录", "login-start", `data-provider="${provider}"`)}
       ${ghostBtn("用凭据完成", "login-complete", `data-provider="${provider}"`)}`,
   });
@@ -757,7 +741,15 @@ const KIND_BY_PROVIDER = {
   "cline-free": "device-code", "cline-pass": "device-code",
   // ③ 扫码轮询
   "orcaterm": "orcaterm",
-  "xiaohuanxiong": "qr-poll", "minimax": "qr-poll",
+  // ★ 小浣熊不是扫码渠道：gateway/xiaohuanxiong.js:473-476 返回的是
+  //   `{ flowId, authUrl, mode: "loopback" }` —— 浏览器授权 + 本机回环回调，
+  //   全程不产生二维码。原来映射成 qr-poll，卡上显示「生成二维码」，
+  //   用户点下去拿到的是一个授权链接（无码可扫）→ 正是「你叫人生成什么二维码」的来源。
+  //   改走 oauth 的服务端轮询式卡（打开授权页 → 等待网关入池），见 SERVER_POLLED_OAUTH。
+  "xiaohuanxiong": "oauth",
+  // minimax 走设备码/浏览器登录（/api/accounts/minimax/start 与 /minimax/web/start），
+  // 同样不是扫码 → 不放在 qr-poll 里，见下方注释与 device-code 映射。
+  "minimax": "device-code",
   // 豆包工作模式：扫码（Passport get_qrcode）+ 粘贴 Cookie 双方式。
   // 扫码走 qr-poll 卡（二维码 + 生成/刷新），Cookie 那条由弹层的「导入卡」
   // 承担 —— authModalHtml 对非 API_KEY_ONLY 渠道会自动补一张 fallback import 卡，
@@ -792,7 +784,6 @@ const BUILDERS = {
   "qr-poll": buildQrPoll,
   "sms-otp": buildSmsOtp,
   "paste-oauth": buildPasteOAuth,
-  officeace: buildOfficeAce,
   "officeace-v2": buildOfficeAceV2,
   "multi-mode": buildMultiMode,
   platform: buildPlatformChoice,

@@ -43,7 +43,7 @@ import { isClientDisconnect, closeWithoutResponse } from "./client-disconnect.js
  * **同一个 http.Server** 承载：/（静态）、/api/*、/v1/*（入站代理）——§2 硬规则。
  */
 
-const VERSION = "1.0.0";
+const VERSION = "1.0.1";
 const WRITE_METHODS = new Set(["POST", "PUT", "DELETE"]);
 /** 上游 OAuth 授权页回跳的路径（与 gateway/remote-login.js 的 redirect_uri 对应）。 */
 const OAUTH_CALLBACK_PATHS = new Set(["/auth/callback-accio", "/oauth/callback", "/oauth2callback"]);
