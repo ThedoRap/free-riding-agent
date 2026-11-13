@@ -94,6 +94,26 @@ function formatUptime(sec) {
 }
 
 /**
+ * 环形日志时间戳 → 本地 `HH:MM:SS`。
+ *
+ * ★ 原来是 `String(e.ts || "").slice(11, 19)`：`/api/status` 的 recentErrors
+ *   沿用 logbuf.js 的 `new Date().toISOString()`，即 UTC 串。slice 出来的是
+ *   **UTC 时分秒**，UTC+8 下比墙上时钟早 8 小时，而且与「系统日志」页各用一套
+ *   截取逻辑、容易走偏。这里统一按本地时区补零输出，非法值回退正则截取。
+ */
+function clockTime(ts) {
+  const raw = String(ts || "");
+  if (!raw) return "--:--:--";
+  const date = new Date(raw);
+  if (Number.isNaN(date.getTime())) {
+    const m = raw.match(/(\d{2}:\d{2}:\d{2})(?!\d)/);
+    return m ? m[1] : raw;
+  }
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
+/**
  * 空态（成功态语义）：三件套 = 图标 + 主文案 + 副文案。
  * 用 check 图标而不是「空盒子」——「没有错误」是好消息，不是「没东西」。
  */
@@ -209,7 +229,7 @@ function view() {
             text: "过去一段时间的所有请求都成功，网关没有记录到失败。",
           })
         : `<div class="err-list">${errors.map((e) => `<div class="err-row">
-            <span class="err-time num">${esc(String(e.ts || "").slice(11, 19))}</span>
+            <span class="err-time num">${esc(clockTime(e.ts))}</span>
             <span class="badge">${esc(e.source || "api")}</span>
             <span class="err-msg">${esc(e.message || "")}</span>
           </div>`).join("")}</div>`}

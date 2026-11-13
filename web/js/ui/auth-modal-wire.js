@@ -32,6 +32,7 @@ import {
   sendMusewebOtp, verifyMusewebOtp,
 } from "../accounts/login-actions.js";
 import { API_KEY_ONLY } from "../data/channels.js";
+import { COOKIE_IMPORT_PROVIDERS } from "./auth-modal.js";
 import { currentLoginRelayId, IMPORT_RELAY_SELECT_ID } from "../components/login-ui.js";
 
 // 7 个有真实流程的 provider 的流程函数（动态 import 避免循环依赖）
@@ -52,6 +53,35 @@ const FLOW_MODULES = {
 /** 弹层当前状态 */
 const modalState = { family: null, provider: null };
 
+/**
+ * 重渲染前抓一遍卡内输入值，重渲染后回填。
+ *
+ * ★ 审计 P1-3②：onState 是「整块 innerHTML 替换」，任何一次状态推送都会把
+ *   用户正在敲的内容清空 —— 典型场景：kimiwork 短信卡里手机号敲到一半，
+ *   扫码轮询刚好回来一次 pending；或 CodeBuddy 粘贴回调链接时状态行刷新。
+ *   这里只按 input/textarea 的 id 快照与回填，不改渲染结构，代价极低。
+ */
+function snapshotInputs(body) {
+  const snap = {};
+  for (const el of body.querySelectorAll("input[id], textarea[id], select[id]")) {
+    snap[el.id] = el.value;
+  }
+  return snap;
+}
+
+function restoreInputs(body, snap) {
+  // CSS.escape 不是所有内核都有（老 Edge / 部分 WebView）→ 缺失时退回按 id 线性匹配
+  const byId = (id) => (typeof CSS !== "undefined" && CSS.escape
+    ? body.querySelector(`#${CSS.escape(id)}`)
+    : [...body.querySelectorAll("[id]")].find((el) => el.id === id) || null);
+  for (const [id, value] of Object.entries(snap)) {
+    if (!value) continue;
+    const el = byId(id);
+    // 只在当前为空时回填：不覆盖渲染时预填的值（如服务端回显的手机号）
+    if (el && !el.value) el.value = value;
+  }
+}
+
 /** 打开渠道目录（弹层 A） */
 export function openCatalog(onPick, onLogin) {
   modalState.family = null;
@@ -64,7 +94,9 @@ export function openCatalog(onPick, onLogin) {
       const body = overlay?.querySelector(".modal-body");
       if (!body || !modalState.family || !modalState.provider) return;
       const prevScroll = body.scrollTop;
+      const snap = snapshotInputs(body);
       body.innerHTML = authModalHtml(modalState.family, modalState.provider, loginStateOf(modalState.provider) || {});
+      restoreInputs(body, snap);
       body.scrollTop = prevScroll;
       bindBodyHandlers(body, modalState.family, modalState.provider, onLogin);
     },
@@ -129,7 +161,7 @@ function bindBodyHandlers(body, family, provider, onLogin) {
     if (act === "pick-provider" || act === "pick-family") return;
     if (act === "open-auth") return;
     if (act === "copy") return;
-    if (!["login-start", "sms-send", "login-complete", "sms-submit", "wechat-start", "qr-start", "cancel", "import-submit", "login-mode"].includes(act)) return;
+    if (!["login-start", "sms-send", "login-complete", "sms-submit", "wechat-start", "qr-start", "cancel", "login-cancel", "copy-device-code", "import-submit", "login-mode"].includes(act)) return;
 
     e.preventDefault();
     await dispatch(act, btn, onLogin);
@@ -141,10 +173,63 @@ async function dispatch(act, btn, onLogin) {
   const provider = btn.dataset.provider || modalState.provider;
   if (!provider) return;
 
+  // ══════════════════════════════════════════════════════
+  // 通用取消（审计 P3-N4）
+  //   device-code 卡（cline / grok / kimicode / muse）上的「取消」原来用的是
+  //   `login-cancel`，但那个 act 不在白名单里 —— 点下去连 dispatch 都进不来，
+  //   是个彻底的死按钮。这里统一实现：
+  //   ① 停掉该 provider 的轮询定时器（否则取消后状态还会被轮询改写）
+  //   ② 重置登录状态回初始（success 分支天然做清空，用它复用）
+  //   ③ 关掉可能开着的待跳转标签页
+  //   `cancel` 保留给 officeace 等既有分支，两者行为一致，新代码统一用 login-cancel。
+  // ══════════════════════════════════════════════════════
+  if (act === "login-cancel") {
+    const { cancelProviderLogin } = await import("../accounts/login-actions.js");
+    cancelProviderLogin(provider);
+    toast.info("已取消本次登录");
+    return;
+  }
+
+  // 设备码「复制代码」：原来 act 是 copy-device-code，同样没有落点。
+  // 用 Clipboard API 写剪贴板，失败时退回选中文本让用户手动复制（http 下 clipboard 不可用）。
+  if (act === "copy-device-code") {
+    const state = loginStateOf(provider) || {};
+    const code = String(state.userCode || "");
+    if (!code) return;
+    try {
+      await navigator.clipboard.writeText(code);
+      toast.success("设备码已复制");
+    } catch {
+      const el = btn.closest(".card")?.querySelector(".code-display__code");
+      if (el) {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        const sel = window.getSelection();
+        sel?.removeAllRanges();
+        sel?.addRange(range);
+        toast.info("已选中设备码，请按 Ctrl+C 复制");
+      } else {
+        toast.error("复制失败，请手动选中设备码");
+      }
+    }
+    return;
+  }
+
   // 模式切换（login-mode）：重渲染该 provider 的卡到指定 mode
   if (act === "login-mode") {
     // 新模式 = btn.dataset.mode，用它重渲染
     const mode = btn.dataset.mode;
+
+    // ★ kimiwork 的两个模式是两块**互斥内容**（扫码框 vs 手机号+验证码），
+    //   不是一个卡里藏两份 DOM（不像 monkeycode / orcaterm 的 pane 切换），
+    //   所以在上面那套 toggle 之后仍然需要整卡重渲染，否则切到短信后
+    //   卡片主体还是二维码。mode 要落进登录状态，后续 onState 重渲染才不会弹回扫码。
+    if (provider === "kimiwork") {
+      const { setKimiworkMode } = await import("../accounts/login-actions.js");
+      setKimiworkMode(provider, mode === "sms" ? "sms" : "qr");
+      return;
+    }
+
     const family = modalState.family;
     const handle = { overlay: document.getElementById("modal-root").lastElementChild };
     // 直接改 hidden（比整卡重渲染更轻，且不丢已填值）
@@ -178,6 +263,11 @@ async function dispatch(act, btn, onLogin) {
     const odWorkspaceId = field("odWorkspaceId");
     const label = field("label");
     const apiKeyOnly = API_KEY_ONLY.has(provider);
+    // ★ Cookie 类导入渠道（豆包工作）：凭据是整段 Cookie，不是 API Key。
+    //   apiKeyOnly 的默认 meta 会写 authStyle:"x-api-key"，那会让 providers.js 的
+    //   headersFor 走 x-api-key 分支；Cookie 渠道必须留空 authStyle，
+    //   由 provider.auth === "cookie" 决定把 token 放进 Cookie 头。
+    const cookieImport = COOKIE_IMPORT_PROVIDERS.has(provider);
     if (!accessToken) {
       toast.error("凭据不能为空");
       return;
@@ -193,7 +283,8 @@ async function dispatch(act, btn, onLogin) {
         ...((deviceId || apiKeyOnly || odSession || odWorkspaceId) ? {
           meta: {
             ...(deviceId ? { deviceId } : {}),
-            ...(apiKeyOnly ? { authStyle: "x-api-key", loginVia: "manual-apikey" } : {}),
+            ...(apiKeyOnly && !cookieImport ? { authStyle: "x-api-key", loginVia: "manual-apikey" } : {}),
+            ...(cookieImport ? { loginVia: "cookie-import" } : {}),
             ...(odSession ? { session: odSession } : {}),
             ...(odWorkspaceId ? { workspaceId: odWorkspaceId } : {}),
           },
@@ -253,6 +344,22 @@ async function dispatch(act, btn, onLogin) {
   if (isOauthProvider(provider)) {
     if (act === "login-start") return void (await startOauthLogin(provider));
     return;
+  }
+
+  // ══════════════════════════════════════════════════════
+  // A2 类：CPA 粘贴式（codex / claude / devin）
+  //   这三家的卡上有「用回调链接完成」主 CTA，后端点位于
+  //   POST /api/accounts/cpa/complete（只收这三家）。
+  //   原来 `login-complete` 掉进通用调度 → 只会又发一次 /cpa/start，
+  //   用户以为「粘贴了没生效」。（审计 P2-5）
+  // ══════════════════════════════════════════════════════
+  if (provider === "codex" || provider === "claude" || provider === "devin") {
+    if (act === "login-complete") {
+      const { completeCpaCallback } = await import("../accounts/login-actions.js");
+      const res = await completeCpaCallback(provider, multiStepCtx);
+      if (res?.ok) onLogin?.(res.account, provider);
+      return;
+    }
   }
 
   // ══════════════════════════════════════════════════════

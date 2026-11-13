@@ -23,6 +23,8 @@ export const TASK_DEFINITIONS = [
   // 的实现完整但线上无账号。隐藏的代价是用户在界面上根本找不到开关 ——
   // 失败至少是可见的失败，比藏起来好，所以统一放开。
   { key: "dumateCheckin", label: "DuMate 每日签到", providers: ["dumate"], family: "dumate", familyLabel: "DuMate", defaultTime: "00:55" },
+  // 豆包工作模式签到：/alice/ug/campaign/landing/checkin，活动 scene=pc_incentive_task_mvp_v3
+  { key: "doubaoWorkCheckin", label: "豆包工作 每日签到", providers: ["doubao-work"], family: "doubao", familyLabel: "豆包工作", defaultTime: "00:57" },
   { key: "teleagentCheckin", label: "TeleAgent 每日签到", providers: ["teleagent"], family: "teleagent", familyLabel: "TeleAgent", defaultTime: "01:00" },
   { key: "autoclawCheckin", label: "AutoClaw 每日签到", providers: ["autoclaw-cn", "autoclaw-global"], family: "autoclaw", familyLabel: "AutoClaw", defaultTime: "01:05" },
   { key: "kukuCheckin", label: "KukuAI 每日积分", providers: ["kuku"], family: "kuku", familyLabel: "KukuAI", defaultTime: "01:10" },

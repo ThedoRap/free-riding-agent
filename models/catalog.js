@@ -33,6 +33,7 @@ import { opencodeGoModels } from './catalog/opencode-go.js';
 import { opencodeZenModels } from './catalog/opencode-zen.js';
 import { opendesignModels } from './catalog/opendesign.js';
 import { dumateModels } from './catalog/dumate.js';
+import { doubaoWorkModels } from './catalog/doubao-work.js';
 import { teleagentModels } from './catalog/teleagent.js';
 import { autoclawCnModels } from './catalog/autoclaw-cn.js';
 import { autoclawGlobalModels } from './catalog/autoclaw-global.js';
@@ -75,6 +76,7 @@ export const PROVIDER_MODELS = {
   "opencode-zen": opencodeZenModels,
   opendesign: opendesignModels,
   dumate: dumateModels,
+  "doubao-work": doubaoWorkModels,
   teleagent: teleagentModels,
   "autoclaw-cn": autoclawCnModels,
   "autoclaw-global": autoclawGlobalModels,
@@ -185,6 +187,13 @@ export const FAMILIES = [
     // 2026-10-22 开放：用户要求对外展示（此前因「未充分测试」隐藏）。
     providers: ["dumate"],
     channelLabels: { dumate: "百度搭子" },
+  },
+  {
+    id: "doubao",
+    label: "豆包工作",
+    // 豆包「工作模式」网页协议：纯 Cookie 渠道，模型由 model_item_key 决定
+    providers: ["doubao-work"],
+    channelLabels: { "doubao-work": "Doubao Work" },
   },
   {
     id: "opencode",
@@ -341,6 +350,9 @@ const PREFIX_ALIASES = {
   "qoder-intl": "qoder-intl",
   qdintl: "qoder-intl",
   dumate: "dumate",
+  "doubao-work": "doubao-work",
+  doubao: "doubao-work",
+  dbw: "doubao-work",
   teleagent: "teleagent",
   ta: "teleagent",
   cline: "cline",

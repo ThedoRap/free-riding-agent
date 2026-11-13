@@ -693,6 +693,18 @@ export async function dumateCheckinTask(cookie) {
   return dumateCheckin(cookie);
 }
 
+/**
+ * 豆包工作模式每日签到。
+ *
+ * POST /alice/ug/campaign/landing/checkin {scene} → reward_amount 积分。
+ * 上游按天幂等：`idempotent:true` 表示当天已签，gateway 内已归成 ok 而非失败；
+ * `code=710010702` 表示该账号未命中签到活动，也不是错误。
+ */
+export async function doubaoWorkCheckinTask(cookie, meta = {}) {
+  const { doubaoWorkCheckin } = await import("../gateway/doubao-work.js");
+  return doubaoWorkCheckin(cookie, meta);
+}
+
 /** KukuAI 每日签到（freepoint 每日任务领取：LOGIN / CHAT，接口幂等）。 */
 export async function kukuCheckinTask(token) {
   const { kukuCheckin } = await import("../gateway/kuku.js");

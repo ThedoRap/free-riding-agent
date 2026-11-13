@@ -46,6 +46,8 @@ const SUPPORTED = new Set([
   "codearts",
   "minimax",
   "ollama",
+  // 豆包工作模式：上游没有模型列表接口（见下方 UNSUPPORTED_REASONS）
+  "doubao-work",
 ]);
 
 /**
@@ -56,6 +58,11 @@ const SUPPORTED = new Set([
  */
 const UNSUPPORTED_REASONS = {
   dumate: "已探测：/apis/{v1,v2}/models、/apis/v2/model/list、/api/dumate/*/model/list 全部 404（api not registered），上游没有公开模型列表接口；继续使用内置 3 个模型",
+  // ★ 豆包的 model_item_key 不在任何接口里：它来自客户端缓存
+  //   `_DesktopActionBarBriefListRequestCacheDataV1`（modeSelectData.menuConfV2.mode_list），
+  //   属客户端本地数据而非下发。所以只能维护静态表（gateway/doubao-work.js 的
+  //   DOUBAO_WORK_MODELS），豆包调整模型时同步改那一处。
+  "doubao-work": "豆包工作模式的 model_item_key 由客户端缓存 _DesktopActionBarBriefListRequestCacheDataV1 提供（modeSelectData.menuConfV2.mode_list），上游无模型列表接口；继续使用内置 10 个模型",
 };
 
 // 在动态模型加载前快照静态 format，避免上一次刷新写入的 format 反过来

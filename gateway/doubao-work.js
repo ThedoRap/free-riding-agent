@@ -1,0 +1,1084 @@
+import { createHash, randomUUID, randomBytes } from "node:crypto";
+import { directFetch } from "../net/direct-fetch.js";
+import { logInfo } from "./logbuf.js";
+
+/**
+ * 豆包「工作模式」（Doubao Work）网页协议通道。
+ *
+ * ── 上游形态
+ *   POST https://www.doubao.com/chat/completion?<query>
+ *   鉴权：客户端 Cookie（sessionid / sid_tt / ttwid / s_v_web_id / odin_tt / passport_csrf_token）。
+ *   响应：**自有 SSE 事件词表**（不是 OpenAI chunk），必须逐帧翻译。
+ *
+ * ── 协议来源
+ *   逆向自豆包桌面客户端实测，实现参照开源项目 doubao2api
+ *   （internal/doubao/doubao.go 的 BuildBody / Pump，internal/server/handler.go 的
+ *   流式与非流式输出、internal/server/quota.go、checkin.go）。
+ *   本文件把 Go 实现翻成 ESM，字段名与取值逐字保留（三处 model_item_key 必须一致
+ *   这类硬约束在下面各段注释里写清了原因）。
+ *
+ * ── 为什么是「无状态优先」
+ *   豆包工作模式按 conversation_id 续聊：拿到 SSE_ACK 的 conversation_id 后，
+ *   下一轮把它带回 client_meta.conversation_id 就能接着上下文。
+ *   本渠道和其他 Cookie 渠道一样，账号粘性由 gateway/upstream.js 的选号层负责，
+ *   这里只维护「会话键 → conversation_id」的短 TTL 映射（见 conversationStore），
+ *   不落盘、不做跨进程共享 —— 进程重启后退化为「首轮压平历史」，语义仍然正确。
+ *
+ * ── 与 dumate.js 的关系
+ *   同为纯 Cookie 渠道，导入校验、额度、签到的写法与 dumate.js 保持一致，
+ *   便于 quota-service / tasks-service 用同一种形状消费。
+ *
+ * ── 与 doubao2api 的**有意偏差**（逐条都在下面代码里有对应注释）
+ *   ① 非流式也返回 reasoning_content：参考实现只在流式里发思考，非流式丢弃。
+ *      网关的调用记录与部分客户端（Claude Code 形态）需要思考内容，多一个字段
+ *      不会破坏 OpenAI 兼容性（未知字段客户端会忽略）。
+ *   ② usage 带 estimated:true：豆包不返回 usage，参考实现直接写 0/0/0；本网关
+ *      按「输出字符 ÷1.7」估算并显式标记是估算值，避免被当成真实计费数据。
+ *   ③ 流式 chunk 带 model 字段：参考实现的 chunk 不带 model，但 OpenAI 官方 SDK
+ *      在部分版本里会用 chunk.model 做校验/路由，补上更稳。
+ *   ④ 额度与签到 URL 多带 device_id / fp / tea_uuid / web_tab_id：参考实现只在
+ *      聊天 URL 拼这些；实测额度与签到接口同域同风控口径，带上可减少被拦概率
+ *      （fp/tea_uuid 由 device_id 派生，web_tab_id 每请求新生成）。
+ *   ⑤ 流式心跳 `: ping`：参考实现有（heartbeat_seconds=15），这里按同一节奏补上。
+ */
+
+// ════════════════════════════════════════════════════════════
+// 常量
+// ════════════════════════════════════════════════════════════
+
+const WEB_BASE = "https://www.doubao.com";
+const CHAT_URL = `${WEB_BASE}/chat/completion`;
+const QUOTA_URL = `${WEB_BASE}/alice/commerce/sale/subscription/quota/summary/`;
+const CHECKIN_URL = `${WEB_BASE}/alice/ug/campaign/landing/checkin`;
+
+/**
+ * 桌面客户端应用 id（豆包 PC 客户端的 `aid`）。
+ *
+ * ★ 同一个值要出现在两处，且**不是 bot_id**：
+ *   ① 上游 query 的 `aid` / `real_aid`（见 CLIENT_QUERY）
+ *   ② 请求体 `option.conversation_init_ext.agent_task_param.local_app_id`
+ *   doubao2api 的 config.example.json 里两者都是 `582478`；而 README 抓包示例
+ *   的 accounts[].local_app_id 也写 582478。bot_id（7338286299411103781）是
+ *   **工作模式会话**的 id，只属于 client_meta.bot_id，填进 local_app_id 会让
+ *   上游把任务归到错误的客户端身份下。
+ */
+const LOCAL_APP_ID = "582478";
+
+/** 客户端版本参数：活动/模型按版本放行，与 doubao2api 的 config.example.json 同源。
+ *  ★ 上游改版后若出现「无可用模型」或 4xx，第一时间核对这里。 */
+const CLIENT_QUERY = {
+  aid: LOCAL_APP_ID,
+  real_aid: LOCAL_APP_ID,
+  channel: "win",
+  client_platform: "pc_client",
+  device_platform: "web",
+  doubao_device_platform: "desktop",
+  pkg_type: "release_version",
+  language: "zh",
+  region: "CN",
+  sys_region: "CN",
+  runtime: "web",
+  samantha_web: "1",
+  "use-olympus-account": "1",
+  version_code: "20800",
+  web_platform: "desktop",
+};
+
+/** 工作模式固定参数（豆包工作模式：agent_mode=1 / mode_id=3 / 工作任务）。 */
+const WORK_MODE = {
+  botId: "7338286299411103781",
+  modeId: "3",
+  /** reasoning_effort "0"–"4"，4 最深。 */
+  reasoningEffort: "4",
+  /** 上下文窗口档位：豆包 2.1 系列 256k，DeepSeek/Kimi/GLM 300k（300k_230）。 */
+  memoryProfile: "300k_230",
+  totalWindow: "300000",
+  /** 工作模式会尝试唤起本机 sandbox；headless 网关必须关掉，否则上游等一个
+   *  永远不会出现的本地沙箱连接。 */
+  enableSandbox: false,
+};
+
+/** 每日签到活动 scene（实测：工作模式「每日签到」）。 */
+const CHECKIN_SCENE = "pc_incentive_task_mvp_v3";
+
+/** 输出字符 → token 的估算系数。
+ *  ★ 来源：doubao2api README「token 用量为估算：豆包 SSE 不返回 usage，按输出字符 ÷1.7 折算」。
+ *    这是经验值（中文 1 token ≈ 1.7 字符），不是精确计数；调用记录里以估算口径呈现。 */
+const CHARS_PER_TOKEN = 1.7;
+
+const DEFAULT_UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+  "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+
+/** 流式心跳：静默超过 15s 下发一帧 `: ping`（doubao2api heartbeat_seconds 同值）。
+ *  TICK 取 5s：比阈值小得多，保证静默一旦到点就能及时补帧。 */
+const HEARTBEAT_MS = 15_000;
+const HEARTBEAT_TICK_MS = 5_000;
+
+// ════════════════════════════════════════════════════════════
+// 静态模型表
+// ════════════════════════════════════════════════════════════
+
+/**
+ * 工作模式可用模型（逐个实测，来源 doubao2api README「工作模式可用模型」表）。
+ *
+ * 字段说明：
+ *   id         对外模型名（用户填的 model）
+ *   key        上游 model_item_key（option.model_config / aggregate_params /
+ *              conversation_init_ext 三处必须一致）
+ *   itemId     豆包 item_id（决定计费与档位）
+ *   memory     上下文窗口档位（memory_profile）
+ *   window     total_window_size
+ *   ratio      上游倍率文案
+ *   note       实测备注
+ *   reasoningEffort 该模型的思考强度默认值（"0"–"4"）
+ *  ★ 档位依据：`auto` 是路由模型、豆包 2.1 系列（lite / pro）在客户端里没有
+ *    「深度思考」开关，固定 "0" 更贴近客户端行为；DeepSeek / Kimi / GLM 支持，
+ *    默认 4（最深），请求级 reasoning_effort 仍可覆盖。
+ */
+export const DOUBAO_WORK_MODELS = [
+  { id: "auto", key: "9", itemId: "9", memory: "256k", window: "256000", ratio: "免费", name: "自动", reasoningEffort: "0" },
+  { id: "doubao-2.1-lite", key: "seed-lite-7b", itemId: "10001", memory: "256k", window: "256000", ratio: "限时 0.01x", name: "豆包 2.1 Lite", reasoningEffort: "0" },
+  { id: "doubao-2.1-pro", key: "5", itemId: "5", memory: "256k", window: "256000", ratio: "0.65x", name: "豆包 2.1 Pro", reasoningEffort: "0" },
+  { id: "deepseek-v4-flash", key: "person-deepseek-v4-1-flash-261017", itemId: "10001", memory: "300k_230", window: "300000", ratio: "限时 0.01x", name: "DeepSeek V4.1 Flash", default: true, reasoningEffort: "4" },
+  { id: "deepseek-v4-pro", key: "person-deepseek-v4-pro-ga-260813", itemId: "10001", memory: "300k_230", window: "300000", ratio: "0.46x", name: "DeepSeek V4 Pro", reasoningEffort: "4" },
+  { id: "kimi-k3", key: "person-kimi-k3-261111", itemId: "10001", memory: "300k_230", window: "300000", ratio: "1.48x", name: "Kimi K3", reasoningEffort: "4" },
+  { id: "kimi-k3.1-pro", key: "person-kimi-k3-1-pro-261111", itemId: "10001", memory: "300k_230", window: "300000", ratio: "0.95x", name: "Kimi K3.1 Pro", reasoningEffort: "4" },
+  { id: "kimi-k3.1-pro-fast", key: "person-kimi-k3-1-pro-highspeed-261111", itemId: "10001", memory: "300k_230", window: "300000", ratio: "1.44x", name: "Kimi K3.1 Pro 高速", reasoningEffort: "4" },
+  // GLM 两个：README 标注「⚠️ 上游错误话术『出了点问题，请稍后重试。』，
+  // 疑似账户档位未开通」。保留是为了换号/换账号后可能可用，调用失败按上游错误透传。
+  { id: "glm-5.3", key: "person-glm-5-3-261111", itemId: "10001", memory: "300k_230", window: "300000", ratio: "0.80x", name: "GLM 5.3", note: "上游可能返回「出了点问题，请稍后重试」，疑似档位未开通", reasoningEffort: "4" },
+  { id: "glm-5.3-flash", key: "person-glm-5-3-flash-261111", itemId: "10001", memory: "300k_230", window: "300000", ratio: "0.08x", name: "GLM 5.3 Flash", note: "同上", reasoningEffort: "4" },
+];
+
+/** 兼容别名（README：doubao / deepseek → deepseek-v4-flash 的 key）。 */
+const MODEL_ALIASES = {
+  doubao: "person-deepseek-v4-1-flash-261017",
+  deepseek: "person-deepseek-v4-1-flash-261017",
+};
+
+const MODEL_BY_ID = new Map(DOUBAO_WORK_MODELS.map((m) => [m.id, m]));
+
+/** 解析用户传来的 model → 模型元数据（未知 id 回落到默认模型）。 */
+function resolveModel(modelId) {
+  const raw = String(modelId || "").trim();
+  const hit = MODEL_BY_ID.get(raw);
+  if (hit) return hit;
+  if (MODEL_ALIASES[raw]) {
+    const byKey = DOUBAO_WORK_MODELS.find((m) => m.key === MODEL_ALIASES[raw]);
+    if (byKey) return byKey;
+  }
+  // 也允许直接用 model_item_key 调用
+  const byKey = DOUBAO_WORK_MODELS.find((m) => m.key === raw);
+  if (byKey) return byKey;
+  return DOUBAO_WORK_MODELS.find((m) => m.default) || DOUBAO_WORK_MODELS[0];
+}
+
+// ════════════════════════════════════════════════════════════
+// 小工具（对齐 doubao.go 的 uuid / randomDigits / nowMillis）
+// ════════════════════════════════════════════════════════════
+
+function uuid() {
+  // Go 侧的 uuid() 把第 6 字节高 4 位设 4、第 8 字节设 10xx（RFC4122 v4 变体）。
+  // Node 的 randomUUID 生成的就是 v4，形状一致，直接用它更省事。
+  return randomUUID();
+}
+
+function randomDigits(n) {
+  const bytes = randomBytes(Math.max(8, n));
+  let out = "";
+  for (let i = 0; i < n; i += 1) out += String(bytes[i % bytes.length] % 10);
+  return out;
+}
+
+/** 设备/指纹 id：与 doubao2api `shortHash(cookie)` 同口径（sha256 前 6 字节 hex）。 */
+function shortHash(input) {
+  return createHash("sha256").update(String(input)).digest("hex").slice(0, 12);
+}
+
+// ════════════════════════════════════════════════════════════
+// 请求构造（对应 doubao.go BuildBody）
+// ════════════════════════════════════════════════════════════
+
+/** 取消息纯文本：content 可能是字符串，也可能是 [{type,text}] 数组。 */
+function messageText(content) {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => (part && typeof part === "object" && typeof part.text === "string" ? part.text : ""))
+      .filter(Boolean)
+      .join("");
+  }
+  if (content && typeof content === "object" && typeof content.text === "string") return content.text;
+  return "";
+}
+
+/** 工作目录 → home 目录（Go 侧 homeDir：从 `...\Doubao` 处截断）。 */
+function homeDir(workspace) {
+  if (!workspace) return "";
+  const idx = workspace.indexOf("\\Doubao");
+  return idx > 0 ? workspace.slice(0, idx) : "";
+}
+
+/**
+ * 构造 /chat/completion 请求体。
+ *
+ * @param {object} p
+ * @param {Array}  p.messages        OpenAI 形状的 messages
+ * @param {object} p.model           resolveModel() 的结果
+ * @param {string} [p.conversationId] 已有会话 id（SSE_ACK 拿到的）
+ * @param {boolean} [p.flatten]      首轮是否把历史压成一段
+ * @param {string} [p.reasoningEffort] 请求级思考强度（0–4）
+ */
+export function buildDoubaoWorkBody({ messages = [], model, conversationId = "", flatten = true, reasoningEffort = "" }) {
+  if (!Array.isArray(messages) || messages.length === 0) {
+    throw new Error("messages 不能为空");
+  }
+  // 最后一条 user 文本是真正的提问
+  let lastUserIdx = -1;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (messages[i]?.role === "user") { lastUserIdx = i; break; }
+  }
+  if (lastUserIdx < 0) throw new Error("缺少 user 消息");
+  const lastUser = messageText(messages[lastUserIdx].content);
+  if (!lastUser) throw new Error("最后一条 user 消息内容为空");
+
+  // ★ 首轮压平历史（flatten）：豆包工作模式一个 conversation 只接受「一条用户消息」，
+  //   多轮上下文靠 conversation_id 续。
+  //   首次对话（还没有 conversation_id）时把前面的历史拼进 prompt，避免丢上下文；
+  //   有了会话 id 之后只发本轮增量。
+  let text = lastUser;
+  if (!conversationId && flatten) {
+    const parts = [];
+    for (let i = 0; i < messages.length; i += 1) {
+      if (i === lastUserIdx) break;
+      const t = String(messageText(messages[i]?.content) || "").trim();
+      if (!t) continue;
+      const role = messages[i]?.role;
+      const prefix = role === "user" ? "用户：" : role === "assistant" ? "助手：" : `${role}：`;
+      parts.push(`${prefix}${t}`);
+    }
+    if (parts.length > 0) text = `${parts.join("\n")}\n用户：${lastUser}`;
+  }
+
+  const msgId = uuid();
+  const localConv = `local_${randomDigits(16)}`;
+  const effort = String(reasoningEffort || model?.reasoningEffort || WORK_MODE.reasoningEffort || "4");
+
+  const block = {
+    block_type: 10000,
+    content: {
+      text_block: { text, icon_url: "", icon_url_dark: "", summary: "" },
+      pc_event_block: "",
+    },
+    block_id: uuid(),
+    parent_id: "",
+    meta_info: [],
+    append_fields: [],
+  };
+
+  const body = {
+    client_meta: {
+      local_conversation_id: localConv,
+      conversation_id: conversationId,
+      bot_id: WORK_MODE.botId,
+      last_section_id: "",
+      last_message_index: null,
+      // 客户端固定上报的三个权限位（豆包工作模式会读，缺了会走「未授权」分支）
+      local_permissions: [
+        { permission_name: "ACCESS_COARSE_LOCATION", status: 1 },
+        { permission_name: "ACCESS_FINE_LOCATION", status: 1 },
+        { permission_name: "ACCESS_BACKGROUND_LOCATION", status: 1 },
+      ],
+    },
+    messages: [{ local_message_id: msgId, content_block: [block], message_status: 0 }],
+    user_context: [],
+  };
+
+  const option = {
+    create_time_ms: Date.now(),
+    answer_with_suggest: false,
+    agent_mode: 1,
+    need_deep_think: 10001,
+    unique_key: uuid(),
+    start_seq: 0,
+    need_create_conversation: conversationId === "",
+    conversation_init_option: { need_ack_conversation: true },
+    // ★ support_chunk_delta=true 才会下发 CHUNK_DELTA（正文增量）。
+    //   关掉就只能解析 STREAM_CHUNK 的 text_block，粒度和顺序都不如 CHUNK_DELTA 稳。
+    sse_recv_event_options: { support_chunk_delta: true },
+    support_lazy_fetch_stream: true,
+    is_old_user: true,
+    message_storage_type: 0,
+    conversation_mode: 2,
+  };
+
+  // ★ model_item_key 三处一致（README 明确列为硬约束）：
+  //   conversation_init_ext / model_config / aggregate_params 任一不同，
+  //   上游会按另一档模型计费或直接拒绝。
+  const taskParam = {
+    runtime_type: 2,
+    sandbox_auth_type: 1,
+    device_name: "USER",
+    folder_name: "",
+    local_app_id: LOCAL_APP_ID,
+    local_device_id: "",
+    workspace: "",
+  };
+
+  option.conversation_init_ext = {
+    model_item_key: model.key,
+    reasoning_effort: effort,
+    mode_id: WORK_MODE.modeId,
+    agent_task_param: JSON.stringify(taskParam),
+  };
+  option.model_config = {
+    model_item_key: model.key,
+    model_extra_params: {
+      memory_profile: model.memory || WORK_MODE.memoryProfile,
+      total_window_size: model.window || WORK_MODE.totalWindow,
+    },
+    reasoning_effort: Number.parseInt(effort, 10) || 0,
+  };
+  option.aggregate_params = {
+    mention_skill_list: "[]",
+    mention_plugin_list: "[]",
+    mention_ext: "[{}]",
+    conversation_mode: "2",
+    mode_id: WORK_MODE.modeId,
+    model_item_key: model.key,
+    agent_mode: "1",
+    reasoning_effort: effort,
+    provider_id: "",
+  };
+
+  // ★ 工作模式的 general_task_param：Go 侧只有 workMode=true 时才挂。
+  //   本渠道本身就是「工作模式」渠道，固定挂上；enable_sandbox 固定 false ——
+  //   网关是 headless 环境，等不到本机 sandbox 连接。
+  const clientOption = {
+    enable_sandbox: WORK_MODE.enableSandbox,
+    os: "Windows",
+    shared_folder_path: [],
+    agent_workspace: { agent_workspace: "", local_skill_paths: [] },
+    client_env_id: uuid(),
+    sandbox_id: `sandbox-${uuid()}`,
+    sandbox_auth_type: 1,
+  };
+  const generalTaskParam = {
+    action: 0,
+    thread_local_message_id: [msgId],
+    client_option: clientOption,
+    runtime_type: 2,
+    agent_task_param: taskParam,
+    agent_task_param_change: { runtime_changed: false, device_changed: false, sandbox_auth_type_changed: false },
+    need_modify_conversation: false,
+    task_input_json: JSON.stringify({
+      agents_md: { files: [], state: 2 },
+      schema_version: 1,
+      home_dir: homeDir(""),
+      project_context: {},
+      localConnectors: [],
+    }),
+  };
+  option.general_task_param = generalTaskParam;
+  option.ext = {
+    general_task_param: JSON.stringify(generalTaskParam),
+    use_deep_think: "10001",
+    agent_mode: "1",
+    is_finish: "1",
+    conversation_init_option: JSON.stringify({ need_ack_conversation: true }),
+    commerce_credit_config_enable: "0",
+  };
+
+  body.option = option;
+  return body;
+}
+
+// ════════════════════════════════════════════════════════════
+// 上游 URL / 请求头
+// ════════════════════════════════════════════════════════════
+
+/** 拼上游 URL：客户端版本参数 + 账号设备参数。 */
+function buildUpstreamUrl(base, { cookie, deviceId, webId }) {
+  const u = new URL(base);
+  for (const [k, v] of Object.entries(CLIENT_QUERY)) {
+    if (!u.searchParams.has(k)) u.searchParams.set(k, v);
+  }
+  // ★ device_id 缺失时用 cookie 哈希派生（doubao2api buildURL 同口径）：
+  //   豆包按 device 维度做风控，同一 Cookie 每次都该带同一个 device。
+  const dev = String(deviceId || "").trim() || shortHash(cookie);
+  u.searchParams.set("device_id", dev);
+  u.searchParams.set("fp", `verify_${dev}`);
+  u.searchParams.set("tea_uuid", dev);
+  if (webId) u.searchParams.set("web_id", String(webId));
+  u.searchParams.set("web_tab_id", uuid());
+  return u.toString();
+}
+
+function webHeaders(cookie, extra = {}) {
+  return {
+    Cookie: String(cookie || ""),
+    Accept: "*/*",
+    "Accept-Language": "zh-CN,zh;q=0.9",
+    "User-Agent": DEFAULT_UA,
+    Referer: `${WEB_BASE}/`,
+    Origin: WEB_BASE,
+    // 客户端固定头，缺了会被判定为非桌面端流量
+    "agw-js-conv": "str, str",
+    "last-event-id": "undefined",
+    "x-flow-trace": "04-0000000000000000000000000000000-0000000000000000-01",
+    ...extra,
+  };
+}
+
+// ════════════════════════════════════════════════════════════
+// SSE 解析（对应 doubao.go Pump）
+// ════════════════════════════════════════════════════════════
+
+/**
+ * 逐帧解析豆包 SSE。
+ *
+ * 事件顺序（README「响应事件顺序」）：
+ *   SSE_HEARTBEAT  {}                                 心跳
+ *   SSE_ACK        conversation_id / section_id        建会话回执
+ *   FULL_MSG_NOTIFY 用户消息入库回执（无需处理）
+ *   STREAM_MSG_NOTIFY 首帧壳（agent_id / model_id）
+ *   STREAM_CHUNK   patch_op[]（10000 正文 / 10040 思考 / 111 tts）
+ *   CHUNK_DELTA    {"text": "..."}                     正文增量（优先）
+ *   SSE_REPLY_END  end_type=1 时 msg_finish_attr.brief 完整答案（兜底）
+ *
+ * @param {ReadableStream} stream 上游响应体
+ * @param {object} sink { onText, onReasoning, onConversation, onFinish, onError }
+ */
+export async function pumpDoubaoStream(stream, sink = {}) {
+  const reader = stream.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let event = "";
+  let dataLines = [];
+  /** ★ CHUNK_DELTA 一旦出现过，STREAM_CHUNK 的 10000 文本块就**不能再取**：
+   *  两者携带同一段正文，重复取会把回答输出两遍。doubao2api 用 sawChunkDelta 控制，
+   *  这里保持一致。 */
+  let sawChunkDelta = false;
+
+  const dispatch = () => {
+    if (!event && dataLines.length === 0) return;
+    const payload = dataLines.join("\n");
+    const ev = event;
+    event = "";
+    dataLines = [];
+    if (!payload) return;
+
+    let parsed;
+    try {
+      parsed = JSON.parse(payload);
+    } catch {
+      return;
+    }
+
+    switch (ev) {
+      case "CHUNK_DELTA": {
+        const text = typeof parsed?.text === "string" ? parsed.text : "";
+        if (text) {
+          sawChunkDelta = true;
+          sink.onText?.(text);
+        }
+        break;
+      }
+      case "STREAM_CHUNK": {
+        const ops = Array.isArray(parsed?.patch_op) ? parsed.patch_op : [];
+        for (const op of ops) {
+          const blocks = Array.isArray(op?.patch_value?.content_block) ? op.patch_value.content_block : [];
+          for (const b of blocks) {
+            if (b?.block_type === 10000) {
+              const t = b?.content?.text_block?.text;
+              if (!sawChunkDelta && typeof t === "string" && t) sink.onText?.(t);
+            } else if (b?.block_type === 10040) {
+              // 思考过程：优先 streaming_title，回落到 finish_title
+              const tb = b?.content?.thinking_block;
+              const title = (tb && (tb.streaming_title || tb.finish_title)) || "";
+              if (title) sink.onReasoning?.(title);
+            }
+            // block_type=111 是 tts 音频块，文本通道不消费
+          }
+        }
+        break;
+      }
+      case "SSE_ACK": {
+        const meta = parsed?.ack_client_meta || {};
+        if (meta.conversation_id) {
+          sink.onConversation?.(String(meta.conversation_id), String(meta.section_id || ""));
+        }
+        break;
+      }
+      case "SSE_REPLY_END": {
+        const endType = Number(parsed?.end_type);
+        const brief = parsed?.msg_finish_attr?.brief;
+        sink.onFinish?.(Number.isFinite(endType) ? endType : 0, typeof brief === "string" ? brief : "");
+        break;
+      }
+      // SSE_HEARTBEAT / FULL_MSG_NOTIFY / STREAM_MSG_NOTIFY / 其他：无需处理
+      default:
+        break;
+    }
+  };
+
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let nl;
+      while ((nl = buffer.indexOf("\n")) !== -1) {
+        let line = buffer.slice(0, nl);
+        buffer = buffer.slice(nl + 1);
+        if (line.endsWith("\r")) line = line.slice(0, -1);
+        if (line === "") {
+          dispatch();
+          continue;
+        }
+        if (line.startsWith(":")) continue;              // 注释帧（心跳）
+        if (line.startsWith("event:")) {
+          event = line.slice(6).trim();
+        } else if (line.startsWith("data:")) {
+          dataLines.push(line.slice(5).trimStart());
+        }
+      }
+    }
+    // 收尾：最后一段可能没有空行结束
+    buffer += decoder.decode();
+    if (buffer.trim()) {
+      for (const line of buffer.split("\n")) {
+        const l = line.replace(/\r$/, "");
+        if (l.startsWith("event:")) event = l.slice(6).trim();
+        else if (l.startsWith("data:")) dataLines.push(l.slice(5).trimStart());
+      }
+    }
+    dispatch();
+  } finally {
+    try { reader.releaseLock(); } catch { /* 已释放 */ }
+  }
+}
+
+// ════════════════════════════════════════════════════════════
+// 会话粘性（conversation_id 复用）
+// ════════════════════════════════════════════════════════════
+
+/**
+ * 会话键 → { conversationId, sectionId, at }。
+ * ★ doubao2api 用的是进程内 Map（上限 5000、1 小时 TTL）。这里同口径：
+ *   纯内存、有上限、有 TTL，进程重启即失效（失效后退化为首轮压平历史，语义正确）。
+ */
+const CONV_TTL_MS = 60 * 60 * 1000;
+const CONV_MAX = 5000;
+const conversationStore = new Map();
+
+/** 会话键：metadata.conversation_id → user → 首条 user 消息哈希。 */
+export function conversationKeyOf(body) {
+  const meta = body?.metadata;
+  if (meta && typeof meta === "object") {
+    for (const k of ["conversation_id", "conversationId", "session_id"]) {
+      const v = meta[k];
+      if (typeof v === "string" && v) return `c:${v}`;
+    }
+  }
+  if (typeof body?.user === "string" && body.user) return `u:${body.user}`;
+  const msgs = Array.isArray(body?.messages) ? body.messages : [];
+  for (const m of msgs) {
+    if (m?.role === "user") {
+      const t = messageText(m.content);
+      if (t) return `h:${shortHash(t)}`;
+    }
+  }
+  return "";
+}
+
+function getConversation(key) {
+  if (!key) return null;
+  const hit = conversationStore.get(key);
+  if (!hit) return null;
+  if (Date.now() - hit.at > CONV_TTL_MS) {
+    conversationStore.delete(key);
+    return null;
+  }
+  return hit;
+}
+
+function setConversation(key, conversationId, sectionId) {
+  if (!key || !conversationId) return;
+  conversationStore.set(key, { conversationId, sectionId, at: Date.now() });
+  if (conversationStore.size > CONV_MAX) {
+    const now = Date.now();
+    for (const [k, v] of conversationStore) {
+      if (now - v.at > CONV_TTL_MS) conversationStore.delete(k);
+    }
+  }
+}
+
+/** 供验收/调试：会话表大小。 */
+export function doubaoWorkConversationCount() {
+  return conversationStore.size;
+}
+
+// ════════════════════════════════════════════════════════════
+// 对外：聊天通道
+// ════════════════════════════════════════════════════════════
+
+/** OpenAI SSE 帧。 */
+function chatChunk(id, created, delta, finishReason = null, model = "") {
+  const obj = {
+    id,
+    object: "chat.completion.chunk",
+    created,
+    model,
+    choices: [{ index: 0, delta, finish_reason: finishReason }],
+  };
+  return `data: ${JSON.stringify(obj)}\n\n`;
+}
+
+/**
+ * 调用豆包工作模式并返回 OpenAI 兼容响应。
+ *
+ * 流式（默认）：直接返回 text/event-stream 的 Response，帧已翻成 OpenAI chunk。
+ * 非流式：内部聚合所有增量，返回 chat.completion JSON。
+ *
+ * @param {object} p
+ * @param {string} p.cookie       账号 Cookie
+ * @param {Buffer|string} p.bodyBuffer 入站请求体（OpenAI 形状）
+ * @param {string} p.modelId      入站 model
+ * @param {object} [p.meta]       账号 meta（deviceId / webId）
+ * @param {object} [p.account]    账号对象（用于日志/粘性，可选）
+ */
+export async function callDoubaoWorkChat({ cookie, bodyBuffer, modelId, meta = {} }) {
+  const raw = Buffer.isBuffer(bodyBuffer) ? bodyBuffer.toString("utf8") : String(bodyBuffer || "{}");
+  let body;
+  try {
+    body = JSON.parse(raw);
+  } catch {
+    throw new Error("请求体不是合法 JSON");
+  }
+
+  const model = resolveModel(modelId);
+  const wantsStream = body.stream === true;
+  const convKey = conversationKeyOf(body);
+  const existing = getConversation(convKey);
+
+  const upstreamBody = buildDoubaoWorkBody({
+    messages: Array.isArray(body.messages) ? body.messages : [],
+    model,
+    conversationId: existing?.conversationId || "",
+    flatten: true,
+    reasoningEffort: body.reasoning_effort || "",
+  });
+
+  const url = buildUpstreamUrl(CHAT_URL, {
+    cookie,
+    deviceId: meta?.deviceId,
+    webId: meta?.webId,
+  });
+
+  let res;
+  try {
+    res = await directFetch(url, {
+      method: "POST",
+      headers: webHeaders(cookie, { "Content-Type": "application/json" }),
+      body: JSON.stringify(upstreamBody),
+      // 豆包长回答可能跑几分钟；给足读超时（与 doubao2api timeout_seconds=300 对齐）
+      signal: AbortSignal.timeout(300_000),
+    });
+  } catch (err) {
+    throw new Error(`豆包工作模式连接失败：${err?.message || err}`);
+  }
+
+  if (!res.ok) {
+    // 状态码交给编排层分级（401/403 → 换号；429 → 冷却；5xx → 退避）
+    return res;
+  }
+
+  const id = `chatcmpl-${shortHash(convKey || uuid())}`;
+  const created = Math.floor(Date.now() / 1000);
+  const modelName = body.model || model.id;
+
+  if (!wantsStream) {
+    // 非流式：把整条流读干再聚合
+    let text = "";
+    let reasoning = "";
+    let brief = "";
+    let endType = 0;
+    await pumpDoubaoStream(res.body, {
+      onText: (t) => { text += t; },
+      onReasoning: (t) => { reasoning += t; },
+      onConversation: (c, s) => setConversation(convKey, c, s),
+      onFinish: (et, b) => { endType = et; brief = b; },
+    });
+    // ★ brief 兜底的严格条件（对齐 doubao2api handler.go 的 streamOut / wholeOut）：
+    //   `end_type != 1 && 正文为空 && brief 非空` 才用 brief。
+    //   原因：end_type=1 表示「正常结束且正文已经在流里发完了」，此时的 brief 是
+    //   **重复的完整答案**，再兜一次会把同一段输出两遍；只有 end_type != 1
+    //   （上游中途收尾、正文没推完）才需要拿 brief 补全。
+    if (endType !== 1 && !text && brief) text = brief;
+    if (!text) {
+      const errBody = {
+        error: {
+          type: "api_error",
+          code: "empty_response",
+          // 走到这里说明正文与 brief 都为空：end_type=1 是「上游判成功但确实没内容」，
+          // 其余值多半是档位/风控导致中途收尾 —— 两种都按上游空响应处理。
+          message: endType === 1
+            ? "上游返回了空响应（end_type=1）"
+            : `豆包没有返回内容（end_type=${endType}）`,
+        },
+      };
+      return new Response(JSON.stringify(errBody), {
+        status: 502,
+        headers: { "content-type": "application/json; charset=utf-8" },
+      });
+    }
+    const payload = {
+      id,
+      object: "chat.completion",
+      created,
+      model: modelName,
+      choices: [{
+        index: 0,
+        message: {
+          role: "assistant",
+          content: text,
+          ...(reasoning ? { reasoning_content: reasoning } : {}),
+        },
+        finish_reason: "stop",
+      }],
+      // ★ 豆包 SSE 不返回 usage（README 已知限制 ②），按输出字符 ÷ CHARS_PER_TOKEN 估算。
+      usage: {
+        prompt_tokens: 0,
+        completion_tokens: Math.round(text.length / CHARS_PER_TOKEN),
+        total_tokens: Math.round(text.length / CHARS_PER_TOKEN),
+        estimated: true,
+      },
+    };
+    return new Response(JSON.stringify(payload), {
+      status: 200,
+      headers: { "content-type": "application/json; charset=utf-8" },
+    });
+  }
+
+  // 流式：上游 SSE → OpenAI SSE 的转换器
+  const encoder = new TextEncoder();
+  const { readable, writable } = new TransformStream();
+  const writer = writable.getWriter();
+
+  (async () => {
+    let wrote = false;
+    let brief = "";
+    let endType = 0;
+    // 记录最后一次下发的时刻，供心跳判断「静默是否超阈值」
+    let lastWriteAt = Date.now();
+    const write = (s) => {
+      lastWriteAt = Date.now();
+      return writer.write(encoder.encode(s)).catch(() => {});
+    };
+    // ★ 心跳（对齐 doubao2api upstream.heartbeat_seconds=15）：
+    //   豆包在工作模式下可能长时间「想」而不发正文（等 sandbox / 检索），
+    //   中间层（Nginx / 反代 / 客户端 fetch 超时）常在 60s 空闲后掐连接。
+    //   静默超过 15s 就下发一帧 SSE 注释，注释帧不会被任何 OpenAI 客户端解析成内容。
+    const heartbeat = setInterval(() => {
+      if (Date.now() - lastWriteAt < HEARTBEAT_MS) return;
+      write(": ping\n\n");
+    }, HEARTBEAT_TICK_MS);
+    try {
+      // 首帧先给 role：OpenAI 客户端（含官方 SDK 的流式累加器）靠
+      // choices[0].delta.role 建立消息对象，缺这帧时部分客户端会把首段内容丢掉。
+      await write(chatChunk(id, created, { role: "assistant", content: "" }, null, modelName));
+      await pumpDoubaoStream(res.body, {
+        onText: async (t) => { wrote = true; await write(chatChunk(id, created, { content: t }, null, modelName)); },
+        onReasoning: async (t) => { await write(chatChunk(id, created, { reasoning_content: t }, null, modelName)); },
+        onConversation: (c, s) => setConversation(convKey, c, s),
+        onFinish: (et, b) => { endType = et; brief = b; },
+      });
+      // brief 兜底（同非流式口径）：只有 end_type != 1 且正文一个字节都没出来时才用 brief。
+      // end_type=1 时 brief 是重复的完整答案，忽略它，走下面的「(空响应)」。
+      if (endType !== 1 && !wrote && brief) {
+        wrote = true;
+        await write(chatChunk(id, created, { content: brief }, null, modelName));
+      }
+      if (!wrote) {
+        await write(chatChunk(id, created, { content: "(空响应)" }, null, modelName));
+      }
+      await write(chatChunk(id, created, {}, "stop", modelName));
+      await write("data: [DONE]\n\n");
+    } catch (err) {
+      // 流内异常不能用 HTTP 状态码表达（头已发出），按 OpenAI 约定发 error 帧
+      await write(`data: ${JSON.stringify({ error: { type: "api_error", code: "upstream_stream_error", message: String(err?.message || err) } })}\n\n`);
+      await write("data: [DONE]\n\n");
+    } finally {
+      clearInterval(heartbeat);
+      writer.close().catch(() => {});
+    }
+  })();
+
+  return new Response(readable, {
+    status: 200,
+    headers: {
+      "content-type": "text/event-stream; charset=utf-8",
+      "cache-control": "no-cache",
+      connection: "keep-alive",
+    },
+  });
+}
+
+// ════════════════════════════════════════════════════════════
+// 对外：额度
+// ════════════════════════════════════════════════════════════
+
+/** 数字解析：豆包 total_amount 是**带千分位的字符串**（"1,000"）。 */
+function numOf(v) {
+  if (typeof v === "number") return Number.isFinite(v) ? v : 0;
+  if (typeof v === "string") {
+    const cleaned = v.replace(/[, ¥$]/g, "").trim();
+    const n = Number.parseFloat(cleaned);
+    return Number.isFinite(n) ? n : 0;
+  }
+  return 0;
+}
+
+/** 递归找出所有 window_limits 并累加（对应 doubao.go collectQuota）。 */
+function collectQuota(node, out) {
+  if (Array.isArray(node)) {
+    for (const child of node) collectQuota(child, out);
+    return;
+  }
+  if (!node || typeof node !== "object") return;
+  if (Array.isArray(node.window_limits)) {
+    const groupName = typeof node.feature_group_name === "string" ? node.feature_group_name : "";
+    for (const limit of node.window_limits) {
+      if (!limit || typeof limit !== "object") continue;
+      const total = numOf(limit.total_amount);
+      const used = numOf(limit.used_amount);
+      if (total <= 0 && used <= 0) continue;
+      out.total += total;
+      out.used += used;
+      out.groups.push({
+        name: groupName,
+        total,
+        used,
+        percent: numOf(limit.used_percent),
+        endTime: numOf(limit.end_time) || null,
+      });
+    }
+  }
+  for (const child of Object.values(node)) collectQuota(child, out);
+}
+
+/**
+ * 查询账号额度。
+ *
+ * POST https://www.doubao.com/alice/commerce/sale/subscription/quota/summary/
+ * → data.*.window_limits[].{total_amount, used_amount, used_percent}
+ *
+ * 返回形状对齐 dumateBalance：{ plan, credits, quotas, error? }，
+ * 由 server/services/quota-service.js 统一归一。
+ */
+export async function doubaoWorkBalance(cookie, meta = {}) {
+  if (!cookie) return { error: "缺少 Cookie" };
+  const url = buildUpstreamUrl(QUOTA_URL, { cookie, deviceId: meta?.deviceId, webId: meta?.webId });
+  try {
+    const res = await directFetch(url, {
+      method: "POST",
+      headers: webHeaders(cookie, {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      }),
+      body: "{}",
+      signal: AbortSignal.timeout(20_000),
+    });
+    const text = await res.text();
+    if (!res.ok) {
+      // ★ 不把上游响应体塞进 error 串（审计 P3-5）：
+      //   quota-service 会把这个 error 直接回显到面板，而上游 4xx/5xx 的 body
+      //   里常带账号标识（uid / device_id / 风控 trace）。原文只进 debug 日志，
+      //   对外只给状态码 + 固定话术。
+      logInfo("doubao-work", `额度查询上游 ${res.status}：${String(text || "").slice(0, 200)}`);
+      // 401/403 = Cookie 失效，交给调用方判 credential_invalid
+      return {
+        error: res.status === 401 || res.status === 403
+          ? "Cookie 已失效，请重新导入"
+          : `上游额度接口返回 HTTP ${res.status}`,
+        status: res.status,
+      };
+    }
+    let payload;
+    try {
+      payload = JSON.parse(text);
+    } catch {
+      return { error: "额度响应不是合法 JSON" };
+    }
+    const out = { total: 0, used: 0, groups: [] };
+    if (payload?.data) collectQuota(payload.data, out);
+    const remaining = Math.max(0, out.total - out.used);
+    const percent = out.total > 0 ? Math.round((out.used / out.total) * 1000) / 10 : 0;
+    return {
+      plan: out.groups[0]?.name || "豆包工作模式",
+      credits: remaining,
+      quotas: {
+        剩余额度: {
+          total: out.total,
+          used: out.used,
+          remaining,
+          percentUsed: percent,
+        },
+      },
+      groups: out.groups,
+      // 上游原始单位的说明：豆包额度单位是「积分」，不是 token
+      note: "额度单位：积分（上游 window_limits 累加）",
+    };
+  } catch (err) {
+    return { error: String(err?.message || err) };
+  }
+}
+
+// ════════════════════════════════════════════════════════════
+// 对外：模型列表
+// ════════════════════════════════════════════════════════════
+
+/**
+ * 模型清单。
+ *
+ * ★ 上游**没有**模型列表接口：豆包的 model_item_key 来自客户端缓存
+ *   `_DesktopActionBarBriefListRequestCacheDataV1`（modeSelectData.menuConfV2.mode_list），
+ *   不是接口下发（doubao2api README「工作模式可用模型」末注）。
+ *   所以这里返回静态表，字段形状与 dumateModels 一致（id / name / desc）。
+ */
+export async function doubaoWorkModels() {
+  return DOUBAO_WORK_MODELS.map((m) => ({
+    id: m.id,
+    name: m.name || m.id,
+    desc: [
+      `model_item_key=${m.key}`,
+      `item_id=${m.itemId}`,
+      `窗口 ${Number(m.window) / 1000}k`,
+      `倍率 ${m.ratio}`,
+      `思考 ${m.reasoningEffort}`,
+      m.note || "",
+    ].filter(Boolean).join(" · "),
+    memory_profile: m.memory,
+    context_length: Number(m.window) || null,
+    ratio: m.ratio,
+    // 该模型的默认思考强度（请求级 reasoning_effort 可覆盖）
+    reasoning_effort: m.reasoningEffort,
+  }));
+}
+
+// ════════════════════════════════════════════════════════════
+// 对外：签到
+// ════════════════════════════════════════════════════════════
+
+/**
+ * 每日签到。
+ *
+ * POST /alice/ug/campaign/landing/checkin
+ * body: {"scene": "pc_incentive_task_mvp_v3"}
+ * → {"data":{"checked_in":true,"continuous_days":2,"idempotent":false,
+ *            "reward_amount":200,"reward_code":"quota_grant"}}
+ *
+ * ★ biz_params 若携带必须是**对象**，传字符串会 400（README 明示）——这里干脆不带。
+ * ★ idempotent:true 表示当天已签，奖励不会重复发放，按「已完成」处理而不是失败。
+ *
+ * 返回形状对齐 dumateCheckin（{ ok, reward, message }），tasks-service 统一消费。
+ */
+export async function doubaoWorkCheckin(cookie, meta = {}) {
+  if (!cookie) return { ok: false, message: "缺少 Cookie" };
+  const url = buildUpstreamUrl(CHECKIN_URL, { cookie, deviceId: meta?.deviceId, webId: meta?.webId });
+  try {
+    const res = await directFetch(url, {
+      method: "POST",
+      headers: webHeaders(cookie, {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      }),
+      body: JSON.stringify({ scene: CHECKIN_SCENE }),
+      signal: AbortSignal.timeout(20_000),
+    });
+    const text = await res.text();
+    let payload = null;
+    try {
+      payload = text ? JSON.parse(text) : null;
+    } catch {
+      payload = null;
+    }
+    const data = payload?.data || {};
+    const code = Number(payload?.code);
+    const reward = numOf(data.reward_amount);
+    const rewardText = reward > 0 ? `${reward} 积分` : "";
+
+    if (res.ok && code === 0 && data.idempotent) {
+      return { ok: true, reward: rewardText, message: `今日已签到（连续 ${data.continuous_days || 0} 天）` };
+    }
+    if (res.ok && code === 0 && data.checked_in) {
+      return { ok: true, reward: rewardText, message: `签到成功${rewardText ? `，获得 ${rewardText}` : ""}（连续 ${data.continuous_days || 0} 天）` };
+    }
+    const msg = String(payload?.message || payload?.msg || "").trim();
+    if (/already|已签到/.test(msg)) {
+      return { ok: true, reward: rewardText, message: "今日已签到" };
+    }
+    // 710010702 = 当前账号未命中签到活动（无任务），不是错误
+    if (code === 710010702) {
+      return { ok: true, reward: "", message: "当前无可用签到活动" };
+    }
+    // ★ 上游业务话术（payload.message / msg）是给人看的结果说明（「今日已签到」这类），
+    //   保留用于判断语义；但非 200 或没有业务话术时，不把原始 body 回显到面板
+    //   （可能含 uid / device_id 等账号标识），只给状态码 + 固定话术，原文进日志。
+    if (!res.ok || !msg) {
+      logInfo("doubao-work", `签到上游 ${res.status}：${String(text || "").slice(0, 200)}`);
+      return { ok: false, message: res.status === 401 || res.status === 403 ? "Cookie 已失效，请重新导入" : `签到失败（HTTP ${res.status}）` };
+    }
+    return { ok: false, message: msg };
+  } catch (err) {
+    return { ok: false, message: String(err?.message || err) };
+  }
+}
+
+// ════════════════════════════════════════════════════════════
+// 对外：Cookie 校验（导入时用）
+// ════════════════════════════════════════════════════════════
+
+/** 豆包登录态必须的 Cookie 键（缺任一都说明粘的不是完整 Cookie）。 */
+const REQUIRED_COOKIE_KEYS = ["sessionid", "sid_tt"];
+
+/** 解析 Cookie 串 → Map（只做解析，不做任何改写）。 */
+export function parseCookiePairs(cookie) {
+  const out = new Map();
+  for (const part of String(cookie || "").split(";")) {
+    const idx = part.indexOf("=");
+    if (idx <= 0) continue;
+    const k = part.slice(0, idx).trim();
+    const v = part.slice(idx + 1).trim();
+    if (k) out.set(k, v);
+  }
+  return out;
+}
+
+/**
+ * 校验并归一 Cookie。
+ *
+ * ★ 不做真实发网校验：豆包的额度接口对无效 Cookie 会返回 200 + 空 data，
+ *   靠它判有效会大面积误判；真正的有效性在首次聊天/查额度时才暴露。
+ *   所以采用「形状校验」：必须含 sessionid、sid_tt 两个键。
+ *   （与 dumate 不同 —— 那边能拿到明确的 token/get 401。）
+ */
+export function normalizeDoubaoWorkCookie(rawCookie) {
+  const cookie = String(rawCookie || "").trim();
+  if (!cookie) throw new Error("Cookie 不能为空");
+  const pairs = parseCookiePairs(cookie);
+  const missing = REQUIRED_COOKIE_KEYS.filter((k) => !pairs.get(k));
+  if (missing.length > 0) {
+    throw new Error(
+      `Cookie 缺少关键字段：${missing.join("、")}。请登录 www.doubao.com 后，从开发者工具 Network 面板任一请求的 Request Headers 复制完整 Cookie`,
+    );
+  }
+  return cookie;
+}
+
+/** 由 Cookie 派生 stderr 里的账号指纹（不泄露 Cookie 本身）。 */
+export function doubaoWorkFingerprint(cookie) {
+  return shortHash(cookie);
+}

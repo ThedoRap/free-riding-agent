@@ -54,6 +54,10 @@ const IMAGE = {
   // 字样）。只裁了左侧图标部分（x 5–144 / y 13–143，补成 140×140 正方形）：
   // 横版图直接塞进 22px 方形槽位会被压成一条看不清的细条，所以必须裁。
   dumate: "dumate.png",
+  // 豆包工作模式：官方彩色 PNG。豆包 logo 是纯蓝（#1664FF 系）实心图形，
+  // 深色主题下自带白底衬（.channel-logo.has-image 的 background 就是 rgba(255,255,255,.9)），
+  // 不需要像单色 SVG 那样走 mask。
+  doubao: "doubao-work.png",
   // TeleAgent 的官方图是 142×26 的横版 SVG（盾形图标 + 「中国电信」字样 + 域名），
   // 且内部嵌了 4 张 base64 PNG。这里只取盾形图标本身、栅格化成 256×256 透明底 PNG：
   // 直接放原 SVG 的话，横版比例在 22px 方形槽位里会被压扁，而且 65KB 的体积
@@ -88,6 +92,7 @@ const BRAND = {
   autoclaw: "#f87171",
   teleagent: "#38bdf8",
   dumate: "#fbbf24",
+  doubao: "#1664ff",
   opencode: "#94a3b8",
   opendesign: "#7c8cf8",
   kuku: "#60a5fa",

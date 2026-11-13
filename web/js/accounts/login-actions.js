@@ -95,6 +95,12 @@ export function isServerWindowLogin(provider) {
 const logins = new Map();
 const loginTabs = new Map();
 const loginTimers = new Map();
+/**
+ * provider → 当前有效轮询的代际号（审计 P3-N5）。
+ * ★ 必须和其他状态 Map 一起在模块顶部初始化：setKimiworkMode 等函数会调用 bumpPollSeq，
+ *   而它们可能在模块初始化阶段就被引用 —— 放在文件下方用 const 会落进 TDZ。
+ */
+const pollSeq = new Map();
 
 /** 状态变化回调（新弹层用它重渲染卡片） */
 let onStateChange = null;
@@ -122,6 +128,15 @@ function setLogin(provider, patch) {
       flowId: null,
       qrUrl: null,
       userCode: null,
+      verificationUri: null,
+      verificationUriComplete: null,
+      qrText: null,
+      phone: null,
+      // ★ tone / step 必须一起清（审计 P2-N2）：这两个字段是「上次结果」的残留，
+      //   成功重置后若留着，下一次打开卡片会带着上一轮的成功绿 / 失败红或
+      //   已推到末步的步骤条，看起来像「刚进来就已经登录成功/失败了」。
+      tone: null,
+      step: null,
       reloginFor: null,
     });
     onStateChange?.(provider, logins.get(provider));
@@ -236,13 +251,20 @@ function subscribeOauthFlow(provider, flowId) {
     const done = (status, message) => {
       es.close();
       sseSubs.delete(provider);
-      setLogin(provider, { status, message });
       if (status === "success") {
+        // ★ 成功后写成功态而非清空：setLogin 的 status==="success" 分支会把整张
+        //   卡重置回初始态（清掉 authUrl / message），用户刚授权完就看到卡「弹回
+        //   未登录的样子」，只能靠 toast 猜结果 —— 这也是 CodeBuddy 卡「没反应」的
+        //   观感之一。这里改走普通合并补丁，让卡显示「登录成功」并把步骤条推到末步；
+        //   用户下次点「重新打开授权页」仍可重新发起（startOauthLogin 会覆盖状态）。
+        logins.set(provider, { ...(logins.get(provider) || {}), status: "success", message: message || "登录成功", step: 2, tone: "success" });
+        onStateChange?.(provider, logins.get(provider));
         toast.success(message || "登录成功");
         onRefresh?.();
-      } else {
-        toast.error(message || "登录失败");
+        return;
       }
+      setLogin(provider, { status, message });
+      toast.error(message || "登录失败");
     };
     es.addEventListener("success", (ev) => {
       let msg = "登录成功";
@@ -362,15 +384,88 @@ export async function startLoomyWechat() {
 }
 
 // ── kimiwork：扫码 + 短信（旧 L2894-3200）
+/**
+ * 切换 kimiwork 卡的登录模式（qr / sms）。
+ *
+ * ★ 登录状态里必须留下 mode：setLogin 走的是「合并补丁」，
+ *   弹层每次 onState 重渲染都读 loginStateOf(provider).mode。
+ *   只切 DOM 不落状态的话，下一次轮询/状态更新就会把卡片弹回扫码态。
+ *   status/message 一并清空：换模式后旧的「等待扫码…」不该留在短信卡上。
+ *
+ * ★ 审计 P1-3①：切到 sms 必须**停掉扫码轮询**。
+ *   qr 的 pollLogin 每 2s 打一次 /kimiwork/qr/:flowId，用户在短信卡上等验证码时
+ *   它还在跑；一旦扫码那侧的会话过期，轮询抛错会把整个 kimiwork 置成 failed，
+ *   用户正在填的短信表单突然报「二维码已过期」。切模式即停表。
+ */
+export function setKimiworkMode(provider = "kimiwork", mode = "qr") {
+  const current = logins.get(provider) || {};
+  const next = mode === "sms" ? "sms" : "qr";
+  if (current.mode === next) return;
+  if (next === "sms") {
+    // 停掉扫码轮询定时器（不动 loginTabs：那里可能还开着授权标签页）
+    // ★ 同时作废代际：只 clearTimeout 挡不住「已经在飞行中」的那次请求，
+    //   它落地后仍会 setLogin 把「等待扫码…」写回短信卡上。
+    bumpPollSeq(provider);
+    if (loginTimers.has(provider)) {
+      clearTimeout(loginTimers.get(provider));
+      loginTimers.delete(provider);
+    }
+    // 记下原 qr 流程，切回 qr 时还能续用（用户可能只是想比较两种方式）
+    logins.set(provider, {
+      mode: next,
+      status: "",
+      message: "",
+      qrUrl: current.qrUrl || null,
+      qrText: current.qrText || null,
+      flowId: current.flowId || null,
+      // 短信模式的输入草稿由弹层 DOM 负责，这里只保留已发送的手机号
+      phone: current.phone || "",
+    });
+  } else {
+    // ★ 切回 qr：兑现上面「切到 sms 时保留原 qr 流程、切回可续用」的注释（审计 P3-N3）。
+    //   切走时 qrUrl/qrText/flowId 是留在状态里的，但原来 else 分支只写了 mode，
+    //   等于是把它们扔在原地不认领 —— 卡仍显示空占位符，等于续用承诺没实现。
+    logins.set(provider, {
+      mode: next,
+      status: "",
+      message: "",
+      qrUrl: current.qrUrl || null,
+      qrText: current.qrText || null,
+      flowId: current.flowId || null,
+      phone: current.phone || "",
+    });
+    // 有未过期的 qr 流程就恢复轮询，否则用户看到二维码但状态不再推进
+    if (current.flowId && current.qrUrl) pollLogin(provider, current.flowId);
+  }
+  onStateChange?.(provider, logins.get(provider));
+}
+
 export async function startKimiworkQr() {
   try {
+    // mode: "qr" 显式写死：从短信 tab 点回扫码时，卡片的双模式渲染要靠它选回扫码主体
     setLogin("kimiwork", { mode: "qr", status: "pending", message: "正在生成二维码…" });
     const data = await apiPost("/api/accounts/kimiwork/qr/start", { relayId: currentLoginRelayId() });
-    setLogin("kimiwork", { mode: "qr", status: "pending", message: "等待扫码…", qrUrl: data.qrUrl, flowId: data.flowId });
-    pollLogin("kimiwork", data.flowId);
+    // ★ 审计 P1-3③：请求在飞的时候用户可能已经切到「短信验证」tab。
+    //   若此时无条件把 mode 写回 "qr"，刚切过去的短信表单会被弹回扫码卡。
+    //   这里先看当前 mode —— 已经切到 sms 就静默丢弃这次响应（不落状态、不轮询）。
+    if ((logins.get("kimiwork") || {}).mode === "sms") return { ok: false, discarded: true };
+    if (!data?.qrUrl && !data?.flowId) {
+      throw new Error("二维码生成失败：上游未返回 flowId");
+    }
+    setLogin("kimiwork", {
+      mode: "qr",
+      status: "pending",
+      message: data.qrUrl ? "等待扫码…" : "请用二维码内容手动生成（上游未返回图片）",
+      qrUrl: data.qrUrl || null,
+      qrText: data.qrText || null,
+      flowId: data.flowId,
+    });
+    if (data.flowId) pollLogin("kimiwork", data.flowId);
     return { ok: true };
   } catch (err) {
-    setLogin("kimiwork", { mode: "qr", status: "failed", message: errorMessage(err) });
+    // 同上：失败也只在仍处于扫码模式时落到 UI，避免污染短信卡
+    if ((logins.get("kimiwork") || {}).mode === "sms") return { ok: false, discarded: true };
+    setLogin("kimiwork", { mode: "qr", status: "failed", message: errorMessage(err), tone: "danger" });
     toast.error(errorMessage(err));
     return { ok: false };
   }
@@ -549,6 +644,12 @@ export async function startProviderLogin(provider) {
       flowId: data.flowId,
       mode: data.mode || null,
       ...(data.userCode ? { userCode: data.userCode } : {}),
+      // ★ 设备码渠道（grok / kimicode / muse / cline）需要「打开授权页」链接，
+      //   buildDeviceCode 读的是 flow.verificationUri / verificationUriComplete。
+      //   原先这里没落这两个字段 → 设备码卡只有一串码，没有可点的授权页。
+      ...(data.verificationUri ? { verificationUri: data.verificationUri } : {}),
+      ...(data.verificationUriComplete ? { verificationUriComplete: data.verificationUriComplete } : {}),
+      ...(data.expiresIn ? { expiresIn: data.expiresIn } : {}),
       ...(["codex", "claude", "grok", "kimicode", "muse", "devin"].includes(provider)
         ? { relayId: currentLoginRelayId() }
         : {}),
@@ -586,13 +687,131 @@ export async function startProviderLogin(provider) {
   }
 }
 
+/**
+ * CPA 粘贴式渠道（codex / claude / devin）用回调链接完成登录。
+ *
+ * ★ 审计 P2-5：这三家的卡上「用回调链接完成」是主 CTA，但 dispatch 的 OAuth 分支
+ *   只认 login-start，`login-complete` 没有落点 —— 点了等于重开登录页。
+ *   后端其实早就备好了 `POST /api/accounts/cpa/complete { provider, flowId, callbackUrl }`
+ *   （server/api/remote-login.js cpaCompleteHandler，只收这三家），
+ *   这里把它接上：读 #oauth-callback-<provider>，带上 start 阶段拿到的 flowId。
+ *
+ * @param {string} provider codex | claude | devin
+ * @param {{dom: object}} ctx 适配后的 DOM 访问器
+ */
+export async function completeCpaCallback(provider, ctx) {
+  const state = logins.get(provider) || {};
+  const callbackUrl = String(ctx?.dom?.value?.(ctx.dom.get(`#oauth-callback-${provider}`)) || "").trim();
+  if (!callbackUrl) {
+    toast.error("请粘贴回调链接或授权码");
+    return { ok: false };
+  }
+  if (!state.flowId) {
+    // flowId 是 start 阶段建的；缺失说明用户没先点「打开授权页」，或页面刷新过
+    toast.error("登录流程已失效，请先重新点「打开授权页」");
+    return { ok: false };
+  }
+  setLogin(provider, { status: "pending", message: "正在用回调链接换取凭据…" });
+  try {
+    const data = await apiPost("/api/accounts/cpa/complete", {
+      provider,
+      flowId: state.flowId,
+      callbackUrl,
+      relayId: currentLoginRelayId(),
+    });
+    const account = data?.account;
+    logins.set(provider, { ...(logins.get(provider) || {}), status: "success", message: "登录成功，账号已保存", step: 2, tone: "success" });
+    onStateChange?.(provider, logins.get(provider));
+    toast.success("登录成功");
+    await onRefresh?.();
+    return { ok: true, account };
+  } catch (err) {
+    setLogin(provider, { status: "failed", message: errorMessage(err), tone: "danger" });
+    toast.error(errorMessage(err));
+    return { ok: false };
+  }
+}
+
+/**
+ * 取消某 provider 的进行中登录（审计 P3-N4）。
+ *
+ * 与 stopProviderLogin 的区别：那个是「弹层关闭时清理」（只停定时器 + 关标签页，
+ * 不动登录状态）；这里要的是用户主动点「取消」——必须把卡片状态也复位，
+ * 否则用户取消了却看到卡上还挂着设备码 / 二维码 / 「等待授权…」。
+ *
+ * 实现上复用 setLogin 的 success 重置分支：那条路径会把 authUrl / flowId / qrUrl /
+ * userCode / tone / step 一次性清空并通知重渲染，正是「回到初始态」需要的动作。
+ * （status 传 "success" 只是借它的清空语义，不产生任何成功提示 —— 本函数不发 toast，
+ *   提示交给调用方，避免「取消」却弹出「登录成功」。）
+ */
+export function cancelProviderLogin(provider) {
+  stopProviderLogin(provider);
+  // cline 的设备码状态归 components/cline-login.js 自持（不在本模块的 logins Map 里），
+  // 必须调它自己的 stop 才会清掉定时器与设备码状态。动态 import 避免
+  // 顶层引入旧组件造成循环依赖（startClineLogin 也是这么做的）。
+  if (provider === "cline-free" || provider === "cline-pass") {
+    import("../components/cline-login.js")
+      .then((mod) => mod.stopClineDeviceLogin?.(provider))
+      .catch(() => { /* 组件未加载时忽略 */ });
+  }
+  const current = logins.get(provider);
+  if (!current) return;
+  logins.set(provider, {
+    ...(current.mode ? { mode: current.mode } : {}),
+    status: "",
+    message: "",
+    authUrl: null,
+    flowId: null,
+    qrUrl: null,
+    qrText: null,
+    userCode: null,
+    verificationUri: null,
+    verificationUriComplete: null,
+    phone: null,
+    tone: null,
+    step: null,
+    reloginFor: null,
+  });
+  onStateChange?.(provider, logins.get(provider));
+}
+
+/**
+ * 轮询代际号：provider → 当前有效轮询的序号。
+ *
+ * ★ 审计 P3-N5：await 之后写状态是典型的「过期响应踩新状态」来源。
+ *   场景：用户点取消/重新发起/切 tab 后，上一次 pollLogin 已有一次请求在飞行中，
+ *   它落地时会照旧 setLogin，把刚重置的卡片又写回「等待授权…」甚至「失败」。
+ *   原实现只给 kimiwork 打了个 mode 特例，现在是通用机制：
+ *     · 每次 pollLogin 开头 ++seq 并把本次序号闭包进 tick
+ *     · stopProviderLogin / cancelProviderLogin / 新一代轮询都会 ++seq
+ *     · tick 在 await 之后比对 seq，不一致就直接退出（不写状态、不续排）
+ */
+function bumpPollSeq(provider) {
+  const next = (pollSeq.get(provider) || 0) + 1;
+  pollSeq.set(provider, next);
+  return next;
+}
+
+/** 该 provider 当前轮询是否仍然有效（供内部 tick 与外部调试使用） */
+function pollAlive(provider, seq) {
+  return (pollSeq.get(provider) || 0) === seq;
+}
+
 /** 轮询登录状态（旧 L2699-2750 逐字搬） */
 export function pollLogin(provider, flowId, web = false, { intervalMs = 2000 } = {}) {
   if (loginTimers.has(provider)) clearTimeout(loginTimers.get(provider));
+  // ★ 新一代轮询作废上一代：上一代飞行中的响应落地时会被 pollAlive 挡掉
+  const seq = bumpPollSeq(provider);
   const tick = async () => {
     try {
       const path = pollPathOf(provider, flowId, web);
       const data = await apiGet(path);
+      // ★ 审计 P3-N5 通用守卫（合并原 kimiwork mode 特例）：
+      //   ① 该 provider 的轮询已被取消 / 被新一代取代 → 退出
+      //   ② kimiwork 切到短信 tab → 退出（此时状态归短信表单，不能被扫码轮询改写）
+      //   任一成立都直接返回：不写状态、不续排定时器。
+      if (!pollAlive(provider, seq)) return;
+      if (provider === "kimiwork" && (logins.get(provider) || {}).mode === "sms") return;
       if (data.status === "success") {
         loginTabs.delete(provider);
         setLogin(provider, { status: "success", message: data.message || "登录成功，账号已保存" });
@@ -609,9 +828,17 @@ export function pollLogin(provider, flowId, web = false, { intervalMs = 2000 } =
         });
         return;
       }
-      setLogin(provider, { status: "pending", message: data.message || "等待浏览器授权…" });
+      // ★ 后端给 message 就用它（扫码流程会回「等待扫码 / 已扫码待确认」）；
+      //   原来无条件写死「等待浏览器授权…」，扫码型渠道会一直显示一个与
+      //   实际动作不符的文案，看起来像卡在浏览器授权那一步。
+      //   ★ 不能把 qrUrl 一起清掉：轮询只更新文案，二维码必须留在卡上。
+      setLogin(provider, { status: "pending", message: data.message || "等待浏览器授权…", flowId });
+      // 续排前再验一次：await 期间可能已被取消（否则取消后定时器又活过来）
+      if (!pollAlive(provider, seq)) return;
       loginTimers.set(provider, setTimeout(tick, intervalMs));
     } catch (err) {
+      // ★ 取消后的失败不该弹 toast：用户主动取消，再报「登录失败」是噪音
+      if (!pollAlive(provider, seq)) return;
       loginTabs.delete(provider);
       setLogin(provider, { status: "failed", message: errorMessage(err) });
       toast.error(errorMessage(err));
@@ -622,6 +849,9 @@ export function pollLogin(provider, flowId, web = false, { intervalMs = 2000 } =
 
 /** 停止轮询并清状态（弹层关闭时调用，避免定时器泄漏） */
 export function stopProviderLogin(provider) {
+  // ★ 作废在飞的轮询（审计 P3-N5）：不然清掉定时器后，
+  //   刚好落地的那次响应还会 setLogin 把状态写回来。
+  bumpPollSeq(provider);
   if (loginTimers.has(provider)) {
     clearTimeout(loginTimers.get(provider));
     loginTimers.delete(provider);

@@ -151,6 +151,7 @@ export async function saveSettings(patch) {
       "zcode", "zcode-zai", "zcode-bigmodel",
       "zcode-start-plan", "zcode-offpeak", "zcode-highspeed", "loomy", "minimax",
       "catpaw", "xiaohuanxiong", "trae", "qoder", "qoder-cn", "qoder-intl", "dumate", "teleagent",
+      "doubao", "doubao-work",
       "autoclaw", "autoclaw-cn", "autoclaw-global",
       "cline", "cline-free", "cline-pass",
       "opencode", "opencode-zen", "opencode-go", "opendesign",

@@ -117,12 +117,40 @@ function updateTermCounters() {
   setStat("[data-stat-error]", lines.filter((l) => l.dataset.level === "error").length);
 }
 
+/**
+ * 日志时间戳 → 本地 HH:MM:SS（带毫秒可选）。
+ *
+ * ★ 不能再用 `String(ts).slice(11, 19)`：
+ *   后端 logbuf.js 写的是 `new Date().toISOString()`，即 UTC 的
+ *   `2026-11-14T05:14:12.123Z`。直接 slice(11,19) 得到的是 **UTC 时分秒**，
+ *   在 UTC+8 下比用户看到的墙上时钟早 8 小时 —— 时间列既对不上，看起来也乱。
+ *   这里走 Date 解析后按本地时区补零输出，非 ISO / 非法值回退原样截取。
+ */
+function formatLogTime(ts) {
+  const raw = String(ts || "");
+  if (!raw) return "--:--:--";
+  const date = new Date(raw);
+  if (Number.isNaN(date.getTime())) {
+    // 上游可能已经是 `YYYY-MM-DD HH:MM:SS` 这种本地串。
+    // ★ 正则必须带否定前瞻 (?!\d)：截到毫秒时形如 `05:14:12.123`，
+    //   不带前瞻也能匹配前 8 位，但遇到 `105:14:123` 这类畸形串会错位取段；
+    //   加 (?!\d) 保证匹配到的是完整、不被后续数字延续的时间段。
+    const m = raw.match(/(\d{2}:\d{2}:\d{2})(?!\d)/);
+    return m ? m[1] : raw;
+  }
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
 function termLineHtml(entry) {
   const level = String(entry.level || "info");
-  const time = String(entry.ts || "").slice(11, 19);
-  return `<div class="term-line lv-${esc(level)}" data-level="${esc(level)}" data-source="${esc(entry.source || "")}">`
-    + `<span class="term-time">${esc(time)}</span>`
-    + `<span class="term-source">${esc(entry.source || "system")}</span>`
+  const time = formatLogTime(entry.ts);
+  const source = String(entry.source || "system");
+  // title 保留完整来源名：CSS 上 source 列定宽 12ch，超长名会被省略号裁掉，
+  // 悬停能看到全文（否则不同渠道的前缀都一样，截断后无法区分）。
+  return `<div class="term-line lv-${esc(level)}" data-level="${esc(level)}" data-source="${esc(source)}">`
+    + `<span class="term-time" title="${esc(String(entry.ts || ""))}">${esc(time)}</span>`
+    + `<span class="term-source" title="${esc(source)}">${esc(source)}</span>`
     + `<span class="term-msg">${esc(entry.message || "")}</span>`
     + `</div>`;
 }

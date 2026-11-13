@@ -34,6 +34,7 @@ import { callTraeChat, wrapTraeResponse } from "./trae.js";
 import { wrapOpenDesignResponse } from "./opendesign-stream.js";
 import { callQoderChat } from "./qoder.js";
 import { callDumateChat } from "./dumate.js";
+import { callDoubaoWorkChat } from "./doubao-work.js";
 import { callTeleagentChat } from "./teleagent.js";
 import { callAutoclawChat } from "./autoclaw.js";
 import { callKimiworkChat } from "./kimiwork.js";
@@ -692,6 +693,12 @@ async function callSpecialProvider({ provider, token, refreshToken, account, bod
   }
   if (provider.id === "dumate") {
     return callDumateChat({ cookie: token, bodyBuffer, modelId });
+  }
+  if (provider.id === "doubao-work") {
+    // 豆包「工作模式」：上游 SSE 是自有词表（CHUNK_DELTA / STREAM_CHUNK / SSE_REPLY_END），
+    // 通道内部已翻成 OpenAI chunk，这里原样返回。
+    // meta.deviceId / meta.webId 用于拼上游设备参数（缺省由 Cookie 哈希派生）。
+    return callDoubaoWorkChat({ cookie: token, bodyBuffer, modelId, meta: account.meta || {} });
   }
   if (provider.id === "teleagent") {
     return callTeleagentChat({ token, meta: account.meta || {}, bodyBuffer, modelId });

@@ -1166,6 +1166,16 @@ button, input, select, textarea {
 
 .card--auth { border-radius: var(--radius-lg); }
 
+/* ★ 登录卡主体内部必须有纵向间距。
+   .card__body 本体只有 padding，没有 gap，也没有 flex —— 而登录卡 body 是
+   直接把 primitives 拼起来的（buildOAuth 就是 stepList + inputRow + statusLine + hintBox
+   四块相邻）。不加这条时四块紧贴成一坨，CodeBuddy 这种「步骤条 + 回调输入框 +
+   状态行 + 说明块」的 OAuth 卡看起来像一整块粘连的文本，用户反馈「粘着一样」。
+   只作用于 .card--auth，不影响表格卡 / 网关卡等其它 card__body。 */
+.card--auth .card__body { display: flex; flex-direction: column; gap: var(--space-3); }
+/* 卡内 hint-box 在 body 里已是独立一块，去掉它自身的上边距叠加 */
+.card--auth .card__body > .hint-box { margin: 0; }
+
 /* 弹层 B 内的卡栅格
    ── 为什么列数要由 JS 显式给出（data-cards）
    想用 auto-fit 自动排，但配 width:fit-content 会**循环依赖**：
@@ -1229,6 +1239,10 @@ button, input, select, textarea {
   font-weight: var(--weight-semibold); color: var(--color-ink-1);
   letter-spacing: 0.08em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
+/* qrText 兜底：二维码内容是长 URL，.code-display__code 默认 nowrap + 省略号会把它裁成
+   一行残句、根本没法复制使用。这里放开换行，让整条内容完整可读可选中。 */
+.qr-text-fallback .code-display { align-items: flex-start; }
+.qr-text-fallback .code-display__code { white-space: normal; word-break: break-all; overflow: visible; }
 
 /* ── primitive 3/6：单行输入（label + input + 错误位） */
 .input-row { display: flex; flex-direction: column; gap: var(--space-1); }
@@ -1698,13 +1712,19 @@ body.nav-open { overflow: hidden; }
    app.css 没有 → 真实页面缺件（坑 ㉝ 第五次复现，由 check-demo-css 抓出）。
    ──────────────────────────────────────────────────────────── */
 
-/* 渠道目录卡（弹层 A 的 .channel-wall 用它） */
+/* 渠道目录卡（弹层 A 的 .channel-wall 用它）
+   ★ 2026-11 改为「logo + 文字块」横向两列：
+     原来是纯文字纵向堆叠（name + meta），40 多个渠道里认不出谁是谁。
+     logo 由 channel-logos.js 的 channelLogo(family, 24) 给出，
+     图片盒固定 24+14=38px、几何兜底 38px，两种形态同宽 —— 换行时列宽不会抖。
+     align-items 从 flex-start 改成 center：logo 与两行文字垂直居中，
+     否则 logo 会顶在卡片上沿、和 name 基线错位。 */
 .channel-wall { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: var(--space-2); }
 .channel-card {
   display: flex;
-  flex-direction: column;
-  gap: 2px;
-  align-items: flex-start;
+  flex-direction: row;
+  gap: var(--space-2);
+  align-items: center;
   padding: var(--space-3);
   border: 1px solid var(--color-line);
   border-radius: var(--radius-md);
@@ -1713,8 +1733,23 @@ body.nav-open { overflow: hidden; }
   text-align: left;
 }
 .channel-card:hover { border-color: var(--color-line-strong); background: var(--color-bg-hover); }
-.channel-card__name { font-size: var(--font-md); font-weight: var(--weight-medium); color: var(--color-ink-1); }
+/* 文字块：name 在上、meta 在下，占满剩余宽度并允许收缩（长渠道名用省略号） */
+.channel-card__text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.channel-card__name {
+  font-size: var(--font-md);
+  font-weight: var(--weight-medium);
+  color: var(--color-ink-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .channel-card__meta { font-size: var(--font-xs); color: var(--color-ink-3); }
+
+/* 登录卡 / 导入卡的头部带渠道 logo（loginCardShell 传 logo 时加这个修饰类）。
+   ★ 用后代选择器而不是改 .card__head 本体：不带 logo 的卡片（分组卡、报表卡…）
+     布局必须保持原样。gap 只在这个修饰类下生效，避免影响其它 card__head。 */
+.card__head--with-logo { display: flex; align-items: center; gap: var(--space-3); }
+.card__head--with-logo .card__titles { min-width: 0; }
 
 /* chip 内的 logo 与文案（.chip 本体已在组件 6/17 定义） */
 .chip-logo {

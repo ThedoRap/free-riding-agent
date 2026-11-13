@@ -36,6 +36,7 @@ import { teleagent } from "./providers/teleagent.js";
 import { autoclawCn } from "./providers/autoclaw-cn.js";
 import { autoclawGlobal } from "./providers/autoclaw-global.js";
 import { dumate } from "./providers/dumate.js";
+import { doubaoWork } from "./providers/doubao-work.js";
 import { kuku } from "./providers/kuku.js";
 import { monkeycode } from "./providers/monkeycode.js";
 import { monkeycodeIntl } from "./providers/monkeycode-intl.js";
@@ -81,6 +82,7 @@ export const PROVIDERS = {
   "autoclaw-cn": autoclawCn,
   "autoclaw-global": autoclawGlobal,
   dumate,
+  "doubao-work": doubaoWork,
   kuku,
   monkeycode,
   "monkeycode-intl": monkeycodeIntl,

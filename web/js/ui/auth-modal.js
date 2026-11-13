@@ -22,16 +22,38 @@ import { esc } from "../dom.js";
 import { FAMILIES, providersOf, API_KEY_ONLY, CUSTOM_FAMILIES, providerMeta } from "../data/channels.js";
 import { loginCardFor, cardKindOf } from "../ui/auth-builders.js";
 import { importCard } from "../ui/auth-card.js";
+import { channelLogo } from "../channel-logos.js";
 
-/** 渠道目录墙（弹层 A） */
+/**
+ * 凭据是「整段 Cookie」的导入型 provider。
+ *
+ * API_KEY_ONLY 只表达「有没有登录流程」，不表达「粘的是什么」。
+ * 这两件事在卡片文案上必须分开：让用户去豆包后台找一个并不存在的 API Key，
+ * 是纯粹的误导。豆包工作模式的凭据是浏览器 Cookie 串。
+ */
+export const COOKIE_IMPORT_PROVIDERS = new Set(["doubao-work"]);
+
+/**
+ * 渠道目录墙（弹层 A）
+ *
+ * ★ 必须带渠道 logo：这一墙是用户唯一「认渠道」的地方，纯文字 + 「N 个通道」
+ *   在 40 多个渠道里几乎无法快速定位（CodeBuddy / CatPaw / Cline / Command Code
+ *   光看名字也难分）。logo 来源就是 channel-logos.js 现有的 family→图片映射，
+ *   缺图渠道由 channelLogo() 内部退化成「品牌色 + 几何图形」SVG，
+ *   再缺就退到 GLYPH.custom —— 不会出现空白格，也不会塌布局。
+ */
 export function catalogHtml() {
   const rows = Object.entries(FAMILIES)
     .filter(([, cfg]) => !cfg.hidden)
     .map(([family, cfg]) => {
       const count = providersOf(family).length;
+      const countText = count > 1 ? `${count} 个通道` : "1 个通道";
       return `<button type="button" class="channel-card" data-act="pick-family" data-family="${esc(family)}">
-        <span class="channel-card__name">${esc(cfg.label)}</span>
-        <span class="channel-card__meta">${count > 1 ? `${count} 个通道` : "1 个通道"}</span>
+        ${channelLogo(family, 24)}
+        <span class="channel-card__text">
+          <span class="channel-card__name">${esc(cfg.label)}</span>
+          <span class="channel-card__meta">${esc(countText)}</span>
+        </span>
       </button>`;
     })
     .join("");
@@ -120,12 +142,19 @@ export function authModalHtml(family, provider, flow = {}) {
 </article>`;
   } else if (API_KEY_ONLY.has(active)) {
     const meta = providerMeta(active);
+    // ★ 豆包工作模式不是「API Key」而是「整段 Cookie」：
+    //   卡片文案必须说清粘贴什么，否则用户会去豆包后台找并不存在的 API Key。
+    const isCookie = COOKIE_IMPORT_PROVIDERS.has(active);
     card = importCard({
-      title: `${meta?.familyLabel || active} · 导入 API Key`,
-      desc: "该渠道只支持粘贴 API Key 导入，没有浏览器登录流程",
+      title: isCookie ? `${meta?.familyLabel || active} · 导入 Cookie` : `${meta?.familyLabel || active} · 导入 API Key`,
+      desc: isCookie
+        ? "粘贴完整 Cookie（F12 → Network → 任一 doubao.com 请求 → Request Headers → Cookie 整段复制）"
+        : "该渠道只支持粘贴 API Key 导入，没有浏览器登录流程",
       provider: active,
-      tokenLabel: "API Key",
-      placeholder: "粘贴 API Key",
+      tokenLabel: isCookie ? "Cookie" : "API Key",
+      placeholder: isCookie
+        ? "sessionid=...; sid_tt=...; ttwid=...; s_v_web_id=...; odin_tt=...; passport_csrf_token=..."
+        : "粘贴 API Key",
       apiKeyOnly: true,
       extraFields: importExtraFieldsOf(active),
     });

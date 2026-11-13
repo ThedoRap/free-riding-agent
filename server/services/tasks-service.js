@@ -16,6 +16,7 @@ import {
   qoderTasks,
   zcodeClaimTask,
   dumateCheckinTask,
+  doubaoWorkCheckinTask,
   teleagentCheckinTask,
   autoclawCheckinTask,
   kukuCheckinTask,
@@ -253,6 +254,7 @@ async function runTasksForAccountScoped(account, { tasks = null, trigger = "manu
     "trae",
     "qoder",
     "dumate", "loomy", "officeace",
+    "doubao",
     "teleagent",
     "autoclaw",
     "kuku",
@@ -337,6 +339,12 @@ async function runTasksForAccountScoped(account, { tasks = null, trigger = "manu
   } else if (family === "dumate") {
     if (!wanted || wanted.has("dumateCheckin")) {
       result.tasks.dumateCheckin = await runTask("dumateCheckin", () => dumateCheckinTask(token));
+    }
+  } else if (family === "doubao") {
+    if (!wanted || wanted.has("doubaoWorkCheckin")) {
+      result.tasks.doubaoWorkCheckin = await runTask("doubaoWorkCheckin", () =>
+        doubaoWorkCheckinTask(token, target.meta || {})
+      );
     }
   } else if (family === "autoclaw") {
     if (!wanted || wanted.has("autoclawCheckin")) {

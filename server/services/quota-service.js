@@ -1439,6 +1439,13 @@ export async function queryAllQuotas() {
         result = await withTimeout(() => dumateBalance(token));
         if (result.error) throw new Error(result.error);
       }
+      else if (base.family === "doubao") {
+        // 豆包工作模式：POST /alice/commerce/sale/subscription/quota/summary/
+        // total_amount 是带千分位的字符串，gateway 内部已剔除逗号并累加所有 window_limits
+        const { doubaoWorkBalance } = await import("../../gateway/doubao-work.js");
+        result = await withTimeout(() => doubaoWorkBalance(token, account.meta || {}));
+        if (result.error) throw new Error(result.error);
+      }
       else if (base.family === "museweb") {
         // 额度走 POST Server Action；账号绑定的中继对这条查询同样生效。
         const { fetchMuseWebQuota } = await import("../../gateway/museweb.js");

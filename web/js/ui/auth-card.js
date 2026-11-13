@@ -16,6 +16,8 @@
  */
 
 import { esc } from "../dom.js";
+import { providerMeta } from "../data/channels.js";
+import { channelLogo } from "../channel-logos.js";
 
 // ════════════════════════════════════════════════════════════
 // 卡模板
@@ -30,10 +32,14 @@ import { esc } from "../dom.js";
  * @param {string} p.kind     "login" | "import" | "custom"
  * @param {string} p.body     primitives 拼出的主体
  * @param {string} [p.actions] 底部按钮区
+ * @param {string} [p.logo]   渠道 logo（channel-logos.js 的 channelLogo() 产物），可选
  */
-export function loginCardShell({ title, desc = "", kind, body, actions = "", attrs = "" }) {
+export function loginCardShell({ title, desc = "", kind, body, actions = "", attrs = "", logo = "" }) {
+  // ★ logo 可选：不给就退化成原布局（纯文字标题），已有调用方零影响。
+  //   有 logo 时标题区变成「logo + 文字块」两列，见 .card__head--with-logo。
   return `<article class="card card--auth" data-card-kind="${esc(kind)}" ${attrs}>
-  <header class="card__head">
+  <header class="card__head${logo ? " card__head--with-logo" : ""}">
+    ${logo}
     <div class="card__titles">
       <h3 class="card__title">${esc(title)}</h3>
       ${desc ? `<p class="card__desc">${esc(desc)}</p>` : ""}
@@ -208,7 +214,13 @@ export function importCard({
     desc,
     kind: "import",
     attrs: `data-provider="${esc(provider)}"`,
+    logo: channelLogo(providerFamily(provider), 26),
     body: `${tokenField}${refreshField}${deviceField}${labelField}${extraFields}`,
     actions: `${primaryBtn("导入", "import-submit", `data-import-provider="${esc(provider)}" data-import-submit="${esc(provider)}"`)}`,
   });
+}
+
+/** provider → family（logo 映射表以 family 为键；取不到就用 provider 自身兜底）。 */
+function providerFamily(provider) {
+  return providerMeta(provider)?.family || provider;
 }

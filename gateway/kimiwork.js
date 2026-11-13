@@ -575,7 +575,17 @@ export async function kimiworkQrStart() {
       if (Date.now() - flow.createdAt > QR_TTL_MS + 60_000) qrFlows.delete(key);
     }
   }
-  return { flowId, qrText: `${QR_CONTENT_BASE}/wechat/mp/auth?id=${code}&device_id=${deviceId}` };
+  // ★ qrUrl 必须给：面板（web/js/accounts/login-actions.js startKimiworkQr）读的就是
+  //   `data.qrUrl`，buildQrPoll 的 qrFrame 也只在拿到 qrUrl 时才渲染 <img>。
+  //   此前这里只返回 qrText，前端拿不到图 → 卡片永远停在「点下方按钮生成二维码」的
+  //   占位态，用户看到的就是「点了生成二维码一直 pending」。
+  //   PNG 由本模块 kimiworkQrImage() 现画（不依赖上游图床），走 GET 直连
+  //   /api/accounts/kimiwork/qr/image?flowId=…，与 baidu-qr.js 的返回形状保持一致。
+  return {
+    flowId,
+    qrUrl: `/api/accounts/kimiwork/qr/image?flowId=${encodeURIComponent(flowId)}`,
+    qrText: `${QR_CONTENT_BASE}/wechat/mp/auth?id=${code}&device_id=${deviceId}`,
+  };
 }
 
 /** 二维码 PNG（面板 <img> 直连）。 */

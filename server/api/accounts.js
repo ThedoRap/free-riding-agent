@@ -76,6 +76,24 @@ export async function createHandler(body) {
         body = { ...body, accessToken: effectiveKukuCookie(normalized) };
       }
     }
+    // 豆包工作模式：纯 Cookie 渠道，采用「形状校验」（必须含 sessionid + sid_tt）。
+    // ★ 不做真实发网校验：豆包的额度接口对无效 Cookie 也返回 200，靠它判有效会误判；
+    //   真正的有效性在首次聊天/查额度时才暴露（见 gateway/doubao-work.js 的注释）。
+    if (body?.provider === "doubao-work" && typeof body?.accessToken === "string") {
+      const { normalizeDoubaoWorkCookie } = await import("../../gateway/doubao-work.js");
+      const cookie = normalizeDoubaoWorkCookie(body.accessToken);
+      body = {
+        ...body,
+        accessToken: cookie,
+        // deviceId / webId 可选，留空时由 Cookie 哈希派生（上游按 device 维度风控）
+        meta: {
+          ...(body.meta || {}),
+          ...(body.meta?.deviceId ? { deviceId: String(body.meta.deviceId).trim() } : {}),
+          ...(body.meta?.webId ? { webId: String(body.meta.webId).trim() } : {}),
+          loginVia: body.meta?.loginVia || "cookie-import",
+        },
+      };
+    }
     // MuseWeb（muse.ai 网页端）：Cookie 是长效凭据，但对话必须先在网关侧换出
     // Noise 派生凭据（vmId / notaryToken）。导入时就跑一遍，既能校验 Cookie
     // 有效性，也把让续期与 chat 直接可用的字段落进 meta。

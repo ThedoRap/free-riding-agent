@@ -31,6 +31,7 @@ import {
 } from "./auth-card.js";
 import { FAMILIES, API_KEY_ONLY, CUSTOM_FAMILIES, providerMeta } from "../data/channels.js";
 import { esc } from "../dom.js";
+import { channelLogo } from "../channel-logos.js";
 
 /** 按 provider 取「显示名」：渠道名 · provider label（多 provider 渠道才加 label） */
 function displayName(provider) {
@@ -45,30 +46,120 @@ function displayName(provider) {
 // 9 类典型形态的构造器
 // ════════════════════════════════════════════════════════════
 
-/** ① OAuth 跳转 + 粘贴回调（codex / claude / devin / grok / kimicode / muse…） */
+/**
+ * ① OAuth 跳转（服务端轮询 / 粘贴回调两类）
+ *   codex / claude / devin / grok / kimicode / muse / codebuddy-cn|intl
+ *
+ * 见下方 buildOAuth 的状态字段契约。
+ */
+/**
+ * ① OAuth 跳转 + 粘贴回调（codex / claude / devin / grok / kimicode / muse / codebuddy-cn|intl）
+ *
+ * ── 状态字段契约（★ 审计 P1-1）
+ *   flow.status 是**机器态枚举**："" | "pending" | "success" | "failed"；
+ *   flow.message 才是给人看的中文文案。
+ *   旧实现把 flow.status（枚举）当文案塞进 statusLine，成功/失败/等待全显示成
+ *   「pending / success / failed」这种英文单词 —— 状态行等于没做本地化，
+ *   而且 isDone/isFailed 用中文正则去匹配枚举，永远匹配不到。
+ *   现在：文案取 message，语气取 status/tone，两者分开。
+ */
 function buildOAuth({ provider, flow = {} }) {
   const name = displayName(provider);
+  const hasAuthUrl = Boolean(flow.authUrl);
+  const statusText = String(flow.message || "");
+  const isFailed = flow.status === "failed" || flow.tone === "danger";
+  const isDone = flow.status === "success" || flow.tone === "success";
+  const step = Number.isFinite(flow.step)
+    ? flow.step
+    : (isDone ? 2 : hasAuthUrl ? 1 : 0);
+  const tone = isFailed ? "danger" : isDone ? "success" : "pending";
+
+  // ★ CodeBuddy 的链路是「服务端轮询」：POST /oauth/start 建 flow → 服务端
+  //   runOAuthFlowPolling 自己 pollUntilToken → SSE 推终态。
+  //   所以它**不需要**用户粘贴回调（后端也没有 paste-callback 端点）。
+  //   原来这张卡对所有 provider 一律渲染「回调链接 + 用回调链接完成」，
+  //   而 dispatch 的 OAuth 分支只认 login-start —— 那个「完成」按钮点了
+  //   永远没有任何反应，卡也永远停在初始步，正是「粘着一样」的观感来源。
+  //   这类服务端轮询渠道改成只显示进度/状态，不再假装能粘贴。
+  const isServerPolled = SERVER_POLLED_OAUTH.has(provider);
+  if (isServerPolled) {
+    return loginCardShell({
+      title: `${name} · 授权登录`,
+      desc: "在打开的页面完成授权，网关会自动接收结果",
+      kind: "login",
+      body: `${stepList(["打开授权页", "在浏览器完成授权", "等待网关入池"], step)}
+        ${hasAuthUrl ? openLink("打开授权页", flow.authUrl, `data-provider="${provider}"`) : ""}
+        ${statusText ? statusLine({ text: statusText, tone }) : ""}
+        ${hintBox({ lines: [
+          "授权完成后本卡会自动变成「登录成功」，无需回来操作",
+          "浏览器拦掉弹窗时，点上方的「打开授权页」即可",
+        ] })}`,
+      actions: `${primaryBtn(hasAuthUrl ? "重新打开授权页" : "打开授权页", "login-start", `data-provider="${provider}"`)}`,
+    });
+  }
+
+  // 有授权链接时，「打开授权页」退成 ghost（真实入口是下面那条链接）；
+  // 没有链接时保持主按钮 —— 它是唯一动作。
+  const primaryAction = hasAuthUrl
+    ? ghostBtn("重新打开授权页", "login-start", `data-provider="${provider}"`)
+    : primaryBtn("打开授权页", "login-start", `data-provider="${provider}"`);
   return loginCardShell({
     title: `${name} · 授权登录`,
     desc: "在浏览器完成授权后，把回调链接粘回来",
     kind: "login",
-    body: `${stepList(["打开授权页", "完成授权", "粘贴回调链接"], flow.step ?? 0)}
+    body: `${stepList(["打开授权页", "完成授权", "粘贴回调链接"], step)}
+      ${hasAuthUrl ? openLink("打开授权页", flow.authUrl, `data-provider="${provider}"`) : ""}
+      ${statusText ? statusLine({ text: statusText, tone }) : ""}
       ${inputRow({
         id: `oauth-callback-${provider}`,
         label: "回调链接",
         placeholder: "粘贴浏览器地址栏里的完整链接",
         autocomplete: "off",
       })}
-      ${flow.status ? statusLine({ text: flow.status, tone: flow.tone || "pending" }) : ""}
       ${hintBox({ lines: ["授权链接一次有效，过期请重新获取", "回调链接包含授权码，请勿分享"] })}`,
-    actions: `${primaryBtn("打开授权页", "login-start", `data-provider="${provider}"`)}
-      ${ghostBtn("用回调链接完成", "login-complete", `data-provider="${provider}"`)}`,
+    actions: `${primaryAction}
+      ${primaryBtn("用回调链接完成", "login-complete", `data-provider="${provider}"`)}`,
   });
+}
+
+/**
+ * 「服务端轮询、无需粘贴回调」的 OAuth 渠道。
+ * codebuddy-cn / codebuddy-intl 是唯一的两个（server/api/accounts.js 的
+ * oauthStartHandler 也只接受这两个 provider）。
+ */
+const SERVER_POLLED_OAUTH = new Set(["codebuddy-cn", "codebuddy-intl"]);
+
+/**
+ * 登录状态 → 状态行 HTML（审计要求：status 是枚举、message 才是文案）。
+ *
+ * ★ 全仓登录卡共用这一处，避免各构造器又各写一遍「flow.status 当 statusLine 文案」。
+ *   flow.status: "" | "pending" | "success" | "failed"（机器态）
+ *   flow.message: 给人看的中文文案
+ *   老调用方可能只塞了 status 字符串（历史遗留），这里做一次兼容：
+ *   当 status 不是已知枚举时，把它当文案用。
+ */
+const STATUS_ENUM = new Set(["pending", "success", "failed", "needs-bind", "", undefined, null]);
+
+function authStatusLine(flow = {}) {
+  const statusRaw = flow.status;
+  const known = STATUS_ENUM.has(statusRaw);
+  const text = String(flow.message || (known ? "" : statusRaw) || "");
+  if (!text) return "";
+  const tone = flow.status === "failed" || flow.tone === "danger"
+    ? "danger"
+    : flow.status === "success" || flow.tone === "success"
+      ? "success"
+      : "pending";
+  return statusLine({ text, tone });
 }
 
 /** ② 设备码（cline / 类似 RFC 8628 的流程） */
 function buildDeviceCode({ provider, flow = {} }) {
   const name = displayName(provider);
+  // ★ 授权页地址优先取 verificationUri；后端实际回的是 authUrl（startProviderLogin
+  //   把它写进状态了），所以必须双源兜底 —— 否则设备码卡只有一串码、没有可点的链接。
+  //   用 authUrl 兜底不需要改后端（审计 P1-N1 方案②）。
+  const verifyUrl = flow.verificationUri || flow.verificationUriComplete || flow.authUrl || "";
   return loginCardShell({
     title: `${name} · 设备码登录`,
     desc: "不需要回调端口，服务器部署也能用",
@@ -79,8 +170,8 @@ function buildDeviceCode({ provider, flow = {} }) {
       copyAction: flow.userCode ? copyBtn("复制代码", "copy-device-code") : "",
     })}
       ${stepList(["获取设备码", "浏览器授权", "等待入池"], flow.step ?? 0)}
-      ${flow.verificationUri ? openLink("打开授权页", flow.verificationUri) : ""}
-      ${flow.status ? statusLine({ text: flow.status, tone: flow.tone || "pending" }) : ""}
+      ${verifyUrl ? openLink("打开授权页", verifyUrl) : ""}
+      ${authStatusLine(flow)}
       ${hintBox({ lines: ["代码 5 分钟内有效", "确认后网关自动轮询入池，无需回来点按钮"] })}`,
     actions: `${primaryBtn("获取设备码", "login-start", `data-provider="${provider}"`)}
       ${flow.userCode ? ghostBtn("取消", "login-cancel", `data-provider="${provider}"`) : ""}`,
@@ -100,7 +191,7 @@ function buildQrPoll({ provider, flow = {} }) {
       hint: flow.qrUrl ? "扫码后在手机上确认" : "点下方按钮生成二维码",
       refreshAction: flow.qrUrl ? ghostBtn("刷新二维码", "login-start", `data-provider="${provider}"`) : "",
     })}
-      ${flow.status ? statusLine({ text: flow.status, tone: flow.tone || "pending" }) : ""}
+      ${authStatusLine(flow)}
       ${flow.needsBind ? inputRow({
         id: `bind-phone-${provider}`,
         label: "绑定手机号",
@@ -212,10 +303,96 @@ function buildMultiMode({ provider, flow = {}, modes = [] }) {
     kind: "login",
     body: `${tabStrip(modes, active, "login-mode")}
       ${activeBody}
-      ${flow.status ? statusLine({ text: flow.status, tone: flow.tone || "pending" }) : ""}`,
+      ${authStatusLine(flow)}`,
     // 多模式卡也必须有一个 login-start 锚点：
     // 模式 tab 是「切换方式」，不是「开始登录」，两者不能混用同一个锚点。
     actions: `${primaryBtn("开始登录", ACT_LOGIN_START, `data-provider="${provider}" data-mode="${active}"`)}`,
+  });
+}
+
+/**
+ * ㉑ kimiwork：扫码 + 短信 双模式（原来错映射到 qr-poll，只有扫码、且没有短信入口）
+ *
+ * ── 为什么单独写一个构造器
+ *   kimiwork 是唯一「扫码 / 短信」两条真实链路都通的渠道：
+ *     qr   → login-actions.startKimiworkQr（后端 /kimiwork/qr/start + 轮询）
+ *     sms  → login-actions.sendKimiworkSms / verifyKimiworkSms
+ *   dispatch 层（auth-modal-wire.js L233-238）已经按 data-act 分别处理
+ *   login-start / sms-send / sms-submit，所以卡里必须同时存在这三类锚点。
+ *   只挂 qr-poll 时短信链路在弹层里根本没入口 —— 用户只能扫码，扫不了就卡死。
+ *
+ * ── 扫码模式的三个状态要分开渲染
+ *   无 qrUrl  → 占位框 + 「生成二维码」主按钮
+ *   有 qrUrl  → <img> + 「刷新二维码」
+ *   status    → 状态行（等待扫码 / 已扫码待确认 / 失败原因）
+ */
+function buildKimiwork({ provider, flow = {} }) {
+  const name = displayName(provider);
+  const mode = flow.mode === "sms" ? "sms" : "qr";
+  const tabs = `<div class="mode-strip" role="tablist" aria-label="选择登录方式">
+  ${[["qr", "扫码登录"], ["sms", "短信验证"]].map(([id, label]) => `<button type="button"
+    class="chip${id === mode ? " is-on" : ""}" role="tab"
+    aria-selected="${id === mode ? "true" : "false"}"
+    data-act="login-mode" data-mode="${id}" data-kw-tab="${id}">${esc(label)}</button>`).join("")}
+</div>`;
+
+  // ★ qrText 兜底（审计 P2-4）
+  //   正常情况下后端会返回 qrUrl（网关自绘 PNG），但上游改版 / 反向代理挡掉
+  //   /qr/image 时只剩 qrText。原实现把 qrText 写进登录状态却没有任何渲染方，
+  //   等于死字段。这里在「有 qrText 没 qrUrl」时把它渲染出来，用户还能用别的
+  //   工具生成二维码，比空白占位强。
+  //   ★ 不给复制按钮：dispatch 里 `copy` / `copy-qr-text` 都没有落点
+  //     （auth-modal-wire.js L131 直接 return），挂上去又是一个点了没反应的按钮。
+  //     文本本身可选中复制，codeDisplay 已用等宽字体 + break 友好的容器。
+  const qrFallback = !flow.qrUrl && flow.qrText
+    ? `<div class="qr-text-fallback">${codeDisplay({ label: "二维码内容", code: flow.qrText })}</div>`
+    : "";
+  const qrBody = `${qrFrame({
+    src: flow.qrUrl,
+    alt: `${name} 登录二维码`,
+    hint: flow.qrUrl
+      ? "用 Kimi App 或微信扫码，然后在手机上确认"
+      : flow.qrText
+        ? "上游未返回图片，请复制下方内容自行生成二维码"
+        : "点下方按钮生成二维码",
+    refreshAction: flow.qrUrl ? ghostBtn("刷新二维码", "login-start", `data-provider="${provider}"`) : "",
+  })}${qrFallback}`;
+
+  // 短信模式：锚点 id 与 sendKimiworkSms / verifyKimiworkSms 读取的选择器一致
+  // （#kimiwork-phone / #kimiwork-code，见 login-actions.js L382 / L401）
+  const smsBody = `${inputRow({
+    id: "kimiwork-phone",
+    label: "手机号",
+    placeholder: "13800000000",
+    type: "tel",
+    inputmode: "tel",
+  })}
+  ${inputRow({
+    id: "kimiwork-code",
+    label: "短信验证码",
+    placeholder: "6 位数字",
+    inputmode: "numeric",
+  })}`;
+
+  const actions = mode === "qr"
+    ? (flow.qrUrl ? "" : primaryBtn("生成二维码", "login-start", `data-provider="${provider}"`))
+    : `${primaryBtn("发送验证码", "sms-send", `data-provider="${provider}"`)}
+       ${ghostBtn("验证并登录", "sms-submit", `data-provider="${provider}"`)}`;
+
+  // ★ 状态字段契约同 buildOAuth（审计 P1-2）：flow.status 是枚举
+  //   （"" | "pending" | "success" | "failed"），flow.message 才是文案。
+  //   原来 statusLine 读 flow.status，于是「等待扫码…/已扫码，请在手机上确认」
+  //   这些真正有用的提示永远不显示，状态行只会出现 "pending" 这种英文枚举。
+  //   统一走 authStatusLine，三张卡（qr-poll / device-code / kimiwork）行为一致。
+  return loginCardShell({
+    title: `${name} · 登录`,
+    desc: "扫码或短信验证均可；短信链路被风控时会要求浏览器辅助过滑块",
+    kind: "login",
+    attrs: `data-kimiwork-mode="${esc(mode)}"`,
+    body: `${tabs}
+      ${mode === "qr" ? qrBody : smsBody}
+      ${authStatusLine(flow)}`,
+    actions,
   });
 }
 
@@ -569,12 +746,21 @@ const KIND_BY_PROVIDER = {
   // ① OAuth 跳转 + 粘贴回调
   "codebuddy-cn": "oauth", "codebuddy-intl": "oauth",
   "codex": "oauth", "claude": "oauth", "devin": "oauth",
-  "grok": "oauth", "kimicode": "oauth", "muse": "oauth",
+  // ★ grok / kimicode / muse 是 **设备码** 渠道（server/api/remote-login.js 的
+  //   CPA_DEVICE_PROVIDERS），后端 /cpa/complete 明确拒绝它们。
+  //   原来映射成 "oauth"（粘贴回调卡），卡上的「用回调链接完成」不仅没落点，
+  //   连语义都不对 —— 它们根本不产生回调链接，只产生设备码 + 授权页。
+  //   改用 device-code 卡：设备码 + 「打开授权页」+ 服务端后台轮询结果。
+  //   （审计 P2-5，选「并入正确的卡式样」方案：这三家没有粘贴式端点可接。）
+  "grok": "device-code", "kimicode": "device-code", "muse": "device-code",
   // ② 设备码
   "cline-free": "device-code", "cline-pass": "device-code",
   // ③ 扫码轮询
-  "orcaterm": "orcaterm", "kimiwork": "qr-poll",
+  "orcaterm": "orcaterm",
   "xiaohuanxiong": "qr-poll", "minimax": "qr-poll",
+  // kimiwork 走专用双模式卡（扫码 + 短信），不再借用 qr-poll：
+  //   qr-poll 只有扫码，短信链路的 sms-send / sms-submit 锚点在卡里没有落脚点。
+  "kimiwork": "kimiwork",
   // ④ 短信验证
   "autoclaw-cn": "sms-otp", "autoclaw-global": "autoclaw",
   "monkeycode": "monkeycode", "monkeycode-intl": "monkeycode-intl",
@@ -612,6 +798,7 @@ const BUILDERS = {
   teleagent: buildTeleagent,
   autoclaw: buildAutoclaw,
   orcaterm: buildOrcaterm,
+  kimiwork: buildKimiwork,
 };
 
 /**
@@ -625,20 +812,41 @@ export function loginCardFor(provider, flow = {}) {
   if (API_KEY_ONLY.has(provider)) return "";   // 由 importCard 负责
   const kind = KIND_BY_PROVIDER[provider] || "generic";
   const builder = BUILDERS[kind] || buildGeneric;
+  let html;
   // ★ autoclaw-cn 的流程函数按旧锚点取值（sendAutoclawSms 查 [data-acl-phone]）
   if (provider === "autoclaw-cn") {
-    return buildSmsOtp({ provider, flow, phoneAnchor: "acl-phone", codeAnchor: "acl-code", statusAnchor: "acl-status" });
-  }
+    html = buildSmsOtp({ provider, flow, phoneAnchor: "acl-phone", codeAnchor: "acl-code", statusAnchor: "acl-status" });
   // museweb 是邮箱验证码（不是手机）：复用 sms-otp 卡形态，但换 id / label / type
   // 流程函数读 #museweb-email / #museweb-code（旧实现的选择器）
-  if (provider === "museweb") {
-    return buildSmsOtp({
+  } else if (provider === "museweb") {
+    html = buildSmsOtp({
       provider, flow,
       phoneId: "museweb-email", codeId: "museweb-code",
       phoneLabel: "邮箱", phoneType: "email", placeholder: "you@example.com",
     });
+  } else {
+    html = builder({ provider, flow });
   }
-  return builder({ provider, flow });
+  return withCardLogo(html, provider);
+}
+
+/**
+ * 给登录卡头部补渠道 logo。
+ *
+ * ★ 为什么在出口做后处理、而不是逐个构造器传参：
+ *   这里挂着 20+ 个构造器（buildOAuth / buildSmsOtp / buildLoomy / buildOrcaterm…），
+ *   挨个加参数既容易漏、也会让后面的新增构造器忘加。出口统一替换
+ *   `<header class="card__head">` 一处即可全卡生效，且对返回 "" 的 provider 天然无副作用。
+ */
+function withCardLogo(html, provider) {
+  if (!html) return html;
+  const logo = channelLogo(providerMeta(provider)?.family || provider, 26);
+  // ★ 用函数替换而不是字符串：String.replace 的替换串里 `$&` / `$'` / `$1`
+  //   是特殊序列，logo 的 HTML 一旦带 `$` 就会被当成捕获引用解析错。
+  return html.replace(
+    '<header class="card__head">',
+    () => `<header class="card__head card__head--with-logo">${logo}`,
+  );
 }
 
 /** 该 provider 是否走 generic（用于验收：generic 也应该能渲染，不是漏实现） */
@@ -658,9 +866,12 @@ export function modesFor(provider) {
     ];
   }
   if (provider === "kimiwork") {
+    // ★ 模式标签与 buildKimiwork 的 tab 保持一致（qr 在前，与卡片默认模式对齐）。
+    //   body 留空是有意的：kimiwork 卡不是「一个卡里塞多份 DOM」，
+    //   而是按 flow.mode 渲染互斥主体，多模式定义这里只用于文案/顺序。
     return [
-      { id: "sms", label: "短信验证", body: "" },
       { id: "qr", label: "扫码登录", body: "" },
+      { id: "sms", label: "短信验证", body: "" },
     ];
   }
   return [];

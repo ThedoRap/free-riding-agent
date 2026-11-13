@@ -40,6 +40,7 @@ ALLOWED_HOSTS = {
 
     # ── 聊天与用量：各渠道自有协议 ──────────────────────────────
     "kuku.baidu.com", "dumate-svc.baidu.com", "dumate.baidu.com", "www.dumate.cn",
+    "www.doubao.com",
     "agent.teleai.com.cn", "www.teleai.com.cn", "loomyad.xunfei.cn",
     "xiaohuanxiong.com", "www.xiaohuanxiong.com",
     "autoglm-acceleration-api.zhipuai.cn", "autoglm-api.autoglm.ai",

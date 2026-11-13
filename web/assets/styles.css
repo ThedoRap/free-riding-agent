@@ -834,6 +834,9 @@ html[data-theme="light"] .trend-bar.is-empty { background: #e2e8f0; }
 .tag-tr { color: #86efac; border-color: rgba(74, 222, 128, 0.25); background: rgba(74, 222, 128, 0.08); }
 .tag-oc { color: #fdba74; border-color: rgba(232, 112, 64, 0.28); background: rgba(232, 112, 64, 0.08); }
 .tag-dm { color: #93c5fd; border-color: rgba(59, 130, 246, 0.28); background: rgba(59, 130, 246, 0.08); }
+/* 豆包工作：与 tag-dm（蓝）区分开，用豆包品牌蓝偏靛的深调，
+   排在 dm / ta / ac 之间不撞色（dm 浅蓝、ta 靛紫、ac 青） */
+.tag-db { color: #7dd3fc; border-color: rgba(22, 100, 255, 0.30); background: rgba(22, 100, 255, 0.10); }
 .tag-ta { color: #a5b4fc; border-color: rgba(129, 140, 248, 0.28); background: rgba(129, 140, 248, 0.08); }
 .tag-ac { color: #67e8f9; border-color: rgba(34, 211, 238, 0.28); background: rgba(34, 211, 238, 0.08); }
 .tag-cl { color: #c4b5fd; border-color: rgba(167, 139, 250, 0.28); background: rgba(167, 139, 250, 0.08); }
@@ -947,6 +950,7 @@ html[data-theme="light"] .tag-ag { color: #0d75a5; background: rgba(13, 117, 165
 /* 蓝系 */
 html[data-theme="light"] .tag-ol { color: #4c5761; background: rgba(76, 87, 97, 0.08); border-color: rgba(76, 87, 97, 0.22); }  /* 对比 6.89 L34% */
 html[data-theme="light"] .tag-dm { color: #0f5bb3; background: rgba(15, 91, 179, 0.08); border-color: rgba(15, 91, 179, 0.22); }  /* 对比 6.18 L38% */
+html[data-theme="light"] .tag-db { color: #123f9e; background: rgba(18, 63, 158, 0.08); border-color: rgba(18, 63, 158, 0.22); }  /* 豆包品牌蓝，深于 tag-dm */
 html[data-theme="light"] .tag-mu { color: #0f5bb3; background: rgba(15, 91, 179, 0.08); border-color: rgba(15, 91, 179, 0.22); }  /* 对比 6.18 L38% */
 html[data-theme="light"] .tag-kk { color: #0f59b3; background: rgba(15, 89, 179, 0.08); border-color: rgba(15, 89, 179, 0.22); }  /* 对比 6.32 L38% */
 html[data-theme="light"] .tag-gk { color: #275b9b; background: rgba(39, 91, 155, 0.08); border-color: rgba(39, 91, 155, 0.22); }  /* 对比 6.41 L38% */
@@ -2761,14 +2765,40 @@ html[data-theme="light"] .baidu-qr-status.is-warn { color: #b45309; }
   white-space: pre-wrap;
   word-break: break-word;
 }
-.term-time { flex: 0 0 auto; color: #9aa7bd; }
+/* 时间列：定宽 + 右对齐。
+   原来是 `flex: 0 0 auto`，宽度由 `HH:MM:SS` 自然宽度决定，且与后面的 source 徽标
+   只隔 8px —— 视觉上时间像是贴死在渠道名上（用户反馈「时间后面没有空格」）。
+   定宽 + 右对齐后，时间列成为一个稳定的 8ch 区块，等宽字体下各行小数点/冒号对齐；
+   tabular-nums 保证数字槽位等宽（--mono 回退到非等宽字体时仍然对齐）。 */
+.term-time {
+  flex: 0 0 8ch;
+  width: 8ch;
+  margin-right: 4px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  /* 定宽列 + nowrap + hidden：极端情况下（字体回退导致 HH:MM:SS 超 8ch）
+     宁可裁掉也不折行 —— 一折行整行高度就变，终端行距会乱。 */
+  white-space: nowrap;
+  overflow: hidden;
+  color: #9aa7bd;
+}
+/* 来源列（source）：定宽 + 左对齐。
+   渠道名长度不一（api / gateway / task-scheduler / oauth-codebuddy-cn …），
+   不定宽时右侧的消息起点会逐行左右跳动，整屏看起来乱。
+   这里不硬裁：定宽 12ch 且允许收缩，超长名用省略号，title 属性保留全文。 */
 .term-source {
-  flex: 0 0 auto;
+  flex: 0 0 12ch;
+  max-width: 12ch;
+  min-width: 0;
   padding: 0 5px;
   border-radius: var(--r-sm);
   font-size: var(--fs-xs);
   background: rgba(148, 163, 184, 0.12);
   color: #8b96ab;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .term-msg { flex: 1 1 auto; min-width: 0; }
 .term-line.lv-warn .term-msg { color: #fcd34d; }

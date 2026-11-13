@@ -159,6 +159,15 @@ function accountForApi(a) {
 const RELOGIN_MARK_TTL_MS = 15 * 60_000;
 const reloginMarks = new Map(); // provider → { accountId, at }
 
+/**
+ * 凭据是「整段 Cookie」的渠道。
+ *
+ * 这些渠道的 accessToken 是一整条 Cookie 串（含 sessionid / BDUSS 等），
+ * 长度上限必须远高于普通 Bearer token 的 4096 —— 百度与豆包的 Cookie
+ * 带上埋点字段动辄数 KB，卡 4096 会让合法账号被拒收。
+ */
+const cookieChannelProviders = new Set(["dumate", "kuku", "doubao-work"]);
+
 export function setReloginMark(provider, accountId) {
   reloginMarks.set(String(provider), { accountId: String(accountId), at: Date.now() });
 }
@@ -198,7 +207,7 @@ export async function importAccount({ provider, accessToken, refreshToken: rt, l
     throw err;
   }
   const token = String(accessToken || "").trim();
-  const maxTokenLength = provider === "dumate" || provider === "kuku" ? 16384 : 4096;
+  const maxTokenLength = cookieChannelProviders.has(provider) ? 16384 : 4096;
   if (token.length < 16 || token.length > maxTokenLength || /\r|\n/.test(token)) {
     const err = new Error(`access_token 长度须在 16–${maxTokenLength} 之间且不含换行`);
     err.code = "validation_failed";
@@ -403,7 +412,7 @@ export async function updateAccount(id, patch = {}) {
   // 校验口径与 importAccount 一致，避免写入超长/带换行的脏值。
   if (patch.accessToken !== undefined) {
     const token = String(patch.accessToken || "").trim();
-    const maxTokenLength = account.provider === "dumate" || account.provider === "kuku" ? 16384 : 4096;
+    const maxTokenLength = cookieChannelProviders.has(account.provider) ? 16384 : 4096;
     if (token.length < 16 || token.length > maxTokenLength || /\r|\n/.test(token)) {
       const err = new Error(`access_token 长度须在 16–${maxTokenLength} 之间且不含换行`);
       err.code = "validation_failed";
