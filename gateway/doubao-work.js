@@ -653,12 +653,15 @@ export function doubaoWorkConversationCount() {
 // ════════════════════════════════════════════════════════════
 
 /** OpenAI SSE 帧。 */
-function chatChunk(id, created, delta, finishReason = null, model = "") {
+function chatChunk(id, created, delta, finishReason = null, model = "", conversationId = "") {
   const obj = {
     id,
     object: "chat.completion.chunk",
     created,
     model,
+    // SSE_ACK 拿到的上游会话 id：顶层透出（OpenAI 客户端忽略未知字段），
+    // 任务自动化/调用方靠它对同一上游会话发「继续」。
+    ...(conversationId ? { conversation_id: conversationId } : {}),
     choices: [{ index: 0, delta, finish_reason: finishReason }],
   };
   return `data: ${JSON.stringify(obj)}\n\n`;
@@ -690,11 +693,18 @@ export async function callDoubaoWorkChat({ cookie, bodyBuffer, modelId, meta = {
   const wantsStream = body.stream === true;
   const convKey = conversationKeyOf(body);
   const existing = getConversation(convKey);
+  // ★ 显式会话透传：调用方在 metadata.conversation_id 里带上首条响应回传的
+  //   conversation_id 即可对同一上游会话续聊（「继续」/任务确认）。此前这行是
+  //   existing?.conversationId || ""——conversationKeyOf 对显式 id 生成 c:<id> 键、
+  //   而 setConversation 存的是 h:<hash> 键，显式 id 永远查不到 store，透传是断的。
+  const explicitConversationId =
+    typeof body?.metadata?.conversation_id === "string" ? body.metadata.conversation_id.trim() : "";
+  const priorConversationId = explicitConversationId || existing?.conversationId || "";
 
   const upstreamBody = buildDoubaoWorkBody({
     messages: Array.isArray(body.messages) ? body.messages : [],
     model,
-    conversationId: existing?.conversationId || "",
+    conversationId: priorConversationId,
     flatten: true,
     reasoningEffort: body.reasoning_effort || "",
   });
@@ -733,10 +743,11 @@ export async function callDoubaoWorkChat({ cookie, bodyBuffer, modelId, meta = {
     let reasoning = "";
     let brief = "";
     let endType = 0;
+    let convId = priorConversationId;
     await pumpDoubaoStream(res.body, {
       onText: (t) => { text += t; },
       onReasoning: (t) => { reasoning += t; },
-      onConversation: (c, s) => setConversation(convKey, c, s),
+      onConversation: (c, s) => { convId = c || convId; setConversation(convKey, c, s); },
       onFinish: (et, b) => { endType = et; brief = b; },
     });
     // ★ brief 兜底的严格条件（对齐 doubao2api handler.go 的 streamOut / wholeOut）：
@@ -767,6 +778,8 @@ export async function callDoubaoWorkChat({ cookie, bodyBuffer, modelId, meta = {
       object: "chat.completion",
       created,
       model: modelName,
+      // 上游会话 id：调用方对同一会话发「继续」时放进 metadata.conversation_id
+      ...(convId ? { conversation_id: convId } : {}),
       choices: [{
         index: 0,
         message: {
@@ -799,6 +812,7 @@ export async function callDoubaoWorkChat({ cookie, bodyBuffer, modelId, meta = {
     let wrote = false;
     let brief = "";
     let endType = 0;
+    let convId = priorConversationId;
     // 记录最后一次下发的时刻，供心跳判断「静默是否超阈值」
     let lastWriteAt = Date.now();
     const write = (s) => {
@@ -816,23 +830,23 @@ export async function callDoubaoWorkChat({ cookie, bodyBuffer, modelId, meta = {
     try {
       // 首帧先给 role：OpenAI 客户端（含官方 SDK 的流式累加器）靠
       // choices[0].delta.role 建立消息对象，缺这帧时部分客户端会把首段内容丢掉。
-      await write(chatChunk(id, created, { role: "assistant", content: "" }, null, modelName));
+      await write(chatChunk(id, created, { role: "assistant", content: "" }, null, modelName, convId));
       await pumpDoubaoStream(res.body, {
-        onText: async (t) => { wrote = true; await write(chatChunk(id, created, { content: t }, null, modelName)); },
-        onReasoning: async (t) => { await write(chatChunk(id, created, { reasoning_content: t }, null, modelName)); },
-        onConversation: (c, s) => setConversation(convKey, c, s),
+        onText: async (t) => { wrote = true; await write(chatChunk(id, created, { content: t }, null, modelName, convId)); },
+        onReasoning: async (t) => { await write(chatChunk(id, created, { reasoning_content: t }, null, modelName, convId)); },
+        onConversation: (c, s) => { convId = c || convId; setConversation(convKey, c, s); },
         onFinish: (et, b) => { endType = et; brief = b; },
       });
       // brief 兜底（同非流式口径）：只有 end_type != 1 且正文一个字节都没出来时才用 brief。
       // end_type=1 时 brief 是重复的完整答案，忽略它，走下面的「(空响应)」。
       if (endType !== 1 && !wrote && brief) {
         wrote = true;
-        await write(chatChunk(id, created, { content: brief }, null, modelName));
+        await write(chatChunk(id, created, { content: brief }, null, modelName, convId));
       }
       if (!wrote) {
-        await write(chatChunk(id, created, { content: "(空响应)" }, null, modelName));
+        await write(chatChunk(id, created, { content: "(空响应)" }, null, modelName, convId));
       }
-      await write(chatChunk(id, created, {}, "stop", modelName));
+      await write(chatChunk(id, created, {}, "stop", modelName, convId));
       await write("data: [DONE]\n\n");
     } catch (err) {
       // 流内异常不能用 HTTP 状态码表达（头已发出），按 OpenAI 约定发 error 帧
