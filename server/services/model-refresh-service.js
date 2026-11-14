@@ -46,7 +46,8 @@ const SUPPORTED = new Set([
   "codearts",
   "minimax",
   "ollama",
-  // 豆包工作模式：上游没有模型列表接口（见下方 UNSUPPORTED_REASONS）
+  // 豆包工作模式：2026-11-15 实测上游**有**模型目录接口（brief_list，带 web 设备
+  // 上下文），从「无接口」名单移出，见 gateway/doubao-work.js doubaoWorkLiveModels
   "doubao-work",
 ]);
 
@@ -58,11 +59,8 @@ const SUPPORTED = new Set([
  */
 const UNSUPPORTED_REASONS = {
   dumate: "已探测：/apis/{v1,v2}/models、/apis/v2/model/list、/api/dumate/*/model/list 全部 404（api not registered），上游没有公开模型列表接口；继续使用内置 3 个模型",
-  // ★ 豆包的 model_item_key 不在任何接口里：它来自客户端缓存
-  //   `_DesktopActionBarBriefListRequestCacheDataV1`（modeSelectData.menuConfV2.mode_list），
-  //   属客户端本地数据而非下发。所以只能维护静态表（gateway/doubao-work.js 的
-  //   DOUBAO_WORK_MODELS），豆包调整模型时同步改那一处。
-  "doubao-work": "豆包工作模式的 model_item_key 由客户端缓存 _DesktopActionBarBriefListRequestCacheDataV1 提供（modeSelectData.menuConfV2.mode_list），上游无模型列表接口；继续使用内置 10 个模型",
+  // doubao-work 曾被列在这里（误信 doubao2api「model_item_key 来自客户端缓存」），
+  // 2026-11-15 实测 /alice/slot/action_bar_v3/brief_list 就是模型目录接口，已移出。
 };
 
 // 在动态模型加载前快照静态 format，避免上一次刷新写入的 format 反过来
@@ -583,6 +581,24 @@ export async function refreshProviderModels(providerId, { forceRates = false } =
       if (!Array.isArray(models) || models.length === 0) {
         throw new Error(catalog?.warnings?.[0] || "CodeArts 目录为空");
       }
+    } else if (providerId === "doubao-work") {
+      // 豆包工作模式：POST /alice/slot/action_bar_v3/brief_list（官方模型目录，
+      // 2026-11-15 实测接线；query 须带 chat 页 web_id 设备上下文）。token 即该
+      // 账号的 Cookie 串。live 条目已带 rateMultiplier/desc/reasoning_effort。
+      const { doubaoWorkLiveModels } = await import("../../gateway/doubao-work.js");
+      const live = await doubaoWorkLiveModels(token, account.meta || {});
+      models = live.map((m) => ({
+        id: m.id,
+        name: m.name || m.id,
+        ...(m.rateMultiplier !== null ? { rateMultiplier: m.rateMultiplier } : {}),
+        desc: [
+          `model_item_key=${m.key}`,
+          `item_id=${m.itemId}`,
+          m.window ? `窗口 ${Math.round(m.window / 1000)}k` : "",
+          m.ratio ? `倍率 ${m.ratio}` : "",
+          `思考 ${m.reasoningEffort}`,
+        ].filter(Boolean).join(" · "),
+      }));
     }
   }
   if (!models || models.length === 0) throw new Error("上游返回空模型列表");

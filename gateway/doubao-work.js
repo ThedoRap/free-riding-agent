@@ -89,8 +89,12 @@ const CLIENT_QUERY = {
 const WORK_MODE = {
   botId: "7338286299411103781",
   modeId: "3",
-  /** reasoning_effort "0"–"4"，4 最深。 */
-  reasoningEffort: "4",
+  /**
+   * reasoning_effort **官方口径 3–7**（2026-11-14 实测模型目录 reasoning_effort_config：
+   * option_list 3=低 4=中 5=高 6=极高 7=最高）。旧静态表的 "0"–"4" 是 doubao2api
+   * 时代口径，请求级旧值由 normalizeEffortLevel 兼容映射。默认取官方 default_level=5（高）。
+   */
+  reasoningEffort: "5",
   /** 上下文窗口档位：豆包 2.1 系列 256k，DeepSeek/Kimi/GLM 300k（300k_230）。 */
   memoryProfile: "300k_230",
   totalWindow: "300000",
@@ -121,7 +125,8 @@ const HEARTBEAT_TICK_MS = 5_000;
 // ════════════════════════════════════════════════════════════
 
 /**
- * 工作模式可用模型（逐个实测，来源 doubao2api README「工作模式可用模型」表）。
+ * 工作模式可用模型（**静态兜底表**——上游其实有模型目录接口，见 doubaoWorkLiveModels；
+ * 这里只在 live 拉取失败/无 cookie 时兜底，live 拉到的条目会整表覆盖它）。
  *
  * 字段说明：
  *   id         对外模型名（用户填的 model）
@@ -132,25 +137,45 @@ const HEARTBEAT_TICK_MS = 5_000;
  *   window     total_window_size
  *   ratio      上游倍率文案
  *   note       实测备注
- *   reasoningEffort 该模型的思考强度默认值（"0"–"4"）
- *  ★ 档位依据：`auto` 是路由模型、豆包 2.1 系列（lite / pro）在客户端里没有
- *    「深度思考」开关，固定 "0" 更贴近客户端行为；DeepSeek / Kimi / GLM 支持，
- *    默认 4（最深），请求级 reasoning_effort 仍可覆盖。
+ *   reasoningEffort 该模型的思考强度默认值（**官方 3–7 口径**，来自模型目录
+ *              reasoning_effort_config.default_level，2026-11-14 实测）
+ *   reasoningLevels 该模型支持的档位集合（GLM 只有 3/5/7 两端）
  */
 export const DOUBAO_WORK_MODELS = [
-  { id: "auto", key: "9", itemId: "9", memory: "256k", window: "256000", ratio: "免费", name: "自动", reasoningEffort: "0" },
-  { id: "doubao-2.1-lite", key: "seed-lite-7b", itemId: "10001", memory: "256k", window: "256000", ratio: "限时 0.01x", name: "豆包 2.1 Lite", reasoningEffort: "0" },
-  { id: "doubao-2.1-pro", key: "5", itemId: "5", memory: "256k", window: "256000", ratio: "0.65x", name: "豆包 2.1 Pro", reasoningEffort: "0" },
-  { id: "deepseek-v4-flash", key: "person-deepseek-v4-1-flash-261017", itemId: "10001", memory: "300k_230", window: "300000", ratio: "限时 0.01x", name: "DeepSeek V4.1 Flash", default: true, reasoningEffort: "4" },
-  { id: "deepseek-v4-pro", key: "person-deepseek-v4-pro-ga-260813", itemId: "10001", memory: "300k_230", window: "300000", ratio: "0.46x", name: "DeepSeek V4 Pro", reasoningEffort: "4" },
-  { id: "kimi-k3", key: "person-kimi-k3-261111", itemId: "10001", memory: "300k_230", window: "300000", ratio: "1.48x", name: "Kimi K3", reasoningEffort: "4" },
-  { id: "kimi-k3.1-pro", key: "person-kimi-k3-1-pro-261111", itemId: "10001", memory: "300k_230", window: "300000", ratio: "0.95x", name: "Kimi K3.1 Pro", reasoningEffort: "4" },
-  { id: "kimi-k3.1-pro-fast", key: "person-kimi-k3-1-pro-highspeed-261111", itemId: "10001", memory: "300k_230", window: "300000", ratio: "1.44x", name: "Kimi K3.1 Pro 高速", reasoningEffort: "4" },
+  { id: "auto", key: "9", itemId: "9", memory: "256k", window: "256000", ratio: "小额免费", name: "自动", reasoningEffort: "5", reasoningLevels: [3, 4, 5] },
+  { id: "doubao-2.1-lite", key: "seed-lite-7b", itemId: "10001", memory: "256k", window: "256000", ratio: "限时 0.01x", name: "豆包 2.1 Lite", reasoningEffort: "4", reasoningLevels: [3, 4, 5] },
+  { id: "doubao-2.1-pro", key: "5", itemId: "5", memory: "256k", window: "256000", ratio: "0.65x", name: "工作任务 Pro", reasoningEffort: "5", reasoningLevels: [3, 4, 5] },
+  { id: "deepseek-v4-flash", key: "person-deepseek-v4-1-flash-261017", itemId: "10001", memory: "300k_230", window: "300000", ratio: "限时 0.01x", name: "DeepSeek V4.1 Flash", default: true, reasoningEffort: "5", reasoningLevels: [3, 4, 5, 6, 7] },
+  { id: "deepseek-v4-pro", key: "person-deepseek-v4-pro-ga-260813", itemId: "10001", memory: "300k_230", window: "300000", ratio: "0.46x", name: "DeepSeek V4 Pro", reasoningEffort: "5", reasoningLevels: [3, 4, 5, 6, 7] },
+  { id: "kimi-k3", key: "person-kimi-k3-261111", itemId: "10001", memory: "300k_230", window: "300000", ratio: "1.48x", name: "Kimi K3", reasoningEffort: "5", reasoningLevels: [3, 4, 5, 6, 7] },
+  { id: "kimi-k3.1-pro", key: "person-kimi-k3-1-pro-261111", itemId: "10001", memory: "300k_230", window: "300000", ratio: "0.95x", name: "Kimi K3.1 Pro", reasoningEffort: "5", reasoningLevels: [3, 4, 5, 6, 7] },
+  { id: "kimi-k3.1-pro-fast", key: "person-kimi-k3-1-pro-highspeed-261111", itemId: "10001", memory: "300k_230", window: "300000", ratio: "1.44x", name: "Kimi K3.1 Pro 高速", reasoningEffort: "5", reasoningLevels: [3, 4, 5, 6, 7] },
   // GLM 两个：README 标注「⚠️ 上游错误话术『出了点问题，请稍后重试。』，
   // 疑似账户档位未开通」。保留是为了换号/换账号后可能可用，调用失败按上游错误透传。
-  { id: "glm-5.3", key: "person-glm-5-3-261111", itemId: "10001", memory: "300k_230", window: "300000", ratio: "0.80x", name: "GLM 5.3", note: "上游可能返回「出了点问题，请稍后重试」，疑似档位未开通", reasoningEffort: "4" },
-  { id: "glm-5.3-flash", key: "person-glm-5-3-flash-261111", itemId: "10001", memory: "300k_230", window: "300000", ratio: "0.08x", name: "GLM 5.3 Flash", note: "同上", reasoningEffort: "4" },
+  // ★ GLM 的官方档位集合只有 3/5/7（低/高/最高），目录实测。
+  { id: "glm-5.3", key: "person-glm-5-3-261111", itemId: "10001", memory: "300k_230", window: "300000", ratio: "0.80x", name: "GLM 5.3", note: "上游可能返回「出了点问题，请稍后重试」，疑似档位未开通", reasoningEffort: "5", reasoningLevels: [3, 5, 7] },
+  { id: "glm-5.3-flash", key: "person-glm-5-3-flash-261111", itemId: "10001", memory: "300k_230", window: "300000", ratio: "0.08x", name: "GLM 5.3 Flash", note: "同上", reasoningEffort: "5", reasoningLevels: [3, 5, 7] },
 ];
+
+/**
+ * 请求级 reasoning_effort 归一化到官方 3–7 口径。
+ * ★ 兼容旧调用：doubao2api 时代的数字 "0"/"1"/"2"（旧档位 0 最浅）按 +3 平移
+ *   （0→3 低、1→4 中、2→5 高）。3/4 存在新旧语义歧义（旧 3=次深 4=最深 vs
+ *   官方 3=低 4=中），以**官方语义原样放行**——旧静态表默认值已全部改写，
+ *   显式传 3/4 的调用方按官方语义理解。
+ *   文案档（OpenAI 风格 low/medium/high/xhigh/max）→ 3/4/5/6/7。
+ *   其余非法值回落 "5"（官方 default_level=高）。
+ */
+export function normalizeEffortLevel(raw) {
+  const s = String(raw ?? "").trim().toLowerCase();
+  const words = { low: "3", medium: "4", mid: "4", high: "5", xhigh: "6", max: "7" };
+  if (words[s]) return words[s];
+  const n = Number.parseInt(s, 10);
+  if (!Number.isFinite(n)) return "5";
+  if (n >= 3 && n <= 7) return String(n);
+  if (n >= 0 && n <= 2) return String(n + 3);
+  return "5";
+}
 
 /** 兼容别名（README：doubao / deepseek → deepseek-v4-flash 的 key）。 */
 const MODEL_ALIASES = {
@@ -264,7 +289,7 @@ export function buildDoubaoWorkBody({ messages = [], model, conversationId = "",
 
   const msgId = uuid();
   const localConv = `local_${randomDigits(16)}`;
-  const effort = String(reasoningEffort || model?.reasoningEffort || WORK_MODE.reasoningEffort || "4");
+  const effort = normalizeEffortLevel(reasoningEffort || model?.reasoningEffort || WORK_MODE.reasoningEffort);
 
   const block = {
     block_type: 10000,
@@ -938,18 +963,188 @@ export async function doubaoWorkBalance(cookie, meta = {}) {
 }
 
 // ════════════════════════════════════════════════════════════
-// 对外：模型列表
+// 对外：模型列表（实时接口 + 静态兜底）
 // ════════════════════════════════════════════════════════════
 
 /**
- * 模型清单。
- *
- * ★ 上游**没有**模型列表接口：豆包的 model_item_key 来自客户端缓存
- *   `_DesktopActionBarBriefListRequestCacheDataV1`（modeSelectData.menuConfV2.mode_list），
- *   不是接口下发（doubao2api README「工作模式可用模型」末注）。
- *   所以这里返回静态表，字段形状与 dumateModels 一致（id / name / desc）。
+ * ★ 2026-11-15 口径修正：上游**有**模型列表接口（推翻 doubao2api「model_item_key
+ *   来自客户端缓存、无接口下发」的旧结论）：
+ *     POST {WEB_BASE}/alice/slot/action_bar_v3/brief_list
+ *     body {"language_code":"zh","bot_id":"7338286299411103781"}   ← 工作模式 bot_id
+ *   实测要点（rea-doubao-qr/verify/models-probe.mjs）：
+ *   ① query 必须带**真实 web 设备上下文**——device_id/web_id/tea_uuid 取 chat 页
+ *     `window._ROUTER_DATA.loaderData.chat_layout.chat_layout.launchCore.web_id`
+ *     （纯数字），另带 pc_version/doubao_pc_version（页面口径，实测 3.45.7）；
+ *     缺了 data 直接返回空对象（HTTP 200 不报错，最阴险的失败方式）。
+ *   ② bot_id 必须用工作模式的 7338286299411103781；launch 端点返回的
+ *     assistant_bot_id（7234781073513644036）反而拿不到模型菜单。
+ *   ③ data.entry_list[].active_switch_conf.menu_conf.item_list：
+ *     agent_mode=1 是模型（model_item_key/name/item_id/tag_list 倍率文案/
+ *     model_extra_params.memory_profile+total_window_size/reasoning_effort_config），
+ *     agent_mode=2 是档位条目（0=快速、3=专家），不要当模型收。
  */
-export async function doubaoWorkModels() {
+
+/** web 设备上下文缓存：web_id 是会话级稳定值，30 分钟内复用，避免每次都抓 chat 页。 */
+const WEB_CTX_TTL_MS = 30 * 60_000;
+const webCtxCache = new Map(); // cookie 指纹 → { webId, pcVersion, at }
+
+/** live 目录进程内缓存（10 分钟；force 绕过）。 */
+const LIVE_MODELS_TTL_MS = 10 * 60_000;
+let liveModelsCache = { at: 0, models: null, error: "" };
+
+async function webDeviceContext(cookie, meta = {}) {
+  const key = shortHash(cookie);
+  const cached = webCtxCache.get(key);
+  if (cached && Date.now() - cached.at < WEB_CTX_TTL_MS) return cached;
+  const ctx = { webId: String(meta?.webId || "").trim(), pcVersion: "", at: Date.now() };
+  try {
+    const res = await directFetch(`${WEB_BASE}/chat/`, {
+      headers: { Cookie: String(cookie || ""), "User-Agent": DEFAULT_UA, Accept: "text/html", Referer: `${WEB_BASE}/` },
+      signal: AbortSignal.timeout(15_000),
+    });
+    const html = await res.text();
+    const m = html.match(/window\s*\.\s*_ROUTER_DATA\s*=\s*(\{.*?\})\s*;?\s*<\/script>/s);
+    if (m) {
+      const data = JSON.parse(m[1])?.loaderData?.chat_layout?.chat_layout;
+      const webId = String(data?.launchCore?.web_id || "");
+      if (/^\d+$/.test(webId)) {
+        ctx.webId = webId;
+        ctx.pcVersion = String(data?.pc_version || "");
+      }
+    }
+  } catch (err) {
+    // 抓不到 chat 页不致命：meta.webId 兜底；再不行由 buildUpstreamUrl 用哈希派生
+    logWarn("doubao-work", `web 设备上下文提取失败（用兜底值）：${err?.message || err}`);
+  }
+  webCtxCache.set(key, ctx);
+  return ctx;
+}
+
+/** 倍率文案 → 数字倍率（"限时优惠 0.01x"→0.01、"0.95x"→0.95；"小额免费"等无 Nx 文案不给，避免误导成免费）。 */
+function parseRatioNumber(tags) {
+  const text = (tags || []).join(" ");
+  const m = text.match(/(\d+(?:\.\d+)?)x/i);
+  return m ? Number(m[1]) : null;
+}
+
+/**
+ * 实时拉官方模型目录，返回与 doubaoWorkModels 同形状的条目数组。
+ * 失败直接 throw（由 doubaoWorkModels 回落静态表，绝不静默给空表）。
+ */
+export async function doubaoWorkLiveModels(cookie, meta = {}) {
+  if (!cookie) throw new Error("缺少 Cookie");
+  const ctx = await webDeviceContext(cookie, meta);
+  const url0 = buildUpstreamUrl(`${WEB_BASE}/alice/slot/action_bar_v3/brief_list`, {
+    cookie,
+    deviceId: ctx.webId || undefined,
+    webId: ctx.webId || undefined,
+  });
+  // 实测成功形态补两个页面口径参数（缺了 data 为空，见上方函数注释①）
+  const u = new URL(url0);
+  if (ctx.pcVersion) {
+    u.searchParams.set("pc_version", ctx.pcVersion);
+    u.searchParams.set("doubao_pc_version", ctx.pcVersion);
+  }
+
+  const res = await directFetch(u.toString(), {
+    method: "POST",
+    headers: webHeaders(cookie, { "Content-Type": "application/json", Accept: "application/json" }),
+    body: JSON.stringify({ language_code: "zh", bot_id: WORK_MODE.botId }),
+    signal: AbortSignal.timeout(20_000),
+  });
+  const text = await res.text();
+  if (res.status < 200 || res.status >= 300) {
+    throw new Error(`模型目录接口 HTTP ${res.status}：${text.slice(0, 160)}`);
+  }
+  const payload = safeJson(text);
+  const data = payload?.data && typeof payload.data === "object" ? payload.data : null;
+  if (!data) throw new Error("模型目录返回空 data（多半缺 web 设备上下文，见 doubaoWorkLiveModels 注释①）");
+
+  const out = [];
+  const seen = new Set();
+  const visit = (node, depth = 0) => {
+    if (!node || typeof node !== "object" || depth > 20 || out.length > 60) return;
+    if (Array.isArray(node)) { node.forEach((c) => visit(c, depth + 1)); return; }
+    // 兼容两代菜单结构（GitHub live_catalog 同款判定）：use_menu_conf_v2 时优先 v2
+    const conf = node.active_switch_conf;
+    if (conf && typeof conf === "object" && !node.model_item_key) {
+      if (conf.use_menu_conf_v2 === true && conf.menu_conf_v2) visit(conf.menu_conf_v2, depth + 1);
+      else visit(conf.menu_conf_v2 ?? conf.menu_conf, depth + 1);
+    }
+    const key = node.model_item_key;
+    if (typeof key === "string" && key && node.agent_mode === 1 && typeof node.name === "string" && node.name && !seen.has(key)) {
+      seen.add(key);
+      const extra = node.model_extra_params && typeof node.model_extra_params === "object" ? node.model_extra_params : {};
+      const tags = Array.isArray(node.tag_list) ? node.tag_list.map((t) => (t && typeof t === "object" ? t.text : t)).filter(Boolean) : [];
+      const effortCfg = node.reasoning_effort_config && typeof node.reasoning_effort_config === "object" ? node.reasoning_effort_config : {};
+      const effortLevels = Array.isArray(effortCfg.option_list)
+        ? effortCfg.option_list.map((o) => Number(o?.level ?? o?.value)).filter((n) => Number.isFinite(n))
+        : [];
+      const windowSize = Number.parseInt(String(extra.total_window_size ?? ""), 10) || 0;
+      out.push({
+        id: key,
+        key,
+        name: String(node.name).slice(0, 80),
+        itemId: String(node.item_id ?? key),
+        memory: String(extra.memory_profile ?? "") || null,
+        window: windowSize || null,
+        ratio: tags.join(" / ") || null,
+        rateMultiplier: parseRatioNumber(tags),
+        reasoningEffort: normalizeEffortLevel(effortCfg.default_level),
+        reasoningLevels: effortLevels.length ? effortLevels : null,
+      });
+    }
+    for (const child of Object.values(node)) if (child && typeof child === "object") visit(child, depth + 1);
+  };
+  visit(data);
+
+  if (out.length === 0) throw new Error("模型目录解析出 0 个模型（结构可能已变化），保留现有清单");
+  return out;
+}
+
+/** live 条目 → 网关统一形状（与静态映射字段一致）。 */
+function liveModelEntry(m) {
+  return {
+    id: m.id,
+    name: m.name || m.id,
+    desc: [
+      `model_item_key=${m.key}`,
+      `item_id=${m.itemId}`,
+      m.window ? `窗口 ${Math.round(m.window / 1000)}k` : "",
+      m.ratio ? `倍率 ${m.ratio}` : "",
+      `思考 ${m.reasoningEffort}`,
+    ].filter(Boolean).join(" · "),
+    memory_profile: m.memory,
+    context_length: m.window || null,
+    ratio: m.ratio,
+    ...(m.rateMultiplier !== null ? { rateMultiplier: m.rateMultiplier } : {}),
+    reasoning_effort: m.reasoningEffort,
+    live: true,
+  };
+}
+
+/**
+ * 模型清单：**实时接口优先**（用户要求：目录数据不写死），失败回落静态表。
+ *
+ * 进程内缓存 10 分钟；面板显式刷新传 { force: true } 绕过。
+ * 来源如实标注在条目上（live:true = 官方目录实时拉取），排障时有据可查。
+ */
+export async function doubaoWorkModels(cookie = "", meta = {}, { force = false } = {}) {
+  if (cookie) {
+    if (!force && liveModelsCache.models && Date.now() - liveModelsCache.at < LIVE_MODELS_TTL_MS) {
+      return liveModelsCache.models;
+    }
+    try {
+      const live = await doubaoWorkLiveModels(cookie, meta);
+      const entries = live.map(liveModelEntry);
+      liveModelsCache = { at: Date.now(), models: entries, error: "" };
+      logInfo("doubao-work", `实时模型目录刷新成功：${entries.length} 个模型（force=${force ? "1" : "0"}）`);
+      return entries;
+    } catch (err) {
+      liveModelsCache = { at: liveModelsCache.at, models: liveModelsCache.models, error: err?.message || String(err) };
+      logWarn("doubao-work", `实时模型目录拉取失败，回落静态表：${err?.message || err}`);
+    }
+  }
   return DOUBAO_WORK_MODELS.map((m) => ({
     id: m.id,
     name: m.name || m.id,
@@ -965,8 +1160,8 @@ export async function doubaoWorkModels() {
     context_length: Number(m.window) || null,
     ratio: m.ratio,
     // 该模型的默认思考强度（请求级 reasoning_effort 可覆盖）
-    reasoning_effort: m.reasoningEffort,
-  }));
+      reasoning_effort: m.reasoningEffort,
+    }));
 }
 
 // ════════════════════════════════════════════════════════════
