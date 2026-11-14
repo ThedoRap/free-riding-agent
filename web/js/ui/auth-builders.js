@@ -621,33 +621,47 @@ function buildLoomy({ provider, flow = {} }) {
   const panePassword = aBox({
     anchor: "loomy-pane", anchorVal: "password", cls: "auth-pane", hidden: mode !== "password",
     inner: `${aInput({ id: "loomy-phone", label: "手机号", placeholder: "11 位手机号", inputmode: "tel", autocomplete: "username" })}
-      ${aInput({ id: "loomy-password", label: "密码", placeholder: "Loomy 密码", type: "password", autocomplete: "current-password" })}
-      ${aBtn("登录 Loomy", ACT_LOGIN_START, { provider, step: "password", mode: "password" })}`,
+      ${aInput({ id: "loomy-password", label: "密码", placeholder: "Loomy 密码", type: "password", autocomplete: "current-password" })}`,
   });
 
-  // ★ 短信 pane 的主次按「发过码没有」排（flow.sent）：
-  //   未发码 → 「发送验证码」是主按钮（这是流程第一步，必须是眼前最显眼的动作）；
-  //   已发码 → 「验证并登录」升为主按钮，「重新发送验证码」降为 ghost（此时它才是重复动作）。
-  //   ★ 两个按钮**始终都在**：不做「未发码就藏掉验证按钮」的隐藏式门控 ——
-  //     用户可能手上已有验证码（上次流程/别的设备收到的），藏起来会让人无路可走。
-  //   背景：用户反馈「Loomy 短信登录看不到获取验证码按钮」—— 原实现把第一步做成了
-  //   ghost（透明底透明边框 = 一行灰字），同时把第二步做成 primary，主次正好相反。
+  // ★ 短信 pane 只留输入 + 辅助动作（发送验证码）；**提交动作**去 footer（见下方 primary）。
+  //   辅助动作是「本模式的第一步」，要有辨识度 → 用 ghost（卡内 ghost 已带边框，见 app.css），
+  //   不再与提交动作抢 primary。文案随 flow.sent 在「发送 / 重新发送」之间切换。
   const smsSent = flow.sent === true;
   const paneSms = aBox({
     anchor: "loomy-pane", anchorVal: "sms", cls: "auth-pane", hidden: mode !== "sms",
     inner: `${aInput({ id: "loomy-sms-phone", label: "手机号", placeholder: "11 位手机号", inputmode: "tel", autocomplete: "username" })}
-      ${aBtn(smsSent ? "重新发送验证码" : "发送验证码", "sms-send", { provider, tone: smsSent ? "ghost" : "primary" })}
-      ${aInput({ id: "loomy-sms-code", label: "验证码", placeholder: "6 位验证码", inputmode: "numeric", autocomplete: "one-time-code" })}
-      ${aBtn("验证并登录", "sms-submit", { provider, step: "sms-verify", mode: "sms", tone: smsSent ? "primary" : "ghost" })}`,
+      ${aBtn(smsSent ? "重新发送验证码" : "发送验证码", "sms-send", { provider, tone: "ghost" })}
+      ${aInput({ id: "loomy-sms-code", label: "验证码", placeholder: "6 位验证码", inputmode: "numeric", autocomplete: "one-time-code" })}`,
   });
 
   const paneWechat = aBox({
     anchor: "loomy-pane", anchorVal: "wechat", cls: "auth-pane", hidden: mode !== "wechat",
-    inner: `${aBtn("获取微信二维码", "wechat-start", { provider, mode: "wechat" })}
-      ${aQr({ anchorWrap: "loomy-qr-wrap", anchorImg: "loomy-qr", src: flow.qrUrl || "", hint: "扫码后在微信里确认登录" })}`,
+    inner: `${aQr({ anchorWrap: "loomy-qr-wrap", anchorImg: "loomy-qr", src: flow.qrUrl || "", hint: "扫码后在微信里确认登录" })}`,
   });
 
   const status = aStatus({ anchor: "loomy-status", text: flow.message || "", tone: flow.status === "failed" ? "danger" : "pending" });
+
+  /**
+   * ★ footer：按当前 mode 放该模式的**主动作**（2026-11-14 打磨 item ①）
+   *
+   * 为什么要搬：这张卡的按钮原先散在三个 pane 里，于是**没有 footer**；
+   * 而并排的导入卡（以及其他所有登录卡：oauth / device-code / paste-oauth / officeace…）
+   * 都在 footer 里放主动作。同一个弹层里左右两张卡「一个底部有操作条、一个没有」，
+   * 解剖不一致，并排看就是「怪」。
+   *
+   * 搬动前提（已逐条核对）：
+   *   ① 流程函数按 `data-act` + `.auth-modal` 包裹层上的 `data-provider` 取作用域，
+   *      不依赖按钮在哪个 pane → 搬到 footer 照样命中；
+   *   ② 这三个按钮本来就没有旧锚点属性（只有 data-act / data-provider / data-step / data-mode），
+   *      所以不存在「旧组件按锚点找不到按钮」的风险；
+   *   ③ 主按钮唯一性：一个 mode 只放一个 primary，body 里只剩 ghost 辅助动作。
+   */
+  const footerAction = mode === "sms"
+    ? primaryBtn("验证并登录", "sms-submit", `data-provider="${provider}" data-step="sms-verify" data-mode="sms"`)
+    : mode === "wechat"
+      ? primaryBtn("获取微信二维码", "wechat-start", `data-provider="${provider}" data-mode="wechat"`)
+      : primaryBtn("登录 Loomy", ACT_LOGIN_START, `data-provider="${provider}" data-step="password" data-mode="password"`);
 
   return loginCardShell({
     title: `${name} · 登录`,
@@ -660,6 +674,7 @@ function buildLoomy({ provider, flow = {} }) {
       ${paneWechat}
       ${status}
       ${hintBox({ lines: ["扫码后若提示未绑定手机号，按提示补一步绑定即可", "登录态由网关保存，无需重复登录"] })}`,
+    actions: footerAction,
   });
 }
 

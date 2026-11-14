@@ -139,6 +139,11 @@ protocol/kimi-desktop/evidence-bundle.json
 !scripts/check-regression.mjs
 # 回归护栏的浏览器档（需 preview + Chrome，不进 CI 但仍是仓库源码）。
 !scripts/check-regression-browser.mjs
+# 登录弹层结构契约（拦「渲染了但点了没反应 / 卡型与后端链路不符 / 卡内 ghost 认不出是按钮」，
+# 这三类都真机上复现过，且 HTML 断言之外还要对 CSS 断言）。
+!scripts/check-modal-smoke.mjs
+# 账号页行操作契约（拦「按钮渲染了但没有分派落点」这个 C3 清理时暴露的坑）。
+!scripts/check-accounts-actions.mjs
 # OpenDesign 导入行为断言（浏览器档，验 meta.session 真的进 body）。
 !scripts/check-opendesign-import.mjs
 # 生产冒烟（需 PROD_URL + Chrome，不进 CI）。

@@ -1,0 +1,569 @@
+#!/usr/bin/env node
+/**
+ * 登录弹层冒烟（无浏览器）—— 逐 provider 真实渲染卡片并断言结构契约。
+ *
+ * ── 为什么需要它
+ * 静态读代码只能发现「看起来对」。已发生两次线上反馈都属于「看起来对但点上去不对」：
+ *   · Loomy 三模式卡点 tab 没反应（卡没有 data-mc-provider / data-orca-card 外壳，
+ *     wire 的 login-mode 分支找不到它 → 静默无操作）
+ *   · 小浣熊/豆包卡渲染「生成二维码」，但后端根本不是扫码链路
+ * 本脚本把「卡 → 按钮 → 分派落点 → pane 切换 → 输入框 id」这条链子逐条断言出来。
+ *
+ * ── 运行（已挂 npm run check，也可单独跑）
+ *   node scripts/check-modal-smoke.mjs                # 全部 provider
+ *   node scripts/check-modal-smoke.mjs --provider=loomy
+ *   node scripts/check-modal-smoke.mjs --verbose      # 打印每张卡的 act 清单
+ * 退出码：0 = 全绿；1 = 有 FAIL。
+ *
+ * ── 手段
+ *  1. 直接 import 真实的 `loginCardFor(provider, flow)`（纯字符串生成，Node 可跑），
+ *     对每个 provider × 每个关键 flow 状态渲染一次。**断言的是真实产物**，不是复制的模板。
+ *  2. 从 wire 源码静态提取「act 白名单」与「每个 provider 分支里处理了哪些 act」，
+ *     与卡上实际输出的 data-act 求交集 —— 交集为空即「按钮没有落点」。
+ *  3. pane/tab 一致性：每个 tab 的 data-mode 必须有同名 pane，且恰好一个 pane 可见。
+ *  4. login-actions.js 里所有 `#id` 选择器必须有卡真的输出该 id（防「读不到输入框」）。
+ *  5. 卡型与后端链路：EXPECTED_KIND 表（人工审计结论）锁死，防止回归。
+ *  6-9. ④⑦⑧⑨ 是「视觉契约」断言：DOM 完全正确、HTML 断言看不见的那类缺陷
+ *     （卡内 ghost 认不出是按钮 / 卡头被 space-between 顶到两端 / 标题描述被默认 margin 撑开）。
+ */
+
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { dirname, join } from "node:path";
+
+import { loginCardFor, allLoginProviders, cardKindOf } from "../web/js/ui/auth-builders.js";
+import { providerMeta, API_KEY_ONLY, CUSTOM_FAMILIES } from "../web/js/data/channels.js";
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+const ARGS = process.argv.slice(2);
+const VERBOSE = ARGS.includes("--verbose");
+const ONLY = (ARGS.find((a) => a.startsWith("--provider=")) || "").split("=")[1] || "";
+
+const WIRE_SRC = readFileSync(join(ROOT, "web/js/ui/auth-modal-wire.js"), "utf8");
+const ACTIONS_SRC = readFileSync(join(ROOT, "web/js/accounts/login-actions.js"), "utf8");
+const APP_CSS_SRC = readFileSync(join(ROOT, "web/assets/app.css"), "utf8");
+
+const fails = [];
+const warns = [];
+const fail = (provider, rule, detail) => fails.push({ provider, rule, detail });
+const warn = (provider, rule, detail) => warns.push({ provider, rule, detail });
+
+// ════════════════════════════════════════════════════════════
+// 1. 从 wire 源码提取分派信息
+// ════════════════════════════════════════════════════════════
+
+/** act 白名单（wire 的 click 监听里那句 `if (![...].includes(act)) return;`） */
+function extractActWhitelist(src) {
+  const m = src.match(/if\s*\(!\[([^\]]*)\]\.includes\(act\)\)\s*return;/);
+  if (!m) return null;
+  return m[1].split(",").map((s) => s.trim().replace(/^["']|["']$/g, "")).filter(Boolean);
+}
+
+/** 在整份 wire 源码里，所有 `provider === "X"` / `.includes("X")` 的 provider 名 */
+function extractProviderNames(src) {
+  const out = new Set();
+  for (const m of src.matchAll(/provider\s*===\s*"([a-z0-9-]+)"/g)) out.add(m[1]);
+  for (const m of src.matchAll(/\[\s*"([a-z0-9-]+)"\s*[,\]]/g)) out.add(m[1]);
+  for (const m of src.matchAll(/provider\.startsWith\("([a-z0-9-]+)"\)/g)) out.add(m[1]);
+  return out;
+}
+
+/**
+ * 每个 provider 的专属分支里处理了哪些 act。
+ * 做法：定位 `provider === "X"`，取其后 1500 字符窗口，在该窗口里抓 `act === "Y"`。
+ * 窗口法会有少量漏抓（分支很长时），此时会退化成 WARN（见断言 C），不会误报成 FAIL。
+ */
+function extractActsByProvider(src) {
+  const map = new Map();
+  for (const m of src.matchAll(/provider\s*===\s*"([a-z0-9-]+)"/g)) {
+    const name = m[1];
+    const win = src.slice(m.index, m.index + 1500);
+    const acts = new Set();
+    for (const a of win.matchAll(/act\s*===\s*"([a-z0-9-]+)"/g)) acts.add(a[1]);
+    if (!map.has(name)) map.set(name, new Set());
+    for (const a of acts) map.get(name).add(a);
+  }
+  return map;
+}
+
+/**
+ * 「数组 includes」形态的分支：`if (["accio", "accio-cn", …].includes(provider)) { … act === "x" … }`
+ *
+ * ★ 为什么必须单独抓：paste-oauth 那四家（accio / accio-cn / antigravity / codearts）
+ *   在 wire 里**不是** `provider === "X"` 形式分派的，只认后者的提取会漏掉它们整段，
+ *   于是 `login-complete` 被报成「落点待确认」（r3 之前那批 WARN 就是它）。
+ *   窗口取 400 字符：paste-oauth 段本身约 150 字符，窗口再大就会吃到下一个分支的 act
+ *   （那只会让检查更宽松、更接近掩盖问题，所以刻意收窄）。
+ */
+function extractActsFromIncludes(src) {
+  const map = new Map();
+  for (const m of src.matchAll(/\[([^\]]+)\]\.includes\(provider\)/g)) {
+    const names = [...m[1].matchAll(/"([a-z0-9-]+)"/g)].map((x) => x[1]);
+    if (!names.length) continue;
+    const win = src.slice(m.index, m.index + 400);
+    const acts = new Set([...win.matchAll(/act\s*===\s*"([a-z0-9-]+)"/g)].map((x) => x[1]));
+    for (const n of names) {
+      if (!map.has(n)) map.set(n, new Set());
+      for (const a of acts) map.get(n).add(a);
+    }
+  }
+  return map;
+}
+
+/** 合并两种提取方式：某 provider 的 act 只要被任一条分支证实即可 */
+function mergeActMaps(...maps) {
+  const out = new Map();
+  for (const m of maps) {
+    for (const [k, v] of m) {
+      if (!out.has(k)) out.set(k, new Set());
+      for (const a of v) out.get(k).add(a);
+    }
+  }
+  return out;
+}
+
+/** FLOW_MODULES 的键：这些 provider 的落点在**动态加载的组件**里（不是 wire 的 provider 分支） */
+function extractFlowModuleProviders(src) {
+  const m = src.match(/const FLOW_MODULES = \{([\s\S]*?)\n\};/);
+  if (!m) return new Set();
+  const out = new Set();
+  for (const x of m[1].matchAll(/^\s*"?([a-z0-9-]+)"?\s*:/gm)) out.add(x[1]);
+  return out;
+}
+
+const ACT_WHITELIST = extractActWhitelist(WIRE_SRC);
+const WIRE_PROVIDERS = extractProviderNames(WIRE_SRC);
+const FLOW_MODULE_PROVIDERS = extractFlowModuleProviders(WIRE_SRC);
+const ACTS_BY_PROVIDER = mergeActMaps(
+  extractActsByProvider(WIRE_SRC),
+  extractActsFromIncludes(WIRE_SRC),
+);
+
+/** ③ 的验证统计（便于复核「WARN 是被证实了还是被跳过了」） */
+const actVerified = { providerBranch: 0, global: 0, includesOrGeneric: 0 };
+
+/**
+ * 全局（与 provider 无关）的 act 落点。
+ * 每条都对应 wire 里一段不依赖 provider 的处理，附出处以便复核。
+ */
+const GLOBAL_ACTS = new Map([
+  ["login-start", "A 类 isOauthProvider / B 类 kuku·cline / C 类多步 / 通用 startProviderLogin"],
+  ["login-mode", "wire 顶部 login-mode 分支（kimiwork/loomy 走状态，mc/orca 走 DOM）"],
+  ["import-submit", "wire 的通用导入分支"],
+  ["login-cancel", "wire 的通用取消分支"],
+  ["copy-device-code", "wire 的通用复制设备码分支"],
+]);
+
+/** wire 里确实提到过（任意位置）的 act —— 用于区分「漏写分支」与「拼错 act 名」 */
+function actMentionedAnywhere(act) {
+  return new RegExp(`"${act}"`).test(WIRE_SRC);
+}
+
+// ════════════════════════════════════════════════════════════
+// 2. 卡型 ↔ 后端链路（人工审计结论，锁死防回归）
+//    证据：server/api/login.js + remote-login.js 的 start 端点与 gateway/*.js
+// ════════════════════════════════════════════════════════════
+const EXPECTED_KIND = {
+  "codebuddy-cn": "oauth",
+  "codebuddy-intl": "oauth",
+  codex: "oauth",
+  claude: "oauth",
+  devin: "oauth",
+  "xiaohuanxiong": "oauth",          // authUrl + loopback 回调，非扫码（gw/xiaohuanxiong.js:473-476）
+  "grok": "device-code",
+  kimicode: "device-code",
+  muse: "device-code",
+  "cline-free": "device-code",
+  "cline-pass": "device-code",
+  minimax: "device-code",            // startMiniMaxLogin（官方设备码）
+  "doubao-work": "qr-poll",          // Passport get_qrcode
+  orcaterm: "orcaterm",              // 邮箱/微信/企业微信
+  kimiwork: "kimiwork",              // 扫码 + 短信
+  "autoclaw-cn": "sms-otp",
+  "autoclaw-global": "autoclaw",
+  monkeycode: "monkeycode",
+  "monkeycode-intl": "monkeycode-intl",
+  teleagent: "teleagent",
+  accio: "paste-oauth",
+  "accio-cn": "paste-oauth",
+  codearts: "paste-oauth",
+  antigravity: "paste-oauth",
+  officeace: "officeace-v2",
+  loomy: "loomy",
+  "zcode-bigmodel": "platform",
+  "zcode-zai": "platform",
+  "qoder-cn": "platform",
+  "qoder-intl": "platform",
+  trae: "platform",
+  "trae-intl": "platform",
+  catpaw: "platform",
+  dumate: "platform",
+  kuku: "platform",
+  // museweb：cardKindOf 返回 platform，但 loginCardFor 有**显式分支**把它渲染成
+  // 邮箱 OTP 卡（#museweb-email / #museweb-code）。所以这里按 cardKindOf 的真实值断言，
+  // 另外用内容断言确认它确实是 OTP 卡（见下方 ①b）。
+  museweb: "platform",
+};
+
+// ════════════════════════════════════════════════════════════
+// 3. HTML 小工具
+// ════════════════════════════════════════════════════════════
+const attrAll = (html, name) =>
+  [...html.matchAll(new RegExp(`\\b${name}(?:="([^"]*)")?`, "g"))].map((m) => m[1] ?? "");
+const actsIn = (html) => attrAll(html, "data-act").filter(Boolean);
+const hasAttr = (html, name) => new RegExp(`\\b${name}(?:[="\\s>])`).test(html);
+const idsIn = (html) => [...html.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]);
+
+/**
+ * 基础 flow 状态（与卡型无关的那些）。
+ * ★ 刻意**不**在这里塞 mode：每张多模式卡只认识**它自己**的 mode 集
+ *   （monkeycode 是 password/sms/wechat，orcaterm 是 email/wechat/wework）。
+ *   给 orcaterm 喂 mode="password" 会让它所有 pane 都 hidden →
+ *   报出「可见 pane=0 / 无主按钮」这种**假 FAIL**（首跑 r2 的 ②③ 就是这个问题）。
+ *   真正的 mode 列表由 statesFor() 从该卡渲染出的 tab 里读出来。
+ */
+const BASE_STATES = [
+  { label: "空", flow: {} },
+  { label: "pending", flow: { status: "pending", message: "等待扫码…" } },
+  { label: "failed", flow: { status: "failed", message: "上游拒绝", tone: "danger" } },
+  { label: "failed+qr", flow: { status: "failed", message: "失败", tone: "danger", qrUrl: "data:image/png;base64,AAAA" } },
+  { label: "pending+qr", flow: { status: "pending", message: "等待扫码…", qrUrl: "data:image/png;base64,AAAA" } },
+  { label: "pending+code", flow: { status: "pending", message: "在授权页输入设备码", userCode: "WDJB-MJHT" } },
+  { label: "success", flow: { status: "success", message: "登录成功", step: 2, tone: "success" } },
+  // ★ sent：buildSmsOtp 的「验证码输入框 + 验证并登录」由 flow.sent 门控
+  { label: "sent", flow: { sent: true } },
+  { label: "sent+pending", flow: { sent: true, status: "pending", message: "验证码已发送" } },
+];
+
+/**
+ * 该 provider 要测的全部状态 = 基础状态 + **它自己的** 每个 mode（含 sent 组合）。
+ * mode 列表从真实的 tab（data-act="login-mode" 的 data-mode）读出来，
+ * 这样也顺带验了「卡里声明的 mode 能被自己的渲染逻辑识别」。
+ */
+function statesFor(provider) {
+  const probe = loginCardFor(provider, {});
+  const modeList = [...new Set(
+    [...probe.matchAll(/data-act="login-mode"[^>]*data-mode="([^"]+)"/g)].map((m) => m[1]),
+  )];
+  const extra = [];
+  for (const m of modeList) {
+    extra.push({ label: `mode=${m}`, flow: { mode: m } });
+    extra.push({ label: `mode=${m}+sent`, flow: { mode: m, sent: true } });
+  }
+  return { states: [...BASE_STATES, ...extra], modeList };
+}
+
+/** 空元素：没有闭合标签，剥离时只删标签本身 */
+const VOID_TAGS = new Set(["img", "input", "br", "hr", "meta", "link", "source", "area", "base", "col", "embed", "track", "wbr"]);
+
+/**
+ * 去掉带 hidden 属性的整块元素。
+ *
+ * ★ 为什么要先剥再数主按钮：多模式卡的**隐藏 pane 里也有一个主按钮**，
+ *   用户根本看不到它。首跑 ⑤ 报的 49 处里，loomy / monkeycode / orcaterm
+ *   全是这一类 —— 按「可见内容里 ≤1 主按钮」才是用户真实看到的东西。
+ */
+function stripHiddenBlocks(html) {
+  let out = html;
+  for (;;) {
+    const m = /<([a-z][a-z0-9]*)\b[^>]*\shidden(?=[\s=>])[^>]*>/i.exec(out);
+    if (!m) return out;
+    const start = m.index;
+    const tag = m[1].toLowerCase();
+    if (VOID_TAGS.has(tag)) {
+      out = out.slice(0, start) + out.slice(start + m[0].length);
+      continue;
+    }
+    const re = new RegExp(`<${tag}\\b|</${tag}>`, "gi");
+    re.lastIndex = start;
+    let depth = 0;
+    let end = -1;
+    let mm;
+    while ((mm = re.exec(out))) {
+      if (mm[0].startsWith("</")) {
+        depth -= 1;
+        if (depth === 0) { end = mm.index + mm[0].length; break; }
+      } else {
+        depth += 1;
+      }
+    }
+    if (end < 0) return out;   // 结构异常：放弃剥离，保持原样（宁可少剥离也不要切坏）
+    out = out.slice(0, start) + out.slice(end);
+  }
+}
+
+/**
+ * 「tab 走状态驱动、卡内没有 pane」的 provider。
+ * 它们点 tab 的行为是「把 mode 落进登录状态 → 整卡重渲染」，
+ * 所以 pane 断言（④）不适用；改为断言 wire 里确实有对应的落状态分支。
+ */
+const STATE_DRIVEN_TAB_PROVIDERS = new Map([
+  ["kimiwork", "setKimiworkMode"],
+  ["loomy", "setLoomyMode"],
+]);
+
+// ════════════════════════════════════════════════════════════
+// 4. 逐 provider 断言
+// ════════════════════════════════════════════════════════════
+const providers = allLoginProviders().filter((p) => !ONLY || p === ONLY);
+const renderedIds = new Set();
+let totalStates = 0;
+const modeSummary = [];
+/** 出现过 ghost 按钮的 (provider, flow) —— 供 ⑦ 的 CSS 契约断言与覆盖度复核 */
+const ghostUsages = [];
+
+for (const provider of providers) {
+  // ① 卡型与后端链路一致
+  const kind = cardKindOf(provider);
+  const expect = EXPECTED_KIND[provider];
+  if (expect && kind !== expect) {
+    fail(provider, "① 卡型↔链路", `cardKindOf=${kind}，期望 ${expect}`);
+  }
+
+  // ①b 特例：museweb 的卡型虽然是 platform，但 loginCardFor 有显式分支把它渲染成
+  //     邮箱 OTP 卡；这里用内容断言把「渲染结果」也钉住（防止有人删掉那个分支后
+  //     cardKindOf 仍然「看起来对」）。
+  //     ★ 注意断言口径：邮箱输入框在任何状态下都应在；**验证码输入框由 flow.sent 门控**
+  //       （与 buildSmsOtp 一致），所以要在 sent 状态下断言，否则是脚本自己误报。
+  if (provider === "museweb") {
+    const base = loginCardFor(provider, {});
+    const afterSend = loginCardFor(provider, { sent: true, status: "pending" });
+    if (!/id="museweb-email"/.test(base)) {
+      fail(provider, "①b OTP 卡", "museweb 应渲染邮箱输入框（#museweb-email），实际没有");
+    }
+    if (!/id="museweb-code"/.test(afterSend)) {
+      fail(provider, "①b OTP 卡", "museweb 在 sent 状态下应渲染验证码输入框（#museweb-code），实际没有 → 用户无法完成登录");
+    }
+  }
+
+  // ② 各状态下渲染 + 基础形状（状态集按该卡自己的 mode 展开）
+  const { states, modeList } = statesFor(provider);
+  totalStates += states.length;
+  if (modeList.length) modeSummary.push(`${provider}:${modeList.join("/")}`);
+  for (const { label, flow } of states) {
+    const html = loginCardFor(provider, flow);
+
+    if (!html || !html.trim()) {
+      fail(provider, "② 渲染", `flow=${label} 时卡为空（loginCardFor 返回空串）`);
+      continue;
+    }
+    if (/undefined|null\b|\[object Object\]/.test(html)) {
+      fail(provider, "② 渲染", `flow=${label} 的 HTML 里出现 undefined/null/[object Object]`);
+    }
+    if (!hasAttr(html, "data-card-kind")) {
+      fail(provider, "② 渲染", `flow=${label} 缺 data-card-kind`);
+    }
+    // desc 必须存在且不是含糊占位
+    const desc = (html.match(/card__desc">([^<]*)</) || [])[1] || "";
+    if (!desc.trim() || desc.trim().length < 8) {
+      fail(provider, "② 渲染", `flow=${label} 的 card__desc 过短/为空：「${desc}」`);
+    }
+    // 按钮层级：**可见区域**内至多一个 primary（隐藏 pane 的按钮用户看不到，不计）
+    const visibleHtml = stripHiddenBlocks(html);
+    const primaryN = (visibleHtml.match(/btn--primary/g) || []).length;
+    if (primaryN > 1) {
+      fail(provider, "⑤ 按钮层级", `flow=${label} 可见区域出现 ${primaryN} 个主按钮（应 ≤1）`);
+    }
+    // 「可见区域没有主按钮」只在**不该没有**的时候提醒：
+    //   · 状态驱动型 tab 卡（kimiwork/loomy）跳过；
+    //   · 正展示着二维码（qr-frame__img 可见）时，主任务是扫码，帧内的 ghost「刷新」足够 → 跳过。
+    const showsQr = /qr-frame__img/.test(visibleHtml);
+    if (!/btn--primary/.test(visibleHtml) && actsIn(html).length > 0
+        && !STATE_DRIVEN_TAB_PROVIDERS.has(provider) && !showsQr) {
+      warn(provider, "⑤ 无主按钮", `flow=${label} 可见区域没有主按钮（可能全被 hidden 包住）`);
+    }
+    // 「没有按钮」= 用户无路可走（qr-poll 曾整片 actions 为空）
+    if (actsIn(html).length === 0) {
+      fail(provider, "⑤ 无可用按钮", `flow=${label} 卡上没有任何 data-act 按钮`);
+    }
+
+    // ⑦ 记录：可见区域里出现的 ghost 按钮（软断言用 —— 登录卡里的 ghost 必须「一眼能认出」）
+    for (const m of visibleHtml.matchAll(/<button[^>]*class="([^"]*btn--ghost[^"]*)"[^>]*>([^<]*)</g)) {
+      ghostUsages.push({ provider, flow: label, text: m[2].trim() || "(无文字)" });
+    }
+
+    for (const id of idsIn(html)) renderedIds.add(id);
+
+    // ③ 每个按钮都有落点
+    for (const act of actsIn(html)) {
+      if (!ACT_WHITELIST) {
+        warn(provider, "③ 白名单", "无法从 wire 提取 act 白名单（脚本需更新）");
+        break;
+      }
+      if (!ACT_WHITELIST.includes(act)) {
+        fail(provider, "③ 按钮无落点", `data-act="${act}" 不在 wire 的 act 白名单里`);
+        continue;
+      }
+      if (GLOBAL_ACTS.has(act)) { actVerified.global += 1; continue; }
+      const perProvider = ACTS_BY_PROVIDER.get(provider);
+      if (perProvider && perProvider.has(act)) { actVerified.providerBranch += 1; continue; }
+      // 走到这里说明该 act 的落点不在「全局」也不在「该 provider 的分支文本」里。
+      actVerified.includesOrGeneric += 1;
+      if (!ACTIONS_SRC.includes(act) && !actMentionedAnywhere(act)) {
+        fail(provider, "③ 按钮无落点", `data-act="${act}" 在 wire 与 login-actions 里都完全没出现（拼错或漏实现）`);
+      } else if (WIRE_PROVIDERS.has(provider) || FLOW_MODULE_PROVIDERS.has(provider)) {
+        warn(provider, "③ 分支文本未覆盖", `data-act="${act}"：该 provider 有 FLOW_MODULES / 独立分支，但静态窗口法未在其分支文本里看到这个 act（多为窗口截断或间接调用）`);
+      } else {
+        warn(provider, "③ 依赖通用调度", `data-act="${act}"：由 login-actions 的通用调度（startProviderLogin 等）处理，不在 wire 分支文本里`);
+      }
+    }
+
+    // ④ tab ↔ pane 一致性
+    const tabModes = [...html.matchAll(/data-act="login-mode"[^>]*data-mode="([^"]+)"/g)].map((m) => m[1]);
+    if (tabModes.length > 0) {
+      // (a) 状态驱动型（kimiwork / loomy）：卡里没有 pane，点 tab = 落状态 + 整卡重渲染。
+      //     断言 wire 里确实存在对应的落状态分支（否则又是「点了没反应」）。
+      const setter = STATE_DRIVEN_TAB_PROVIDERS.get(provider);
+      if (setter) {
+        const hasProviderBranch = new RegExp(`provider\\s*===\\s*"${provider}"`).test(WIRE_SRC);
+        if (!hasProviderBranch || !WIRE_SRC.includes(setter)) {
+          fail(provider, "④ tab 落状态分支", `该卡是状态驱动型（应调 ${setter}），但 wire 里查不到 provider === "${provider}" 分支或该函数名`);
+        }
+      } else {
+        // (b) pane 切换型（monkeycode / orcaterm）：tab 与 pane 必须一一对应，且恰好一个 pane 可见
+        const paneAttrs = [...html.matchAll(/data-([a-z0-9]+)-pane(?:="([^"]*)")?/g)]
+          .map((m) => ({ key: m[1], value: m[2] ?? "" }));
+        const paneValues = paneAttrs.map((p) => p.value);
+        for (const mode of tabModes) {
+          if (!paneValues.includes(mode)) {
+            fail(provider, "④ tab↔pane", `tab data-mode="${mode}" 找不到同名 pane（pane 值：${JSON.stringify(paneValues)}）`);
+          }
+        }
+        for (const v of paneValues) {
+          if (!tabModes.includes(v)) {
+            fail(provider, "④ tab↔pane", `pane "${v}" 没有对应 tab（tab：${JSON.stringify(tabModes)}）`);
+          }
+        }
+        const visible = [];
+        for (const m of html.matchAll(/<div class="[^"]*" data-[a-z0-9]+-pane="([^"]*)"(?:\s+hidden)?[^>]*>/g)) {
+          if (!/\bhidden\b/.test(m[0])) visible.push(m[1]);
+        }
+        if (visible.length !== 1) {
+          fail(provider, "④ tab↔pane", `可见 pane 数=${visible.length}（应恰好 1）：${JSON.stringify(visible)}`);
+        }
+        const onTab = (html.match(/class="chip is-on"[^>]*data-mode="([^"]+)"/) || [])[1];
+        if (onTab && visible.length === 1 && visible[0] !== onTab) {
+          fail(provider, "④ tab↔pane", `高亮 tab="${onTab}" 与可见 pane="${visible[0]}" 不一致`);
+        }
+        // pane 型卡必须能被 wire 的 login-mode 分支定位（只认它真正会找的外壳）
+        const resolvableByWire = hasAttr(html, "data-mc-provider") || hasAttr(html, "data-orca-card");
+        if (!resolvableByWire) {
+          fail(provider, "④ tab 卡外壳", "有 login-mode tab 且是 pane 型卡，但卡根既无 data-mc-provider 也无 data-orca-card，wire 的 login-mode 分支无法定位它（点了会静默无反应）");
+        }
+      }
+    }
+  }
+
+  if (VERBOSE) {
+    const html = loginCardFor(provider, {});
+    console.log(`  ${provider.padEnd(18)} kind=${String(kind).padEnd(13)} acts=[${[...new Set(actsIn(html))].join(", ")}]`);
+  }
+}
+
+// ════════════════════════════════════════════════════════════
+// ⑦ 软断言：登录卡里的 ghost 按钮必须「一眼能认出是按钮」
+//    背景：用户反馈「Loomy 短信登录看不到『获取验证码』按钮」——
+//    根因是卡内 ghost 是「透明底 + 透明边框」，在卡片里等于一行灰字，
+//    而登录卡里的 ghost 往往是**流程必需的第一步**。
+//    修法是在 CSS 里给 `.card--auth .btn--ghost` 补边框（见 app.css 的说明）。
+//    断言：只要有任何一张卡渲染出 ghost 按钮，app.css 就必须存在这条让其可辨识的规则；
+//    规则被删掉/被改回 transparent 就会在这里失败 —— 防回归。
+// ════════════════════════════════════════════════════════════
+if (ghostUsages.length > 0) {
+  const ruleBlock = (APP_CSS_SRC.match(/\.card--auth\s+\.btn--ghost\s*\{([^}]*)\}/) || [])[1];
+  if (!ruleBlock) {
+    fail("(css)", "⑦ ghost 可辨识", `${ghostUsages.length} 处登录卡按钮用 btn--ghost，但 app.css 里找不到 .card--auth .btn--ghost 规则（卡内 ghost 会退化成一行灰字）`);
+  } else if (/border-color:\s*transparent/.test(ruleBlock)) {
+    fail("(css)", "⑦ ghost 可辨识", ".card--auth .btn--ghost 的 border-color 是 transparent → 仍然认不出是按钮");
+  }
+  const uniq = [...new Set(ghostUsages.map((g) => `${g.provider}「${g.text}」`))];
+  console.log(`⑦ ghost 按钮覆盖：${ghostUsages.length} 处（${uniq.length} 种）—— 已由 .card--auth .btn--ghost 的边框规则兜住`);
+  if (VERBOSE) for (const g of uniq) console.log(`     ${g}`);
+} else {
+  warn("(css)", "⑦ ghost 可辨识", "没有任何卡渲染 ghost 按钮（该断言本次未起作用，属正常）");
+}
+
+// ════════════════════════════════════════════════════════════
+// ⑧ 卡头契约：带 logo 的卡头必须覆盖 .card__head 的 space-between
+//    背景：.card__head 原本是 `justify-content: space-between`（给「标题 + 右侧操作」用）。
+//    加 logo 时只写了 display/align-items/gap，对齐策略没覆盖 →
+//    logo 顶到最左、标题顶到最右，中间一片空白（用户截图反馈「很怪」）。
+//    这类「视觉契约」HTML 断言看不到，只能对着 CSS 断言 —— 所以在这里钉住。
+// ════════════════════════════════════════════════════════════
+{
+  const block = (APP_CSS_SRC.match(/\.card__head--with-logo\s*\{([^}]*)\}/) || [])[1];
+  if (!block) {
+    fail("(css)", "⑧ 卡头对齐", "app.css 里找不到 .card__head--with-logo 规则（带 logo 的卡头会退回 space-between → logo 与标题分居两端）");
+  } else if (!/justify-content:\s*flex-start/.test(block)) {
+    fail("(css)", "⑧ 卡头对齐", ".card__head--with-logo 没有 justify-content: flex-start → 会被 .card__head 的 space-between 影响，logo 与标题被顶到两端");
+  } else {
+    console.log("⑧ 卡头对齐：.card__head--with-logo 已覆盖为 flex-start（logo 与标题相邻）");
+  }
+}
+
+// ════════════════════════════════════════════════════════════
+// ⑨ 卡头行距契约：.card__titles 里的 h3/p 必须归零外边距
+//    背景：`.card__titles` 的设计是「两行紧贴、只隔 gap: 2px」，但标题是 <h3>、
+//    描述是 <p>，都带浏览器默认 margin(1em 0)；折叠后仍留 ~14px 的缝 →
+//    加 logo 后 logo 垂直居中正好落进缝里（用户截图反馈「还是很奇怪」）。
+//    ★ 只有登录/导入卡用 h3/p（全站其它卡头都是 <div>，本来就无外边距），
+//      所以这条规则的作用面就是这组卡 —— 断言它存在，防止被"顺手清理"。
+// ════════════════════════════════════════════════════════════
+if (/\.card__titles\s*>\s*h3\s*,\s*\n?\.card__titles\s*>\s*p\s*\{[^}]*margin:\s*0/.test(APP_CSS_SRC)
+    || /\.card__titles\s*>\s*h3[\s\S]{0,60}margin:\s*0/.test(APP_CSS_SRC)) {
+  console.log("⑨ 卡头行距：.card__titles 的 h3/p 已归零外边距（标题与描述紧贴）");
+} else {
+  fail("(css)", "⑨ 卡头行距", "app.css 没有归零 .card__titles 内 h3/p 的外边距 → 标题与描述会被默认 margin 撑开，logo 会落进缝里");
+}
+
+// ════════════════════════════════════════════════════════════
+// 5. login-actions 读的输入框 id 必须真实存在
+// ════════════════════════════════════════════════════════════
+const actionIds = [...new Set(
+  [...ACTIONS_SRC.matchAll(/(?:dom\.get|querySelector|closest)\(\s*"#([a-zA-Z0-9_-]+)"/g)].map((m) => m[1]),
+)];
+for (const id of actionIds) {
+  if (!renderedIds.has(id)) {
+    fail("(login-actions)", "⑥ 输入框 id", `login-actions.js 读 #${id}，但 36 张卡里没有任何一张输出这个 id`);
+  }
+}
+
+// ════════════════════════════════════════════════════════════
+// 6. 汇总
+// ════════════════════════════════════════════════════════════
+console.log(`\n登录弹层冒烟：${providers.length} 个 provider，共 ${totalStates} 次渲染（状态集按每张卡自己的 mode 展开）`);
+console.log(`多模式卡：${modeSummary.length ? modeSummary.join("  ") : "（无）"}`);
+console.log(`wire act 白名单（${ACT_WHITELIST ? ACT_WHITELIST.length : "?"} 项）：${ACT_WHITELIST ? ACT_WHITELIST.join(", ") : "提取失败"}`);
+console.log(`login-actions 读取的输入框 id：${actionIds.length} 个`);
+console.log(`③ 落点验证统计：全局 act ${actVerified.global} 处｜provider 分支 ${actVerified.providerBranch} 处｜其余待人工确认 ${actVerified.includesOrGeneric} 处`);
+console.log(`FLOW_MODULES 覆盖的 provider：${[...FLOW_MODULE_PROVIDERS].join(", ") || "（无）"}\n`);
+
+if (warns.length) {
+  console.log(`—— WARN（需人工确认，不算失败）：${warns.length}`);
+  const byKey = new Map();
+  for (const w of warns) {
+    const k = `${w.provider}｜${w.rule}`;
+    if (!byKey.has(k)) byKey.set(k, []);
+    byKey.get(k).push(w.detail);
+  }
+  for (const [k, ds] of byKey) console.log(`  ${k} — ${ds.slice(0, 3).join("；")}${ds.length > 3 ? ` …共 ${ds.length}` : ""}`);
+  console.log("");
+}
+
+if (fails.length) {
+  console.log(`★ FAIL：${fails.length}`);
+  const byRule = new Map();
+  for (const f of fails) {
+    if (!byRule.has(f.rule)) byRule.set(f.rule, []);
+    byRule.get(f.rule).push(f);
+  }
+  for (const [rule, list] of byRule) {
+    console.log(`\n  [${rule}] ${list.length} 处`);
+    for (const f of list) console.log(`    ${String(f.provider).padEnd(18)} ${f.detail}`);
+  }
+  console.log("");
+  process.exit(1);
+}
+
+console.log("✓ 全部通过：按钮有落点、tab 能切换、输入框 id 可读、卡型与链路一致。");
+process.exit(0);
