@@ -705,6 +705,12 @@ export async function callDoubaoWorkChat({ cookie, bodyBuffer, modelId, meta = {
     } catch { /* 兜底失败按原路径走 */ }
   }
 
+  // ★ 豆包 agent 透传模式（metadata.doubao_agent='1'）：工作模式任务经标准
+  //   OpenAI tool_calls 循环交给调用方执行（结果以 role=tool 消息回传续接）。
+  if (String(body?.metadata?.doubao_agent || "") === "1") {
+    return await doubaoAgentPassthrough({ cookie, body, meta, modelId });
+  }
+
   const model = resolveModel(modelId);
   const wantsStream = body.stream === true;
   const convKey = conversationKeyOf(body);
@@ -1544,6 +1550,8 @@ async function runTaskChat(cookie, meta, prompt, skillId, modelKey) {
   const workspace = join(tmpdir(), `doubao-work-task-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`);
   await mkdir(workspace, { recursive: true });
   const sandboxId = `sandbox-${Date.now().toString().replace("-", "")}${Math.random().toString(16).slice(2, 8)}`;
+  // workspace 记入会话状态(透传模式轮询上报时引用)
+  if (typeof session === "object" && session) session.workspace = workspace;
 
   // ── 工具通道辅助 ──
   const toolPost = (path, data) => directFetch(buildUpstreamUrl(`${WEB_BASE}${path}`, { cookie, deviceId: meta?.deviceId, webId: meta?.webId }), {
@@ -1835,6 +1843,337 @@ export async function doubaoWorkAutoTasks(cookie, meta = {}, { maxTasks = 3 } = 
   } catch (err) {
     return { ok: false, message: `每日任务失败：${String(err?.message || err).slice(0, 160)}`, tasks: results };
   }
+}
+
+// ════════════════════════════════════════════════════════════
+// 对外：豆包 agent 透传模式（标准 OpenAI tool_calls 循环）
+//
+// 触发：入站 metadata.doubao_agent='1'。与 CatPaw 适配同构的骨架：
+//   start 轮（任务 prompt，agent_mode=4 + 技能）→ SSE 转发正文/思考 →
+//   并行 fetch_agent_miss 轮询抓 agent 工具调用 → 记录+ack（**不本地执行**）→
+//   流结束/熔断后以 finish_reason=tool_calls 交付 → 调用方执行 → 以
+//   role=tool 消息 + 同 metadata 回传 → resume 轮（结果 upload_v2 回上游 →
+//   续聊消息推进）→ 循环直至 finish_reason=stop（会话清理）。
+//
+// 状态机（agentSessions，进程内）：convId → { agentId, sandboxId, beginSeq,
+//   seen:Set, toolMap:Map(msgId→{callId,name,input}), updatedAt }
+// ════════════════════════════════════════════════════════════
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const agentSessions = new Map(); // convId → 会话状态
+const AGENT_SESSION_TTL_MS = 6 * 60 * 60 * 1000; // 对齐上游 STREAM_TIMEOUT_CONTROL 6h
+
+function rememberAgentSession(convId, patch) {
+  if (!convId) return null;
+  const prev = agentSessions.get(convId) || { convId, beginSeq: 0, seen: new Set(), toolMap: new Map(), updatedAt: 0 };
+  const next = { ...prev, ...patch, convId, updatedAt: Date.now() };
+  agentSessions.set(convId, next);
+  if (agentSessions.size > 200) {
+    const now = Date.now();
+    for (const [k, v] of agentSessions) if (now - v.updatedAt > AGENT_SESSION_TTL_MS) agentSessions.delete(k);
+  }
+  return next;
+}
+
+function getAgentSession(convId) {
+  const hit = agentSessions.get(convId);
+  if (!hit) return null;
+  if (Date.now() - hit.updatedAt > AGENT_SESSION_TTL_MS) { agentSessions.delete(convId); return null; }
+  return hit;
+}
+
+/** 工具通道轮询的一次抓取：返回 { expired, calls: [{msgId, callId, name, input}] }。 */
+async function agentPollTools(cookie, meta, session) {
+  const bodyReq = { agent_id: session.agentId, agent_type: "1", limit: 100 }; // agent_type 必须字符串
+  if (session.beginSeq > 0) bodyReq.begin_seq = session.beginSeq;
+  const url = buildUpstreamUrl(EVENT_REPORT_URL.replace("/alice/ug/event/report", "/alice/office/tool_local/msg/fetch_agent_miss"), { cookie, deviceId: meta?.deviceId, webId: meta?.webId });
+  const res = await directFetch(url, {
+    method: "POST",
+    headers: webHeaders(cookie, { "Content-Type": "application/json", Accept: "application/json" }),
+    body: JSON.stringify(bodyReq),
+    signal: AbortSignal.timeout(20_000),
+  });
+  const payload = safeJson(await res.text());
+  if (Number(payload?.code) !== 0) return { expired: false, calls: [], error: String(payload?.message || payload?.msg || ("HTTP " + res.status)).slice(0, 120) };
+  const data = payload?.data && typeof payload.data === "object" ? payload.data : {};
+  if (data.expired === true) return { expired: true, calls: [] };
+  const calls = [];
+  const ackIds = [];
+  for (const m of Array.isArray(data.msgs) ? data.msgs : []) {
+    const msgId = String(m.msg_id || m.id || "");
+    if (m.seq ?? m.begin_seq) { const seq = Number(m.seq ?? m.begin_seq); if (seq > session.beginSeq) session.beginSeq = seq; }
+    if (msgId) ackIds.push(msgId);
+    if (session.seen.has(msgId)) continue;
+    if (msgId) session.seen.add(msgId);
+    const call = parseAgentToolCall(m);
+    if (call) {
+      calls.push({ msgId, ...call });
+      session.toolMap.set(msgId, { callId: call.callId, name: call.name, input: call.input });
+    }
+  }
+  if (ackIds.length) {
+    await toolChannelPost(cookie, meta, "/alice/office/tool_local/msg/ack", { msg_ids: ackIds }).catch(() => {});
+  }
+  return { expired: false, calls };
+}
+
+/** 工具通道 POST（独立于 toolPost，供透传段使用）。 */
+async function toolChannelPost(cookie, meta, path, data) {
+  const url = buildUpstreamUrl(`${WEB_BASE}${path}`, { cookie, deviceId: meta?.deviceId, webId: meta?.webId });
+  const res = await directFetch(url, {
+    method: "POST",
+    headers: webHeaders(cookie, { "Content-Type": "application/json", Accept: "application/json" }),
+    body: JSON.stringify(data),
+    signal: AbortSignal.timeout(20_000),
+  });
+  return safeJson(await res.text());
+}
+
+/** 工具结果回传：upload_tool_call_result_v2（失败回退 v1）+ msg/complete。 */
+async function agentUploadResult(cookie, meta, session, msgId, payload) {
+  const upBody = { sandbox_id: session.sandboxId || "sandbox-passthrough", tool_result: payload, device_id: meta?.deviceId || "" };
+  await toolChannelPost(cookie, meta, "/alice/office/tool_local/upload_tool_call_result_v2", upBody).catch(async () => {
+    await toolChannelPost(cookie, meta, "/alice/office/tool_local/upload_tool_call_result", upBody).catch(() => {});
+  });
+  if (msgId) await toolChannelPost(cookie, meta, "/alice/office/tool_local/msg/complete", { msg_id: msgId }).catch(() => {});
+}
+
+/** 解析 agent 消息里的工具调用（对齐 doubao2api tool_call.go 的容错字段序）。 */
+function parseAgentToolCall(m) {
+  if (!m || typeof m !== "object") return null;
+  const call = { msgId: String(m.msg_id || m.id || ""), callId: "", name: "", input: {} };
+  if (m.tool_call && typeof m.tool_call === "object") {
+    call.name = String(m.tool_call.name || m.tool_call.tool_name || "");
+    call.callId = String(m.tool_call.id || m.tool_call.call_id || m.tool_call.tool_call_id || "");
+    const a = m.tool_call.arguments;
+    call.input = a && typeof a === "object" ? a : (typeof a === "string" ? safeJson(a) || {} : {});
+  }
+  if (m.function && typeof m.function === "object") {
+    if (!call.name) call.name = String(m.function.name || "");
+    if (!Object.keys(call.input).length) call.input = typeof m.function.arguments === "string" ? safeJson(m.function.arguments) || {} : m.function.arguments || {};
+  }
+  if (!call.name) call.name = String(m.tool_name || m.name || m.tool || "");
+  if (!call.callId) call.callId = String(m.tool_call_id || m.call_id || "");
+  if (!Object.keys(call.input).length) {
+    for (const k of ["tool_input", "input", "arguments", "params", "args"]) {
+      if (m[k] !== undefined) { call.input = typeof m[k] === "string" ? safeJson(m[k]) || {} : m[k]; break; }
+    }
+  }
+  return call.name ? { callId: call.callId, name: call.name, input: call.input } : null;
+}
+
+/**
+ * 豆包 agent 透传主流程。
+ * 返回 { text, reasoning, toolCalls: [{id, name, arguments}], convId, agentId, done }。
+ * toolCalls 非空 = 本回合需要调用方执行后回传（role=tool 消息 + 同 metadata）。
+ */
+async function doubaoAgentTurn({ cookie, meta, prompt, skillId = 0, modelKey = "", session }) {
+  const body = buildDoubaoWorkTaskBody({ prompt, skillId, modelKey });
+  if (session?.convId) {
+    body.client_meta.conversation_id = session.convId;
+    body.client_meta.local_conversation_id = "";
+    body.option.need_create_conversation = false;
+    body.option.conversation_init_ext = undefined;
+    body.ext.sub_conv_firstmet_type = "0";
+  }
+  const url0 = buildUpstreamUrl(CHAT_URL, { cookie, deviceId: meta?.deviceId || session?.deviceId, webId: meta?.webId || session?.webId });
+  const u = new URL(url0);
+  u.searchParams.set("pc_version", TASK_PC_VERSION);
+  u.searchParams.set("doubao_pc_version", TASK_PC_VERSION);
+  u.searchParams.set("runtime_version", TASK_RUNTIME_VERSION);
+  const res = await directFetch(u.toString(), {
+    method: "POST",
+    headers: webHeaders(cookie, { "Content-Type": "application/json", Accept: "text/event-stream", "User-Agent": TASK_UA }),
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(480_000),
+  });
+  if (!res.ok) {
+    const t = await res.text().catch(() => "");
+    throw new Error(`HTTP ${res.status}：${t.slice(0, 150)}`);
+  }
+
+  const reader = res.body.getReader();
+  const dec = new TextDecoder();
+  let buf = "", text = "", reasoning = "", endType = 0, lastError = "";
+  let agentId = session?.agentId || "", convId = session?.convId || "";
+  let sandboxReported = false;
+  const toolCalls = [];
+  let stopPoll = { v: false };
+  let loopErr = "";
+
+  // 工具轮询：抓调用记录+ack（不本地执行——透传给调用方）
+  const runToolLoop = async (aid) => {
+    const report = await toolChannelPost(cookie, meta, "/alice/office/tool_local/sandbox_info_report", {
+      protocol_version: "v1.0.0",
+      agent_id: aid,
+      info: { agent_workspace: session.workspace || undefined, project_directory: session.workspace || undefined, local_skill_paths: [], available: true },
+    }).catch(() => null);
+    if (!report || Number(report.code) !== 0) {
+      logWarn("doubao-work", `agent 透传：沙箱上报失败（${JSON.stringify(report).slice(0, 120)}）——上游不下发工具调用`);
+      return;
+    }
+    const loopStart = Date.now();
+    while (!stopPoll.v && Date.now() - loopStart < 600_000) {
+      const page = await agentPollTools(cookie, meta, { ...session, agentId: aid, beginSeq: session?.beginSeq || 0 }).catch(() => null);
+      if (!page) { await sleep(1500); continue; }
+      if (page.expired) return;
+      if (page.error) { if (process.env.DOUBAO_WORK_TASK_DEBUG) console.error("[agent-debug] poll error:", page.error); await sleep(1500); continue; }
+      for (const c of page.calls) {
+        if (session) rememberAgentSession(convId || session.convId, { beginSeq: session.beginSeq, seen: session.seen, toolMap: session.toolMap, agentId: aid });
+        toolCalls.push({ id: c.callId || `call_${c.msgId}`, name: c.name, arguments: JSON.stringify(c.input || {}), msgId: c.msgId });
+        if (process.env.DOUBAO_WORK_TASK_DEBUG) console.error("[agent-debug] tool_call 抓到:", c.name, JSON.stringify(c.input).slice(0, 120));
+      }
+      if (page.calls.length) break; // 抓到即返回（交付给调用方）
+      await sleep(1200);
+    }
+  };
+
+  const takeText = (block) => {
+    if (!agentId) {
+      const m = block.match(/"agent_id":"?(\w+)/);
+      if (m) {
+        agentId = m[1];
+        if (!session) rememberAgentSession(convId, { agentId });
+        if (process.env.DOUBAO_WORK_TASK_DEBUG) console.error("[agent-debug] agent_id =", agentId.slice(0, 14));
+        session = session || rememberAgentSession(convId, { agentId });
+        runToolLoop(agentId).catch((e) => logWarn("doubao-work", `agent 工具轮询异常：${String(e?.message || e).slice(0, 150)}`));
+      }
+    }
+    if (!convId) {
+      const cm = block.match(/"conversation_id":\s*"?(\d{10,})"?/);
+      if (cm) { convId = cm[1]; if (session) session.convId = convId; }
+    }
+    for (const line of block.split("\n")) {
+      if (!line.startsWith("data:")) continue;
+      const raw = line.slice(5).trim();
+      if (!raw || raw === "{}") continue;
+      let j; try { j = JSON.parse(raw); } catch { continue; }
+      if (Number(j?.code) !== 0 && Number.isFinite(Number(j?.code)) && Number(j?.code) > 0) lastError = `${j.code}: ${String(j?.message || j?.msg || "")}`;
+      const blocks = [];
+      for (const patch of j?.patch_op || []) {
+        const b = patch?.patch_value?.content_block;
+        if (Array.isArray(b)) blocks.push(...b);
+      }
+      const direct = j?.content?.content_block;
+      if (Array.isArray(direct)) blocks.push(...direct);
+      for (const b of blocks) {
+        if (b?.block_type === 10000 && typeof b?.content?.text_block?.text === "string") text += b.content.text_block.text;
+        if (b?.block_type === 10040 && typeof b?.content?.text_block?.text === "string") reasoning += b.content.text_block.text;
+      }
+      if (typeof j?.text === "string" && j?._event === "CHUNK_DELTA") text += j.text;
+      if (j?._event === "SSE_REPLY_END" || j?.end_type !== undefined) endType = Number(j?.end_type ?? endType);
+    }
+  };
+
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, { stream: true });
+    let p;
+    while ((p = buf.indexOf("\n\n")) >= 0) {
+      const block = buf.slice(0, p); buf = buf.slice(p + 2);
+      takeText(block);
+    }
+  }
+  takeText(buf);
+  stopPoll.v = true;
+  if (lastError && !text) throw new Error(lastError);
+  if (session) rememberAgentSession(convId || session.convId, { agentId, convId });
+  return { text, reasoning, toolCalls, convId, agentId, endType };
+}
+
+/**
+ * 豆包 agent 透传主入口：start / resume 双模式，产出 OpenAI 兼容 Response。
+ * 返回 toolCalls 非空时 finish_reason=tool_calls（调用方执行后以 role=tool 回传续接）。
+ */
+async function doubaoAgentPassthrough({ cookie, body, meta, modelId }) {
+  if (!meta?.deviceId && !meta?.webId && cookie) {
+    try { const ctx = await webDeviceContext(cookie, meta); meta = { ...meta, deviceId: ctx.webId || meta?.deviceId, webId: ctx.webId || meta?.webId }; } catch { /* */ }
+  }
+  const messages = Array.isArray(body?.messages) ? body.messages : [];
+  const explicitConvId = typeof body?.metadata?.conversation_id === "string" ? body.metadata.conversation_id.trim() : "";
+  const session = explicitConvId ? getAgentSession(explicitConvId) : null;
+
+  // ── 轮次判定（CatPaw 同构）：末尾是 tool 结果 → resume；否则 start ──
+  const last = messages[messages.length - 1];
+  const isResume = last?.role === "tool" && session;
+  const skillId = Number(body?.metadata?.doubao_skill || 0) || 0;
+  const modelKey = String(body?.metadata?.doubao_model || "") || "";
+
+  let turn;
+  if (isResume) {
+    // 工具结果回传：upload_v2 + complete，然后发续聊消息推进 agent
+    const sessionRef = session;
+    const toolMsgs = messages.filter((m) => m?.role === "tool");
+    for (const tm of toolMsgs) {
+      const mapped = sessionRef.toolMap ? [...sessionRef.toolMap.entries()].find(([, v]) => v.callId === tm.tool_call_id) : null;
+      const msgId = mapped ? mapped[0] : "";
+      const meta2 = mapped ? mapped[1] : {};
+      await agentUploadResult(cookie, meta, sessionRef, msgId, {
+        ok: true,
+        tool_name: meta2.name || "tool",
+        tool_call_id: tm.tool_call_id || "",
+        result: { content: typeof tm.content === "string" ? tm.content : JSON.stringify(tm.content ?? "") },
+      });
+    }
+    const resumeText = toolMsgs.map((m) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content ?? ""))).join("\n");
+    turn = await doubaoAgentTurn({ cookie, meta, prompt: `工具执行结果：\n${resumeText}\n\n请基于以上工具结果继续完成任务。`, skillId, modelKey, session: sessionRef });
+  } else {
+    // start：取最后一条 user 消息作为任务 prompt
+    const lastUser = [...messages].reverse().find((m) => m?.role === "user");
+    const prompt = typeof lastUser?.content === "string" ? lastUser.content : textOfContent(lastUser?.content);
+    if (!prompt) throw new Error("请求缺少 user 消息");
+    turn = await doubaoAgentTurn({ cookie, meta, prompt, skillId, modelKey });
+    rememberAgentSession(turn.convId, { agentId: turn.agentId, deviceId: meta?.deviceId, webId: meta?.webId });
+  }
+
+  const hasCalls = turn.toolCalls.length > 0;
+  const finish = hasCalls ? "tool_calls" : "stop";
+  const id = `chatcmpl-${randomUUID().replace(/-/g, "").slice(0, 24)}`;
+  const created = Math.floor(Date.now() / 1000);
+  const modelName = body?.model || modelId || "doubao-agent";
+
+  // 会话清理：正常完成（无工具调用）时清空+归档（不留列表）
+  if (!hasCalls && turn.convId) {
+    for (const action of ["clear", "archive"]) {
+      await doubaoWorkConversationAction(cookie, meta, action, turn.convId).catch(() => {});
+    }
+    agentSessions.delete(turn.convId);
+  }
+
+  // ── 组 OpenAI SSE（CatPaw 同款两段 delta tool_calls）──
+  const encoder = new TextEncoder();
+  const sseChunk = (delta, finishReason = null) => `data: ${JSON.stringify({
+    id, object: "chat.completion.chunk", created, model: modelName,
+    ...(turn.convId ? { conversation_id: turn.convId } : {}),
+    choices: [{ index: 0, delta, finish_reason: finishReason }],
+  })}\n\n`;
+  const stream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(encoder.encode(sseChunk({ role: "assistant", content: "" })));
+      if (turn.reasoning) controller.enqueue(encoder.encode(sseChunk({ reasoning_content: turn.reasoning })));
+      if (turn.text) {
+        for (let i = 0; i < turn.text.length; i += 24) {
+          controller.enqueue(encoder.encode(sseChunk({ content: turn.text.slice(i, i + 24) })));
+        }
+      }
+      turn.toolCalls.forEach((call, index) => {
+        controller.enqueue(encoder.encode(sseChunk({ tool_calls: [{ index, id: call.id, type: "function", function: { name: call.name, arguments: "" } }] })));
+        if (call.arguments) controller.enqueue(encoder.encode(sseChunk({ tool_calls: [{ index, function: { arguments: call.arguments } }] })));
+      });
+      controller.enqueue(encoder.encode(sseChunk({}, finish)));
+      controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+      controller.close();
+    },
+  });
+  return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
+}
+
+function textOfContent(content) {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) return content.map((c) => (typeof c === "string" ? c : c?.text || "")).join("\n");
+  return "";
 }
 
 // ════════════════════════════════════════════════════════════
