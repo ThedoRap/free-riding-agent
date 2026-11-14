@@ -1804,8 +1804,18 @@ body.nav-open { overflow: hidden; }
 /* 登录卡 / 导入卡的头部带渠道 logo（loginCardShell 传 logo 时加这个修饰类）。
    ★ 用后代选择器而不是改 .card__head 本体：不带 logo 的卡片（分组卡、报表卡…）
      布局必须保持原样。gap 只在这个修饰类下生效，避免影响其它 card__head。 */
-.card__head--with-logo { display: flex; align-items: center; gap: var(--space-3); }
-.card__head--with-logo .card__titles { min-width: 0; }
+.card__head--with-logo {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  /* ★★ 必须覆盖 .card__head 的 `justify-content: space-between`（2026-11-14 用户截图反馈「很怪」）
+     只改 display/align-items/gap 的话，两端的对齐策略仍是 space-between →
+     logo 被顶到卡片最左、`.card__titles` 被顶到最右，中间空出一大片，
+     标题看起来像「飘在卡片中偏右」，与紧挨 logo 的预期完全不符。
+     带 logo 的头部只有一个正确排布：logo 在前，文字块紧跟其后并占满剩余宽度。 */
+  justify-content: flex-start;
+}
+.card__head--with-logo .card__titles { min-width: 0; flex: 1 1 auto; }
 
 /* chip 内的 logo 与文案（.chip 本体已在组件 6/17 定义） */
 .chip-logo {

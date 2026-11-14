@@ -650,7 +650,7 @@ function buildLoomy({ provider, flow = {} }) {
   const status = aStatus({ anchor: "loomy-status", text: flow.message || "", tone: flow.status === "failed" ? "danger" : "pending" });
 
   return loginCardShell({
-    title: `${name} · 自动登录`,
+    title: `${name} · 登录`,
     desc: "手机号密码 / 短信验证码 / 微信扫码",
     kind: "login",
     attrs: `data-loomy-card`,
