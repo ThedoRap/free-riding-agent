@@ -1,7 +1,7 @@
 import { createHash, randomUUID, randomBytes } from "node:crypto";
 import { directFetch } from "../net/direct-fetch.js";
-import { execFile } from "node:child_process";
 import { logInfo, logWarn } from "./logbuf.js";
+import { signAid, DOUBAO_APP_KEY } from "./doubao-aid-sign.js";
 
 /**
  * 豆包「工作模式」（Doubao Work）网页协议通道。
@@ -1106,8 +1106,11 @@ export function doubaoWorkFingerprint(cookie) {
 //       必须每跳带上已积累的 cookie 去请求下一跳。我们此前只在 confirmed 时收
 //       check 响应自己的 Set-Cookie —— 大概率收不全，账号虽有凭据但不可用。
 //
-//    另外两点也已对齐：⑥ 全程无需签名（a_bogus/msToken 不校验），
-//    DOUBAO_QR_SIGN_CMD 作为**可选增强**保留且默认不改变行为；
+//    另外两点也已对齐：⑥ **必须带 x-tt-passport-aid-sign 签名头**（2026-11-14 下午
+//    P0–P3 对照实验定案：无签名确认阶段恒 2156「服务繁忙」，三面无一幸免；
+//    带签名 confirmed 收票验证通过 —— 算法见 doubao-aid-sign.js，官方抓包向量
+//    逐位对拍 PASS。此前「全程无需签名」的结论只看了 SDK 的显式参数、漏了
+//    request 拦截器，已推翻）；
 //    ⑦ 每个扫码会话自己维护一份 cookie jar（csrf/ttwid 等前置 cookie 回跳链要带）。
 //    ⑧ 过期判定除状态枚举外，还认 description 里的 expired / 过期。
 //
@@ -1141,22 +1144,29 @@ export function doubaoWorkFingerprint(cookie) {
 //     login 按成功态收票（官方客户端成功判据是 confirmed，login 是同一状态机里的终态，
 //     实测少见，出现时收票并记一行日志，便于事后核对）。
 //
-//  ④ 「全程无需签名」结论不变：官方 Web 侧确实带 x-tt-passport-aid-sign（HMAC 派生，
-//     见 rea-doubao-qr/sdk/），但这条链路**不带也能出码/轮询**（本轮逐端点实测
-//     error_code=0）。DOUBAO_QR_SIGN_CMD 仍是「可选增强、默认不影响行为」。
+//  ④ 签名口径（2026-11-14 第二轮修正、第三轮实测定案）：官方 Web/客户端的
+//     x-tt-passport-aid-sign（HMAC 派生，rea-doubao-qr/sdk/aid-sign.mjs 与官方抓包
+//     逐位对拍）是 **SDK request 拦截器自动附加**的 —— 出码/轮询 error_code=0
+//     不代表确认环节放行，App 确认后 check_qrconnect 才暴露 2156。网关现已内置
+//     签名（DOUBAO_QR_AID_SIGN=0 关闭），旧的 DOUBAO_QR_SIGN_CMD/a_bogus 口子
+//     已删除（方向不对：a_bogus 是另一套体系，且本链路不校验）。
 //     ★ 逆向发现客户端另有 Ticket-Guard（bdticket.dll 只出现在 DoubaoWork_update\，
 //       当前运行版本不含）→ 上游一升级就可能开始要求该头，届时在这里补。
 // ════════════════════════════════════════════════════════════
 
 /**
- * 登录面 aid —— 默认「豆包工作电脑版」（逆向客户端得到的身份面）。
+ * 登录面 aid —— 默认 **497858（豆包 Web）**。
+ * ★ 2026-11-14 第三轮改口：P0–P3 对照实验里 confirmed 成功的全链路样本（P3）
+ *   用的是 497858；1044603（豆包工作电脑版）在无签名时代被怀疑过，但带签名后
+ *   的全链路验证只覆盖了 497858。按「成功样本优先」原则切默认，1044603 保留
+ *   为 DOUBAO_QR_AID 可选面（想用工作客户端身份面时再开）。
  * ★ 与聊天面 LOCAL_APP_ID（582478）**不是一套**：面不匹配只会让扫码确认时的授权
- *   文案/风险策略错位（出码本身两个面都能出）。
- *   DOUBAO_QR_AID 可覆盖；出码失败自动回落 QR_LOGIN_AID_FALLBACK。
+ *   文案/风险策略错位（出码本身多个面都能出）。
+ *   出码失败自动回落 QR_LOGIN_AID_FALLBACK。
  */
-const QR_LOGIN_AID = String(process.env.DOUBAO_QR_AID || "1044603").trim();
-/** 出码回落面：上一轮用的「豆包 Web」，上游若收紧 1044603 就退到它。 */
-const QR_LOGIN_AID_FALLBACK = String(process.env.DOUBAO_QR_AID_FALLBACK || "497858").trim();
+const QR_LOGIN_AID = String(process.env.DOUBAO_QR_AID || "497858").trim();
+/** 出码回落面：豆包 Web 不可用时退到它。 */
+const QR_LOGIN_AID_FALLBACK = String(process.env.DOUBAO_QR_AID_FALLBACK || "582478").trim();
 /** 扫码链路的 Referer / Origin / 回跳目标（对齐实测实现）。 */
 const QR_REFERER = `${WEB_BASE}/chat/login`;
 const QR_NEXT = WEB_BASE;
@@ -1197,15 +1207,15 @@ const QR_REQUIRED_COOKIES = [
 const QR_OPTIONAL_COOKIES = ["ttwid", "d_ticket", "s_v_web_id"];
 
 /**
- * 扫码链路 UA：对齐实测实现（豆包 PC 客户端 + Chromium 主版本）。
- * ★ 与聊天链路的 DEFAULT_UA 分开：登录面认的是客户端身份，实测实现整套头都用这个。
- *   仍可用 env 覆盖，便于跟随上游改版。
+ * 扫码链路 UA：**官网浏览器形态**（纯 Chrome，不带 Samantha 客户端后缀）。
+ * ★ 2026-11-14 改口：P0–P3 对照实验里 confirmed 成功的那条链路（verify/node-http-login.mjs
+ *   P3）用的就是纯 Chrome/147.0.0.0 —— 官网页面发起的 passport 请求本来就是浏览器 UA，
+ *   带客户端后缀反而是和成功样本不一致的地方。DOUBAO_QR_UA 可整串覆盖。
  */
-const QR_PC_VERSION = String(process.env.DOUBAO_QR_PC_VERSION || "2.32.5").trim();
 const QR_CHROMIUM_VERSION = String(process.env.DOUBAO_QR_CHROMIUM_VERSION || "147.0.7727.149").trim();
-const QR_UA = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 `
-  + `(KHTML, like Gecko) Chrome/${QR_CHROMIUM_VERSION.split(".")[0]} Safari/537.36 `
-  + `SamanthaDoubao/${QR_PC_VERSION}`;
+const QR_UA = String(process.env.DOUBAO_QR_UA || "").trim()
+  || `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 `
+  + `(KHTML, like Gecko) Chrome/${QR_CHROMIUM_VERSION.split(".")[0]}.0.0.0 Safari/537.36`;
 
 /**
  * 上游二维码有效期：**60 秒**（2026-11-14 实测）。
@@ -1272,18 +1282,28 @@ export function mapDoubaoQrStatus(raw) {
 
 /**
  * QR 链路请求头。
- * ★ csrf 非空时必须带 **头** `x-tt-passport-csrf-token`（实测：塞进 query 不生效）。
- *   Accept / Origin / Referer 全对齐实测实现。
+ * ★ csrf 非空时必须带 **头** `x-tt-passport-csrf-token`（实测：塞 query 不生效）。
+ * ★ aidSign 非空时带 `x-tt-passport-aid-sign`（2026-11-14 实测：缺它确认阶段恒 2156）。
+ * ★ sec-ch-ua / sec-fetch-* / agw-js-conv 按官网页面 P3 成功样本逐字保留
+ *   （样本里 sec-ch-ua 版本号是 157 而 UA 是 147 —— 官网 SDK 原样，勿"修正"成一致）。
  */
-function qrHeaders(csrf = "") {
+function qrHeaders(csrf = "", aidSign = "") {
   const h = {
     Accept: "application/json, text/plain, */*",
     "Accept-Language": "zh-CN,zh;q=0.9",
     "User-Agent": QR_UA,
     Referer: QR_REFERER,
     Origin: WEB_BASE,
+    "sec-ch-ua": '"Not-A.Brand";v="99", "Google Chrome";v="157", "Chromium";v="157"',
+    "sec-ch-ua-mobile": "?0",
+    "sec-ch-ua-platform": '"Windows"',
+    "sec-fetch-site": "same-origin",
+    "sec-fetch-mode": "cors",
+    "sec-fetch-dest": "empty",
+    "agw-js-conv": "str",
   };
   if (csrf) h["x-tt-passport-csrf-token"] = csrf;
+  if (aidSign) h["x-tt-passport-aid-sign"] = aidSign;
   return h;
 }
 
@@ -1351,8 +1371,8 @@ function mergeSetCookiesInto(cookies, res) {
  *
  * @returns {{ status: number, text: string, location: string }}
  */
-async function qrJarGet(cookies, url, { csrf = "", timeoutMs = 20_000 } = {}) {
-  const headers = qrHeaders(csrf);
+async function qrJarGet(cookies, url, { csrf = "", aidSign = "", timeoutMs = 20_000 } = {}) {
+  const headers = qrHeaders(csrf, aidSign);
   const jar = jarToHeader(cookies);
   if (jar) headers.Cookie = jar;
   const res = await directFetch(url, {
@@ -1361,6 +1381,10 @@ async function qrJarGet(cookies, url, { csrf = "", timeoutMs = 20_000 } = {}) {
     signal: AbortSignal.timeout(timeoutMs),
   });
   mergeSetCookiesInto(cookies, res);
+  // msToken：官网页面从响应头 X-Ms-Token 回收进 cookie（P3 成功样本链路自带这一步）。
+  //   它不随 Set-Cookie 下发，必须单独收；缺了会少一个风控支撑 cookie（P2 差分项）。
+  const msToken = res.headers.get("x-ms-token");
+  if (msToken) cookies.set("msToken", msToken);
   const text = await res.text();
   // ★ X-TT-TIMESTAMP 是**服务端时钟**（秒.毫秒）。上游的 expire_time 也是服务端口径，
   //   两者相减才是这张码真正还剩多少秒；本机时间不准时靠它纠偏。
@@ -1370,64 +1394,38 @@ async function qrJarGet(cookies, url, { csrf = "", timeoutMs = 20_000 } = {}) {
 }
 
 /**
- * 可选：外部签名命令（保留口子，**默认不启用**）。
+ * aid-sign 签名（2026-11-14 实测定案，覆盖旧「DOUBAO_QR_SIGN_CMD / a_bogus」口子）。
  *
- * ── 2026-11-14 口径修正（重要）
- *   这段注释此前写的是「无签名请求能出码、但 App 确认环节会被风控拒绝」，
- *   并据此把 `DOUBAO_QR_SIGN_CMD` 当成扫码能不能通的解法。按实测实现
- *   （doubao2api-hj/internal/qrlogin/qrlogin.go，README 明写「不实现任何签名」）
- *   对照后确认：**这条链路全程不需要 a_bogus / msToken / x-tt-passport-aid-sign**，
- *   之前「确认环节被拒」的真因是 aid 用错面 + 缺 CSRF 头 + cookie 只收了一跳
- *   （见本文件 QR 段顶部的 5 条差异）。
- *   所以这个口子降级为**试验性增强**：默认不配、行为与不配时完全一致；
- *   想试外部签名器时仍可用，但它不再是「扫码不通」的怀疑对象。
+ * ── 根因链（verify/ 目录的 P0–P3 对照实验，一天内两次推翻旧结论，记录在案）
+ *   上午第一轮把「登录不行」归因为 60 秒有效期（已修，仍成立）；随后现场扫码发现
+ *   确认阶段恒 `error_code=2156「服务繁忙」`，且**三种登录面（497858/582478/1044603）
+ *   无一幸免**。逐层加料对照（node-http-login.mjs）钉死：
+ *     P0 csrf+ttwid / P1 +伪造 s_v_web_id / P2 +浏览器头+msToken → 全部 2156 或 ec=7；
+ *     P3 再补 `x-tt-passport-aid-sign` 头 → **confirmed，收票验证通过**。
+ *   结论：官方 SDK（async_9695 的 request 拦截器 @129231）会自动给 passport 请求
+ *   附加 `x-tt-passport-aid-sign` 头 + `ts` query —— 上午逆向时只看了 QR API 的
+ *   显式参数，漏了拦截器层，才得出「全程无需签名」的错误结论（login-protocol.md
+ *   §7.1 的「未要求签名」仅指显式参数，被这次实验推翻）。
  *
- * ── 约定
- *   DOUBAO_QR_SIGN_CMD="node /opt/sign/a_bogus.js"（允许带参数，按空白切分）
- *   超时 3s；命令不存在 / 非零退出 / 超时 / 输出为空 → 一律**降级为不签名**并记 warn，
- *   绝不因为签名器坏了而让整个扫码流程报错。
- *   ★ 签名只覆盖 get_qrcode / check_qrconnect 两个端点（csrf_token 端点不带
- *     a_bogus——对齐实测实现；审计 P3-b 备注）。
+ * ── 本实现
+ *   算法与 appKey 在 ./doubao-aid-sign.js（官方抓包向量逐位对拍 PASS）。默认开启；
+ *   DOUBAO_QR_AID_SIGN=0 可关（排障逃生口，关了就会复现 2156）。
+ *   纯本地 HMAC 计算，无外部命令、无网络开销。csft_token / get_qrcode /
+ *   check_qrconnect **三个端点全签**（P3 成功样本三处都带）。
  */
-const QR_SIGN_CMD = String(process.env.DOUBAO_QR_SIGN_CMD || "").trim();
-const QR_SIGN_TIMEOUT_MS = 3000;
+const QR_AID_SIGN_ENABLED = String(process.env.DOUBAO_QR_AID_SIGN ?? "1").trim() !== "0";
 
-function runQrSign(url) {
-  if (!QR_SIGN_CMD) return Promise.resolve("");
-  const parts = QR_SIGN_CMD.split(/\s+/).filter(Boolean);
-  const file = parts.shift();
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = (v) => { if (!settled) { settled = true; resolve(v); } };
-    try {
-      const child = execFile(file, parts, { timeout: QR_SIGN_TIMEOUT_MS, maxBuffer: 64 * 1024 }, (err, stdout) => {
-        if (err) {
-          logWarn("doubao-work", `DOUBAO_QR_SIGN_CMD 执行失败，降级为无签名请求：${err.message}`);
-          finish("");
-          return;
-        }
-        finish(String(stdout || "").trim());
-      });
-      // stdin 传完整 URL（参考实现同约定）；命令不读 stdin 也能正常工作
-      // ★ 先挂 error 监听再写：命令若立刻退出（不读 stdin / 秒退），write 会触发
-      //   EPIPE 且**没有监听器时 Node 直接抛未捕获异常、把进程打挂**。
-      child.stdin?.on("error", () => { /* 命令不读 stdin 或提前退出：忽略 EPIPE */ });
-      child.stdin?.end(url);
-    } catch (err) {
-      logWarn("doubao-work", `DOUBAO_QR_SIGN_CMD 无法启动，降级为无签名请求：${err?.message || err}`);
-      finish("");
-    }
-  });
-}
-
-/** 按需追加 a_bogus；没配签名命令时原样返回（保持现状行为）。 */
-async function signedQrUrl(base, extra = {}, aid = QR_LOGIN_AID) {
+/**
+ * 生成带签名的端点 URL。
+ * @returns {{ url: string, signHeader: string }} url 已追加 ts；signHeader 空串表示未签名
+ */
+function signedQrUrl(base, extra = {}, aid = QR_LOGIN_AID) {
   const raw = buildQrUrl(base, extra, aid);
-  const sig = await runQrSign(raw);
-  if (!sig) return raw;
+  if (!QR_AID_SIGN_ENABLED) return { url: raw, signHeader: "" };
+  const signed = signAid({ appKey: DOUBAO_APP_KEY, aid, path: new URL(raw).pathname });
   const u = new URL(raw);
-  u.searchParams.set("a_bogus", sig);
-  return u.toString();
+  u.searchParams.set("ts", signed.ts);
+  return { url: u.toString(), signHeader: signed.sign };
 }
 
 /**
@@ -1442,10 +1440,10 @@ async function signedQrUrl(base, extra = {}, aid = QR_LOGIN_AID) {
 async function ensureQrCsrf(sess) {
   const cached = sess.cookies.get("passport_csrf_token");
   if (cached) return cached;
-  const url = `${QR_CSRF_URL}?aid=${sess.aid || QR_LOGIN_AID}`;
+  const { url, signHeader } = signedQrUrl(QR_CSRF_URL, {}, sess.aid || QR_LOGIN_AID);
   let res;
   try {
-    res = await qrJarGet(sess.cookies, url);
+    res = await qrJarGet(sess.cookies, url, { aidSign: signHeader });
   } catch (err) {
     throw new Error(`获取 CSRF 失败：${err?.message || err}。扫码确认失败请改用 Cookie 导入`);
   }
@@ -1462,6 +1460,25 @@ async function ensureQrCsrf(sess) {
   }
   sess.cookies.set("passport_csrf_token", token);
   return token;
+}
+
+/**
+ * 伪造 s_v_web_id（设备指纹 cookie）进会话 jar —— P0–P3 对照实验的必要项。
+ *
+ * ★ 2026-11-14 定案：确认阶段的 ec=2156「服务繁忙」是**缺设备指纹**层面的拒绝。
+ *   对照证据（verify/node-http-login.mjs）：
+ *     P0 csrf+ttwid（无 s_v_web_id、无签名）          → scanned 后恒 2156
+ *     P1 +伪造 s_v_web_id（仍无签名）                 → scanned 后变 ec=7（层级变了）
+ *     P3 +伪造 s_v_web_id + msToken + 浏览器头 + 签名 → confirmed 收票成功
+ *   s_v_web_id 是**客户端自造格式** `verify_<8位小写>_<36位混合>`（总长 52），
+ *   伪造即可被上游接受（P1/P3 用伪造值走通了风控分级）。真实值在登录回跳链上
+ *   会由上游下发覆盖（mergeSetCookiesInto 按 Map.set 覆盖同名）。
+ */
+function fakeQrSvWebId() {
+  const a = "abcdefghijklmnopqrstuvwxyz0123456789";
+  const b = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+  const pick = (set, n) => Array.from({ length: n }, () => set[Math.floor(Math.random() * set.length)]).join("");
+  return `verify_${pick(a, 8)}_${pick(b, 36)}`;
 }
 
 /**
@@ -1623,6 +1640,11 @@ function qrExpired(sess) {
  */
 async function issueQr(sess, { reason = "init" } = {}) {
   sess.csrf = sess.csrf || await ensureQrCsrf(sess);
+  // 设备指纹 s_v_web_id：jar 里没有就预置伪造值（2156 根因，见 fakeQrSvWebId 注释）。
+  // 放在最前：csrf / get_qrcode / check 的每一跳都要带着它。
+  if (!sess.cookies.get("s_v_web_id")) {
+    sess.cookies.set("s_v_web_id", fakeQrSvWebId());
+  }
   // 每个会话补一次 ttwid（尽力而为：失败只记日志，绝不阻断出码）。
   // 放在出码前，这样它先于登录回跳链进 jar，收票时能一起带上。
   if (!sess.ttwidTried) {
@@ -1634,10 +1656,10 @@ async function issueQr(sess, { reason = "init" } = {}) {
 
   let lastError = "";
   for (const aid of aids) {
-    const url = await signedQrUrl(QR_GET_URL, {}, aid);
+    const { url, signHeader } = signedQrUrl(QR_GET_URL, {}, aid);
     let res;
     try {
-      res = await qrJarGet(sess.cookies, url, { csrf: sess.csrf, timeoutMs: QR_ISSUE_TIMEOUT_MS });
+      res = await qrJarGet(sess.cookies, url, { csrf: sess.csrf, aidSign: signHeader, timeoutMs: QR_ISSUE_TIMEOUT_MS });
     } catch (err) {
       lastError = `请求豆包二维码失败：${err?.message || err}`;
       logWarn("doubao-work", `扫码 get_qrcode 网络失败（aid=${aid}，${reason}）：${err?.message || err}`);
@@ -1795,10 +1817,10 @@ export async function pollDoubaoWorkQr(flowId) {
 
   // CSRF 已在出码时存进会话 jar；万一缺失（例如重启后复用会话）这里补取一次
   const csrf = sess.csrf || await ensureQrCsrf(sess);
-  const url = await signedQrUrl(QR_CHECK_URL, { token: sess.token }, sess.aid);
+  const { url, signHeader } = signedQrUrl(QR_CHECK_URL, { token: sess.token }, sess.aid);
   let res;
   try {
-    res = await qrJarGet(sess.cookies, url, { csrf });
+    res = await qrJarGet(sess.cookies, url, { csrf, aidSign: signHeader });
   } catch (err) {
     // 网络抖动：不判死，交给 login-poller 的重试
     throw new Error(`扫码状态查询失败：${err?.message || err}`);
@@ -1850,8 +1872,9 @@ export async function pollDoubaoWorkQr(flowId) {
   if (/服务繁忙|重启客户端|重装后重试|\brisk\b|风控/i.test(riskHint)) {
     qrSessions.delete(key);
     throw new Error(
-      "豆包暂不接受本次扫码确认（上游风控拒绝）。请改用下方「粘贴 Cookie 导入」，"
-      + "或配置 DOUBAO_QR_SIGN_CMD 环境变量接入外部签名后重试",
+      "豆包暂不接受本次扫码确认（上游 ec=2156「服务繁忙」；2026-11-14 实测根因是缺 "
+      + "x-tt-passport-aid-sign 签名，网关已内置签名，若仍出现请检查 DOUBAO_QR_AID_SIGN "
+      + "是否被关闭）。请改用下方「粘贴 Cookie 导入」",
     );
   }
   // ★ redirect_url 只**留在会话里给收票用**，不再塞进 message：
