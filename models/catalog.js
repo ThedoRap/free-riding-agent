@@ -583,7 +583,7 @@ export function catalogForApi({ activeProviders = null } = {}) {
           name: model.name,
           channels: [channel],
           ...(model.format ? { format: model.format } : {}),
-    ...(model.betaApi === true ? { betaApi: true } : {}),
+          ...(model.betaApi === true ? { betaApi: true } : {}),
           ...(model.rateMultiplier !== undefined ? { rateMultiplier: model.rateMultiplier } : {}),
           ...(model.planCostRatio !== undefined ? { planCostRatio: model.planCostRatio } : {}),
           ...(model.costMultiplier !== undefined ? { costMultiplier: model.costMultiplier } : {}),
@@ -598,6 +598,14 @@ export function catalogForApi({ activeProviders = null } = {}) {
           ...(model.accessLevel ? { accessLevel: model.accessLevel } : {}),
           ...(model.locked === true ? { locked: true } : {}),
           ...(model.isFree !== undefined ? { isFree: Boolean(model.isFree) } : {}),
+          // ★ 窗口 / 输出上限 / 视觉：**静态**条目此前被这段白名单丢掉（只有动态刷新
+          //   那条白名单保留，见上方 applyDynamicProviderModels）。于是静态表里写了的
+          //   渠道（如 dumate 手写的 contextWindow）对外看不到 —— 与「凡是 UI/客户端
+          //   要读的字段都必须保留」同一类缺陷。这里补齐，两条路径口径一致。
+          ...(model.contextWindow > 0 ? { contextWindow: Number(model.contextWindow) } : {}),
+          ...(model.maxInputTokens > 0 ? { maxInputTokens: Number(model.maxInputTokens) } : {}),
+          ...(model.maxOutputTokens > 0 ? { maxOutputTokens: Number(model.maxOutputTokens) } : {}),
+          ...(model.supportsImages ? { supportsImages: true } : {}),
         });
       }
     }
