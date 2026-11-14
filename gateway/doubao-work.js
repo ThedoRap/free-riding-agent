@@ -50,6 +50,8 @@ import { signAid, DOUBAO_APP_KEY } from "./doubao-aid-sign.js";
 const WEB_BASE = "https://www.doubao.com";
 const CHAT_URL = `${WEB_BASE}/chat/completion`;
 const QUOTA_URL = `${WEB_BASE}/alice/commerce/sale/subscription/quota/summary/`;
+/** 套餐/会员轴（订阅后这里才会出现套餐窗口；GitHub 口径：summary 无窗口时回落这里）。 */
+const OVERVIEW_URL = `${WEB_BASE}/alice/commerce/sale/subscription/overview/`;
 const CHECKIN_URL = `${WEB_BASE}/alice/ug/campaign/landing/checkin`;
 
 /**
@@ -940,6 +942,26 @@ export async function doubaoWorkBalance(cookie, meta = {}) {
     }
     const out = { total: 0, used: 0, groups: [] };
     if (payload?.data) collectQuota(payload.data, out);
+    // ★ 双轴额度（2026-11-15，对齐 GitHub live 口径）：豆包有「积分」与「套餐/会员」
+    //   两种模式——summary 是积分轴；订阅套餐的账号在 overview(product_line=membership)
+    //   才会出现套餐窗口（同为 window_limits 形状）。summary 无窗口时回落 overview，
+    //   两种模式的账号都能覆盖；两边都有数据时以 summary 为准（免费号两轴同值）。
+    if (out.groups.length === 0) {
+      try {
+        const ovRes = await directFetch(buildUpstreamUrl(OVERVIEW_URL, { cookie, deviceId: meta?.deviceId, webId: meta?.webId }), {
+          method: "POST",
+          headers: webHeaders(cookie, { "Content-Type": "application/json", Accept: "application/json" }),
+          body: JSON.stringify({ product_line: "membership" }),
+          signal: AbortSignal.timeout(20_000),
+        });
+        const ovText = await ovRes.text();
+        const ovPayload = ovRes.ok ? JSON.parse(ovText) : null;
+        if (ovPayload?.data) collectQuota(ovPayload.data, out);
+        if (out.groups.length > 0) logInfo("doubao-work", "额度积分轴为空，已回落套餐轴（overview/membership）");
+      } catch {
+        // overview 失败不掩盖 summary 的结果：照常返回（可能仍是空组）
+      }
+    }
     const remaining = Math.max(0, out.total - out.used);
     const percent = out.total > 0 ? Math.round((out.used / out.total) * 1000) / 10 : 0;
     return {
