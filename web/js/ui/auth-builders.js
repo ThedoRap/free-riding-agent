@@ -354,10 +354,17 @@ function buildKimiwork({ provider, flow = {} }) {
     inputmode: "numeric",
   })}`;
 
+  // 短信模式的主次按 flow.sent 排（与 buildLoomy 同一规则）：
+  //   未发码 → 「发送验证码」primary；已发码 → 「验证并登录」primary + 「重新发送验证码」ghost。
+  //   两个按钮始终都在（不隐藏），避免「手上已有验证码却找不到验证入口」。
+  const smsSent = flow.sent === true;
   const actions = mode === "qr"
     ? (flow.qrUrl ? "" : primaryBtn("生成二维码", "login-start", `data-provider="${provider}"`))
-    : `${primaryBtn("发送验证码", "sms-send", `data-provider="${provider}"`)}
-       ${ghostBtn("验证并登录", "sms-submit", `data-provider="${provider}"`)}`;
+    : (smsSent
+      ? `${primaryBtn("验证并登录", "sms-submit", `data-provider="${provider}"`)}
+       ${ghostBtn("重新发送验证码", "sms-send", `data-provider="${provider}"`)}`
+      : `${primaryBtn("发送验证码", "sms-send", `data-provider="${provider}"`)}
+       ${ghostBtn("验证并登录", "sms-submit", `data-provider="${provider}"`)}`);
 
   // ★ 状态字段契约同 buildOAuth（审计 P1-2）：flow.status 是枚举
   //   （"" | "pending" | "success" | "failed"），flow.message 才是文案。
@@ -618,12 +625,20 @@ function buildLoomy({ provider, flow = {} }) {
       ${aBtn("登录 Loomy", ACT_LOGIN_START, { provider, step: "password", mode: "password" })}`,
   });
 
+  // ★ 短信 pane 的主次按「发过码没有」排（flow.sent）：
+  //   未发码 → 「发送验证码」是主按钮（这是流程第一步，必须是眼前最显眼的动作）；
+  //   已发码 → 「验证并登录」升为主按钮，「重新发送验证码」降为 ghost（此时它才是重复动作）。
+  //   ★ 两个按钮**始终都在**：不做「未发码就藏掉验证按钮」的隐藏式门控 ——
+  //     用户可能手上已有验证码（上次流程/别的设备收到的），藏起来会让人无路可走。
+  //   背景：用户反馈「Loomy 短信登录看不到获取验证码按钮」—— 原实现把第一步做成了
+  //   ghost（透明底透明边框 = 一行灰字），同时把第二步做成 primary，主次正好相反。
+  const smsSent = flow.sent === true;
   const paneSms = aBox({
     anchor: "loomy-pane", anchorVal: "sms", cls: "auth-pane", hidden: mode !== "sms",
     inner: `${aInput({ id: "loomy-sms-phone", label: "手机号", placeholder: "11 位手机号", inputmode: "tel", autocomplete: "username" })}
-      ${aBtn("发送验证码", "sms-send", { provider, tone: "ghost" })}
+      ${aBtn(smsSent ? "重新发送验证码" : "发送验证码", "sms-send", { provider, tone: smsSent ? "ghost" : "primary" })}
       ${aInput({ id: "loomy-sms-code", label: "验证码", placeholder: "6 位验证码", inputmode: "numeric", autocomplete: "one-time-code" })}
-      ${aBtn("验证并登录", "sms-submit", { provider, step: "sms-verify", mode: "sms" })}`,
+      ${aBtn("验证并登录", "sms-submit", { provider, step: "sms-verify", mode: "sms", tone: smsSent ? "primary" : "ghost" })}`,
   });
 
   const paneWechat = aBox({

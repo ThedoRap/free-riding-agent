@@ -338,7 +338,11 @@ export async function sendLoomySmsCode(ctx) {
   if (!phone) { toast.error("请输入手机号"); return { ok: false }; }
   try {
     const data = await apiPost("/api/accounts/loomy/sms/send", { phone, relayId: currentLoginRelayId() });
-    setLogin("loomy", { status: "pending", message: "验证码已发送", msgid: data.msgid, phone });
+    // ★ sent: true 让卡片的「第一步/第二步」主次随之切换：
+    //   buildLoomy 用 flow.sent 决定「发送验证码」与「验证并登录」谁是主按钮。
+    //   不写这个标记的话，卡上永远是「发送」为主、「验证」为次 ——
+    //   用户发完码后反而找不到该点的按钮（占位提示：这也是「看不到获取验证码按钮」的另一半）。
+    setLogin("loomy", { status: "pending", message: "验证码已发送", msgid: data.msgid, phone, sent: true });
     toast.success("验证码已发送");
     return { ok: true };
   } catch (err) {
@@ -509,7 +513,8 @@ export async function sendKimiworkSms(ctx) {
   if (!phone) { toast.error("请输入手机号"); return { ok: false }; }
   try {
     await apiPost("/api/accounts/kimiwork/sms/send", { phone, relayId: currentLoginRelayId() });
-    setLogin("kimiwork", { mode: "sms", status: "pending", message: "验证码已发送", phone });
+    // sent: true → buildKimiwork 把「验证并登录」升为主按钮、「重新发送」降为次（同 loomy）
+    setLogin("kimiwork", { mode: "sms", status: "pending", message: "验证码已发送", phone, sent: true });
     toast.success("验证码已发送");
     return { ok: true };
   } catch (err) {
