@@ -493,16 +493,35 @@ function buildMonkeycode({ provider, flow = {} }) {
     inner: `${aInput({ id: `mc-phone-${provider}`, anchor: "mc-phone", label: "手机号", placeholder: "11 位手机号", inputmode: "tel", autocomplete: "tel", provider })}
       ${aBtn("发送短信验证码", "sms-send", { anchor: "mc-sms-send", provider, tone: "ghost" })}
       ${aInput({ id: `mc-sms-code-${provider}`, anchor: "mc-sms-code", label: "短信验证码", placeholder: "6 位验证码", inputmode: "numeric", provider })}
-      ${aBtn("验证并加入账号池", "sms-submit", { anchor: "mc-sms-submit", provider })}
       ${aStatus({ anchor: "mc-sms-status" })}`,
   });
 
   const paneWechat = aBox({
     anchor: "mc-pane", anchorVal: "wechat", cls: "auth-pane", hidden: mode !== "wechat",
-    inner: `${aBtn("获取微信二维码", "wechat-start", { anchor: "mc-wechat-start", provider })}
-      ${aQr({ anchorWrap: "mc-qr-wrap", anchorImg: "mc-qr", hint: "扫码后在微信里确认登录" })}
+    inner: `${aQr({ anchorWrap: "mc-qr-wrap", anchorImg: "mc-qr", hint: "扫码后在微信里确认登录" })}
       ${aStatus({ anchor: "mc-wechat-status" })}`,
   });
+
+  /**
+   * ★ footer：按当前 mode 放该模式的**主动作**（2026-11-14 打磨 item ①，与 loomy 同一套路）
+   *
+   * 原先：footer 恒为「登录并加入账号池」，而 sms / wechat 两个 pane 各自还带一个 primary，
+   * 于是 footer 只能用 `tone: mode === "password" ? "primary" : "ghost"` 打补丁来躲
+   * 「可见区 2 个主按钮」—— 那条三元本身就是「卡片缺 footer 语义」留下的痕迹。
+   * 现在主动作全部集中到 footer 且随 mode 切换，补丁可以删掉，每个 mode 恰好一个 primary。
+   *
+   * ★ 锚点必须随按钮搬（这三个锚点是在跑的流程真读的）：
+   *   mc-submit        ← monkeycode-login.js:97  密码登录期间禁用/恢复按钮
+   *   mc-sms-submit    ← monkeycode-login.js:138 短信验证期间禁用/恢复
+   *   mc-wechat-start  ← （本轮保留绑定；扫码流程自身用模块级 wechatBusy 守卫，不读该锚点）
+   *   这些查找都发生在**各自模式内**，而 footer 在对应模式下恰好携带对应锚点 → 不会落空；
+   *   即便落空也不崩：dom-adapter.js:66 的 setDisabled 有 null 保护。
+   */
+  const footerAction = mode === "sms"
+    ? aBtn("验证并加入账号池", "sms-submit", { anchor: "mc-sms-submit", provider, mode, tone: "primary" })
+    : mode === "wechat"
+      ? aBtn("获取微信二维码", "wechat-start", { anchor: "mc-wechat-start", provider, mode, tone: "primary" })
+      : aBtn("登录并加入账号池", ACT_LOGIN_START, { anchor: "mc-submit", provider, mode, tone: "primary" });
 
   return loginCardShell({
     title: `${name} · 登录`,
@@ -514,12 +533,7 @@ function buildMonkeycode({ provider, flow = {} }) {
       ${paneSms}
       ${paneWechat}
       ${hintBox({ lines: ["登录态有效期 30 天，且上游不提供续期，过期需重新登录", "登录成功会自动发现 imageId（无历史任务的账号需手动补）"] })}`,
-    // ★ 主按钮唯一化（冒烟脚本 ⑤）：footer 的「登录并加入账号池」只在**密码模式**下是主按钮；
-    //   sms / wechat 两个 pane 各自带自己的主动作（「验证并加入账号池」/「获取微信二维码」），
-    //   三处同时是 primary 会让可见区出现 2 个主按钮。
-    //   这里把非密码模式下的 footer 降为 ghost（**保留锚点 data-mc-submit**，避免旧流程
-    //   依赖该锚点存在时读不到 → 又变成「点了没反应」），主按钮交给该模式自己的动作。
-    actions: `${aBtn("登录并加入账号池", ACT_LOGIN_START, { anchor: "mc-submit", provider, mode, tone: mode === "password" ? "primary" : "ghost" })}`,
+    actions: footerAction,
   });
 }
 
@@ -687,6 +701,26 @@ function buildOrcaterm({ provider, flow = {} }) {
     data-act="login-mode" data-mode="${esc(m.id)}" data-orca-tab="${esc(m.id)}">${esc(m.label)}</button>`).join("")}
 </div>`;
 
+  /**
+   * ★ footer：按 mode 放主动作（与 loomy / monkeycode 同一套路，2026-11-14 打磨 item ①）
+   * 这张卡原先**完全没有 footer**（三个 pane 各带自己的 primary），与并排的导入卡解剖不一致。
+   *
+   * 锚点必须随按钮搬 —— 这三个都是 orcaterm-login.js 在跑的流程真读的：
+   *   orca-email-submit        ← orcaterm-login.js:162 邮箱登录期间禁用/恢复
+   *   orca-qr-start="wechat"   ← orcaterm-login.js:96  扫码期间禁用/恢复（**按值取**）
+   *   orca-qr-start="wework"   ← 同上
+   * 查找都发生在各自模式内，footer 在对应模式下恰好携带对应锚点 → 不会落空。
+   *
+   * ★ 留在 pane 内不动的是「内容」而非「动作」：
+   *   data-orca-qr-wrap / data-orca-qr / data-orca-qr-status（三者都按值取 wechat|wework）
+   *   以及邮箱流程读的 data-orca-email / data-orca-password / data-orca-email-status。
+   */
+  const footerAction = mode === "wechat"
+    ? aBtn("获取微信二维码", "qr-start", { anchor: "orca-qr-start", anchorVal: "wechat", mode })
+    : mode === "wework"
+      ? aBtn("获取企业微信二维码", "qr-start", { anchor: "orca-qr-start", anchorVal: "wework", mode })
+      : aBtn("登录", ACT_LOGIN_START, { anchor: "orca-email-submit", provider, step: "email-login", mode });
+
   return loginCardShell({
     title: `${name} · 登录`,
     desc: "邮箱密码 / 微信扫码 / 企业微信扫码",
@@ -697,22 +731,20 @@ function buildOrcaterm({ provider, flow = {} }) {
         anchor: "orca-pane", anchorVal: "email", cls: "auth-pane", hidden: mode !== "email",
         inner: `${aInput({ id: `orca-email-${provider}`, anchor: "orca-email", label: "邮箱", placeholder: "you@example.com", type: "email", provider })}
           ${aInput({ id: `orca-password-${provider}`, anchor: "orca-password", label: "密码", placeholder: "账号密码", type: "password", provider })}
-          ${aBtn("登录", ACT_LOGIN_START, { anchor: "orca-email-submit", provider, step: "email-login" })}
           ${aStatus({ anchor: "orca-email-status" })}`,
       })}
       ${aBox({
         anchor: "orca-pane", anchorVal: "wechat", cls: "auth-pane", hidden: mode !== "wechat",
-        inner: `${aBtn("获取微信二维码", "qr-start", { anchor: "orca-qr-start", anchorVal: "wechat" })}
-          ${aQr({ anchorWrap: "orca-qr-wrap", anchorWrapVal: "wechat", anchorImg: "orca-qr", anchorImgVal: "wechat", hint: "扫码后在手机上确认" })}
+        inner: `${aQr({ anchorWrap: "orca-qr-wrap", anchorWrapVal: "wechat", anchorImg: "orca-qr", anchorImgVal: "wechat", hint: "扫码后在手机上确认" })}
           ${aStatus({ anchor: "orca-qr-status", anchorVal: "wechat" })}`,
       })}
       ${aBox({
         anchor: "orca-pane", anchorVal: "wework", cls: "auth-pane", hidden: mode !== "wework",
-        inner: `${aBtn("获取企业微信二维码", "qr-start", { anchor: "orca-qr-start", anchorVal: "wework" })}
-          ${aQr({ anchorWrap: "orca-qr-wrap", anchorWrapVal: "wework", anchorImg: "orca-qr", anchorImgVal: "wework", hint: "扫码后在手机上确认" })}
+        inner: `${aQr({ anchorWrap: "orca-qr-wrap", anchorWrapVal: "wework", anchorImg: "orca-qr", anchorImgVal: "wework", hint: "扫码后在手机上确认" })}
           ${aStatus({ anchor: "orca-qr-status", anchorVal: "wework" })}`,
       })}
       ${hintBox({ lines: ["JWT 约 2 小时，网关会自动续期", "腾讯云已下线手机号验证码登录，故不提供该入口"] })}`,
+    actions: footerAction,
   });
 }
 
