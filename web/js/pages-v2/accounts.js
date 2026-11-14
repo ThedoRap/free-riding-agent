@@ -302,6 +302,11 @@ async function handleRelogin(id) {
       toast.success("登录成功，凭据已写回该账号");
       await load();
     },
+    // ★ 审计 P1-1：login-actions 的多数成功路径只调 onRefresh（不调 onLogin），
+    //   所以必须单独接一条「只刷新列表」的通道，否则这些渠道登录成功后列表不更新。
+    //   这里刻意不发 toast、不动 succeeded：这条通道也会在「中途状态变化」时被调到
+    //   （cline 的 onRerender），发成功提示会是假的。
+    onListRefresh: async () => { await load(); },
     onClose: async () => {
       try {
         if (reloginSession === session) reloginSession = null;
@@ -310,7 +315,7 @@ async function handleRelogin(id) {
         if (session.succeeded) return;
         try {
           await apiPost("/api/accounts/relogin/cancel", { provider });
-        } catch { /* 取消失败无害：标记 15 分钟后自然过期 */ }
+        } catch { /* 取消失败无害：标记 30 分钟后自然过期 */ }
       } finally {
         // 必须放 finally：异常路径也要放行等待方，否则 handleRelogin 会永久挂住
         resolveClosed();
@@ -341,7 +346,12 @@ async function handleEditAccount(id) {
     { title: `编辑账号 · ${a.label || a.provider}`, size: "sm" },
   );
   // ★ 生命周期护栏：addEventListener 必须带 signal（页面销毁时随 bindAbort 一起断开）
+  // ★ 审计 P2：加 in-flight 标志。Enter 提交与按钮提交共用这个 save()，
+  //   保存中若再按回车会发第二个 PUT（同 payload、幂等），虽无害但会重复 toast + 重复 load()。
+  let saving = false;
   const save = async () => {
+    if (saving) return;
+    saving = true;
     const label = String(handle.overlay.querySelector("#acc-label-input")?.value ?? "").trim();
     const saveBtn = handle.overlay.querySelector('[data-act="save"]');
     if (saveBtn) saveBtn.disabled = true;
@@ -353,6 +363,8 @@ async function handleEditAccount(id) {
     } catch (err) {
       toast.error(errorMessage(err));
       if (saveBtn) saveBtn.disabled = false;
+    } finally {
+      saving = false;
     }
   };
   handle.overlay.addEventListener("click", async (e) => {
@@ -1328,6 +1340,8 @@ export async function render(target) {
       if (el.dataset.act === "open-catalog") {
         openCatalog({
           onLogin: async () => { await load(); },
+          // 见 handleRelogin 里的同名字段：这是「多数流程只调 onRefresh」那条通道的落点
+          onListRefresh: async () => { await load(); },
         });
         return;
       }

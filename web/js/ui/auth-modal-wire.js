@@ -98,11 +98,31 @@ function restoreInputs(body, snap) {
  */
 let authOverlay = null;
 
+/**
+ * 「列表刷新」通道（与「登录成功」语义**无关**，只负责让调用方重新拉账号列表）。
+ *
+ * ★ 2026-11-14 审计 P1-1：`login-actions` 有 8+ 处成功路径调 `await onRefresh?.()`
+ *   （SSE 成功 274 / loomy 密码 335 / loomy 短信 378 / kimiwork 548 / museweb 607 /
+ *    autoclaw-cn 651 / 轮询成功 892 / cline·kuku），但新 wire 从没配置过这个回调
+ *   → 全是空操作 → **除 6 个 FLOW_MODULES 渠道外，登录成功后账号列表不刷新**
+ *   （账号其实已存，用户得手点「刷新列表」才看得到）。
+ *   这里把通道接上，只做「重新拉列表」：
+ *     · 不带 toast —— 每处 onRefresh 之前都已写过成功态并发过 toast；
+ *       而 cline / kuku 把它当「中途重渲染」用（onRerender → onRefresh），
+ *       在这里发 toast 会在流程还没结束时误报「登录成功」。
+ *     · 不带 closeModal —— 同理，会在 cline 一进流程就把弹层关掉。
+ *   （弹层自动关闭仍由 FLOW_MODULES 的 onSuccess 负责，那是另一条通道。）
+ */
+let listRefresh = null;
+
 /** 解绑：只在「当前接线确实属于即将关闭的这个弹层」时清，避免误清别人的接线 */
 function detachLoginState(overlay) {
   if (authOverlay !== overlay) return;
   authOverlay = null;
-  configureLoginActions({ onState: null });
+  listRefresh = null;
+  // ★ 显式清空两条回调：onReloginRefresh 不能只靠「闭包读到的 listRefresh 已置 null」
+  //   间接失效——将来若改为直接持有函数引用就会漏清（审计 P3 建议）。
+  configureLoginActions({ onState: null, onReloginRefresh: null });
 }
 
 /**
@@ -114,9 +134,11 @@ function detachLoginState(overlay) {
  *
  * @param {Function|null} onLogin
  * @param {HTMLElement} overlay 这个入口**自己**的弹层根（必须传，见 authOverlay 的说明）
+ * @param {Function|null} [onListRefresh] 只负责重新拉账号列表（见 listRefresh 的说明）
  */
-function wireLoginState(onLogin, overlay) {
+function wireLoginState(onLogin, overlay, onListRefresh = null) {
   authOverlay = overlay;
+  listRefresh = onListRefresh;
   configureLoginActions({
     onState: () => {
       // ★ 只对自己的弹层动手（修「编辑弹层被登录卡劫持」）：
@@ -135,6 +157,8 @@ function wireLoginState(onLogin, overlay) {
       body.scrollTop = prevScroll;
       bindBodyHandlers(body, modalState.family, modalState.provider, onLogin);
     },
+    // 见 listRefresh 的说明：只刷新列表，不带 toast / 不带 closeModal
+    onReloginRefresh: () => { listRefresh?.(); },
   });
 }
 
@@ -147,7 +171,7 @@ function wireLoginState(onLogin, overlay) {
  *   更是看不到凭据已更新）。而且 `onPick` 全程没被调用过（目录点击由内部处理）。
  *   现在统一为对象参数，调用点写法不用改就生效。
  */
-export function openCatalog({ onLogin = null } = {}) {
+export function openCatalog({ onLogin = null, onListRefresh = null } = {}) {
   modalState.family = null;
   modalState.provider = null;
   modalState.purpose = "add";   // 从「添加账号」进 → 第二张卡是导入新账号的口径
@@ -160,7 +184,7 @@ export function openCatalog({ onLogin = null } = {}) {
     size: "md",
     onClose: () => detachLoginState(handle.overlay),
   });
-  wireLoginState(onLogin, handle.overlay);
+  wireLoginState(onLogin, handle.overlay, onListRefresh);
   handle.overlay.addEventListener("click", (e) => {
     const card = e.target.closest('[data-act="pick-family"]');
     if (!card) return;
@@ -184,7 +208,7 @@ export function openCatalog({ onLogin = null } = {}) {
  * @param {string} provider
  * @param {{ onLogin?: Function|null, onClose?: Function|null, title?: string }} [opts]
  */
-export function openAuthModalFor(family, provider, { onLogin = null, onClose = null, title = "登录", purpose = "relogin" } = {}) {
+export function openAuthModalFor(family, provider, { onLogin = null, onClose = null, title = "登录", purpose = "relogin", onListRefresh = null } = {}) {
   modalState.family = family;
   modalState.provider = provider;
   // 默认按「重新登录」口径（本函数目前的唯一用途）；若将来用于别的入口可显式传 purpose
@@ -202,7 +226,7 @@ export function openAuthModalFor(family, provider, { onLogin = null, onClose = n
       onClose?.();
     },
   });
-  wireLoginState(onLogin, handle.overlay);
+  wireLoginState(onLogin, handle.overlay, onListRefresh);
   renderAuthBody(handle, family, provider, onLogin);
   return handle;
 }
@@ -495,7 +519,16 @@ async function dispatch(act, btn, onLogin) {
     return;
   }
   if (provider === "cline-free" || provider === "cline-pass") {
-    if (act === "login-start") return void (await startClineLogin(provider, () => onLogin?.()));
+    if (act === "login-start") {
+      // ★ 2026-11-14：原来把 `onCodeReady` 传成 `() => onLogin?.()`。
+      //   而 login-actions 的 startClineLogin 会在**每次状态变化**调 onCodeReady →
+      //   于是「重新登录」弹层里一点「获取设备码」就会执行 onLogin
+      //   （toast「登录成功，凭据已写回该账号」+ 置 succeeded=true，令关闭时的
+      //    relogin/cancel 撤销被跳过）—— 流程其实还没开始。
+      //   现在拆开：onCodeReady 交给卡片状态镜像（不再需要额外动作），
+      //   成功由 onSuccess 通知，语义与 FLOW_MODULES 的 onSuccess 一致（刷新 + 关弹层）。
+      return void (await startClineLogin(provider, null, () => { onLogin?.(null, provider); closeModal(); }));
+    }
     return;
   }
 

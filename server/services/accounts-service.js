@@ -154,9 +154,14 @@ function accountForApi(a) {
  * 重登标记（进程内）：点击账号卡「重登」后登记 provider → accountId，
  * 下一次该渠道任意登录流程完成（都会走 importAccount）时**原地替换**该账号
  * 凭据——保留 id / 备注 / 中继绑定 / 启停状态，替代「删了再登、备注重来」。
- * 消费一次即失效；15 分钟未使用自动过期。
+ * 消费一次即失效；30 分钟未使用自动过期。
+ *
+ * ★ 2026-11-14 从 15 分钟提到 30 分钟（审计 P2）：扫码/设备码类流程的轮询上限是 10 分钟
+ *   （monkeycode 微信轮询 deadline = 10min），加上用户中途去别处确认手机号/滑块，
+ *   操作时长会擦到 15 分钟；一旦标记在登录完成前过期，这次「重登」就会退化成
+ *   **新建账号**（用户看到重复账号），正是这个机制要避免的后果。
  */
-const RELOGIN_MARK_TTL_MS = 15 * 60_000;
+const RELOGIN_MARK_TTL_MS = 30 * 60_000;
 const reloginMarks = new Map(); // provider → { accountId, at }
 
 /**

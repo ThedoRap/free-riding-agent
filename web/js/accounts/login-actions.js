@@ -307,10 +307,61 @@ export async function startBaiduLogin(provider, onSuccess) {
   return { ok: true };
 }
 
-/** cline-free / cline-pass 走设备码（旧 data-cline-start → startClineDevice） */
-export async function startClineLogin(provider, onCodeReady) {
+/** cline-free / cline-pass 走设备码（旧 data-cline-start → startClineDevice）
+ *  @param {Function|null} onCodeReady 每次状态变化（拿到码/进度更新）时回调 —— 不做成功通知
+ *  @param {Function|null} onSuccess   **仅登录成功**时回调（与 FLOW_MODULES 的 onSuccess 同语义）
+ */
+export async function startClineLogin(provider, onCodeReady, onSuccess) {
   const mod = await import("../components/cline-login.js");
-  await mod.startClineDevice(provider, () => { onCodeReady?.(); onRefresh?.(); }, () => onRefresh?.());
+
+  /**
+   * ★ 2026-11-14 修「cline 卡在新弹层里是静止的」（审计 P1-2，方案②：镜像，不迁流程归属）
+   *
+   * 问题：设备码卡由 `loginStateOf(provider)` 驱动渲染，而 cline 的状态只在组件自己的
+   *   flows Map 里；它写状态行用的是旧锚点 `[data-cline-provider][data-cline-status]`，
+   *   新设备码卡不产出这两个锚点 → `setStatus` 静默退出 →
+   *   卡上永远看不到设备码 / 授权链接 / 进度（点完「获取设备码」像没反应）。
+   *
+   * 做法：在组件每次 `onRerender` 时读一次它的状态并**镜像**进登录状态。
+   *   ① 只镜像 pending 态（成功态由下面的 onSuccess 直写，见注释）；
+   *   ② 成功态不被中途镜像覆盖（组件成功时 state.stopped 已为 true，双保险）；
+   *   ③ 流程归属不变：请求、轮询、停止全在组件里，这里只是一份只读副本。
+   */
+  const mirror = () => {
+    const st = mod.clineDeviceStateOf?.(provider);
+    if (!st || st.stopped) return;
+    if ((logins.get(provider) || {}).status === "success") return;
+    setLogin(provider, {
+      status: "pending",
+      message: st.message || "",
+      userCode: st.userCode || "",
+      verificationUri: st.verificationUri || "",
+      verificationUriComplete: st.verificationUriComplete || "",
+      // 步骤条：拿到码 = 第 1 步完成（buildDeviceCode 用 stepList(flow.step ?? 0)）
+      step: st.userCode ? 1 : 0,
+    });
+  };
+
+  await mod.startClineDevice(
+    provider,
+    () => { mirror(); onCodeReady?.(); onRefresh?.(); },
+    () => {
+      // ★ 必须绕过 setLogin：它的 status==="success" 分支会把整张卡重置回初始态
+      //   （清掉 userCode / step / tone），用户刚登录成功却看到卡「弹回未登录的样子」。
+      //   这里走直写 + 通知，与 completeCpaCallback / SSE 成功路径同一写法。
+      //   toast 由组件自己发（cline-login.js 里已有「Cline 账号已加入账号池」），不重复。
+      logins.set(provider, {
+        ...(logins.get(provider) || {}),
+        status: "success",
+        message: "登录成功，账号已保存",
+        step: 2,
+        tone: "success",
+      });
+      onStateChange?.(provider, logins.get(provider));
+      // 成功通知交给调用方（弹层会刷新列表 + 自动关闭；与 FLOW_MODULES 的 onSuccess 同语义）
+      onSuccess?.();
+    },
+  );
   return { ok: true };
 }
 

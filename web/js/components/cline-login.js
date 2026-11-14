@@ -40,6 +40,21 @@ export function isClineDeviceActive(provider) {
   return Boolean(currentOf(provider) && !currentOf(provider).stopped);
 }
 
+/**
+ * 只读暴露组件内部状态。
+ *
+ * ★ 2026-11-14 为什么需要：cline 走新弹层的 **device-code 卡**，那张卡由
+ *   `loginStateOf(provider)` 驱动渲染；而 cline 的状态只存在这里的 flows Map 里，
+ *   并且它写状态行用的是旧锚点 `[data-cline-provider][data-cline-status]` ——
+ *   新设备码卡不产出这两个锚点，`setStatus` 第一句 `if (!el) return;` 就静默退出了。
+ *   结果：新卡上永远看不到设备码 / 授权链接 / 进度（用户点「获取设备码」后卡像死的）。
+ *   由 `login-actions.startClineLogin` 用这个 getter 做一份**只读镜像**进登录状态，
+ *   让新卡活起来；流程归属不变（仍是本组件持有流程与轮询）。
+ */
+export function clineDeviceStateOf(provider) {
+  return currentOf(provider);
+}
+
 export function renderClineDeviceCard(provider) {
   const state = currentOf(provider);
   return loginShell({
