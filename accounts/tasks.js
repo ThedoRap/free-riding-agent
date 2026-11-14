@@ -705,6 +705,12 @@ export async function doubaoWorkCheckinTask(cookie, meta = {}) {
   return doubaoWorkCheckin(cookie, meta);
 }
 
+/** 豆包工作 每日权益自动领（任务实例登记 → 真实跑推荐 prompt → 等完成 → 领取）。 */
+export async function doubaoWorkAutoTasksTask(cookie, meta = {}) {
+  const { doubaoWorkAutoTasks } = await import("../gateway/doubao-work.js");
+  return doubaoWorkAutoTasks(cookie, meta);
+}
+
 /** KukuAI 每日签到（freepoint 每日任务领取：LOGIN / CHAT，接口幂等）。 */
 export async function kukuCheckinTask(token) {
   const { kukuCheckin } = await import("../gateway/kuku.js");

@@ -17,6 +17,7 @@ import {
   zcodeClaimTask,
   dumateCheckinTask,
   doubaoWorkCheckinTask,
+  doubaoWorkAutoTasksTask,
   teleagentCheckinTask,
   autoclawCheckinTask,
   kukuCheckinTask,
@@ -344,6 +345,11 @@ async function runTasksForAccountScoped(account, { tasks = null, trigger = "manu
     if (!wanted || wanted.has("doubaoWorkCheckin")) {
       result.tasks.doubaoWorkCheckin = await runTask("doubaoWorkCheckin", () =>
         doubaoWorkCheckinTask(token, target.meta || {})
+      );
+    }
+    if (!wanted || wanted.has("doubaoWorkAutoTasks")) {
+      result.tasks.doubaoWorkAutoTasks = await runTask("doubaoWorkAutoTasks", () =>
+        doubaoWorkAutoTasksTask(token, target.meta || {})
       );
     }
   } else if (family === "autoclaw") {

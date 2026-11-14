@@ -1,7 +1,11 @@
 import { createHash, randomUUID, randomBytes } from "node:crypto";
+import { mkdir } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { directFetch } from "../net/direct-fetch.js";
 import { logInfo, logWarn } from "./logbuf.js";
 import { signAid, DOUBAO_APP_KEY } from "./doubao-aid-sign.js";
+import { execSandboxTool } from "./doubao-task-toolbox.js";
 
 /**
  * 豆包「工作模式」（Doubao Work）网页协议通道。
@@ -689,6 +693,17 @@ export async function callDoubaoWorkChat({ cookie, bodyBuffer, modelId, meta = {
     throw new Error("请求体不是合法 JSON");
   }
 
+  // ★ device_id 兜底（2026-11-15 空响应根因）：扫码账号 meta 里没有 deviceId/webId 时，
+  //   buildUpstreamUrl 会用 cookie 哈希派生假 device_id —— 上游风控直接拒
+  //   （empty_response end_type=3）。这里兜底用 chat 页真实 web_id（30min 缓存）。
+  //   实测：假 id 恒空响应，真实 web_id 聊天即通。
+  if (!meta?.deviceId && !meta?.webId && cookie) {
+    try {
+      const ctx = await webDeviceContext(cookie, meta);
+      meta = { ...meta, deviceId: ctx.webId || meta?.deviceId, webId: ctx.webId || meta?.webId };
+    } catch { /* 兜底失败按原路径走 */ }
+  }
+
   const model = resolveModel(modelId);
   const wantsStream = body.stream === true;
   const convKey = conversationKeyOf(body);
@@ -1216,82 +1231,524 @@ export async function doubaoWorkModels(cookie = "", meta = {}, { force = false }
  * ★ idempotent:true 表示当天已签，奖励不会重复发放，按「已完成」处理而不是失败。
  *
  * 返回形状对齐 dumateCheckin（{ ok, reward, message }），tasks-service 统一消费。
+ *
+ * ★★ 2026-11-15 重写（参照 2951461586/Doubao2API rewards.go，实测对齐）：
+ *   旧路径 POST /alice/ug/campaign/landing/checkin 已失效（恒 710010702）。
+ *   正确流程（对齐客户端 campaign_task_click）：
+ *     ① POST /alice/ug/event/report            body {scene:"campaign_task_click",
+ *         campaign_item_code, params:{campaign_group_code}}  → data.task_id
+ *     ② POST /alice/ug/campaign/item/reward/claim/   body {task_id, campaign_group_code,
+ *         campaign_item_code}  → biz_error.code 0/4/6=成功、3=「确认中」(异步发放,
+ *         短重试)、其余=失败
+ *   任务自动执行：筛选→登记(task_id)→按 campaign_type 选技能(action_bar_skill_id)
+ *   +agent_mode=4 真实跑推荐 prompt→轮询 detail 到 status 2/3→claim。
+ *   只执行任务自身允许的推荐提示词，不伪造完成行为。
+ */
+
+const EVENT_REPORT_URL = `${WEB_BASE}/alice/ug/event/report`;
+const CAMPAIGN_DETAIL_URL = `${WEB_BASE}/alice/ug/campaign/v3/detail/`;
+const CLAIM_URL = `${WEB_BASE}/alice/ug/campaign/item/reward/claim/`;
+const CAMPAIGN_GROUP = "pc_incentive_task_mvp_v3";
+const CAMPAIGN_ITEM_DAILY_SIGNIN = "daily_signin";
+// 技能 ID（客户端 action_bar_skill_id；GenWord/ScheduleSkill→写作 2、GenExcel→代码解释器 13、GenPPT→AI PPT 18）
+const SKILL_WRITE = 2;
+const SKILL_CODE_INTERPRETER = 13;
+const SKILL_AI_PPT = 18;
+// 任务状态（客户端枚举）
+const TASK_STATUS_COMPLETED = 2;
+const TASK_STATUS_REWARDED = 3;
+
+/** campaign_type → action_bar_skill_id（GenWord/ScheduleSkill→写作、GenExcel→代码解释器、GenPPT→AI PPT；其余 0=不指定）。 */
+function campaignSkillId(campaignType) {
+  switch (String(campaignType || "")) {
+    case "GenWord": case "gen_word": case "ScheduleSkill": return SKILL_WRITE;
+    case "GenExcel": case "gen_excel": return SKILL_CODE_INTERPRETER;
+    case "GenPPT": return SKILL_AI_PPT;
+    default: return 0;
+  }
+}
+
+/** 从 recommend_prompts 元素(JSON 串)里取可发送的 prompt（sendQuery/send_query/prompt）。 */
+function pickRecommendPrompt(rows) {
+  for (const raw of rows || []) {
+    if (typeof raw !== "string" || !raw.trim()) continue;
+    if (!raw.trim().startsWith("{")) return raw;
+    try {
+      const obj = JSON.parse(raw);
+      const q = obj?.sendQuery || obj?.send_query || obj?.prompt || "";
+      if (q) return String(q);
+    } catch { /* 非 JSON 按原文 */ }
+  }
+  return "";
+}
+
+/** 活动详情（任务/里程碑），字段已归一。 */
+export async function doubaoWorkCampaignDetail(cookie, meta = {}) {
+  if (!cookie) throw new Error("缺少 Cookie");
+  const url = buildUpstreamUrl(CAMPAIGN_DETAIL_URL, { cookie, deviceId: meta?.deviceId, webId: meta?.webId });
+  const res = await directFetch(url, {
+    method: "POST",
+    headers: webHeaders(cookie, { "Content-Type": "application/json", Accept: "application/json" }),
+    body: JSON.stringify({ campaign_group_code: CAMPAIGN_GROUP }),
+    signal: AbortSignal.timeout(20_000),
+  });
+  const text = await res.text();
+  const payload = safeJson(text);
+  const data = payload?.data && typeof payload.data === "object" ? payload.data : null;
+  if (!data) throw new Error(`活动详情失败（HTTP ${res.status}）：${text.slice(0, 120)}`);
+  const mapTask = (t) => ({
+    code: String(t.campaign_code || ""),
+    kind: String(t.task_kind || ""),
+    type: String(t.campaign_type || ""),
+    title: String(t.title || ""),
+    status: Number(t.task_status || 0),
+    rewardMode: Number(t.reward_mode || 0),
+    instanceTaskId: String(t.instance_task_id || t.instanceTaskId || t.task_id || ""),
+    rewards: Array.isArray(t.reward_summaries) ? t.reward_summaries.map((r) => ({ amount: Number(r?.reward_amount || 0), type: String(r?.reward_type || "") })) : [],
+    recommendPrompts: Array.isArray(t.recommend_prompts) ? t.recommend_prompts : [],
+    dailyCheckin: t.daily_checkin && typeof t.daily_checkin === "object"
+      ? { checkedInToday: t.daily_checkin.checked_in_today === true, continuousDays: Number(t.daily_checkin.continuous_days || 0), rewardAmount: Number(t.daily_checkin?.reward?.reward_amount || 0) }
+      : null,
+    milestoneAt: Number(t.milestone_threshold || 0),
+  });
+  return {
+    totalAmount: Number(data.progress?.total_amount || 0),
+    tasks: (Array.isArray(data.tasks) ? data.tasks : []).map(mapTask),
+    milestones: (Array.isArray(data.milestones) ? data.milestones : []).map(mapTask),
+  };
+}
+
+/** 登记任务开始（对齐客户端 campaign_task_click）→ 返回实例 task_id。 */
+export async function doubaoWorkStartTask(cookie, meta = {}, itemCode) {
+  if (!itemCode) throw new Error("campaign_item_code 不能为空");
+  const url = buildUpstreamUrl(EVENT_REPORT_URL, { cookie, deviceId: meta?.deviceId, webId: meta?.webId });
+  const res = await directFetch(url, {
+    method: "POST",
+    headers: webHeaders(cookie, { "Content-Type": "application/json", Accept: "application/json" }),
+    body: JSON.stringify({ scene: "campaign_task_click", campaign_item_code: itemCode, params: { campaign_group_code: CAMPAIGN_GROUP } }),
+    signal: AbortSignal.timeout(20_000),
+  });
+  const text = await res.text();
+  const payload = safeJson(text);
+  if (Number(payload?.code) !== 0) {
+    throw new Error(`任务开始失败（code=${payload?.code ?? "?"}）：${String(payload?.message || payload?.msg || text.slice(0, 120))}`);
+  }
+  const taskId = String(payload?.data?.task_id || payload?.data?.taskId || "").trim();
+  if (!taskId) throw new Error("任务开始未返回 task_id");
+  return taskId;
+}
+
+/** 领取奖励（biz_error 0/4/6=成功、3=确认中、其余失败；确认中按 1.5s×3 重试）。 */
+async function claimReward(cookie, meta, taskId, itemCode) {
+  const url = buildUpstreamUrl(CLAIM_URL, { cookie, deviceId: meta?.deviceId, webId: meta?.webId });
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const res = await directFetch(url, {
+      method: "POST",
+      headers: webHeaders(cookie, { "Content-Type": "application/json", Accept: "application/json" }),
+      body: JSON.stringify({ task_id: taskId || "", campaign_group_code: CAMPAIGN_GROUP, campaign_item_code: itemCode }),
+      signal: AbortSignal.timeout(20_000),
+    });
+    const payload = safeJson(await res.text());
+    if (Number(payload?.code) !== 0) {
+      throw new Error(`领取失败（code=${payload?.code ?? "?"}）：${String(payload?.message || payload?.msg || "")}`);
+    }
+    const biz = Number(payload?.data?.biz_error?.code ?? 0);
+    if (biz === 0 || biz === 4 || biz === 6) return { ok: true, pending: false };
+    if (biz === 3) {
+      // 异步发放：短暂等待后重试；用尽仍确认中则如实回报 pending
+      if (attempt < 3) await new Promise((r) => setTimeout(r, 1500));
+      continue;
+    }
+    throw new Error(`领取被拒（biz_code=${biz}）：${String(payload?.data?.biz_error?.message || payload?.data?.toast || "")}`);
+  }
+  return { ok: false, pending: true };
+}
+
+/**
+ * 每日签到（活动实例路径）：已签回查短路 → 登记任务实例 → 领取（确认中重试）
+ * → 回查权威状态。landing/checkin 旧接口已失效，不再使用。
  */
 export async function doubaoWorkCheckin(cookie, meta = {}) {
   if (!cookie) return { ok: false, message: "缺少 Cookie" };
-  // ① 回查官方活动详情（幂等安全）：已签如实报，不打签到接口
-  //   （活动详情里的 daily_checkin.checked_in_today 是官方判定的权威状态）
   try {
-    const detailUrl = buildUpstreamUrl(`${WEB_BASE}/alice/ug/campaign/v3/detail/`, { cookie, deviceId: meta?.deviceId, webId: meta?.webId });
-    const dRes = await directFetch(detailUrl, {
-      method: "POST",
-      headers: webHeaders(cookie, { "Content-Type": "application/json", Accept: "application/json" }),
-      body: JSON.stringify({ campaign_group_code: CHECKIN_SCENE }),
-      signal: AbortSignal.timeout(15_000),
-    });
-    let dPayload = null;
-    if (dRes.ok) {
-      try { dPayload = JSON.parse(await dRes.text()); } catch { dPayload = null; }
+    const detail = await doubaoWorkCampaignDetail(cookie, meta);
+    const signin = detail.tasks.find((t) => t.kind === "daily_signin");
+    if (signin?.dailyCheckin?.checkedInToday) {
+      const days = signin.dailyCheckin.continuousDays || 0;
+      const reward = signin.dailyCheckin.rewardAmount ? `${signin.dailyCheckin.rewardAmount} 积分` : "";
+      return { ok: true, reward, message: `官方确认今日已签到${days ? `（连续 ${days} 天）` : ""}` };
     }
-    const task = dPayload?.data?.tasks?.find?.((t) => t?.campaign_code === "daily_signin");
-    const checked = task?.daily_checkin?.checked_in_today === true;
-    if (checked) {
-      const days = task?.daily_checkin?.continuous_days || 0;
-      return { ok: true, reward: task?.daily_checkin?.reward?.reward_amount ? `${task.daily_checkin.reward.reward_amount} 积分` : "", message: `官方确认今日已签到${days ? `（连续 ${days} 天）` : ""}` };
-    }
-  } catch {
-    // 回查失败不阻断签到主流程
-  }
-  const url = buildUpstreamUrl(CHECKIN_URL, { cookie, deviceId: meta?.deviceId, webId: meta?.webId });
-  try {
-    const res = await directFetch(url, {
-      method: "POST",
-      headers: webHeaders(cookie, {
-        "Content-Type": "application/json",
-        Accept: "application/json",
-      }),
-      body: JSON.stringify({ scene: CHECKIN_SCENE }),
-      signal: AbortSignal.timeout(20_000),
-    });
-    const text = await res.text();
-    let payload = null;
-    try {
-      payload = text ? JSON.parse(text) : null;
-    } catch {
-      payload = null;
-    }
-    const data = payload?.data || {};
-    const code = Number(payload?.code);
-    const reward = numOf(data.reward_amount);
-    const rewardText = reward > 0 ? `${reward} 积分` : "";
+    if (!signin) return { ok: false, message: "当前无签到活动（活动详情无 daily_signin 任务）" };
 
-    if (res.ok && code === 0 && data.idempotent) {
-      return { ok: true, reward: rewardText, message: `今日已签到（连续 ${data.continuous_days || 0} 天）` };
+    const taskId = await doubaoWorkStartTask(cookie, meta, CAMPAIGN_ITEM_DAILY_SIGNIN);
+    const claim = await claimReward(cookie, meta, taskId, CAMPAIGN_ITEM_DAILY_SIGNIN);
+
+    // 以活动详情回填权威状态（是否真签到成功以上游 daily_checkin 为准）
+    const after = await doubaoWorkCampaignDetail(cookie, meta);
+    const st = after.tasks.find((t) => t.kind === "daily_signin")?.dailyCheckin;
+    if (st?.checkedInToday) {
+      const days = st.continuousDays || 0;
+      return { ok: true, reward: st.rewardAmount ? `${st.rewardAmount} 积分` : "", message: `签到成功${st.rewardAmount ? `，获得 ${st.rewardAmount} 积分` : ""}${days ? `（连续 ${days} 天）` : ""}` };
     }
-    if (res.ok && code === 0 && data.checked_in) {
-      return { ok: true, reward: rewardText, message: `签到成功${rewardText ? `，获得 ${rewardText}` : ""}（连续 ${data.continuous_days || 0} 天）` };
+    if (claim.pending) {
+      return { ok: true, reward: "", message: "签到已受理，奖励异步确认中（稍后重跑本任务回查到账）" };
     }
-    const msg = String(payload?.message || payload?.msg || "").trim();
-    if (/already|已签到/.test(msg)) {
-      return { ok: true, reward: rewardText, message: "今日已签到" };
-    }
-    // 710010702 = 上游未放行签到（2026-11-15 实测：活动详情里有 daily_signin 任务、
-    //   item/reward/claim 也恒「领取结果确认中」不下账 —— 与 GitHub doubaowork2api
-    //   同款边界：该账号需在官方客户端/App 完成一次签到，web 侧纯 HTTP 不放行）。
-    //   如实报状态，不算成功也不算失败，用户在官方端签完后本任务的回查会确认。
-    if (code === 710010702) {
-      return { ok: true, reward: "", message: "签到未放行（710010702）：请在豆包官方客户端/App 完成今日签到，之后本任务回查会确认到账" };
-    }
-    // ★ 上游业务话术（payload.message / msg）是给人看的结果说明（「今日已签到」这类），
-    //   保留用于判断语义；但非 200 或没有业务话术时，不把原始 body 回显到面板
-    //   （可能含 uid / device_id 等账号标识），只给状态码 + 固定话术，原文进日志。
-    if (!res.ok || !msg) {
-      logInfo("doubao-work", `签到上游 ${res.status}：${String(text || "").slice(0, 200)}`);
-      return { ok: false, message: res.status === 401 || res.status === 403 ? "Cookie 已失效，请重新导入" : `签到失败（HTTP ${res.status}）` };
-    }
-    return { ok: false, message: msg };
+    return { ok: false, message: "签到已提交，但上游状态未更新（稍后回查）" };
   } catch (err) {
-    return { ok: false, message: String(err?.message || err) };
+    const msg = String(err?.message || err);
+    if (/710010702|Cookie 已失效/.test(msg)) {
+      return { ok: true, reward: "", message: `签到未放行（${msg.includes("710010702") ? "710010702" : "凭据"}）：请在豆包官方客户端/App 完成今日签到，之后本任务回查会确认到账` };
+    }
+    if (/Cookie/.test(msg)) return { ok: false, message: msg };
+    logInfo("doubao-work", `签到异常：${msg.slice(0, 200)}`);
+    return { ok: false, message: `签到失败：${msg.slice(0, 160)}` };
+  }
+}
+
+/**
+ * 任务专用聊天体（agent_mode=4 WorkTask 模式，任务直接执行不需要「继续」确认）。
+ *
+ * ★ 与普通聊天体（buildDoubaoWorkBody agent_mode=1）的关键差异（Doubao2API 实测口径）：
+ *   - agent_mode=4 + conversation_mode=2：WorkTask 模式，agent 直接执行技能
+ *   - action_bar_skill_id：按 campaign_type 映射（GenExcel→代码解释器等）
+ *   - 工作模式下 model_config / aggregate_params **不带 reasoning_effort 与 mode_id**
+ *     （带了判 710020202）；model_item_key 三处一致
+ *   - answer_with_suggest=false、need_deep_think=10001
+ */
+function buildDoubaoWorkTaskBody({ prompt, skillId = 0, modelKey = "" }) {
+  const taskParam = {
+    runtime_type: 2, sandbox_auth_type: 1, device_name: "Windows",
+    folder_name: "", local_app_id: LOCAL_APP_ID, local_device_id: "", workspace: "",
+  };
+  const generalTaskParam = {
+    action: 0, thread_local_message_id: [uuid()],
+    client_option: { enable_sandbox: false, os: "Linux", shared_folder_path: [], workspace: "", sandbox_auth_type: 1 },
+    runtime_type: 2, agent_task_param: taskParam, server_do_compare: true,
+  };
+  return {
+    client_meta: {
+      local_conversation_id: `local_${Math.random().toString(16).slice(2, 18)}`,
+      conversation_id: "", bot_id: WORK_MODE.botId, last_section_id: "", last_message_index: null,
+    },
+    messages: [{
+      local_message_id: uuid(),
+      content_block: [{ block_type: 10000, block_id: uuid(), parent_id: "", meta_info: [], extra_info: {}, append_fields: [],
+        content: { text_block: { text: prompt, icon_url: "", icon_url_dark: "", summary: "" }, pc_event_block: "" } }],
+      message_status: 0,
+    }],
+    option: {
+      send_message_scene: "", create_time_ms: Date.now(), collect_id: "", is_audio: false,
+      answer_with_suggest: false, agent_mode: 4, tts_switch: false, need_deep_think: 10001,
+      click_clear_context: false, from_suggest: false, is_regen: false, is_replace: false,
+      is_from_click_option: false, is_from_click_softlink: false, disable_sse_cache: false,
+      select_text_action: "", is_select_text: false, resend_for_regen: false, scene_type: 0,
+      unique_key: uuid(), start_seq: 0, need_create_conversation: true,
+      conversation_init_option: { project_id: "", need_ack_conversation: true },
+      conversation_init_ext: {
+        agent_task_param: JSON.stringify(taskParam), ...(modelKey ? { model_item_key: modelKey } : {}), mode_id: WORK_MODE.modeId,
+      },
+      regen_query_id: [], edit_query_id: [], regen_instruction: "", no_replace_for_regen: false,
+      message_from: 0, shared_app_name: "", shared_app_id: "",
+      sse_recv_event_options: { support_chunk_delta: true }, support_lazy_fetch_stream: true,
+      is_ai_playground: false, is_old_user: true, general_task_param: generalTaskParam,
+      recovery_option: { is_recovery: false, req_create_time_sec: Math.floor(Date.now() / 1000), append_sse_event_scene: 0 },
+      message_storage_type: 0, related_deleted_message_ids: {}, connector_info_list: [],
+      ...(modelKey ? { model_config: { model_item_key: modelKey } } : {}),
+      aggregate_params: { mention_skill_list: "[]", mention_plugin_list: "[]", mention_ext: "[{}]", ...(modelKey ? { model_item_key: modelKey } : {}), agent_mode: "4" },
+      ...(skillId > 0 ? { action_bar_skill_id: skillId } : {}),
+      conversation_mode: 2,
+    },
+    user_context: [],
+    ext: { general_task_param: JSON.stringify(generalTaskParam), use_deep_think: "10001", agent_mode: "4", sub_conv_firstmet_type: "1", collection_id: "", is_finish: "1", commerce_credit_config_enable: "0" },
+  };
+}
+
+/**
+ * 执行一次任务聊天（流式读到底），返回 { ok, text, error }。
+ * 只关心任务流是否走完（end_type 到达 / 流关闭），正文仅用于日志摘要。
+ */
+/**
+ * 执行一次任务聊天（流式读到底）+ **本地工具通道**（2026-11-15 关键补全）。
+ *
+ * ★ 为什么需要工具通道：工作模式生成文档/表格时，模型会发起 tool_local 工具调用
+ *   （write_file 等），由客户端在本地执行并回报——没有执行端接招时模型「声称完成」
+ *   而工作区里什么都没有，上游任务永远停在「进行中」（实测根因）。
+ *
+ * 协议（2951461586/Doubao2API workturn.go / tool_local.go 同构）：
+ *   ① SSE 首帧 STREAM_MSG_NOTIFY 拿 agent_id + conversation_id
+ *   ② sandbox_info_report {protocol_version, agent_id, info:{agent_workspace,
+ *      project_directory, local_skill_paths:[], available:true}} —— 缺这些字段
+ *      上游不下发工具调用（实测）
+ *   ③ 轮询 fetch_agent_miss {agent_id, agent_type:"1"(必须字符串), limit:100,
+ *      begin_seq(>0 才带)} → expired=会话结束
+ *   ④ msg/ack → 本地执行 → upload_tool_call_result_v2 {sandbox_id, tool_result,
+ *      device_id} → msg/complete
+ * 流结束后留 4s 收尾窗再停轮询。
+ */
+async function runTaskChat(cookie, meta, prompt, skillId, modelKey) {
+  const url = buildUpstreamUrl(CHAT_URL, { cookie, deviceId: meta?.deviceId, webId: meta?.webId });
+  const body = buildDoubaoWorkTaskBody({ prompt, skillId, modelKey });
+  const res = await directFetch(url, {
+    method: "POST",
+    headers: webHeaders(cookie, { "Content-Type": "application/json", Accept: "text/event-stream" }),
+    body: JSON.stringify(body),
+    // 任务流可能长跑（生成文档/表格），给足 8 分钟
+    signal: AbortSignal.timeout(480_000),
+  });
+  if (!res.ok) {
+    const t = await res.text().catch(() => "");
+    return { ok: false, text: "", error: `HTTP ${res.status}：${t.slice(0, 150)}` };
+  }
+
+  // ── 本地沙箱工作区（每回合独立临时目录）──
+  const workspace = join(tmpdir(), `doubao-work-task-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`);
+  await mkdir(workspace, { recursive: true });
+  const sandboxId = `sandbox-${Date.now().toString().replace("-", "")}${Math.random().toString(16).slice(2, 8)}`;
+
+  // ── 工具通道辅助 ──
+  const toolPost = (path, data) => directFetch(buildUpstreamUrl(`${WEB_BASE}${path}`, { cookie, deviceId: meta?.deviceId, webId: meta?.webId }), {
+    method: "POST",
+    headers: webHeaders(cookie, { "Content-Type": "application/json", Accept: "application/json" }),
+    body: JSON.stringify(data),
+    signal: AbortSignal.timeout(20_000),
+  }).then(async (r) => { const t = await r.text(); return safeJson(t); });
+
+  /** 容错解析工具调用（tool_call.name / function.name / tool_name / name / tool）。 */
+  const parseToolCall = (m) => {
+    if (!m || typeof m !== "object") return null;
+    const call = { msgId: String(m.msg_id || m.id || ""), callId: "", name: "", input: null };
+    if (m.tool_call && typeof m.tool_call === "object") {
+      call.name = String(m.tool_call.name || m.tool_call.tool_name || "");
+      call.callId = String(m.tool_call.id || m.tool_call.call_id || m.tool_call.tool_call_id || "");
+      const a = m.tool_call.arguments;
+      call.input = a && typeof a === "object" ? a : (typeof a === "string" ? safeJson(a) : null);
+    }
+    if (m.function && typeof m.function === "object") {
+      if (!call.name) call.name = String(m.function.name || "");
+      if (call.input === null || call.input === undefined) call.input = typeof m.function.arguments === "string" ? safeJson(m.function.arguments) : m.function.arguments;
+    }
+    if (!call.name) call.name = String(m.tool_name || m.name || m.tool || "");
+    if (!call.callId) call.callId = String(m.tool_call_id || m.call_id || "");
+    if (call.input === null || call.input === undefined) {
+      for (const k of ["tool_input", "input", "arguments", "params", "args"]) {
+        if (m[k] !== undefined) { call.input = typeof m[k] === "string" ? safeJson(m[k]) : m[k]; break; }
+      }
+    }
+    if (!call.input || typeof call.input !== "object") call.input = {};
+    return call.name ? call : null;
+  };
+
+  const stopToolLoop = { v: false };
+  const runToolLoop = async (agentId) => {
+    // ② 沙箱可用性上报：缺 agent_workspace/project_directory/available 时上游不下发工具调用
+    const report = await toolPost("/alice/office/tool_local/sandbox_info_report", {
+      protocol_version: "v1.0.0",
+      agent_id: agentId,
+      info: { agent_workspace: workspace, project_directory: workspace, local_skill_paths: [], available: true },
+    }).catch(() => null);
+    if (!report || Number(report.code) !== 0) {
+      if (process.env.DOUBAO_WORK_TASK_DEBUG) console.error('[task-debug] sandbox_report 失败', JSON.stringify(report).slice(0, 150));
+      logWarn("doubao-work", `沙箱信息上报失败（任务可能无法产出文件）：${JSON.stringify(report).slice(0, 150)}`);
+      return;
+    }
+    if (process.env.DOUBAO_WORK_TASK_DEBUG) console.error("[task-debug] sandbox_report OK, 开始轮询");
+    let beginSeq = 0;
+    const seen = new Set();
+    let rounds = 0;
+    while (!stopToolLoop.v && rounds < 40) {
+      const bodyReq = { agent_id: agentId, agent_type: "1", limit: 100 }; // agent_type 必须是字符串
+      if (beginSeq > 0) bodyReq.begin_seq = beginSeq;
+      const page = await toolPost("/alice/office/tool_local/msg/fetch_agent_miss", bodyReq).catch(() => null);
+      if (!page || Number(page.code) !== 0) {
+        if (process.env.DOUBAO_WORK_TASK_DEBUG) console.error("[task-debug] fetch 失败:", JSON.stringify(page).slice(0, 200));
+        await new Promise((r) => setTimeout(r, 1500));
+        continue;
+      }
+      const data = page?.data && typeof page.data === "object" ? page.data : {};
+      if (data.expired === true) return; // 会话已结束
+      const msgs = Array.isArray(data.msgs) ? data.msgs : [];
+      if (process.env.DOUBAO_WORK_TASK_DEBUG) console.error('[task-debug] poll', JSON.stringify({expired: data.expired, msgs: msgs.length, beginSeq}));
+      if (!msgs.length) { await new Promise((r) => setTimeout(r, 1200)); continue; }
+
+      const ids = msgs.map((m) => String(m.msg_id || m.id || "")).filter(Boolean);
+      if (ids.length) await toolPost("/alice/office/tool_local/msg/ack", { msg_ids: ids }).catch(() => {});
+      for (const m of msgs) {
+        const seq = Number(m.seq ?? m.begin_seq ?? 0);
+        if (seq > beginSeq) beginSeq = seq;
+        if (m.msg_id && seen.has(m.msg_id)) continue;
+        if (m.msg_id) seen.add(m.msg_id);
+        const call = parseToolCall(m);
+        if (!call) { if (m.msg_id) await toolPost("/alice/office/tool_local/msg/complete", { msg_id: m.msg_id }).catch(() => {}); continue; }
+        rounds++;
+        if (rounds > 40) break;
+        const result = await execSandboxTool(workspace, call.name, call.input);
+        const toolPayload = {
+          ok: result.ok !== false,
+          tool_name: call.name,
+          tool_call_id: call.callId || call.msgId,
+          result,
+          ...(result.error ? { error: result.error } : {}),
+        };
+        // v2 优先，失败回退 v1（字段一致仅路径不同）
+        const up = await toolPost("/alice/office/tool_local/upload_tool_call_result_v2", { sandbox_id: sandboxId, tool_result: toolPayload, device_id: meta?.deviceId || "" }).catch(() => null);
+        if (!up || Number(up.code) !== 0) {
+          await toolPost("/alice/office/tool_local/upload_tool_call_result", { sandbox_id: sandboxId, tool_result: toolPayload, device_id: meta?.deviceId || "" }).catch(() => {});
+        }
+        if (m.msg_id) await toolPost("/alice/office/tool_local/msg/complete", { msg_id: m.msg_id }).catch(() => {});
+        if (process.env.DOUBAO_WORK_TASK_DEBUG) console.error('[task-debug] tool', JSON.stringify({name: call.name, input: JSON.stringify(call.input).slice(0, 100), result: JSON.stringify(result).slice(0, 150)}));
+        logInfo("doubao-work", `任务工具执行: ${call.name} → ${result.ok !== false ? "ok" : "err"}`);
+      }
+    }
+  };
+
+  // ── 主线程：读 SSE（正文/agent_id/结束），结束后留 4s 收尾窗 ──
+  const reader = res.body.getReader();
+  const dec = new TextDecoder();
+  let buf = "", text = "", endType = 0, lastError = "";
+  let agentId = "";
+  const takeText = (block) => {
+    if (!agentId) {
+      // agent_id 在帧 JSON 的任意位置（meta/顶层/ext 都出现过），原文正则兜底抓取
+      const m = block.match(/"agent_id":"?(\w+)/);
+      if (m) {
+        agentId = m[1];
+        if (process.env.DOUBAO_WORK_TASK_DEBUG) console.error("[task-debug] agent_id(正则) =", agentId.slice(0, 14));
+        runToolLoop(agentId).catch((e) => logWarn("doubao-work", `工具轮询异常：${String(e?.message || e).slice(0, 150)}`));
+      }
+    }
+    for (const line of block.split("\n")) {
+      if (!line.startsWith("data:")) continue;
+      const raw = line.slice(5).trim();
+      if (!raw || raw === "{}") continue;
+      let j; try { j = JSON.parse(raw); } catch { continue; }
+      if (Number(j?.code) !== 0 && Number.isFinite(Number(j?.code)) && Number(j?.code) > 0) lastError = `${j.code}: ${String(j?.message || j?.msg || "")}`;
+      // agent_id：STREAM_MSG_NOTIFY 首帧（meta 或顶层）
+      if (!agentId) {
+        const cand = j?.meta?.agent_id || j?.agent_id || j?.meta?.agentID;
+        if (cand) {
+          agentId = String(cand);
+          // agent_id 就绪 → 启动工具轮询（与流读取并行）
+          if (process.env.DOUBAO_WORK_TASK_DEBUG) console.error('[task-debug] agent_id 抓到', agentId.slice(0, 12));
+          runToolLoop(agentId).catch((e) => { if (process.env.DOUBAO_WORK_TASK_DEBUG) console.error("[task-debug] 工具轮询异常:", String(e?.stack || e?.message || e).slice(0, 300)); logWarn("doubao-work", `工具轮询异常：${String(e?.message || e).slice(0, 150)}`); });
+        }
+      }
+      const blocks = [];
+      for (const patch of j?.patch_op || []) {
+        const b = patch?.patch_value?.content_block;
+        if (Array.isArray(b)) blocks.push(...b);
+      }
+      const direct = j?.content?.content_block;
+      if (Array.isArray(direct)) blocks.push(...direct);
+      for (const b of blocks) {
+        if (b?.block_type === 10000 && typeof b?.content?.text_block?.text === "string") text += b.content.text_block.text;
+      }
+      if (typeof j?.text === "string" && j?._event === "CHUNK_DELTA") text += j.text;
+      if (j?._event === "SSE_REPLY_END" || j?.end_type !== undefined) endType = Number(j?.end_type ?? endType);
+    }
+  };
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, { stream: true });
+    let p;
+    while ((p = buf.indexOf("\n\n")) >= 0) {
+      const block = buf.slice(0, p); buf = buf.slice(p + 2);
+      takeText(block);
+    }
+  }
+  takeText(buf);
+  // 收尾窗：流结束后工具通道可能还有最后一两轮，留 4s
+  await new Promise((r) => setTimeout(r, 4000));
+  stopToolLoop.v = true;
+  if (lastError) return { ok: false, text, error: lastError };
+  return { ok: true, text, error: "", endType };
+}
+
+/** 任务筛选：跳过已领、签到/工作领域（无推荐 prompt 或需人工）、里程碑。 */
+function shouldAutoRunTask(t) {
+  if (t.status === TASK_STATUS_REWARDED) return false;
+  if (["daily_signin", "select_work_fields"].includes(t.code)) return false;
+  if (t.kind === "points_milestone" || t.milestoneAt > 0) return false;
+  return true;
+}
+
+/** 轮询任务状态到 completed/rewarded（默认 3 分钟）。 */
+async function waitTaskDone(cookie, meta, code, timeoutMs = 180_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const detail = await doubaoWorkCampaignDetail(cookie, meta);
+      const t = detail.tasks.find((x) => x.code === code);
+      if (t && (t.status === TASK_STATUS_COMPLETED || t.status === TASK_STATUS_REWARDED)) return true;
+    } catch { /* 回查失败继续轮询 */ }
+    await new Promise((r) => setTimeout(r, 5000));
+  }
+  return false;
+}
+
+/**
+ * 每日任务自动执行：登记→真实跑推荐 prompt（对应技能）→等完成→领取。
+ * 只执行任务自身允许的推荐提示词，不伪造完成行为；每个任务结果如实回报。
+ */
+export async function doubaoWorkAutoTasks(cookie, meta = {}, { maxTasks = 3 } = {}) {
+  if (!cookie) return { ok: false, message: "缺少 Cookie", tasks: [] };
+  // device_id 兜底（同 callDoubaoWorkChat）
+  if (!meta?.deviceId && !meta?.webId) {
+    try { const ctx = await webDeviceContext(cookie, meta); meta = { ...meta, deviceId: ctx.webId, webId: ctx.webId }; } catch { /* */ }
+  }
+  const results = [];
+  try {
+    const detail = await doubaoWorkCampaignDetail(cookie, meta);
+    const runnable = detail.tasks.filter(shouldAutoRunTask).slice(0, Math.max(1, Math.min(10, maxTasks)));
+    for (const t of runnable) {
+      const result = { code: t.code, title: t.title, status: "", reward: t.rewards[0]?.amount || 0, reason: "" };
+      try {
+        if (t.status === TASK_STATUS_COMPLETED) {
+          const claim = await claimReward(cookie, meta, t.instanceTaskId, t.code);
+          result.status = claim.pending ? "pending" : "claimed";
+        } else {
+          const prompt = pickRecommendPrompt(t.recommendPrompts);
+          if (!prompt) {
+            result.status = "skipped";
+            result.reason = "任务没有可自动执行的推荐提示词";
+          } else {
+            const taskId = await doubaoWorkStartTask(cookie, meta, t.code).catch(() => "");
+            const skill = campaignSkillId(t.type);
+            const modelKey = ""; // ★ 不指定模型:上游默认的工作 agent 模型才会发起工具调用(轻量 flash 只输出文本,实测工具通道零调用)
+            const run = await runTaskChat(cookie, meta, prompt, skill, modelKey);
+            if (!run.ok) {
+              result.status = "failed";
+              result.reason = run.error || "任务流执行失败";
+            } else {
+              const done = await waitTaskDone(cookie, meta, t.code, 180_000);
+              if (done) {
+                const claim = await claimReward(cookie, meta, taskId || t.instanceTaskId, t.code);
+                result.status = claim.pending ? "pending" : "claimed";
+              } else {
+                result.status = "not_completed";
+                result.reason = "上游未在 3 分钟内把任务标记完成（可能仍在异步结算）";
+              }
+            }
+          }
+        }
+      } catch (err) {
+        result.status = "failed";
+        result.reason = String(err?.message || err).slice(0, 160);
+      }
+      results.push(result);
+      logInfo("doubao-work", `每日任务 ${t.code}: ${result.status}${result.reason ? " — " + result.reason : ""}`);
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+    const claimed = results.filter((r) => r.status === "claimed").length;
+    return {
+      ok: true,
+      message: results.length
+        ? `任务执行完成：${claimed}/${results.length} 个领取成功${results.some((r) => r.status === "pending") ? "（含异步确认中）" : ""}`
+        : "当前没有可自动执行的任务（其余为签到/工作领域/里程碑）",
+      tasks: results,
+    };
+  } catch (err) {
+    return { ok: false, message: `每日任务失败：${String(err?.message || err).slice(0, 160)}`, tasks: results };
   }
 }
 

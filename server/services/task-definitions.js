@@ -25,6 +25,7 @@ export const TASK_DEFINITIONS = [
   { key: "dumateCheckin", label: "DuMate 每日签到", providers: ["dumate"], family: "dumate", familyLabel: "DuMate", defaultTime: "00:55" },
   // 豆包工作模式签到：/alice/ug/campaign/landing/checkin，活动 scene=pc_incentive_task_mvp_v3
   { key: "doubaoWorkCheckin", label: "豆包工作 每日签到", providers: ["doubao-work"], family: "doubao", familyLabel: "豆包工作", defaultTime: "00:57" },
+  { key: "doubaoWorkAutoTasks", label: "豆包工作 每日权益自动领", providers: ["doubao-work"], family: "doubao", familyLabel: "豆包工作", defaultTime: "01:05" },
   { key: "teleagentCheckin", label: "TeleAgent 每日签到", providers: ["teleagent"], family: "teleagent", familyLabel: "TeleAgent", defaultTime: "01:00" },
   { key: "autoclawCheckin", label: "AutoClaw 每日签到", providers: ["autoclaw-cn", "autoclaw-global"], family: "autoclaw", familyLabel: "AutoClaw", defaultTime: "01:05" },
   { key: "kukuCheckin", label: "KukuAI 每日积分", providers: ["kuku"], family: "kuku", familyLabel: "KukuAI", defaultTime: "01:10" },
