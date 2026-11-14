@@ -852,8 +852,8 @@ export async function callDoubaoWorkChat({ cookie, bodyBuffer, modelId, meta = {
       // ★ 挂起熔断（2026-11-15）：工作模式 agent 在「计划已给出、等本地沙箱/用户确认」
       //   时会无限 keepalive（实测 STREAM_TIMEOUT_CONTROL 允许挂 6h）——网页/API 面
       //   没有 Cua 原生沙箱接招，继续挂着只会让调用方卡死。已输出过正文（计划文本）
-      //   且静默超 90s → 主动交付：发 finish + DONE 结束流，把计划作为回复交给调用方。
-      if (wrote && Date.now() - lastWriteAt >= 90_000 && !ended) {
+      //   且静默超 240s → 主动交付：发 finish + DONE 结束流，把计划作为回复交给调用方。
+      if (wrote && Date.now() - lastWriteAt >= 240_000 && !ended) {
         ended = true;
         clearInterval(heartbeat);
         write(chatChunk(id, created, {}, "stop", modelName, convId));
@@ -2120,10 +2120,17 @@ async function doubaoAgentPassthrough({ cookie, body, meta, modelId }) {
     const resumeText = toolMsgs.map((m) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content ?? ""))).join("\n");
     turn = await doubaoAgentTurn({ cookie, meta, prompt: `工具执行结果：\n${resumeText}\n\n请基于以上工具结果继续完成任务。`, skillId, modelKey, session: sessionRef });
   } else {
-    // start：取最后一条 user 消息作为任务 prompt
+    // start：取最后一条 user 消息作为任务 prompt。
+    // ★ 默认注入「直接输出文本」引导：工作模式遇到文件/代码类请求会走云文件生成
+    //   （等沙箱→API 面卡死/空响应）。调用方（Claude Code 等）要的是文本回复——
+    //   metadata.doubao_allow_files='1' 可关闭引导（需要豆包云产物时）。
     const lastUser = [...messages].reverse().find((m) => m?.role === "user");
-    const prompt = typeof lastUser?.content === "string" ? lastUser.content : textOfContent(lastUser?.content);
+    let prompt = typeof lastUser?.content === "string" ? lastUser.content : textOfContent(lastUser?.content);
     if (!prompt) throw new Error("请求缺少 user 消息");
+    const allowFiles = String(body?.metadata?.doubao_allow_files || "") === "1";
+    if (!allowFiles) {
+      prompt += "\n\n（输出方式要求：请把完整结果——包括全部代码/HTML/文档内容——直接写在回复正文中，不要创建文件、不要使用沙箱或云端产物，也不要只给文件链接。）";
+    }
     turn = await doubaoAgentTurn({ cookie, meta, prompt, skillId, modelKey });
     rememberAgentSession(turn.convId, { agentId: turn.agentId, deviceId: meta?.deviceId, webId: meta?.webId });
   }
