@@ -51,8 +51,10 @@ const FLOW_MODULES = {
   codearts: () => import("../components/paste-oauth.js"),
 };
 
-/** 弹层当前状态 */
-const modalState = { family: null, provider: null };
+/** 弹层当前状态
+ *  purpose："add"（添加账号目录已选渠道/直接打开）| "relogin"（账号行「重新登录」）
+ *  —— 用于 authModalHtml 区分第二张卡的口径（重登时是「更新凭据」而非「添加」）。 */
+const modalState = { family: null, provider: null, purpose: "add" };
 
 /**
  * 重渲染前抓一遍卡内输入值，重渲染后回填。
@@ -99,7 +101,7 @@ function wireLoginState(onLogin) {
       if (!body || !modalState.family || !modalState.provider) return;
       const prevScroll = body.scrollTop;
       const snap = snapshotInputs(body);
-      body.innerHTML = authModalHtml(modalState.family, modalState.provider, loginStateOf(modalState.provider) || {});
+      body.innerHTML = authModalHtml(modalState.family, modalState.provider, loginStateOf(modalState.provider) || {}, { purpose: modalState.purpose });
       restoreInputs(body, snap);
       body.scrollTop = prevScroll;
       bindBodyHandlers(body, modalState.family, modalState.provider, onLogin);
@@ -119,6 +121,7 @@ function wireLoginState(onLogin) {
 export function openCatalog({ onLogin = null } = {}) {
   modalState.family = null;
   modalState.provider = null;
+  modalState.purpose = "add";   // 从「添加账号」进 → 第二张卡是导入新账号的口径
   wireLoginState(onLogin);
 
   // 渠道目录是大网格（20+ 渠道），560px 会挤成很长一列 → 用 md（800px）
@@ -146,14 +149,18 @@ export function openCatalog({ onLogin = null } = {}) {
  * @param {string} provider
  * @param {{ onLogin?: Function|null, onClose?: Function|null, title?: string }} [opts]
  */
-export function openAuthModalFor(family, provider, { onLogin = null, onClose = null, title = "登录" } = {}) {
+export function openAuthModalFor(family, provider, { onLogin = null, onClose = null, title = "登录", purpose = "relogin" } = {}) {
   modalState.family = family;
   modalState.provider = provider;
+  // 默认按「重新登录」口径（本函数目前的唯一用途）；若将来用于别的入口可显式传 purpose
+  modalState.purpose = purpose;
   wireLoginState(onLogin);
   const label = FAMILIES[family]?.label || provider;
   const handle = openModal("", {
     title: `${title} · ${label}`,
-    subtitle: "登录成功后凭据会写回该账号（同一渠道不会新建重复账号）",
+    subtitle: purpose === "relogin"
+      ? "登录成功后凭据会写回该账号（同一渠道不会新建重复账号）"
+      : "登录成功后会自动入池；也可用右侧（窄屏为下方）的导入卡直接粘贴凭据",
     size: "md",
     onClose,
   });
@@ -165,7 +172,7 @@ export function openAuthModalFor(family, provider, { onLogin = null, onClose = n
 function renderAuthBody(handle, family, provider, onLogin) {
   const body = handle.overlay.querySelector(".modal-body");
   if (!body) return;
-  const html = authModalHtml(family, provider, loginStateOf(provider) || {});
+  const html = authModalHtml(family, provider, loginStateOf(provider) || {}, { purpose: modalState.purpose });
   // ★ 尺寸自适应：auth-grid 有 2 卡（登录卡 + 导入卡）时需要更宽。
   //   560px 下两列各剩 ~250px，按钮文字会换行；800px 才放得下。
   //   data-cards 由 authModalHtml 写在 .auth-grid 上，这里直接读它。

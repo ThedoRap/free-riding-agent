@@ -164,6 +164,8 @@ export function importCard({
   apiKeyOnly = false,
   hideRefresh = false,
   deviceIdField = false,
+  /** 隐藏「备注名」字段：从「重新登录」进来时不需要改名（也不该改） */
+  hideLabel = false,
 }) {
   // ★ 新旧锚点并存（C3 迁移期要求）
   //   旧锚点：data-provider / data-import-field / data-import-submit
@@ -199,7 +201,7 @@ export function importCard({
     </div>
   </div>` : "";
 
-  const labelField = `<div class="field-row">
+  const labelField = hideLabel ? "" : `<div class="field-row">
     <div class="field-row__label">
       <label class="field-row__text" for="import-label-${esc(provider)}">备注名</label>
       <span class="field-row__hint">可选</span>

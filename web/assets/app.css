@@ -1265,6 +1265,17 @@ button, input, select, textarea {
   color: var(--color-ink-1);
 }
 
+/* ★ 卡 body 里的「动作按钮」与输入框同宽（2026-11-14 打磨）
+   问题：`.input/.select/.textarea` 都是 `width: 100%`，而按钮是 inline-flex（内容宽）。
+   在多模式卡里按钮位于 `.auth-pane`（普通块级容器，不是 flex）内部 →
+   按钮不会被拉伸 → 同一列里「输入框满宽、按钮窄条」，左右边缘参差，看着像没对齐。
+   这里让 body 内的动作按钮对齐输入框；两类**不**拉满：
+     · 二维码框里的「刷新二维码」——它紧贴 160px 的二维码框，拉满会变成一条横贯的色块
+     · 复制类小按钮（`auth-copy`，如 code-display 的「复制代码」）——本来就是行内附属件
+     · footer 里的按钮不在 `.card__body` 内，天然不受影响（那是操作条，保持右对齐） */
+.card--auth .card__body .auth-action { width: 100%; }
+.qr-frame .auth-action { width: auto; }
+
 /* ── primitive 1/6：二维码框（尺寸由 box 保证，与有没有图无关） */
 .qr-frame { display: flex; flex-direction: column; align-items: center; gap: var(--space-2); }
 .qr-frame__box {

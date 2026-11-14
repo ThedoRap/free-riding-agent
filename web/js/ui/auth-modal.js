@@ -120,7 +120,15 @@ function importExtraFieldsOf(provider) {
  * @param {string} provider   当前选中的 provider（默认 providers[0]）
  * @param {object} flow       该 provider 的流程状态（flows/state.js 的形状）
  */
-export function authModalHtml(family, provider, flow = {}) {
+/**
+ * @param {string} family
+ * @param {string} provider
+ * @param {object} flow  该 provider 的登录流程状态
+ * @param {{ purpose?: "add"|"relogin" }} [options]
+ *        purpose="relogin" 时第二张卡是「用凭据更新这个账号」，不是「添加账号」：
+ *        文案改口径、并隐藏「备注名」（重登不改名）。见下方 fallbackImport。
+ */
+export function authModalHtml(family, provider, flow = {}, options = {}) {
   const cfg = FAMILIES[family];
   if (!cfg) {
     // 显式报错，不静默返回空
@@ -170,21 +178,30 @@ export function authModalHtml(family, provider, flow = {}) {
   //   上游风控拒绝无签名扫码（豆包 Passport 三层签名）时，扫码这条基本走不通，
   //   用户此刻最需要的是「换一条路」的明确指路，而不是自己去理解失败文案。
   const qrFailed = flow?.status === "failed";
+  // ★ 用途区分（2026-11-14 打磨）：从「重新登录」进来的弹层，第二张卡的语义不是「添加账号」
+  //   而是「用凭据更新这个账号」→ 文案换口径、并隐藏「备注名」（重登不该改名）。
+  const isRelogin = options?.purpose === "relogin";
   const fallbackImport = (!API_KEY_ONLY.has(active) && !CUSTOM_FAMILIES.has(family))
     ? importCard({
       title: fallbackIsCookie
-        ? (qrFailed ? "推荐：粘贴 Cookie 导入" : "或粘贴 Cookie 导入")
-        : "或手动粘贴凭据",
+        ? (qrFailed
+          ? "推荐：粘贴 Cookie 导入"
+          : (isRelogin ? "或用 Cookie 更新凭据" : "或粘贴 Cookie 导入"))
+        : (isRelogin ? "或用凭据更新这个账号" : "或手动粘贴凭据"),
       desc: fallbackIsCookie
         ? (qrFailed
           ? "扫码被上游风控拒绝时改用这条：登录 www.doubao.com 后，F12 → Network → 任一请求 → Request Headers → 复制整段 Cookie"
           : "扫码确认失败时用这条：登录 www.doubao.com 后，F12 → Network → 任一请求 → Request Headers → 复制整段 Cookie")
-        : "登录流程走不通时，可直接粘贴 accessToken / Cookie",
+        : (isRelogin
+          ? `粘贴新的 accessToken / Cookie，保存后覆盖这个 ${esc(providerMeta(active)?.familyLabel || active)} 账号的凭据（不会新建账号）`
+          : "登录流程走不通时，可直接粘贴 accessToken / Cookie"),
       provider: active,
       tokenLabel: fallbackIsCookie ? "Cookie" : "accessToken",
       placeholder: fallbackIsCookie
         ? "sessionid=...; sid_tt=...; ttwid=...; s_v_web_id=...; odin_tt=...; passport_csrf_token=..."
         : "粘贴凭据",
+      // 重登场景不需要备注名（改名走账号行的「编辑」）
+      hideLabel: isRelogin,
       extraFields: importExtraFieldsOf(active),
     })
     : "";
