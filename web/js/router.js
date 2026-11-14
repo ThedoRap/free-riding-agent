@@ -29,12 +29,13 @@ import * as labNew from "./pages-v2/lab.js";
  *    「改了 CSS 但页面上没变」的经典假象。2026-11-14 修 .term-* 时补上版本号。 */
 const STYLE_OLD = "/assets/styles.css?v=20261109-ds1";
 // ★ 每次改 app.css 都必须提这个版本号，否则已访问过的浏览器会继续用缓存的旧 CSS，
-//   「改了但页面没变」。本次（-8）对应：
-//     · 卡内 ghost 按钮补边框，且高度/字号与主按钮统一（同一表单内动作等高）
-//     · 卡 body 内的动作按钮与输入框同宽（原来按钮是内容宽，一列两边参差）
-//     · .card__head--with-logo 覆盖 justify-content（logo 与标题被 space-between 顶到两端）
-//     · .card__titles 内 h3/p 归零外边距（标题与描述被默认 margin 撑出一条缝）
-const STYLE_NEW = "/assets/app.css?v=20261114-8";
+//   「改了但页面没变」。本次（-9）对应：
+//     · .card--auth .auth-pane 补 flex 间距（用户反馈「手机号输入框与发送验证码按钮连着」：
+//       旧规则挂在 .auth-body 祖先上，新卡没有该类 → 从未命中）
+//     · 卡内 ghost 按钮补边框，且高度/字号与主按钮统一
+//     · 卡 body 内的动作按钮与输入框同宽
+//     · .card__head--with-logo 覆盖 justify-content + .card__titles 内 h3/p 归零外边距
+const STYLE_NEW = "/assets/app.css?v=20261114-9";
 
 const ROUTES = {
   overview: {

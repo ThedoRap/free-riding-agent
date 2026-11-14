@@ -107,10 +107,20 @@ const pollSeq = new Map();
 let onStateChange = null;
 let onRefresh = null;
 
-/** 注入回调（由接入方调用一次） */
-export function configureLoginActions({ onState, onReloginRefresh } = {}) {
-  if (onState) onStateChange = onState;
-  if (onReloginRefresh) onRefresh = onReloginRefresh;
+/**
+ * 注入回调（由接入方调用一次）。
+ *
+ * ★ 2026-11-14：改用 `in` 判断，不再用真值判断。
+ *   原实现是 `if (onState) onStateChange = onState;` —— 于是**传 null 清不掉**
+ *   （falsy 被跳过），弹层关闭时无法解绑接线。
+ *   后果（用户实测报过）：开过一次登录弹层后，接线一直挂着；之后任何登录状态推送
+ *   （轮询 tick、任务刷新触发的 setLogin）都会去渲染「当前打开的某个弹层」，
+ *   把账号页「编辑备注名」的小弹层整块替换成登录卡内容。
+ *   现在语义明确：显式传 `onState: null` = 解绑；完全不传该键 = 保持原样。
+ */
+export function configureLoginActions(opts = {}) {
+  if ("onState" in opts) onStateChange = opts.onState || null;
+  if ("onReloginRefresh" in opts) onRefresh = opts.onReloginRefresh || null;
 }
 
 export function loginStateOf(provider) {

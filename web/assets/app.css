@@ -1184,6 +1184,21 @@ button, input, select, textarea {
    状态行 + 说明块」的 OAuth 卡看起来像一整块粘连的文本，用户反馈「粘着一样」。
    只作用于 .card--auth，不影响表格卡 / 网关卡等其它 card__body。 */
 .card--auth .card__body { display: flex; flex-direction: column; gap: var(--space-3); }
+
+/* ★★ 新卡的 pane 内部也要有行间距（2026-11-14 用户反馈「手机号输入框与发送验证码按钮连着」）
+   ── 根因
+   旧组件的 pane 间距规则挂在祖先类上：`.auth-body [data-mc-pane] / [data-orca-pane] / [data-loomy-pane]`
+   （见本文件组件 31 那段与 styles.css:1255）。而**新卡的 pane 是
+   `<div class="auth-pane" data-loomy-pane="sms">`，新卡里根本没有 `.auth-body`** ——
+   那条规则从来没命中过新卡，于是 pane 内的行距是 0：输入框和按钮直接贴在一起。
+   ── 为什么现在才暴露
+   pane 内元素此前是「内容宽的内联级按钮」，行盒自带一点行距；我为了对齐输入框把
+   卡内动作按钮改成 `width: 100%` 之后，两个块并排贴死，间距为 0 就很明显了。
+   ── 修法
+   按新卡自己的类名补一条，作用域限定 `.card--auth`（不动旧组件那套锚点规则）。
+   .input-row 自带 label↔input 的 4px；这里管的是「行与行之间」的节奏，
+   取 --space-3（12px）与 .card__body 的 gap 一致。 */
+.card--auth .auth-pane { display: flex; flex-direction: column; gap: var(--space-3); }
 /* 卡内 hint-box 在 body 里已是独立一块，去掉它自身的上边距叠加 */
 .card--auth .card__body > .hint-box { margin: 0; }
 

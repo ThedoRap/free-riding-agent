@@ -86,18 +86,47 @@ function restoreInputs(body, snap) {
 }
 
 /**
+ * 当前登录卡弹层**自己的** overlay。
+ *
+ * ★ 为什么必须记住自己的 overlay，而不是每次现查：
+ *   登录状态推送是**全局事件**（轮询 tick、任务刷新都会 setLogin → onState），
+ *   而旧实现里 onState 用 `document.querySelector("#modal-root .modal-overlay")`
+ *   取弹层 —— 那取到的是**当前任意打开的那个弹层**。
+ *   于是用户只要开过一次登录弹层（modalState 停在最后用的渠道），
+ *   之后打开的任何弹层（账号页的「编辑备注名」小弹层）都会被整块替换成登录卡内容。
+ *   用户实测报过：「点『编辑』弹出来的却是 OpenDesign · 导入 API Key」。
+ */
+let authOverlay = null;
+
+/** 解绑：只在「当前接线确实属于即将关闭的这个弹层」时清，避免误清别人的接线 */
+function detachLoginState(overlay) {
+  if (authOverlay !== overlay) return;
+  authOverlay = null;
+  configureLoginActions({ onState: null });
+}
+
+/**
  * 把「登录状态变化 → 重渲染弹层 body」的接线抽出来，给两个入口共用：
  *   · openCatalog()        —— 从「添加账号」进，先看渠道目录
  *   · openAuthModalFor()   —— 从账号行「重新登录」进，直接落到某渠道的登录卡
  * 卡片内容由登录状态驱动（authUrl / qrUrl / userCode / status），漏了这段接线，
  * 弹层就会停在初始卡不更新（这正是把两处逻辑抽成一处的理由）。
+ *
+ * @param {Function|null} onLogin
+ * @param {HTMLElement} overlay 这个入口**自己**的弹层根（必须传，见 authOverlay 的说明）
  */
-function wireLoginState(onLogin) {
+function wireLoginState(onLogin, overlay) {
+  authOverlay = overlay;
   configureLoginActions({
     onState: () => {
-      // 重渲染弹层 body（轻量：只换 body，不动弹层壳）
-      const overlay = document.querySelector("#modal-root .modal-overlay");
-      const body = overlay?.querySelector(".modal-body");
+      // ★ 只对自己的弹层动手（修「编辑弹层被登录卡劫持」）：
+      //   · 引用已被后续弹层接管（authOverlay !== overlay）→ 退出；
+      //   · 弹层已关闭（isConnected=false，modal.js 的 close 会 overlay.remove()）→ 退出。
+      //   ★ 刻意**不要求「必须是栈顶」**：即使另一个弹层临时叠在上面，
+      //     这里重渲染的也只是自己这个元素、不会串到别人；而要求栈顶会让卡片
+      //     被叠住期间停止更新、上层关掉后还停在旧状态（那才是新的「点了没反应」）。
+      if (!authOverlay || authOverlay !== overlay || !overlay.isConnected) return;
+      const body = overlay.querySelector(".modal-body");
       if (!body || !modalState.family || !modalState.provider) return;
       const prevScroll = body.scrollTop;
       const snap = snapshotInputs(body);
@@ -122,10 +151,16 @@ export function openCatalog({ onLogin = null } = {}) {
   modalState.family = null;
   modalState.provider = null;
   modalState.purpose = "add";   // 从「添加账号」进 → 第二张卡是导入新账号的口径
-  wireLoginState(onLogin);
 
   // 渠道目录是大网格（20+ 渠道），560px 会挤成很长一列 → 用 md（800px）
-  const handle = openModal(catalogHtml(), { title: "添加账号", subtitle: "选择一个渠道", size: "md" });
+  // ★ 先拿 handle 再接线：接线必须知道「自己的 overlay」，关闭时也要按它解绑
+  const handle = openModal(catalogHtml(), {
+    title: "添加账号",
+    subtitle: "选择一个渠道",
+    size: "md",
+    onClose: () => detachLoginState(handle.overlay),
+  });
+  wireLoginState(onLogin, handle.overlay);
   handle.overlay.addEventListener("click", (e) => {
     const card = e.target.closest('[data-act="pick-family"]');
     if (!card) return;
@@ -154,16 +189,20 @@ export function openAuthModalFor(family, provider, { onLogin = null, onClose = n
   modalState.provider = provider;
   // 默认按「重新登录」口径（本函数目前的唯一用途）；若将来用于别的入口可显式传 purpose
   modalState.purpose = purpose;
-  wireLoginState(onLogin);
   const label = FAMILIES[family]?.label || provider;
+  // ★ 先拿 handle 再接线（原因同 openCatalog）；onClose 里解绑自己的接线 + 再交给调用方
   const handle = openModal("", {
     title: `${title} · ${label}`,
     subtitle: purpose === "relogin"
       ? "登录成功后凭据会写回该账号（同一渠道不会新建重复账号）"
       : "登录成功后会自动入池；也可用右侧（窄屏为下方）的导入卡直接粘贴凭据",
     size: "md",
-    onClose,
+    onClose: () => {
+      detachLoginState(handle.overlay);
+      onClose?.();
+    },
   });
+  wireLoginState(onLogin, handle.overlay);
   renderAuthBody(handle, family, provider, onLogin);
   return handle;
 }
@@ -190,11 +229,28 @@ function renderAuthBody(handle, family, provider, onLogin) {
 }
 
 /**
+ * 每个弹层自己的「body 监听」控制器（按 overlay 存放，WeakMap 不阻止回收）。
+ *
+ * ★ 2026-11-14 修：`onState` 每次重渲染都会调本函数，而它是对**同一个** `.modal-body`
+ *   元素再 `addEventListener`（innerHTML 换的是子节点，body 元素本身没变）→
+ *   监听器**逐次累积**：第 2 次状态推送后，点一次按钮会进 2 次 dispatch
+ *   （第 N 次推送后是 N 次）→ 重复 POST（发码/验证被点一次发多次）。
+ *   所以每次重新绑定前先 abort 上一次；按 overlay 分开存，避免两个弹层互相 abort。
+ */
+const bodyListeners = new WeakMap();
+
+/**
  * 给弹层 body 绑 handlers。
  * ★ 抽成独立函数是因为「登录状态变化 → 重渲染 body」时也要重新绑
  *   （innerHTML 替换会丢掉旧监听）。
  */
 function bindBodyHandlers(body, family, provider, onLogin) {
+  const owner = body.closest(".modal-overlay") || body;
+  bodyListeners.get(owner)?.abort();
+  const ac = new AbortController();
+  bodyListeners.set(owner, ac);
+  const signal = ac.signal;
+
   // provider tab 切换
   body.addEventListener("click", (e) => {
     const chip = e.target.closest('[data-act="pick-provider"]');
@@ -203,7 +259,7 @@ function bindBodyHandlers(body, family, provider, onLogin) {
     const nextProvider = chip.dataset.provider;
     modalState.provider = nextProvider;
     renderAuthBody({ overlay: body.closest(".modal-overlay") }, family, nextProvider, onLogin);
-  });
+  }, { signal });
 
   // 登录动作分发
   body.addEventListener("click", async (e) => {
@@ -217,7 +273,7 @@ function bindBodyHandlers(body, family, provider, onLogin) {
 
     e.preventDefault();
     await dispatch(act, btn, onLogin);
-  });
+  }, { signal });
 }
 
 /** 按 act + provider 分发到旧组件的流程函数 */
