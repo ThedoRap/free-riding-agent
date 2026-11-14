@@ -829,6 +829,7 @@ export async function callDoubaoWorkChat({ cookie, bodyBuffer, modelId, meta = {
     let brief = "";
     let endType = 0;
     let convId = priorConversationId;
+    let ended = false;
     // 记录最后一次下发的时刻，供心跳判断「静默是否超阈值」
     let lastWriteAt = Date.now();
     const write = (s) => {
@@ -842,17 +843,29 @@ export async function callDoubaoWorkChat({ cookie, bodyBuffer, modelId, meta = {
     const heartbeat = setInterval(() => {
       if (Date.now() - lastWriteAt < HEARTBEAT_MS) return;
       write(": ping\n\n");
+      // ★ 挂起熔断（2026-11-15）：工作模式 agent 在「计划已给出、等本地沙箱/用户确认」
+      //   时会无限 keepalive（实测 STREAM_TIMEOUT_CONTROL 允许挂 6h）——网页/API 面
+      //   没有 Cua 原生沙箱接招，继续挂着只会让调用方卡死。已输出过正文（计划文本）
+      //   且静默超 90s → 主动交付：发 finish + DONE 结束流，把计划作为回复交给调用方。
+      if (wrote && Date.now() - lastWriteAt >= 90_000 && !ended) {
+        ended = true;
+        clearInterval(heartbeat);
+        write(chatChunk(id, created, {}, "stop", modelName, convId));
+        write("data: [DONE]\n\n");
+        writer.close().catch(() => {});
+      }
     }, HEARTBEAT_TICK_MS);
     try {
       // 首帧先给 role：OpenAI 客户端（含官方 SDK 的流式累加器）靠
       // choices[0].delta.role 建立消息对象，缺这帧时部分客户端会把首段内容丢掉。
       await write(chatChunk(id, created, { role: "assistant", content: "" }, null, modelName, convId));
       await pumpDoubaoStream(res.body, {
-        onText: async (t) => { wrote = true; await write(chatChunk(id, created, { content: t }, null, modelName, convId)); },
-        onReasoning: async (t) => { await write(chatChunk(id, created, { reasoning_content: t }, null, modelName, convId)); },
+        onText: async (t) => { wrote = true; if (!ended) await write(chatChunk(id, created, { content: t }, null, modelName, convId)); },
+        onReasoning: async (t) => { if (!ended) await write(chatChunk(id, created, { reasoning_content: t }, null, modelName, convId)); },
         onConversation: (c, s) => { convId = c || convId; setConversation(convKey, c, s); },
         onFinish: (et, b) => { endType = et; brief = b; },
       });
+      if (ended) return; // 熔断已交付，跳过重复收尾
       // brief 兜底（同非流式口径）：只有 end_type != 1 且正文一个字节都没出来时才用 brief。
       // end_type=1 时 brief 是重复的完整答案，忽略它，走下面的「(空响应)」。
       if (endType !== 1 && !wrote && brief) {
