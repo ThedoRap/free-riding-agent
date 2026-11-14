@@ -584,7 +584,15 @@ export async function handleChatCompletions(req, res, deps) {
       const usage = usageSniffer?.usage() || {};
       await appendRequest({
         ...logFields,
-        status: streamHeaders.status,
+        // ★ 必须取 streamUpstream.status，不能取 streamHeaders.status（2026-11-14 修）：
+        //   streamHeaders 是 undici 的 Headers 实例，**没有 status 属性**，
+        //   取值恒为 undefined。后果是调用记录里所有流式请求都写成 status=空，
+        //   而 statusClassOf(undefined) 归入 "other" 而非 2xx —— 于是
+        //   /api/logs/stats 把这些**成功**的流式请求全部算成 failed
+        //   （线上实测：小浣熊 1413 次请求里 1303 次被计为失败，实际只有 42 次 429）。
+        //   streamUpstream 在「拒绝重试」换第二路时会同步更新（见上方 restart 分支），
+        //   所以这里取到的就是最终这一路的真实状态码。
+        status: streamUpstream.status,
         latencyMs: Date.now() - startedAt,
         ttfbMs,
         promptTokens: usage.promptTokens,
@@ -598,8 +606,10 @@ export async function handleChatCompletions(req, res, deps) {
           traeErrorTag(streamUpstream),
         ].filter(Boolean).join("+") || null,
       });
-      if (streamHeaders.status >= 400) {
-        logError("inbound", `上游返回 ${streamHeaders.status}（流式，模型 ${logFields.requestedModel || "-"}）`);
+      // 同一处根因（见上）：streamHeaders.status 恒 undefined → `undefined >= 400` 恒 false，
+      // 于是「流式上游返回 4xx/5xx」从来不打 error 日志，出错只能靠翻记录文件。
+      if (streamUpstream.status >= 400) {
+        logError("inbound", `上游返回 ${streamUpstream.status}（流式，模型 ${logFields.requestedModel || "-"}）`);
       }
     }
     return undefined;

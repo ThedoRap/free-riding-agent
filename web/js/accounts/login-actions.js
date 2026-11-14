@@ -55,6 +55,17 @@ export const START_ENDPOINTS = Object.freeze({
   minimax: { path: "/api/accounts/minimax/start", body: () => ({}) },
 });
 
+/**
+ * 走「扫码 + 轮询」卡（auth-builders 的 qr-poll）的渠道。
+ *
+ * ★ 为什么单列一份：这张卡跟别的卡有三处语义不同，都在下面用到的地方写了原因 ——
+ *   ① 网关会在轮询里**自动换新码**（上游一张码只活 60 秒），新图要写回状态；
+ *   ② 成功后不能走 setLogin 的 success 分支（那会把整张卡重置回未登录样子）；
+ *   ③ 卡上显示二维码倒计时。
+ *   集中列一次，避免以后在多处硬写 provider 名。
+ */
+export const QR_POLL_PROVIDERS = new Set(["doubao-work"]);
+
 /** 轮询路径（逐组核对自旧实现 pollLogin L2699-2750） */
 export function pollPathOf(provider, flowId, web = false) {
   const enc = encodeURIComponent(flowId);
@@ -544,8 +555,10 @@ export async function startKimiworkQr() {
  * 服务端后台轮询，confirmed 时把 Set-Cookie 拼成 Cookie 入库；
  * 前端只渲染二维码 + 读轮询结果（pollLogin + 代际守卫）。
  *
- * ★ 上游出码带 sign / a_bogus 三层签名，内置参数能出码但 App 确认环节可能失败 ——
- *   失败时后端已把「请改用 Cookie 导入」写进 message，这里原样透出。
+ * ★ 上游一张码只活 60 秒（实测 expire_time = 请求时刻 + 60）：start 时把 expiresAt 存进
+ *   状态给卡片做倒计时；过期后由**网关自动换新码**并在轮询里回传新 qrUrl（见 pollLogin）。
+ * ★ 这条链路出码/轮询都不要求签名（本轮逐端点实测 error_code=0）；上游若真在确认环节
+ *   拒绝，后端会把「改用 Cookie 导入」写进 message，这里原样透出。
  */
 export async function startDoubaoWorkQr() {
   try {
@@ -554,8 +567,9 @@ export async function startDoubaoWorkQr() {
     if (!data?.flowId) throw new Error("二维码生成失败：未返回 flowId");
     setLogin("doubao-work", {
       status: "pending",
-      message: data.qrUrl ? "用豆包 App 扫码，然后在手机上确认" : "上游未返回二维码图片，请改用 Cookie 导入",
+      message: data.qrUrl ? "用手机 App 扫码，然后在手机上确认" : "上游未返回二维码图片，请改用 Cookie 导入",
       qrUrl: data.qrUrl || null,
+      expiresAt: data.expiresAt || null,
       flowId: data.flowId,
     });
     pollLogin("doubao-work", data.flowId);
@@ -938,7 +952,21 @@ export function pollLogin(provider, flowId, web = false, { intervalMs = 2000 } =
       if (provider === "kimiwork" && (logins.get(provider) || {}).mode === "sms") return;
       if (data.status === "success") {
         loginTabs.delete(provider);
-        setLogin(provider, { status: "success", message: data.message || "登录成功，账号已保存" });
+        // ★ 扫码卡成功后**不能走 setLogin**：它的 status==="success" 分支会把整张卡重置回
+        //   初始态（清掉 qrUrl / message / tone），用户扫完确认却只看到卡「弹回未登录的样子」，
+        //   只能靠 3 秒 toast 猜结果 —— 这也是「扫码登录不行」的观感来源之一。
+        //   这里改走直写 + 通知（与 SSE / cline 成功路径同一写法）。
+        if (QR_POLL_PROVIDERS.has(provider)) {
+          logins.set(provider, {
+            ...(logins.get(provider) || {}),
+            status: "success",
+            message: data.message || "登录成功，账号已保存",
+            tone: "success",
+          });
+          onStateChange?.(provider, logins.get(provider));
+        } else {
+          setLogin(provider, { status: "success", message: data.message || "登录成功，账号已保存" });
+        }
         toast.success(data.message || "登录成功");
         await onRefresh?.();
         return;
@@ -956,7 +984,13 @@ export function pollLogin(provider, flowId, web = false, { intervalMs = 2000 } =
       //   原来无条件写死「等待浏览器授权…」，扫码型渠道会一直显示一个与
       //   实际动作不符的文案，看起来像卡在浏览器授权那一步。
       //   ★ 不能把 qrUrl 一起清掉：轮询只更新文案，二维码必须留在卡上。
-      setLogin(provider, { status: "pending", message: data.message || "等待浏览器授权…", flowId });
+      //   ★ 网关过期后会自动换新码并把新图放在 data.qrUrl 里 —— 必须写进状态，
+      //     否则用户手里那张**已失效**的码会一直挂在卡上（扫了必然失败）；
+      //     expiresAt 供卡片显示倒计时。
+      const pendingPatch = { status: "pending", message: data.message || "等待浏览器授权…", flowId };
+      if (data.qrUrl) pendingPatch.qrUrl = data.qrUrl;
+      if (data.expiresAt) pendingPatch.expiresAt = data.expiresAt;
+      setLogin(provider, pendingPatch);
       // 续排前再验一次：await 期间可能已被取消（否则取消后定时器又活过来）
       if (!pollAlive(provider, seq)) return;
       loginTimers.set(provider, setTimeout(tick, intervalMs));

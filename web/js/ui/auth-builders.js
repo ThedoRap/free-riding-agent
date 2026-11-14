@@ -200,14 +200,28 @@ function buildQrPoll({ provider, flow = {} }) {
   //   只有二维码框里一个小小的 ghost「刷新二维码」，于是反馈「重新登录按钮不见了」。
   const failed = flow.status === "failed" || flow.tone === "danger";
   const hasQr = Boolean(flow.qrUrl);
+  /**
+   * ★ 二维码倒计时（2026-11-14 实测：豆包上游一张码只活 60 秒）。
+   *
+   * 为什么必须显示：上一轮这条链路没有倒计时、也没有自动换码，用户从看到码到掏出手机扫
+   * 往往超过 1 分钟 → 必拿 expired → 反馈「扫码登录不行」。现在网关会在过期时自动换新码
+   * （见 gateway/doubao-work.js 的 refreshQr），卡上再把剩余秒数说出来，用户既知道要快，
+   * 也知道**不用点重试**（码会自己换）。
+   */
+  const leftSec = hasQr && flow.expiresAt ? Math.max(0, Math.round((flow.expiresAt - Date.now()) / 1000)) : null;
+  const hint = hasQr
+    ? (leftSec != null ? `扫码后在手机上确认 · 本张码约剩 ${leftSec} 秒，过期自动换新` : "扫码后在手机上确认")
+    : "点下方按钮生成二维码";
   return loginCardShell({
     title: `${name} · 扫码登录`,
-    desc: hasQr ? "用手机 App 扫码，并在手机上确认" : "点下方按钮生成二维码，再用手机 App 扫码确认",
+    desc: hasQr
+      ? "用手机 App 扫码并在手机上确认；二维码过期会自动换新，不用点重试"
+      : "点下方按钮生成二维码，再用手机 App 扫码确认",
     kind: "login",
     body: `${qrFrame({
       src: flow.qrUrl,
       alt: `${name} 登录二维码`,
-      hint: hasQr ? "扫码后在手机上确认" : "点下方按钮生成二维码",
+      hint,
       // 失败时不再给帧内 ghost（避免与底部主按钮重复）；进行中才提供「刷新二维码」
       refreshAction: hasQr && !failed ? ghostBtn("刷新二维码", "login-start", `data-provider="${provider}"`) : "",
     })}

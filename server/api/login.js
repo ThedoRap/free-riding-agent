@@ -752,7 +752,12 @@ function pollResultHandler(flowId, errorCode, fallbackMessage) {
       },
     };
   }
-  return { ok: true, data: { status: "pending", message: result.message || "等待浏览器授权…" } };
+  const pending = { status: "pending", message: result.message || "等待浏览器授权…" };
+  // ★ 扫码型渠道（豆包）：网关过期后会自动换新码，把新二维码与到期时刻一并透给弹层
+  //   —— 否则前端还举着那张已经失效的码，用户扫了必然失败。
+  if (result.qrUrl) pending.qrUrl = result.qrUrl;
+  if (result.expiresAt) pending.expiresAt = result.expiresAt;
+  return { ok: true, data: pending };
 }
 
 function err(status, code, message) {

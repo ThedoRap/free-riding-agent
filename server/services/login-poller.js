@@ -239,6 +239,11 @@ export function startLoginPolling({
         return;
       }
       state.message = result?.message || "等待浏览器授权…";
+      // ★ 扫码型渠道（豆包）会在轮询里**自动换新码**：把新二维码与到期时刻带出去，
+      //   弹层才能把图换掉、显示倒计时（见 gateway/doubao-work.js 的 refreshQr）。
+      //   其它渠道不带这两个字段 → 行为与以前完全一致。
+      if (result?.qrUrl) state.qrUrl = result.qrUrl;
+      if (result?.expiresAt) state.expiresAt = result.expiresAt;
     } catch (err) {
       const message = err.message || "登录失败";
       state.failures = (state.failures || 0) + 1;

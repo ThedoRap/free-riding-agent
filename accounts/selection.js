@@ -209,8 +209,27 @@ function quotaPriority(account) {
         if (!usable.length) return { rank: 3, at: Math.min(...monthly.map((row) => row.at)) };
       }
     }
+    // ★ 判据必须是 `rank < 0` 优先、且 rank<0 的桶要**绕开 isRefillingWindow**
+    //   （2026-11-14 修，别再改回去）。这里原先写 `row.rank === 0 && !isRefillingWindow(...)`，
+    //   两个条件各自都会把「日结额度」踢出 urgent：
+    //     ① `rank === 0` 漏掉 rank -1 —— quotaCandidatePriority 给
+    //        「限时积分 / 今日发放 / 每日积分」（kind: daily）算的就是 **-1**，
+    //        含义是「日结、最该先烧」；
+    //     ② 就算把判据放宽成 `<= 0`，isRefillingWindow() 仍会对 daily 返回 true
+    //        （它按「会自己补回来的窗口」处理），于是又被 `!` 掉。
+    //   两处判据互相矛盾：一个说「最该先烧」，另一个说「不参与比较」，结果 urgent 恒空，
+    //   整个账号落到函数末尾 `return { rank: 2, at: Infinity }` —— **有效额度信息全被丢弃**。
+    //
+    //   线上实测（小浣熊 5 个号，限时积分 464/878/1318/1599 + 永久积分 87~1594）：
+    //   修复前 5 个号的 urgencyAt 全是 Infinity → 排序退化成配置顺序
+    //   （正序/倒序输入得到相反结果，等于没排）→ selectAccountByUrgency 永远选
+    //   列表第一个，而那个号恰好限时积分=0 已耗尽。用户反馈的
+    //   「没额度的账号还被分流过去」就是这个。
+    //
+    //   rank -1 的语义就是「这是一笔会过期作废的存量，先烧它」，所以它必须带自己的
+    //   到期时刻进入比较，不能因为「名字像日结」就被当成会自己补满的节奏窗口。
     const urgent = rows
-      .filter((row, i) => row.rank === 0 && !isRefillingWindow(expiry.candidates[i]))
+      .filter((row, i) => row.rank < 0 || (row.rank === 0 && !isRefillingWindow(expiry.candidates[i])))
       .map((row) => row.at);
     if (urgent.length) return { rank, at: Math.min(...urgent) };
 
@@ -223,6 +242,41 @@ function quotaPriority(account) {
     //     每次都选同一个号，负载全压一个（真实踩过）；
     //   · Bonus 烧光的号也不该被永久钉在前面：它和「从来没 Bonus」的号
     //     剩余额度一样，钉住它等于让真正有用的号排队。
+
+    // ★ 但「所有桶都明确耗尽」必须垫底（rank 3），不能混进上面那档（2026-11-14 修）。
+    //   此前一律返回 rank 2，于是「一个积分都没有」的账号与「只剩永久积分」的账号同级
+    //   —— 线上实测 trae 的 用户4225307773（每月登录赠送=0 且 签到奖励=0）与
+    //   还有 797 分的账号算出同一个 Infinity，排序退回配置顺序，
+    //   于是没额度的号照样被分流过去（用户反馈的同一现象）。
+    //
+    //   判死判据**只认明确的 remaining <= 0**，不认「到期时刻已过」：
+    //   后者只是元数据过期（额度查询失败/被节流跳过），据此判死会让一次上游超时
+    //   就把整批账号变成 503（见 percent 分支同样的注释）。
+    //
+    //   两类桶分开数（曾经把 permanent 也塞进同一个 filter，导致计数永远凑不满
+    //   candidates.length，判死逻辑形同虚设）：
+    //     · 非永久桶：remaining <= 0 即视为该桶烧光
+    //     · 永久桶：   remaining > 0 则账号仍然可用（永久积分不会过期）
+    //   只有当「没有任何非永久桶还剩额度」**且**「没有可用的永久积分」时才是死号。
+    const nonPermanent = expiry.candidates.filter((candidate) => candidate?.state !== "permanent");
+    const permanentBuckets = expiry.candidates.filter((candidate) => candidate?.state === "permanent");
+    const nonPermanentSpent = nonPermanent.every((candidate) => {
+      const remaining = Number(candidate?.remaining);
+      return Number.isFinite(remaining) && remaining <= 0;
+    });
+    const permanentUsable = permanentBuckets.some((candidate) => {
+      const remaining = Number(candidate?.remaining);
+      // remaining 缺失/非数字 → 不知道该桶剩多少，按可用处理（宁可用错也不误杀）
+      return !Number.isFinite(remaining) || remaining > 0;
+    });
+    const allSpent = nonPermanent.length > 0 && nonPermanentSpent && !permanentUsable;
+    if (allSpent) return { rank: 3, at: Number.POSITIVE_INFINITY };
+
+    // 「只剩永久积分」是**可用**账号，且比「什么额度信息都没有」的号更该被选中
+    // （它有确定的可烧存量）。给 rank 1 而不是混进 rank 2，否则它会和
+    // 从未查过额度的号同级，排序又退化成配置顺序 —— 用户抱怨的同一类问题。
+    if (permanentUsable) return { rank: 1, at: Number.POSITIVE_INFINITY };
+
     return { rank: 2, at: Number.POSITIVE_INFINITY };
   }
   if (!expiry) return { rank: 2, at: Number.POSITIVE_INFINITY };
@@ -400,6 +454,56 @@ export function selectAccountByUrgency(accounts, providerId, keyringKeyFn, {
 /** 取某账号的「最紧急到期时刻」，供 selectAccountByUrgency 的 sticky 比较使用。 */
 export function accountUrgencyAt(account) {
   return quotaPriority(account).at;
+}
+
+/**
+ * 该账号的额度是否**已明确耗尽**（供上游候选池 excludeQuotaDead 严格剔除）。
+ *
+ * ── 为什么需要这个导出（2026-11-14）──────────────────────────
+ *   死号留在候选池里的代价（一次注定失败的上游调用 + 客户端 429/402）
+ *   上面 quotaPriority 里的判死注释已经写透，这里不重复。
+ *
+ * ★ 但**不能复用 quotaPriority 的 rank**（2026-11-14 二修，线上事故）：
+ *   rank 混着两种语义 ——「排序垫底」和「真死号」。credits 分支的 monthly 闸门
+ *   `!usable.length → rank 3` 只是「月包桶垫底」的排序语义，不是死号：
+ *   线上实例 zcode-bigmodel（GLM Coding Max）的套餐桶 remaining 恒 0
+ *   （订阅型，真正的闸门是 5 小时窗口 / 周限额两个桶，当时分别剩 25329/24490），
+ *   却被 monthly 闸门打成 rank 3 → 复用 rank 的第一版把健康号当死号踢出池子
+ *   → glm-5.3-flash 分组 sticky 粘着的成员消失，全组 503「暂无可用成员」。
+ *   所以这里独立实现「明确耗尽」判据，不走 quotaPriority 的任何提前 return。
+ *
+ * ★ 判据与 quotaPriority 末段的 allSpent 完全同口径：
+ *   · 非永久桶任一 remaining > 0（或缺失/非数字）→ 活；
+ *   · 只有永久桶的账号永不判死（autoclaw-cn 元数据恒 0 但实测可用，宁放过不误杀）；
+ *   · 全部非永久桶明确 <= 0 且无可用永久桶 → 死。
+ * ★ 只认上游明确报出的 remaining <= 0，不认「到期时刻已过」（元数据过期 ≠ 死）。
+ * ★ ollama 特例：Weekly 是总闸门（Session 会自己刷回），Weekly 明确 <= 0 即死。
+ */
+export function isQuotaExhausted(account) {
+  const expiry = account?.meta?.quotaExpiry;
+  const candidates = expiry?.candidates;
+  if (!Array.isArray(candidates) || candidates.length === 0) return false;
+  if (account?.provider === "ollama") {
+    const weekly = candidates.find((candidate) => candidate?.name === "Weekly");
+    return weekly?.remaining != null && Number(weekly.remaining) <= 0;
+  }
+  const alive = (candidate) => {
+    const remaining = Number(candidate?.remaining);
+    // remaining 缺失/非数字 → 不知道该桶剩多少，按活处理（宁可用错也不误杀）
+    return !Number.isFinite(remaining) || remaining > 0;
+  };
+  // 进度条额度制（percent）：节奏窗口是可用性闸门（quota-service 的 pickPaceCandidate），
+  // 它明确 remaining<=0 → 本周期一点额度都没有，月窗口不能反向救活（quotaPriority
+  // percent 分支的既有语义）。「到期时刻已过」不算，等 refreshExpiredQuotas 重查。
+  if (expiry.mode === "percent" && expiry.paceName) {
+    const pace = candidates.find((candidate) => candidate?.name === expiry.paceName);
+    return pace?.remaining != null && Number(pace.remaining) <= 0;
+  }
+  const nonPermanent = candidates.filter((candidate) => candidate?.state !== "permanent");
+  if (nonPermanent.length === 0) return false; // 只有永久桶：不判死
+  if (nonPermanent.some(alive)) return false;
+  const permanentBuckets = candidates.filter((candidate) => candidate?.state === "permanent");
+  return !permanentBuckets.some(alive);
 }
 
 function withCredentials(account, keyringKeyFn) {

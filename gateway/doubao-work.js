@@ -1112,13 +1112,51 @@ export function doubaoWorkFingerprint(cookie) {
 //    ⑧ 过期判定除状态枚举外，还认 description 里的 expired / 过期。
 //
 //    端点（GET + 尾斜杠，参数见下）：
-//      GET /passport/safe/csrf_token/?aid=497858
-//      GET /passport/web/get_qrcode/?next=<urlencoded>&aid=497858   + CSRF 头
-//      GET /passport/web/check_qrconnect/?next=<urlencoded>&token=..&aid=497858 + CSRF 头
+//      GET /passport/safe/csrf_token/?aid=<登录面 aid>
+//      GET /passport/web/get_qrcode/?next=<urlencoded>&aid=<登录面 aid>   + CSRF 头
+//      GET /passport/web/check_qrconnect/?next=<urlencoded>&token=..&aid=<登录面 aid> + CSRF 头
+//
+// ── 2026-11-14 第二轮：抓官方 Web 链路 + 逆向本机 D:\DoubaoWork 客户端，修「扫码还是不行」
+//
+//  ① **根因：上游二维码只活 60 秒**（本轮实测）。上一轮重写把上游的 60 秒丢了：
+//     会话 TTL 按 10 分钟算、面板既无倒计时也无自动换码 —— 用户从看到码到掏出手机
+//     扫往往超过 1 分钟，于是**必然**拿到 expired，用户看到的就是「登录不行」。
+//     实测（rea-doubao-qr/probe/expiry-verify.mjs）：
+//       get_qrcode 响应 data.expire_time = 请求时刻 + 60（以响应头 X-TT-TIMESTAMP 口径对齐）
+//       轮询第 13 次（t+62s）起恒为 status="expired"，且持续轮询**不续期**。
+//     现在：本地按 expire_time 提前 5 秒判到点 → 在**同一个服务端会话里自动换新码**
+//     （最多 5 次，对齐官方客户端的过期重试上限），并把新的 qrUrl / expiresAt 透给弹层，
+//     用户看到的是「二维码已自动换新，请重新扫码」而不是一次失败。
+//
+//  ② **登录面 aid 换成 1044603（豆包工作电脑版）**。实物实测 web_name：
+//       1044603 → 豆包工作电脑版   ← 逆向 D:\DoubaoWork 得到的 DESKTOP_DOUBAO_WORK_APP_ID
+//       497858  → 豆包 Web          ← 上一轮用的（能出码，但不是本渠道的身份面）
+//       582478  → 豆包电脑版        ← 聊天面 LOCAL_APP_ID
+//       482431  → 「该应用无权限」  ← 不能做出码 aid
+//     证据：rea-doubao-qr/client/login-protocol.md（biz.pak@4790731）+ 本轮在线复核。
+//     1044603 出码异常时自动回落 497858，两个口都留，便于上游调整身份面时快速切。
+//
+//  ③ 状态枚举按官方 SDK 对齐：new / scanned / confirmed / refused / expired / login
+//     （官方 ttaccountsdk 4.4.6 与客户端 biz.pak 的枚举一致）。上一轮漏了 refused；
+//     login 按成功态收票（官方客户端成功判据是 confirmed，login 是同一状态机里的终态，
+//     实测少见，出现时收票并记一行日志，便于事后核对）。
+//
+//  ④ 「全程无需签名」结论不变：官方 Web 侧确实带 x-tt-passport-aid-sign（HMAC 派生，
+//     见 rea-doubao-qr/sdk/），但这条链路**不带也能出码/轮询**（本轮逐端点实测
+//     error_code=0）。DOUBAO_QR_SIGN_CMD 仍是「可选增强、默认不影响行为」。
+//     ★ 逆向发现客户端另有 Ticket-Guard（bdticket.dll 只出现在 DoubaoWork_update\，
+//       当前运行版本不含）→ 上游一升级就可能开始要求该头，届时在这里补。
 // ════════════════════════════════════════════════════════════
 
-/** 登录面 aid。★ 不是 LOCAL_APP_ID（582478，桌面 chat 面）：两者不是一套，串用必拿 error_code 22。 */
-const QR_LOGIN_AID = "497858";
+/**
+ * 登录面 aid —— 默认「豆包工作电脑版」（逆向客户端得到的身份面）。
+ * ★ 与聊天面 LOCAL_APP_ID（582478）**不是一套**：面不匹配只会让扫码确认时的授权
+ *   文案/风险策略错位（出码本身两个面都能出）。
+ *   DOUBAO_QR_AID 可覆盖；出码失败自动回落 QR_LOGIN_AID_FALLBACK。
+ */
+const QR_LOGIN_AID = String(process.env.DOUBAO_QR_AID || "1044603").trim();
+/** 出码回落面：上一轮用的「豆包 Web」，上游若收紧 1044603 就退到它。 */
+const QR_LOGIN_AID_FALLBACK = String(process.env.DOUBAO_QR_AID_FALLBACK || "497858").trim();
 /** 扫码链路的 Referer / Origin / 回跳目标（对齐实测实现）。 */
 const QR_REFERER = `${WEB_BASE}/chat/login`;
 const QR_NEXT = WEB_BASE;
@@ -1142,12 +1180,21 @@ const QR_MAX_HOPS = 6;
  * 缺 d_ticket / s_v_web_id 的 8 名直接打真实 chat 端点 PASS，
  * 而这两个名在登录回跳链上根本不下发（s_v_web_id 是客户端自造的设备指纹、
  * d_ticket 是 SSO 支撑票），故降级为可选：收到就带上，缺了不判失败。
+ *
+ * ★ 2026-11-14 把 **ttwid 也从必需集降为可选**（重要，别再改回去）：
+ *   ttwid 是字节的 Web **设备 id**，由 POST /ttwid/register/ 下发 ——
+ *   实测官方 /client-login-modal 页面自己就是 check(1002 "check not pass")
+ *   → register("register success") 两步拿到的，**它不随登录回跳链走**。
+ *   留在必需集里的后果很严重：一次**已经成功**的扫码确认会因为「缺 ttwid」被判失败，
+ *   用户看到「登录回跳后 Cookie 仍缺：ttwid」，结论就是「扫码了还是登录不了」。
+ *   现在改成：尽力补（见 ensureQrTtwid），补不到也照常入库
+ *   —— 后续聊天请求缺一个设备指纹而已，不该拿它否掉整次登录。
  */
 const QR_REQUIRED_COOKIES = [
   "sessionid", "sessionid_ss", "sid_tt", "sid_guard", "uid_tt", "uid_tt_ss",
-  "ttwid", "passport_csrf_token",
+  "passport_csrf_token",
 ];
-const QR_OPTIONAL_COOKIES = ["d_ticket", "s_v_web_id"];
+const QR_OPTIONAL_COOKIES = ["ttwid", "d_ticket", "s_v_web_id"];
 
 /**
  * 扫码链路 UA：对齐实测实现（豆包 PC 客户端 + Chromium 主版本）。
@@ -1160,25 +1207,64 @@ const QR_UA = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 `
   + `(KHTML, like Gecko) Chrome/${QR_CHROMIUM_VERSION.split(".")[0]} Safari/537.36 `
   + `SamanthaDoubao/${QR_PC_VERSION}`;
 
-/** 扫码会话有效期（10 分钟清理节奏，与实测实现一致）。 */
-const QR_SESSION_TTL_MS = 10 * 60_000;
+/**
+ * 上游二维码有效期：**60 秒**（2026-11-14 实测）。
+ *
+ * ★ 这是「扫码登录不行」的根因，改动前务必读完这段：
+ *   - get_qrcode 的 `data.expire_time` 是**绝对 epoch 秒**（= 请求时刻 + 60）；
+ *   - 到期后 check_qrconnect 恒返回 status="expired"，**持续轮询不会续期**；
+ *   - 官方客户端（biz.pak）在 expired 时最多**自动重取 5 次**，我们照做。
+ * 60 秒是服务端给的，别按 10 分钟猜；上游改版时读 expire_time 自动跟随。
+ */
+const QR_EXPIRE_FALLBACK_MS = 60_000;
+/** 本地提前量：留 5 秒余量 —— 扫到一半码失效是最恼人的失败方式。 */
+const QR_EXPIRE_GUARD_MS = 5_000;
+/** 过期后自动换新码的次数上限（对齐官方客户端的过期重试上限）。 */
+const QR_MAX_REFRESHES = Number(process.env.DOUBAO_QR_MAX_REFRESHES || 5);
+/** 单次 get_qrcode 超时（重码要快，别把一次换码拖成一次卡顿）。 */
+const QR_ISSUE_TIMEOUT_MS = 15_000;
+
+/**
+ * 扫码会话有效期：一张码 60 秒 ×（1 + 最多 5 次换码）+ 余量 ≈ 7 分钟。
+ * ★ 不能再按「与上游无关的 10 分钟」写：会话比二维码活得久没有意义，
+ *   只会让面板在码早已过期后继续空转轮询（既无意义也招风控）。
+ *   面板侧 login-poller 的 10 分钟 timeout 仍在上层兜底。
+ */
+const QR_SESSION_TTL_MS = (1 + QR_MAX_REFRESHES) * QR_EXPIRE_FALLBACK_MS + 30_000;
+
 /**
  * flowId → 扫码会话。
- * 每个会话自带 cookie jar（Map：名 → 值）与 CSRF，前端只拿 flowId。
- * 只在内存、不落盘；token 不回给前端。
+ * 每个会话自带 cookie jar（Map：名 → 值）、CSRF 与**当前二维码的有效期**；
+ * 前端只拿 flowId。只在内存、不落盘；token 不回给前端。
+ *
+ * 字段：
+ *   cookies     会话 cookie jar（csrf / ttwid 等前置 cookie，回跳链必须带）
+ *   csrf        passport_csrf_token（get/check 两个端点都要求请求头）
+ *   aid         本次会话的登录面 aid（换码不换面）
+ *   token       当前二维码 token（换码会更新）
+ *   qrUrl       当前二维码（data:image/png;base64,…，换码会更新）
+ *   expiresAt   当前二维码到期时刻（本地毫秒 epoch，由 expire_time 折算）
+ *   refreshes   已自动换码次数（达 QR_MAX_REFRESHES 后不再换，直接判失败）
+ *   lastStatus  上一次已知状态（上游偶发空响应时回退，避免 UI 跳回「等待扫码」）
  */
 const qrSessions = new Map();
 
 /**
  * 归一上游扫码状态。
+ * ★ 枚举取值来自官方两侧（ttaccountsdk 4.4.6 与客户端 biz.pak 一致）：
+ *   new / scanned / confirmed / refused / expired / login —— 上一轮漏了 refused 与 login。
  * 参考实现 mapQRStatus 兼容字符串与数字态（new/1/0 → waiting 等），逐条照搬。
  */
 export function mapDoubaoQrStatus(raw) {
   switch (String(raw ?? "").trim().toLowerCase()) {
     case "new": case "1": case "0": case "waiting": return "waiting";
     case "scanning": case "scanned": case "2": case "5": return "scanned";
-    case "confirmed": case "success": case "3": case "6": return "confirmed";
+    // ★ confirmed 是官方客户端判成功的那一档；login 是同一状态机里的终态，
+    //   实测少见（调用处会记一行日志），这里也按成功收票，避免白等一轮。
+    case "confirmed": case "success": case "3": case "6": case "login": return "confirmed";
     case "expired": case "4": case "7": return "expired";
+    // ★ refused（用户在自己手机上点了拒绝）也是终态：不能继续空转轮询。
+    case "refused": case "refuse": case "rejected":
     case "canceled": case "cancelled": case "8": return "canceled";
     default: return "";
   }
@@ -1203,14 +1289,15 @@ function qrHeaders(csrf = "") {
 
 /**
  * 拼端点 URL。
- * ★ next 必须带（urlencoded 回跳地址，否则服务端按非法调用处置）；aid 恒为登录面 497858；
+ * ★ next 必须带（urlencoded 回跳地址，否则服务端按非法调用处置）；
+ *   aid 用**会话自己的登录面**（默认 1044603，见 QR_LOGIN_AID）；
  *   check_qrconnect 再多一个 token。实测实现的最小参数集就是这三个，别再加历史参数。
  */
-function buildQrUrl(base, extra = {}) {
+function buildQrUrl(base, extra = {}, aid = QR_LOGIN_AID) {
   const u = new URL(base);
   u.searchParams.set("next", QR_NEXT);
   for (const [k, v] of Object.entries(extra)) if (v != null) u.searchParams.set(k, v);
-  u.searchParams.set("aid", QR_LOGIN_AID);
+  u.searchParams.set("aid", aid || QR_LOGIN_AID);
   return u.toString();
 }
 
@@ -1275,7 +1362,11 @@ async function qrJarGet(cookies, url, { csrf = "", timeoutMs = 20_000 } = {}) {
   });
   mergeSetCookiesInto(cookies, res);
   const text = await res.text();
-  return { status: res.status, text, location: res.headers.get("location") || "" };
+  // ★ X-TT-TIMESTAMP 是**服务端时钟**（秒.毫秒）。上游的 expire_time 也是服务端口径，
+  //   两者相减才是这张码真正还剩多少秒；本机时间不准时靠它纠偏。
+  const tsRaw = Number(res.headers.get("x-tt-timestamp"));
+  const serverNowMs = Number.isFinite(tsRaw) && tsRaw > 0 ? Math.round(tsRaw * 1000) : 0;
+  return { status: res.status, text, location: res.headers.get("location") || "", serverNowMs };
 }
 
 /**
@@ -1330,8 +1421,8 @@ function runQrSign(url) {
 }
 
 /** 按需追加 a_bogus；没配签名命令时原样返回（保持现状行为）。 */
-async function signedQrUrl(base, extra = {}) {
-  const raw = buildQrUrl(base, extra);
+async function signedQrUrl(base, extra = {}, aid = QR_LOGIN_AID) {
+  const raw = buildQrUrl(base, extra, aid);
   const sig = await runQrSign(raw);
   if (!sig) return raw;
   const u = new URL(raw);
@@ -1345,11 +1436,13 @@ async function signedQrUrl(base, extra = {}) {
  * ★ 为什么必须做这一步：get_qrcode / check_qrconnect 都要求请求头
  *   `x-tt-passport-csrf-token`；没有它，「App 确认」环节会被拒。
  *   响应里拿不到 token 基本等于被风控拦了。
+ * ★ csrf 也按**会话登录面**取（上游按 aid 下发策略）；会话里缓存过就直接复用，
+ *   换码时不重复请求。
  */
 async function ensureQrCsrf(sess) {
   const cached = sess.cookies.get("passport_csrf_token");
   if (cached) return cached;
-  const url = `${QR_CSRF_URL}?aid=${QR_LOGIN_AID}`;
+  const url = `${QR_CSRF_URL}?aid=${sess.aid || QR_LOGIN_AID}`;
   let res;
   try {
     res = await qrJarGet(sess.cookies, url);
@@ -1369,6 +1462,57 @@ async function ensureQrCsrf(sess) {
   }
   sess.cookies.set("passport_csrf_token", token);
   return token;
+}
+
+/**
+ * 补一个 ttwid（字节 Web 设备 id）进会话 jar —— **尽力而为，失败不影响登录**。
+ *
+ * ★ 为什么需要它、为什么它不该进必需集，见 QR_REQUIRED_COOKIES 上的注释。
+ *   这里只是顺手补上，让后续聊天/额度请求带得更像一个真浏览器。
+ *
+ * 请求形态照抄官方页面（实测抓包 rea-doubao-qr/web/ttwid-req.txt）：
+ *   POST {base}/ttwid/register/
+ *   Content-Type: application/x-www-form-urlencoded   ← 浏览器就是这么发的
+ *   body = {"aid":497858,"service":"www.doubao.com","host":"","unionHost":"",
+ *           "union":false,"needFid":false,"fid":""}
+ *
+ * ★ 坑（2026-11-14 实测）：body 必须是 **JSON 字符串**。
+ *   照着 Content-Type 发 `aid=497858&service=...` 会拿
+ *   `{"status_code":1001,"message":"parse params fail"}` 且**不下发 ttwid**；
+ *   同一份 JSON 体配 application/json 头也能成功（两种都验过），这里保留浏览器的
+ *   原始形态（form 头 + JSON 体），少一个与真实页面不一致的地方。
+ * ★ aid 用**站点 aid 497858**：ttwid 是 www.doubao.com 这个站点的设备 id，
+ *   与扫码登录面 1044603 是两个概念，别串。
+ */
+async function ensureQrTtwid(sess) {
+  if (sess.cookies.get("ttwid")) return sess.cookies.get("ttwid");
+  const body = JSON.stringify({
+    aid: 497858,
+    service: "www.doubao.com",
+    host: "",
+    unionHost: "",
+    union: false,
+    needFid: false,
+    fid: "",
+  });
+  try {
+    const res = await directFetch(`${QR_BASE_URL}/ttwid/register/`, {
+      method: "POST",
+      headers: { ...qrHeaders(sess.csrf || ""), "Content-Type": "application/x-www-form-urlencoded" },
+      body,
+      redirect: "manual",
+      signal: AbortSignal.timeout(QR_ISSUE_TIMEOUT_MS),
+    });
+    mergeSetCookiesInto(sess.cookies, res);
+    // 必须消费响应体，否则连接可能悬挂
+    const text = await res.text();
+    if (!sess.cookies.get("ttwid")) {
+      logWarn("doubao-work", `ttwid 未下发（不影响扫码，只少一个设备指纹）：${String(text || "").slice(0, 160)}`);
+    }
+  } catch (err) {
+    logWarn("doubao-work", `ttwid 注册失败（不影响扫码，只少一个设备指纹）：${err?.message || err}`);
+  }
+  return sess.cookies.get("ttwid") || "";
 }
 
 /** JSON.parse 容错（上游异常时返回 {}）。 */
@@ -1437,69 +1581,204 @@ function toPngDataUri(raw) {
 }
 
 /**
- * 发起扫码登录：CSRF → get_qrcode，拿到 token 与二维码图。
+ * 把上游的 `data.expire_time`（**绝对 epoch 秒**）折成本地到期时刻（毫秒 epoch）。
+ *
+ * ★ 必须按**服务端时钟**折算：本机时间偏差会让「还剩几秒」算歪，而这张码只有 60 秒，
+ *   偏差几十秒就足以让用户白扫一次。服务端时间取响应头 X-TT-TIMESTAMP。
+ *   头部缺失时退回 expire_time × 1000（本机钟口径）。
+ * ★ 上游给的值异常（已过期 / 长得离谱）时回落到 60 秒口径 —— 宁可短不可长：
+ *   码早就死了却还在轮询，只会让用户以为「扫了没反应」。
+ */
+function resolveQrExpiry(expireTimeSec, serverNowMs = 0) {
+  const expSec = Number(expireTimeSec);
+  if (!Number.isFinite(expSec) || expSec <= 0) return Date.now() + QR_EXPIRE_FALLBACK_MS;
+  const ttlMs = serverNowMs > 0 ? expSec * 1000 - serverNowMs : expSec * 1000 - Date.now();
+  if (!Number.isFinite(ttlMs) || ttlMs <= 0 || ttlMs > 10 * 60_000) return Date.now() + QR_EXPIRE_FALLBACK_MS;
+  return Date.now() + ttlMs;
+}
+
+/**
+ * 会话是否已到「该换码」的时刻。
+ *
+ * ★ 提前量只对「还没人扫」生效：一旦 status 已经 scanned，说明用户正在手机上点确认，
+ *   这时换码会把那次确认**作废**，用户得重扫 —— 比多等两秒糟得多。
+ *   所以 scanned 之后只在硬到点时换，并把过期判定交给上游（到点它会回 expired）。
+ */
+function qrExpired(sess) {
+  if (!sess.expiresAt) return true;
+  const guard = sess.lastStatus === "waiting" ? QR_EXPIRE_GUARD_MS : 0;
+  return Date.now() >= sess.expiresAt - guard;
+}
+
+/**
+ * 出（或重出）一张二维码：CSRF → get_qrcode → 把 token / 二维码 / **到期时刻**写回会话。
+ *
+ * ★ 这是本轮修「登录不行」的核心：
+ *   - 上游一张码只活 60 秒（data.expire_time），所以**到期时刻必须存在会话上**；
+ *     上一轮整条链路只有「会话 10 分钟」一个时间概念，码早死了还在轮询；
+ *   - aid 用会话自己的登录面，主面出码失败自动回落备用面，两个面都失败才抛；
+ *   - 每次出码都记一行日志（含 web_name 与剩余秒数），线上排「扫不了」时有据可查。
+ *
+ * @returns {{ token: string, qrUrl: string, expiresAt: number, expiresInMs: number, aid: string }}
+ */
+async function issueQr(sess, { reason = "init" } = {}) {
+  sess.csrf = sess.csrf || await ensureQrCsrf(sess);
+  // 每个会话补一次 ttwid（尽力而为：失败只记日志，绝不阻断出码）。
+  // 放在出码前，这样它先于登录回跳链进 jar，收票时能一起带上。
+  if (!sess.ttwidTried) {
+    sess.ttwidTried = true;
+    await ensureQrTtwid(sess);
+  }
+  const aids = [sess.aid || QR_LOGIN_AID];
+  if (QR_LOGIN_AID_FALLBACK && !aids.includes(QR_LOGIN_AID_FALLBACK)) aids.push(QR_LOGIN_AID_FALLBACK);
+
+  let lastError = "";
+  for (const aid of aids) {
+    const url = await signedQrUrl(QR_GET_URL, {}, aid);
+    let res;
+    try {
+      res = await qrJarGet(sess.cookies, url, { csrf: sess.csrf, timeoutMs: QR_ISSUE_TIMEOUT_MS });
+    } catch (err) {
+      lastError = `请求豆包二维码失败：${err?.message || err}`;
+      logWarn("doubao-work", `扫码 get_qrcode 网络失败（aid=${aid}，${reason}）：${err?.message || err}`);
+      continue;
+    }
+    if (res.status < 200 || res.status >= 300) {
+      lastError = `豆包二维码接口返回 HTTP ${res.status}`;
+      logInfo("doubao-work", `扫码 get_qrcode 上游 ${res.status}（aid=${aid}，${reason}）：${String(res.text || "").slice(0, 200)}`);
+      continue;
+    }
+    const payload = safeJson(res.text);
+    const data = payload?.data && typeof payload.data === "object" ? payload.data : {};
+    const token = String(data.token || "").trim();
+    const errCode = Number(data.error_code ?? payload?.error_code ?? 0);
+    if (!token || (Number.isFinite(errCode) && errCode !== 0)) {
+      const msg = String(data.description || payload?.message || "").trim();
+      lastError = `上游拒绝生成二维码${msg ? `：${msg}` : ""}`;
+      logInfo("doubao-work", `扫码 get_qrcode 被拒（aid=${aid}，${reason}）：${String(res.text || "").slice(0, 200)}`);
+      continue;
+    }
+
+    sess.aid = aid;
+    sess.token = token;
+    sess.qrUrl = toPngDataUri(data.qrcode || data.base64_image || "");
+    sess.expiresAt = resolveQrExpiry(data.expire_time, res.serverNowMs);
+    sess.lastStatus = "waiting";
+    sess.redirectUrl = "";
+    sess.message = "";
+    logInfo("doubao-work",
+      `扫码出码成功（aid=${aid}，${reason}）：web_name=${JSON.stringify(String(data.web_name || ""))}，`
+      + `有效期 ${Math.max(0, Math.round((sess.expiresAt - Date.now()) / 1000))} 秒`);
+    return {
+      token: sess.token,
+      qrUrl: sess.qrUrl,
+      expiresAt: sess.expiresAt,
+      expiresInMs: Math.max(0, sess.expiresAt - Date.now()),
+      aid: sess.aid,
+    };
+  }
+  throw new Error(`${lastError || "上游拒绝生成二维码"}。扫码确认失败请改用 Cookie 导入`);
+}
+
+/**
+ * 过期后自动换新码（不把用户一脚踢回「重新生成」）。
+ *
+ * ★ 官方客户端在 expired 时最多自动重取 5 次（biz.pak 的过期重试上限），我们照做：
+ *   用户手慢一次不该直接判失败，但也不能无限换下去 —— 那是在拿风控换体验。
+ * ★ 换码后 message 里带「expired」以外的中文说明并**显式回传新 qrUrl**，
+ *   弹层据此把图换掉（用户看到的是「码自动换新了，请重新扫」）。
+ */
+async function refreshQr(sess, reason) {
+  if (sess.refreshes >= QR_MAX_REFRESHES) {
+    throw new Error(
+      `二维码连续 ${QR_MAX_REFRESHES} 次过期（expired，每次只有 ${Math.round(QR_EXPIRE_FALLBACK_MS / 1000)} 秒有效），`
+      + "请点「重新生成二维码」后尽快用手机 App 扫码确认",
+    );
+  }
+  sess.refreshes += 1;
+  const issued = await issueQr(sess, { reason: `${reason}#${sess.refreshes}` });
+  const seconds = Math.round(QR_EXPIRE_FALLBACK_MS / 1000);
+  return {
+    status: "pending",
+    message: `二维码已自动换新（第 ${sess.refreshes} 次）——上一张码 ${seconds} 秒就失效，请扫新码并在手机上确认`,
+    qrUrl: issued.qrUrl,
+    expiresAt: issued.expiresAt,
+    qrRefreshed: true,
+  };
+}
+
+/**
+ * 换码；**换码预算用尽时先清掉会话再抛**。
+ *
+ * 为什么必须清：否则那条已经判死的会话会靠 TTL 慢慢过期，期间前端每次轮询都打在
+ * 一个注定失败的流程上（对上游就是无意义的重复请求，风控关注点）。
+ */
+async function refreshOrFail(sess, key, reason) {
+  try {
+    return await refreshQr(sess, reason);
+  } catch (err) {
+    qrSessions.delete(key);
+    throw err;
+  }
+}
+
+/**
+ * 发起扫码登录：CSRF → get_qrcode，拿到 token、二维码图与**有效期**。
  *
  * 会话状态机（对齐实测实现的 Session）：CsrfToken → Start → Poll → CollectCookie。
  * 每个 flowId 自带 cookie jar：CSRF / ttwid 等前置 cookie 回跳链必须带上，
  * 所以这些 cookie 不能像以前那样「每请求现拼」，必须存在会话上。
  *
- * 返回 { flowId, qrUrl, status }，qrUrl 是可直接塞进 <img src> 的 data URL。
+ * 返回 { flowId, status, qrUrl, expiresAt, expiresInMs, aid }：
+ *   qrUrl 是可直接塞进 <img src> 的 data URL；expiresAt 给弹层做倒计时。
  * ★ token 不回给前端（它是上游扫码会话凭据）。
  */
 export async function doubaoWorkQrStart() {
   const flowId = `dbqr-${randomBytes(6).toString("hex")}`;
   const sess = {
     cookies: new Map(),      // 会话自己的 cookie jar
-    csrf: "",
-    token: "",
-    qrUrl: "",
-    redirectUrl: "",
+    csrf: "",                // passport_csrf_token（两个端点都要求请求头）
+    aid: QR_LOGIN_AID,       // 本次会话的登录面
+    token: "",               // 当前二维码 token
+    qrUrl: "",               // 当前二维码（data URI）
+    expiresAt: 0,            // 当前二维码到期时刻（本地毫秒 epoch）
+    refreshes: 0,            // 已自动换码次数
+    ttwidTried: false,       // 是否已尝试补 ttwid（每会话只试一次）
+    redirectUrl: "",         // confirmed 后拿到的回跳地址（只给收票用，不进 UI）
     message: "",
     lastStatus: "waiting",
     createdAt: Date.now(),
   };
 
-  // ① 先取 CSRF（后面 get/check 两个端点都要带它的请求头）
-  sess.csrf = await ensureQrCsrf(sess);
-
-  // ② get_qrcode?next=<urlencoded>&aid=497858（+ CSRF 头）
-  const url = await signedQrUrl(QR_GET_URL);
-  let res;
-  try {
-    res = await qrJarGet(sess.cookies, url, { csrf: sess.csrf });
-  } catch (err) {
-    throw new Error(`请求豆包二维码失败：${err?.message || err}。扫码确认失败请改用 Cookie 导入`);
-  }
-  if (res.status < 200 || res.status >= 300) {
-    logInfo("doubao-work", `扫码 get_qrcode 上游 ${res.status}：${String(res.text || "").slice(0, 200)}`);
-    throw new Error(`豆包二维码接口返回 HTTP ${res.status}。扫码确认失败请改用 Cookie 导入`);
-  }
-  const payload = safeJson(res.text);
-  const data = payload?.data && typeof payload.data === "object" ? payload.data : {};
-  const token = String(data.token || "").trim();
-  const errCode = Number(data.error_code ?? payload?.error_code ?? 0);
-  if (!token || (Number.isFinite(errCode) && errCode !== 0)) {
-    const msg = String(data.description || payload?.message || "").trim();
-    logInfo("doubao-work", `扫码 get_qrcode 被拒：${String(res.text || "").slice(0, 200)}`);
-    throw new Error(`上游拒绝生成二维码${msg ? `：${msg}` : ""}。扫码确认失败请改用 Cookie 导入`);
-  }
-  sess.token = token;
-  sess.qrUrl = toPngDataUri(data.qrcode || data.base64_image || "");
+  const issued = await issueQr(sess, { reason: "start" });
 
   qrSessions.set(flowId, sess);
   // 兜底清扫：过期会话不占内存
   for (const [id, s] of qrSessions) {
     if (Date.now() - s.createdAt > QR_SESSION_TTL_MS) qrSessions.delete(id);
   }
-  return { flowId, status: "waiting", qrUrl: sess.qrUrl };
+  return {
+    flowId,
+    status: "waiting",
+    qrUrl: issued.qrUrl,
+    expiresAt: issued.expiresAt,
+    expiresInMs: issued.expiresInMs,
+    aid: issued.aid,
+  };
 }
 
 /**
  * 轮询扫码状态（login-poller 的 poll 契约：pending / success + throw = failed）。
  *
- * confirmed 后**跟随 redirect_url 逐跳收 Set-Cookie**（sessionid 等鉴权 cookie 在
- * 回跳链上下发，不在 check 响应本身），按必需集校验后经 normalizeDoubaoWorkCookie
- * 交给 login-poller 入库（importAccount 由它统一做，这里不重复写库）。
+ * 三分支：
+ *   ① 还没人扫，且本地按 expire_time 判到点 → **先换新码**再返回 pending
+ *      （60 秒的码 + 面板 2 秒轮询，用户稍慢就正好踩在这条路径上；换码比报失败有用）；
+ *   ② 上游回 expired / refused → expired 走换码，refused 是用户主动拒绝，判终态失败；
+ *   ③ confirmed（官方成功判据）→ **跟随 redirect_url 逐跳收 Set-Cookie**
+ *      （sessionid 等鉴权 cookie 在回跳链上下发，不在 check 响应本身），
+ *      按必需集校验后经 normalizeDoubaoWorkCookie 交给 login-poller 入库。
+ *
+ * 返回的 pending 里带 qrUrl / expiresAt（弹层据此换图 + 显示倒计时）。
  */
 export async function pollDoubaoWorkQr(flowId) {
   const key = String(flowId || "");
@@ -1507,12 +1786,16 @@ export async function pollDoubaoWorkQr(flowId) {
   if (!sess) throw new Error("二维码会话已失效（expired），请重新生成");
   if (Date.now() - sess.createdAt > QR_SESSION_TTL_MS) {
     qrSessions.delete(key);
-    throw new Error("二维码已过期（expired），请重新生成");
+    throw new Error("二维码会话已过期（expired），请重新生成");
   }
 
-  // CSRF 已在 Start 时存进会话 jar；万一缺失（例如重启后复用会话）这里补取一次
+  // ① 本地到点：直接把这次「注定 expired」的请求省掉，换成新码。
+  //   ★ 只在还没人扫时提前（见 qrExpired）——已 scanned 的会话不能换码，会作废那次确认。
+  if (qrExpired(sess)) return await refreshOrFail(sess, key, "local-expiry");
+
+  // CSRF 已在出码时存进会话 jar；万一缺失（例如重启后复用会话）这里补取一次
   const csrf = sess.csrf || await ensureQrCsrf(sess);
-  const url = await signedQrUrl(QR_CHECK_URL, { token: sess.token });
+  const url = await signedQrUrl(QR_CHECK_URL, { token: sess.token }, sess.aid);
   let res;
   try {
     res = await qrJarGet(sess.cookies, url, { csrf });
@@ -1529,25 +1812,40 @@ export async function pollDoubaoWorkQr(flowId) {
   // ★ P3-3：上游返回无法识别的状态时，回退用**该会话上一次已知状态**，
   //   而不是硬写 "waiting" —— 否则一个已经「已扫码」的会话会因为一次异常/空响应
   //   在 UI 上跳回「等待扫码…」，用户以为自己的扫码没生效。
-  const mapped = mapDoubaoQrStatus(data.status);
+  const rawStatus = String(data.status ?? "").trim().toLowerCase();
+  const mapped = mapDoubaoQrStatus(rawStatus);
   const status = mapped || sess.lastStatus || "waiting";
   if (mapped) sess.lastStatus = mapped;
-  const description = String(data.description || payload?.message || "").trim();
+  // ★ 上游成功响应的外层是 `{"message":"success"}` —— 那不是给人看的话术。
+  //   上一轮把它当 description 用，于是**等待扫码时状态行显示的是 "success"**
+  //   （本轮实测 check_qrconnect 的 data.description 为空、外层 message 为 "success"）。
+  //   现在只在**报错**（error_code 非 0）时用外层 message 兜底。
+  const errCode = Number(data.error_code ?? payload?.error_code ?? 0);
+  const description = String(
+    data.description || (Number.isFinite(errCode) && errCode !== 0 ? payload?.message : "") || "",
+  ).trim();
 
-  // ⑧ 过期判定：服务端不总给过期状态码，实测实现靠 description 里的 expired / 过期 判。
-  //    文案带 expired —— login-poller 的终态正则认它，能立刻失败而不是空转重试。
-  if (status === "expired" || status === "canceled" || /expired|过期/i.test(description)) {
+  // ② 上游判过期 → 换新码，而不是把用户踢回「重新生成二维码」再让他重来一遍。
+  //    （真到点上游也会回 expired，所以这条是主路径，不是兜底）
+  if (status === "expired" || /expired|过期/i.test(description)) {
+    logInfo("doubao-work", `扫码上游报过期（第 ${sess.refreshes + 1} 张码），自动换新`);
+    return await refreshOrFail(sess, key, "upstream-expired");
+  }
+
+  // ③ 用户在自己手机上点了「拒绝」：终态，别继续空转轮询。
+  //    文案带「拒绝」——login-poller 的终态正则认它，能立刻失败并露出「重新生成二维码」。
+  if (status === "canceled") {
     qrSessions.delete(key);
-    throw new Error(`二维码已过期（expired）${description ? `：${description}` : ""}，请重新生成`);
+    throw new Error(`扫码登录已被拒绝（refused）${description ? `：${description}` : ""}，请重新生成二维码`);
   }
 
   // ★ 风控话术识别（保留，但口径已修正）：上游若真在确认环节拒绝，回的是
   //   「服务繁忙，请重启客户端或重装后重试」这类话术 —— 用户看到只会以为是自己客户端坏了。
   //   所以判为终态失败并给出明确出路。
-  //   ★ 2026-11-14：此前的注释把这句话术归因于「没签名」。按实测实现对照后确认
-  //     这条链路**不需要签名**，真因是 aid 用错面 / 缺 CSRF 头 / cookie 只收一跳（已修）。
+  //   ★ 2026-11-14：此前的注释把这句话术归因于「没签名」。按官方两侧对照后确认
+  //     这条链路**不需要签名**（本轮逐端点实测 error_code=0），真因是 aid 用错面 /
+  //     缺 CSRF 头 / cookie 只收一跳 / **60 秒有效期被当成 10 分钟**（已全部修）。
   //     这里保留识别是为了「万一上游因别的原因拒绝」时仍能给出人话，而不是空转重试。
-  //   文案里带「拒绝」——login-poller 的终态正则认它，能立刻失败并露出「重新生成二维码」。
   const riskHint = `${description} ${String(data.redirect_url || "")}`;
   if (/服务繁忙|重启客户端|重装后重试|\brisk\b|风控/i.test(riskHint)) {
     qrSessions.delete(key);
@@ -1556,15 +1854,14 @@ export async function pollDoubaoWorkQr(flowId) {
       + "或配置 DOUBAO_QR_SIGN_CMD 环境变量接入外部签名后重试",
     );
   }
-  // redirect_url 与 message 都透出给前端，存在会话上供 pollResultHandler 读取
-  if (data.redirect_url) {
-    sess.redirectUrl = String(data.redirect_url);
-    sess.message = String(data.redirect_url);
-  } else if (description) {
-    sess.message = description;
-  }
+  // ★ redirect_url 只**留在会话里给收票用**，不再塞进 message：
+  //   那是给程序看的一长串地址，用户不需要在状态行里读它（上一轮把它当状态文案了）。
+  if (data.redirect_url) sess.redirectUrl = String(data.redirect_url);
+  if (description) sess.message = description;
 
   if (status === "confirmed") {
+    // login 是官方枚举里的终态别名（实测少见）：收票前记一行，便于事后核对语义。
+    if (rawStatus === "login") logInfo("doubao-work", "扫码状态为 login（非 confirmed），按成功收票");
     // ★ 关键一步：跟随 redirect_url 逐跳收 Set-Cookie（sessionid 等在这条链上下发）。
     //   收不全就抛错并说明缺哪几个名 —— 不拿一个「看着成功、实际不可用」的账号入库。
     const cookie = await collectQrCookies(sess);
@@ -1577,6 +1874,7 @@ export async function pollDoubaoWorkQr(flowId) {
       logWarn("doubao-work", `扫码 Cookie 形状校验未通过（仍导入）：${err?.message || err}`);
     }
     qrSessions.delete(key);
+    logInfo("doubao-work", "扫码登录成功：已收票并交给 login-poller 入库");
     return {
       status: "success",
       account: {
@@ -1589,10 +1887,12 @@ export async function pollDoubaoWorkQr(flowId) {
     };
   }
 
+  const remainSec = Math.max(0, Math.round((sess.expiresAt - Date.now()) / 1000));
   const message = status === "scanned"
     ? (description || sess.message || "已扫码，请在手机上确认")
-    : (description || sess.message || "等待扫码…");
-  return { status: "pending", message };
+    : (description || sess.message || `等待扫码…（二维码 ${remainSec} 秒后会自动换新）`);
+  // ★ qrUrl / expiresAt 一起回传：弹层据此换图 + 显示倒计时（网关换码后 UI 要跟上）
+  return { status: "pending", message, qrUrl: sess.qrUrl, expiresAt: sess.expiresAt, remainSec };
 }
 
 /** 供验收/调试：活跃扫码会话数。 */

@@ -2,7 +2,7 @@ import { createHash, randomBytes, randomInt, randomUUID } from "node:crypto";
 import { directFetch } from "../net/direct-fetch.js";
 import { relayFetch } from "../relays/client.js";
 import { resolveModel } from "../models/catalog.js";
-import { selectAccount, selectAccountByUrgency, accountUrgencyAt, markAccountInvalid, listEnabledAccounts, orderByExpiryPriority, markAccountQuotaExhausted, dailyQuotaCooldownMs, quotaResetCooldownMs } from "../accounts/selection.js";
+import { selectAccount, selectAccountByUrgency, accountUrgencyAt, markAccountInvalid, listEnabledAccounts, orderByExpiryPriority, markAccountQuotaExhausted, dailyQuotaCooldownMs, quotaResetCooldownMs, isQuotaExhausted as isAccountQuotaExhausted } from "../accounts/selection.js";
 import { mergeAccountsMeta } from "../accounts/store.js";
 import { refreshExpiredQuotas } from "../server/services/quota-service.js";
 import { refreshToken, canAutoRefresh, usesReloginRenewal, TOKEN_ONLY_REFRESH_PROVIDERS, refreshMeta } from "../accounts/refresh.js";
@@ -205,6 +205,38 @@ function accountPersistCooling(account) {
   const raw = account?.meta?.cooldownUntil;
   const until = typeof raw === "number" ? raw : Date.parse(raw);
   return Number.isFinite(until) && until > Date.now();
+}
+
+/**
+ * 候选池过滤：把**额度已明确耗尽**的账号剔出本轮可用池（严格剔除，无回退）。
+ *
+ * ── 为什么必须有（2026-11-14 线上）────────────────────────────
+ *   额度耗尽的账号 `quotaPriority` 早就判成 rank 3、排序时也排在最后，
+ *   但 `available` 只筛 enabled / credential_invalid / 冷却 / 400，**从不看 rank**。
+ *   于是死号长期留在池子里：其它成员恰好都在冷却时，请求就被送去打一次
+ *   注定失败的调用 —— 线上实测 ollama（Weekly 额度 remaining=0）被分流过去，
+ *   6 连 429「上游限流」，用户看到的就是「这个渠道不是没额度了吗，怎么还走它」。
+ *
+ * ★ 严格剔除、**不回退**（v2，同日修正）：第一版留了「全是死号就退回原池」的
+ *   口子，部署后 ollama 在全冷却窗口仍然被试（6 次 429）—— 因为元数据是准的
+ *   （上游真的拒绝），回退只会白打注定失败的调用，还让客户端在
+ *   「429（试死号）」和「503（死号进冷却后）」之间来回震荡。
+ *   现在死号一律不进池：全冷却窗口直接 503「暂无可用」，不再浪费上游调用。
+ *
+ * ★ 元数据错误的安全阀（为什么敢严格）：
+ *   · 只认上游明确报出的 remaining <= 0；「到期时刻已过」只是没查成功，不算死号；
+ *   · 只有 permanent 桶（且为 0）的账号不算死号 —— autoclaw-cn 元数据恒显示
+ *     积分=0 但实测 14/14 成功，这种「只有永久桶」的号宁可放过不可误杀；
+ *   · 过期元数据由每请求开头的 refreshExpiredQuotas 自动重查（额度重置后自愈）。
+ *
+ * ★ 判死口径**不复查 quotaPriority 的 rank**（2026-11-14 二修，线上事故）：
+ *   第一版 isQuotaExhausted 复用 rank>=3，把 zcode-bigmodel 的健康号误判成死号
+ *   （套餐桶 remaining 恒 0 → monthly 闸门 rank 3，但 5 小时窗口/周限额都还剩
+ *   2.4 万+），glm-5.3-flash 分组 sticky 成员被踢光，全组 503「暂无可用成员」。
+ *   现在 selection.js 的 isQuotaExhausted 是独立的「明确耗尽」判据，见其注释。
+ */
+function excludeQuotaDead(pool) {
+  return pool.filter((account) => !isAccountQuotaExhausted(account));
 }
 
 /**
@@ -844,7 +876,8 @@ export async function callChatUpstream(opts) {
   const refreshedOn401 = new Set();
 
   for (let attempt = 0; attempt < attempts; attempt++) {
-    const available = accounts.filter(
+    // 额度已耗尽的号不进候选池（严格剔除，见 excludeQuotaDead）
+    const available = excludeQuotaDead(accounts.filter(
       (a) =>
         a.enabled !== false &&
         a.status !== "credential_invalid" &&
@@ -852,10 +885,12 @@ export async function callChatUpstream(opts) {
         !isCooling(a.id) &&
         !accountPersistCooling(a) &&
         !tried400.has(a.id)
-    );
+    ));
     if (available.length === 0) {
       if (tried400.size > 0 && lastError) throw lastError; // 全部账号 400：透传真实报文
-      throw new UpstreamError(503, "no_available_account", "该模型暂无可用账号（可能正在冷却）");
+      // 额度耗尽的账号已被 excludeQuotaDead 剔出池子，所以走到这里意味着
+      // 「剩下的全在冷却」或「活号本来就没有」—— 消息把两种原因都说全。
+      throw new UpstreamError(503, "no_available_account", "该模型暂无可用账号（额度耗尽或冷却中）");
     }
 
     let picked = null;
@@ -1588,13 +1623,14 @@ async function callGroupUpstream(opts, group) {
       });
       continue;
     }
-    const available = accounts.filter(
+    // 同上：死号不进候选队列，省出一个尝试槽位（见 excludeQuotaDead）
+    const available = excludeQuotaDead(accounts.filter(
       (a) =>
         a.enabled !== false &&
         a.status !== "credential_invalid" &&
         a.provider === member.provider &&
         !isCooling(a.id)
-    );
+    ));
     if (available.length === 0) continue;
     if (group.expiryPriority !== false) {
       // 全账号候选池：先按所有成员的额度到期时间统一排序，失败才尝试全局下一账号。
