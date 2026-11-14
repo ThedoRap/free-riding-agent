@@ -2890,8 +2890,10 @@ html[data-theme="light"] .login-modal { background: #fff; border-color: rgba(15,
 .auth-title { font-size: var(--font-md); font-weight: var(--weight-semibold); }
 .auth-desc { margin-top: 2px; font-size: var(--font-xs); color: var(--color-ink-3); }
 .auth-body { display: flex; flex-direction: column; gap: 11px; }
-/* 多方式合并卡的 pane：包一层 div 会丢掉 .auth-body 的 flex 间距 */
-.auth-body [data-bd-pane], .auth-body [data-mc-pane], .auth-body [data-orca-pane] {
+/* 多方式合并卡的 pane：包一层 div 会丢掉 .auth-body 的 flex 间距
+   ★ [data-loomy-pane] 原来不在这份清单里 → Loomy 卡的按钮/输入框连成一片
+     （同一个「组件 31」类缺陷：规则只覆盖了已知的三家 pane 锚点）。 */
+.auth-body [data-bd-pane], .auth-body [data-mc-pane], .auth-body [data-orca-pane], .auth-body [data-loomy-pane] {
   display: flex; flex-direction: column; gap: 11px;
 }
 .auth-points {

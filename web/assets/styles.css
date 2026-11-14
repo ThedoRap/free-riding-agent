@@ -1252,7 +1252,7 @@ select {
 [hidden] { display: none !important; }
 /* 多方式合并登录卡的 pane：包一层 div 会丢掉 .auth-body 的 flex 间距，
    这里给 pane 同款弹性列（Loomy 内容直进 auth-body 所以没这问题）。 */
-.auth-body [data-bd-pane], .auth-body [data-mc-pane], .auth-body [data-orca-pane] { display: flex; flex-direction: column; gap: 11px; }
+.auth-body [data-bd-pane], .auth-body [data-mc-pane], .auth-body [data-orca-pane], .auth-body [data-loomy-pane] { display: flex; flex-direction: column; gap: 11px; }
 /* 状态点：比整行换色更克制，深色/浅色主题下都读得清 */
 .login-status::before {
   content: "";

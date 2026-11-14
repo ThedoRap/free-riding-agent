@@ -28,7 +28,7 @@ import * as labNew from "./pages-v2/lab.js";
  *    于是改动 app.css 后，已访问过的浏览器会继续用缓存里的旧文件 ——
  *    「改了 CSS 但页面上没变」的经典假象。2026-11-14 修 .term-* 时补上版本号。 */
 const STYLE_OLD = "/assets/styles.css?v=20261109-ds1";
-const STYLE_NEW = "/assets/app.css?v=20261114-term";
+const STYLE_NEW = "/assets/app.css?v=20261114-2";
 
 const ROUTES = {
   overview: {
