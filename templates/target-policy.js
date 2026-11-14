@@ -56,8 +56,8 @@ export const ALLOWED_TARGET_HOSTS = [
   "dumate-svc.baidu.com",         // DuMate（百度）
   "dumate.baidu.com",
   "www.dumate.cn",
-  "www.doubao.com",               // 豆包工作模式（聊天 / 额度 / 签到同一域名）
-  "accounts.doubao.com",          // 豆包扫码登录（Passport get_qrcode / check_qrconnect）
+  "www.doubao.com",               // 豆包工作模式（聊天 / 额度 / 签到 / 扫码登录同一域名）
+  "accounts.doubao.com",          // 豆包 Passport 旧域名（保留：历史抓包可能仍指向它）
   "agent.teleai.com.cn",          // TeleAgent（天翼）
   "www.teleai.com.cn",
   "loomyad.xunfei.cn",            // Loomy（讯飞）

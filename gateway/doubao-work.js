@@ -1085,41 +1085,88 @@ export function doubaoWorkFingerprint(cookie) {
 }
 
 // ════════════════════════════════════════════════════════════
-// 扫码登录（Passport get_qrcode / check_qrconnect）
+// 扫码登录（Passport 三端点）
+//
+// ★★ 2026-11-14 按 doubao2api-hj/internal/qrlogin/qrlogin.go 重写。
+//    那份实现是 2026-10-17 curl 直连 www.doubao.com 实测过的完整链路
+//    （README 明确「扫码登录可用、不实现任何签名」）。重写前我们的 QR 段有 5 处
+//    与实测实现不符，其中第 ①条足以让「App 确认」环节被拒（用户看到的
+//    「服务繁忙，请重启客户端或重装后重试」）：
+//
+//    ① aid 用错面：登录面 aid = 497858，与桌面 chat 面 582478 **不是一套**，
+//       串用只会拿到 error_code 22「非法应用」。我们此前 get/check 都发 582478。
+//    ② 少了 CSRF：必须先 GET /passport/safe/csrf_token/?aid=497858 取
+//       passport_csrf_token，后续两个端点都要带**请求头** x-tt-passport-csrf-token
+//       （塞 query 不生效）。
+//    ③ 缺 next：端点要求带 urlencoded 的回跳地址，且是 GET + 尾斜杠。
+//    ④ Referer 应是 https://www.doubao.com/chat/login（我们发的是站点根）。
+//    ⑤ cookie 收集方式完全不同（最关键，见 collectQrCookies）：confirmed 后
+//       check_qrconnect 只给 redirect_url，sessionid 等鉴权 cookie 是在**跟随
+//       redirect_url 的回跳链（1~6 跳 30x）上逐跳下发的 Set-Cookie 里**，
+//       必须每跳带上已积累的 cookie 去请求下一跳。我们此前只在 confirmed 时收
+//       check 响应自己的 Set-Cookie —— 大概率收不全，账号虽有凭据但不可用。
+//
+//    另外两点也已对齐：⑥ 全程无需签名（a_bogus/msToken 不校验），
+//    DOUBAO_QR_SIGN_CMD 作为**可选增强**保留且默认不改变行为；
+//    ⑦ 每个扫码会话自己维护一份 cookie jar（csrf/ttwid 等前置 cookie 回跳链要带）。
+//    ⑧ 过期判定除状态枚举外，还认 description 里的 expired / 过期。
+//
+//    端点（GET + 尾斜杠，参数见下）：
+//      GET /passport/safe/csrf_token/?aid=497858
+//      GET /passport/web/get_qrcode/?next=<urlencoded>&aid=497858   + CSRF 头
+//      GET /passport/web/check_qrconnect/?next=<urlencoded>&token=..&aid=497858 + CSRF 头
 // ════════════════════════════════════════════════════════════
 
+/** 登录面 aid。★ 不是 LOCAL_APP_ID（582478，桌面 chat 面）：两者不是一套，串用必拿 error_code 22。 */
+const QR_LOGIN_AID = "497858";
+/** 扫码链路的 Referer / Origin / 回跳目标（对齐实测实现）。 */
+const QR_REFERER = `${WEB_BASE}/chat/login`;
+const QR_NEXT = WEB_BASE;
+
 /**
- * 扫码登录端点。
- *
- * ★ 默认值取自参考实现 internal/config/config.go 的内置默认（实测可用组合）：
- *     qr.get_url   = https://accounts.doubao.com/passport/web/get_qrcode/
- *     qr.check_url = https://accounts.doubao.com/passport/web/check_qrconnect/
- *     qr.query     = aid=582478 + language/next/is_from_ttaccountsdk/passport_jssdk_* …
- *   注意注释里的实测结论：**带 real_aid 会被判「非法应用」**，所以 QR 的 query 里
- *   只有 aid，没有 real_aid（聊天链路那边是两者都带，两条链路要求不同，别互抄）。
- *
- * env 覆盖保留（与参考实现的 config 驱动等价，便于抓包后替换）：
- *   DOUBAO_QR_GET_URL / DOUBAO_QR_CHECK_URL
+ * 端点地址。
+ * ★ 默认 host 是 **www.doubao.com**（实测实现用的就是它，不是 accounts.doubao.com）；
+ *   仍保留四个 env 覆盖口，便于抓包后替换（等价于参考实现的 config 驱动）：
+ *     DOUBAO_QR_BASE_URL / DOUBAO_QR_CSRF_URL / DOUBAO_QR_GET_URL / DOUBAO_QR_CHECK_URL
  */
-const QR_GET_URL = process.env.DOUBAO_QR_GET_URL || "https://accounts.doubao.com/passport/web/get_qrcode/";
-const QR_CHECK_URL = process.env.DOUBAO_QR_CHECK_URL || "https://accounts.doubao.com/passport/web/check_qrconnect/";
+const QR_BASE_URL = String(process.env.DOUBAO_QR_BASE_URL || WEB_BASE).replace(/\/+$/, "");
+const QR_CSRF_URL = process.env.DOUBAO_QR_CSRF_URL || `${QR_BASE_URL}/passport/safe/csrf_token/`;
+const QR_GET_URL = process.env.DOUBAO_QR_GET_URL || `${QR_BASE_URL}/passport/web/get_qrcode/`;
+const QR_CHECK_URL = process.env.DOUBAO_QR_CHECK_URL || `${QR_BASE_URL}/passport/web/check_qrconnect/`;
 
-const QR_QUERY = {
-  aid: LOCAL_APP_ID,
-  language: "zh",
-  next: "https://www.doubao.com/",
-  is_from_ttaccountsdk: "1",
-  passport_jssdk_version: "4.4.6",
-  passport_jssdk_type: "normal",
-  sdk_version: "2.2.11-doubao.0",
-  pkg_type: "release_version",
-  version_code: "20800",
-  device_platform: "desktop",
-};
+/** 回跳链最大跳数（实测 1~3 跳，6 跳足够且能防打转）。 */
+const QR_MAX_HOPS = 6;
 
-/** 扫码会话有效期（照抄参考实现的 10 分钟清理节奏）。 */
+/**
+ * 鉴权必需集 —— 与参考实现 doubao.go:108-114 对齐（2026-10-25 实测结论）：
+ * 缺 d_ticket / s_v_web_id 的 8 名直接打真实 chat 端点 PASS，
+ * 而这两个名在登录回跳链上根本不下发（s_v_web_id 是客户端自造的设备指纹、
+ * d_ticket 是 SSO 支撑票），故降级为可选：收到就带上，缺了不判失败。
+ */
+const QR_REQUIRED_COOKIES = [
+  "sessionid", "sessionid_ss", "sid_tt", "sid_guard", "uid_tt", "uid_tt_ss",
+  "ttwid", "passport_csrf_token",
+];
+const QR_OPTIONAL_COOKIES = ["d_ticket", "s_v_web_id"];
+
+/**
+ * 扫码链路 UA：对齐实测实现（豆包 PC 客户端 + Chromium 主版本）。
+ * ★ 与聊天链路的 DEFAULT_UA 分开：登录面认的是客户端身份，实测实现整套头都用这个。
+ *   仍可用 env 覆盖，便于跟随上游改版。
+ */
+const QR_PC_VERSION = String(process.env.DOUBAO_QR_PC_VERSION || "2.32.5").trim();
+const QR_CHROMIUM_VERSION = String(process.env.DOUBAO_QR_CHROMIUM_VERSION || "147.0.7727.149").trim();
+const QR_UA = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 `
+  + `(KHTML, like Gecko) Chrome/${QR_CHROMIUM_VERSION.split(".")[0]} Safari/537.36 `
+  + `SamanthaDoubao/${QR_PC_VERSION}`;
+
+/** 扫码会话有效期（10 分钟清理节奏，与实测实现一致）。 */
 const QR_SESSION_TTL_MS = 10 * 60_000;
-/** flowId → { token, createdAt, message }（只在内存，不落盘）。 */
+/**
+ * flowId → 扫码会话。
+ * 每个会话自带 cookie jar（Map：名 → 值）与 CSRF，前端只拿 flowId。
+ * 只在内存、不落盘；token 不回给前端。
+ */
 const qrSessions = new Map();
 
 /**
@@ -1137,38 +1184,119 @@ export function mapDoubaoQrStatus(raw) {
   }
 }
 
-/** QR 链路请求头：无 Cookie，只有 UA + Referer（参考实现同口径）。 */
-function qrHeaders() {
-  return {
-    Accept: "*/*",
+/**
+ * QR 链路请求头。
+ * ★ csrf 非空时必须带 **头** `x-tt-passport-csrf-token`（实测：塞进 query 不生效）。
+ *   Accept / Origin / Referer 全对齐实测实现。
+ */
+function qrHeaders(csrf = "") {
+  const h = {
+    Accept: "application/json, text/plain, */*",
     "Accept-Language": "zh-CN,zh;q=0.9",
-    "User-Agent": DEFAULT_UA,
-    Referer: `${WEB_BASE}/`,
+    "User-Agent": QR_UA,
+    Referer: QR_REFERER,
+    Origin: WEB_BASE,
   };
-}
-
-/** 拼端点 URL（query 与额外参数）。 */
-function buildQrUrl(base, extra = {}) {
-  const u = new URL(base);
-  for (const [k, v] of Object.entries(QR_QUERY)) u.searchParams.set(k, v);
-  for (const [k, v] of Object.entries(extra)) if (v != null) u.searchParams.set(k, v);
-  return u.toString();
+  if (csrf) h["x-tt-passport-csrf-token"] = csrf;
+  return h;
 }
 
 /**
- * 可选：外部签名命令（等价于参考实现的 `upstream.sign_command`）。
+ * 拼端点 URL。
+ * ★ next 必须带（urlencoded 回跳地址，否则服务端按非法调用处置）；aid 恒为登录面 497858；
+ *   check_qrconnect 再多一个 token。实测实现的最小参数集就是这三个，别再加历史参数。
+ */
+function buildQrUrl(base, extra = {}) {
+  const u = new URL(base);
+  u.searchParams.set("next", QR_NEXT);
+  for (const [k, v] of Object.entries(extra)) if (v != null) u.searchParams.set(k, v);
+  u.searchParams.set("aid", QR_LOGIN_AID);
+  return u.toString();
+}
+
+// ── 会话 cookie jar（⑦：每次会话自己维护，回跳链要带上已积累的 cookie）──
+
+/** jar → Cookie 请求头值。 */
+function jarToHeader(cookies) {
+  const out = [];
+  for (const [k, v] of cookies) if (v !== "") out.push(`${k}=${v}`);
+  return out.join("; ");
+}
+
+/**
+ * 把响应里的 Set-Cookie 合并进 jar。
  *
- * ── 为什么需要它
- *   豆包 Passport 出码带 **sign / a_bogus / x-tt-passport-aid-sign 三层签名**，
- *   无签名请求「能出码、但 App 确认环节被风控拒绝」（用户实测话术：
- *   「服务繁忙，请重启客户端或重装后重试」）。参考实现同样没有内置签名算法，
- *   只留了两个口子：config 里的固定 a_bogus（调试用）与 sign_command（外部命令）。
- *   这里实现后者：**stdin = 完整 URL，stdout = 一行 a_bogus**，追加进 query。
+ * ★ Node fetch 的坑：`headers.get("set-cookie")` 会把多条用 ", " 连起来，而 Cookie
+ *   值里也可能含逗号，盲目 split 会切错。优先用 undici 的 `getSetCookie()`
+ *   （Node ≥ 19.7）；拿不到时退回单条 + 「, 后面紧跟 name=」的启发式切分并告警。
+ */
+function mergeSetCookiesInto(cookies, res) {
+  let list = [];
+  let fellBack = false;
+  if (typeof res.headers.getSetCookie === "function") {
+    list = res.headers.getSetCookie() || [];
+  }
+  if (list.length === 0) {
+    const single = res.headers.get("set-cookie");
+    if (single) { list = [single]; fellBack = true; }
+  }
+  if (fellBack) {
+    const merged = String(list[0] || "");
+    if (/,\s*[A-Za-z_][A-Za-z0-9_.-]*=/.test(merged)) {
+      logWarn("doubao-work",
+        "当前 Node 没有 headers.getSetCookie()，Set-Cookie 已按启发式切分；升级到 Node ≥ 19.7 可避免解析歧义");
+      list = merged.split(/,\s*(?=[A-Za-z_][A-Za-z0-9_.-]*=)/);
+    }
+  }
+  for (const line of list) {
+    const kv = String(line).split(";")[0].trim();
+    const idx = kv.indexOf("=");
+    if (idx <= 0) continue;
+    const name = kv.slice(0, idx).trim();
+    const value = kv.slice(idx + 1).trim();
+    if (name) cookies.set(name, value);
+  }
+}
+
+/**
+ * 带 jar 的 GET：发送已积累的全部 cookie，收下本跳的 Set-Cookie，**不自动跟随跳转**
+ * （回跳链每一跳都可能下发鉴权 cookie，必须逐跳收）。
+ *
+ * @returns {{ status: number, text: string, location: string }}
+ */
+async function qrJarGet(cookies, url, { csrf = "", timeoutMs = 20_000 } = {}) {
+  const headers = qrHeaders(csrf);
+  const jar = jarToHeader(cookies);
+  if (jar) headers.Cookie = jar;
+  const res = await directFetch(url, {
+    headers,
+    redirect: "manual",          // ★ 不自动跟随：逐跳收 Set-Cookie 是本链路的关键
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  mergeSetCookiesInto(cookies, res);
+  const text = await res.text();
+  return { status: res.status, text, location: res.headers.get("location") || "" };
+}
+
+/**
+ * 可选：外部签名命令（保留口子，**默认不启用**）。
+ *
+ * ── 2026-11-14 口径修正（重要）
+ *   这段注释此前写的是「无签名请求能出码、但 App 确认环节会被风控拒绝」，
+ *   并据此把 `DOUBAO_QR_SIGN_CMD` 当成扫码能不能通的解法。按实测实现
+ *   （doubao2api-hj/internal/qrlogin/qrlogin.go，README 明写「不实现任何签名」）
+ *   对照后确认：**这条链路全程不需要 a_bogus / msToken / x-tt-passport-aid-sign**，
+ *   之前「确认环节被拒」的真因是 aid 用错面 + 缺 CSRF 头 + cookie 只收了一跳
+ *   （见本文件 QR 段顶部的 5 条差异）。
+ *   所以这个口子降级为**试验性增强**：默认不配、行为与不配时完全一致；
+ *   想试外部签名器时仍可用，但它不再是「扫码不通」的怀疑对象。
  *
  * ── 约定
  *   DOUBAO_QR_SIGN_CMD="node /opt/sign/a_bogus.js"（允许带参数，按空白切分）
  *   超时 3s；命令不存在 / 非零退出 / 超时 / 输出为空 → 一律**降级为不签名**并记 warn，
  *   绝不因为签名器坏了而让整个扫码流程报错。
+ *   ★ 签名只覆盖 get_qrcode / check_qrconnect 两个端点（csrf_token 端点不带
+ *     a_bogus——对齐实测实现；审计 P3-b 备注）。
  */
 const QR_SIGN_CMD = String(process.env.DOUBAO_QR_SIGN_CMD || "").trim();
 const QR_SIGN_TIMEOUT_MS = 3000;
@@ -1212,93 +1340,166 @@ async function signedQrUrl(base, extra = {}) {
 }
 
 /**
- * 把响应里的 Set-Cookie 拼成请求头格式（参考实现 collectCookies 的等价物）。
+ * 取（并缓存到会话 jar）passport CSRF。
  *
- * ★ Node 的 fetch 头合并规则：`headers.get("set-cookie")` 会把多条用 ", " 连起来，
- *   但 Cookie 值里也可能含逗号，盲目 split 会切错。优先用 undici 的
- *   `getSetCookie()`（Node ≥ 19.7 / 20 提供）；拿不到才退回单条。
+ * ★ 为什么必须做这一步：get_qrcode / check_qrconnect 都要求请求头
+ *   `x-tt-passport-csrf-token`；没有它，「App 确认」环节会被拒。
+ *   响应里拿不到 token 基本等于被风控拦了。
  */
-function collectSetCookies(res) {
-  let list = [];
-  let fellBack = false;
-  if (typeof res.headers.getSetCookie === "function") {
-    list = res.headers.getSetCookie() || [];
+async function ensureQrCsrf(sess) {
+  const cached = sess.cookies.get("passport_csrf_token");
+  if (cached) return cached;
+  const url = `${QR_CSRF_URL}?aid=${QR_LOGIN_AID}`;
+  let res;
+  try {
+    res = await qrJarGet(sess.cookies, url);
+  } catch (err) {
+    throw new Error(`获取 CSRF 失败：${err?.message || err}。扫码确认失败请改用 Cookie 导入`);
   }
-  if (list.length === 0) {
-    const single = res.headers.get("set-cookie");
-    if (single) { list = [single]; fellBack = true; }
+  if (res.status < 200 || res.status >= 300) {
+    logInfo("doubao-work", `扫码 csrf_token 上游 ${res.status}：${String(res.text || "").slice(0, 200)}`);
+    throw new Error(`豆包 CSRF 接口返回 HTTP ${res.status}。扫码确认失败请改用 Cookie 导入`);
   }
-  // ★ P3-1 降级路径加固：只有拿不到 getSetCookie()（Node < 19.7）才会走单条字符串，
-  //   而 undici 在那里会把多条 Set-Cookie 用 ", " 合并；Cookie 值本身也可能含逗号，
-  //   盲目 split(",") 会切错。这里按「, 后面紧跟 name=」的形态做启发式切分，
-  //   并明确告警，让用户知道升级 Node 才是根治。
-  if (fellBack) {
-    const merged = String(list[0] || "");
-    if (/,\s*[A-Za-z_][A-Za-z0-9_.-]*=/.test(merged)) {
-      logWarn("doubao-work",
-        "当前 Node 没有 headers.getSetCookie()，Set-Cookie 已按启发式切分；升级到 Node ≥ 19.7 可避免解析歧义");
-      list = merged.split(/,\s*(?=[A-Za-z_][A-Za-z0-9_.-]*=)/);
-    }
+  const payload = safeJson(res.text);
+  const inner = payload?.data && typeof payload.data === "object" ? payload.data : {};
+  const token = String(inner.passport_csrf_token || payload?.passport_csrf_token || "").trim();
+  if (!token) {
+    logInfo("doubao-work", `扫码 csrf_token 未取到：${String(res.text || "").slice(0, 200)}`);
+    throw new Error("豆包未返回 CSRF（可能被风控拦截）。扫码确认失败请改用 Cookie 导入");
   }
-  const byName = new Map();
-  for (const line of list) {
-    const kv = String(line).split(";")[0].trim();
-    const idx = kv.indexOf("=");
-    if (idx <= 0) continue;
-    byName.set(kv.slice(0, idx).trim(), kv.slice(idx + 1).trim());
+  sess.cookies.set("passport_csrf_token", token);
+  return token;
+}
+
+/** JSON.parse 容错（上游异常时返回 {}）。 */
+function safeJson(text) {
+  try {
+    const v = text ? JSON.parse(text) : null;
+    return v && typeof v === "object" ? v : {};
+  } catch {
+    return {};
   }
-  return [...byName.entries()].map(([k, v]) => `${k}=${v}`).join("; ");
 }
 
 /**
- * 发起扫码登录：请求 get_qrcode，拿到 token 与二维码图。
+ * confirmed 之后跟随 redirect_url **逐跳**收票，返回可写盘的 cookie 串。
  *
- * 返回 { flowId, qrUrl, status }，其中 qrUrl 是可直接塞进 <img src> 的
- * data URL（上游 `base64_image` / `qrcode` 字段本身就是 `data:image/png;base64,…`）。
+ * ★ 这是整条链路最关键的一步（也是我们此前最可能收不全票的地方）：
+ *   check_qrconnect 只给 redirect_url，sessionid / sid_guard / uid_tt … 这些鉴权
+ *   cookie 是在**回跳链（1~6 跳 30x）上逐跳下发**的 Set-Cookie 里；
+ *   每一跳都必须带上已积累的 cookie（回跳链要求携带 csrf / ttwid 等前置 cookie
+ *   才下发 sessionid）。只取 check 响应自己的 Set-Cookie 是不够的。
+ *
+ * 收完按必需集校验（缺一项即失败，让用户看到「缺什么」而不是拿到一个不可用的账号）。
+ */
+async function collectQrCookies(sess) {
+  let url = sess.redirectUrl;
+  if (!url) throw new Error("未收到 redirect_url，登录尚未确认");
+  for (let hop = 0; hop < QR_MAX_HOPS; hop++) {
+    let res;
+    try {
+      res = await qrJarGet(sess.cookies, url);
+    } catch (err) {
+      throw new Error(`跟随登录回跳失败：${err?.message || err}`);
+    }
+    // 诊断日志只记「跳数 / 状态 / 有无落点」——**cookie 值一律不进日志**
+    logInfo("doubao-work", `扫码回跳第 ${hop + 1} 跳：status=${res.status} location=${res.location ? "有" : "无"}`);
+    if (res.status < 300 || res.status > 399 || !res.location) break;
+    try {
+      url = new URL(res.location, url).toString();
+    } catch {
+      break;
+    }
+  }
+  const missing = QR_REQUIRED_COOKIES.filter((k) => !sess.cookies.get(k));
+  if (missing.length > 0) {
+    throw new Error(
+      `登录回跳后 Cookie 仍缺：${missing.join("、")}。请改用下方「粘贴 Cookie 导入」`,
+    );
+  }
+  const parts = QR_REQUIRED_COOKIES.map((k) => `${k}=${sess.cookies.get(k)}`);
+  for (const k of QR_OPTIONAL_COOKIES) {
+    const v = sess.cookies.get(k);
+    if (v) parts.push(`${k}=${v}`);
+  }
+  return parts.join("; ");
+}
+
+/**
+ * 上游 qrcode 字段是**裸 base64 PNG**（不是 data URI）→ 补齐前缀。
+ * 已经是 data: URI 或 http(s) 直链则原样返回（防御：上游换返回形态时不该让图裂）。
+ */
+function toPngDataUri(raw) {
+  const v = String(raw || "").trim();
+  if (!v) return "";
+  if (v.startsWith("data:") || /^https?:\/\//i.test(v)) return v;
+  return `data:image/png;base64,${v}`;
+}
+
+/**
+ * 发起扫码登录：CSRF → get_qrcode，拿到 token 与二维码图。
+ *
+ * 会话状态机（对齐实测实现的 Session）：CsrfToken → Start → Poll → CollectCookie。
+ * 每个 flowId 自带 cookie jar：CSRF / ttwid 等前置 cookie 回跳链必须带上，
+ * 所以这些 cookie 不能像以前那样「每请求现拼」，必须存在会话上。
+ *
+ * 返回 { flowId, qrUrl, status }，qrUrl 是可直接塞进 <img src> 的 data URL。
+ * ★ token 不回给前端（它是上游扫码会话凭据）。
  */
 export async function doubaoWorkQrStart() {
+  const flowId = `dbqr-${randomBytes(6).toString("hex")}`;
+  const sess = {
+    cookies: new Map(),      // 会话自己的 cookie jar
+    csrf: "",
+    token: "",
+    qrUrl: "",
+    redirectUrl: "",
+    message: "",
+    lastStatus: "waiting",
+    createdAt: Date.now(),
+  };
+
+  // ① 先取 CSRF（后面 get/check 两个端点都要带它的请求头）
+  sess.csrf = await ensureQrCsrf(sess);
+
+  // ② get_qrcode?next=<urlencoded>&aid=497858（+ CSRF 头）
   const url = await signedQrUrl(QR_GET_URL);
   let res;
   try {
-    res = await directFetch(url, { headers: qrHeaders(), signal: AbortSignal.timeout(20_000) });
+    res = await qrJarGet(sess.cookies, url, { csrf: sess.csrf });
   } catch (err) {
     throw new Error(`请求豆包二维码失败：${err?.message || err}。扫码确认失败请改用 Cookie 导入`);
   }
-  const text = await res.text();
-  if (!res.ok) {
-    logInfo("doubao-work", `扫码 get_qrcode 上游 ${res.status}：${String(text || "").slice(0, 200)}`);
+  if (res.status < 200 || res.status >= 300) {
+    logInfo("doubao-work", `扫码 get_qrcode 上游 ${res.status}：${String(res.text || "").slice(0, 200)}`);
     throw new Error(`豆包二维码接口返回 HTTP ${res.status}。扫码确认失败请改用 Cookie 导入`);
   }
-  let payload = null;
-  try {
-    payload = text ? JSON.parse(text) : null;
-  } catch {
-    payload = null;
-  }
-  const data = payload?.data || {};
-  const token = String(data.token || data.qrcode || "").trim();
-  if (Number(data.error_code) !== 0 || !token) {
+  const payload = safeJson(res.text);
+  const data = payload?.data && typeof payload.data === "object" ? payload.data : {};
+  const token = String(data.token || "").trim();
+  const errCode = Number(data.error_code ?? payload?.error_code ?? 0);
+  if (!token || (Number.isFinite(errCode) && errCode !== 0)) {
     const msg = String(data.description || payload?.message || "").trim();
-    logInfo("doubao-work", `扫码 get_qrcode 被拒：${String(text || "").slice(0, 200)}`);
+    logInfo("doubao-work", `扫码 get_qrcode 被拒：${String(res.text || "").slice(0, 200)}`);
     throw new Error(`上游拒绝生成二维码${msg ? `：${msg}` : ""}。扫码确认失败请改用 Cookie 导入`);
   }
-  const image = String(data.base64_image || data.qrcode || "").trim();
+  sess.token = token;
+  sess.qrUrl = toPngDataUri(data.qrcode || data.base64_image || "");
 
-  const flowId = `dbqr-${randomBytes(6).toString("hex")}`;
-  qrSessions.set(flowId, { token, message: "", lastStatus: "waiting", createdAt: Date.now() });
-  // 兜底清扫：过期会话不占内存（与参考实现一致）
-  for (const [id, sess] of qrSessions) {
-    if (Date.now() - sess.createdAt > QR_SESSION_TTL_MS) qrSessions.delete(id);
+  qrSessions.set(flowId, sess);
+  // 兜底清扫：过期会话不占内存
+  for (const [id, s] of qrSessions) {
+    if (Date.now() - s.createdAt > QR_SESSION_TTL_MS) qrSessions.delete(id);
   }
-  // ★ 不把 token 回给前端：token 是 upstream 的扫码会话凭据，前端只需要图和 flowId。
-  return { flowId, status: "waiting", qrUrl: image };
+  return { flowId, status: "waiting", qrUrl: sess.qrUrl };
 }
 
 /**
  * 轮询扫码状态（login-poller 的 poll 契约：pending / success + throw = failed）。
  *
- * confirmed 时把响应里的 Set-Cookie 拼成完整 Cookie，经 normalizeDoubaoWorkCookie
- * 形状校验后交给 login-poller 入库（importAccount 由它统一做，这里不重复写库）。
+ * confirmed 后**跟随 redirect_url 逐跳收 Set-Cookie**（sessionid 等鉴权 cookie 在
+ * 回跳链上下发，不在 check 响应本身），按必需集校验后经 normalizeDoubaoWorkCookie
+ * 交给 login-poller 入库（importAccount 由它统一做，这里不重复写库）。
  */
 export async function pollDoubaoWorkQr(flowId) {
   const key = String(flowId || "");
@@ -1309,26 +1510,22 @@ export async function pollDoubaoWorkQr(flowId) {
     throw new Error("二维码已过期（expired），请重新生成");
   }
 
+  // CSRF 已在 Start 时存进会话 jar；万一缺失（例如重启后复用会话）这里补取一次
+  const csrf = sess.csrf || await ensureQrCsrf(sess);
   const url = await signedQrUrl(QR_CHECK_URL, { token: sess.token });
   let res;
   try {
-    res = await directFetch(url, { headers: qrHeaders(), signal: AbortSignal.timeout(20_000) });
+    res = await qrJarGet(sess.cookies, url, { csrf });
   } catch (err) {
     // 网络抖动：不判死，交给 login-poller 的重试
     throw new Error(`扫码状态查询失败：${err?.message || err}`);
   }
-  const text = await res.text();
-  if (!res.ok) {
-    logInfo("doubao-work", `扫码 check_qrconnect 上游 ${res.status}：${String(text || "").slice(0, 200)}`);
+  if (res.status < 200 || res.status >= 300) {
+    logInfo("doubao-work", `扫码 check_qrconnect 上游 ${res.status}：${String(res.text || "").slice(0, 200)}`);
     throw new Error(`扫码状态查询失败（HTTP ${res.status}）`);
   }
-  let payload = null;
-  try {
-    payload = text ? JSON.parse(text) : null;
-  } catch {
-    payload = null;
-  }
-  const data = payload?.data || {};
+  const payload = safeJson(res.text);
+  const data = payload?.data && typeof payload.data === "object" ? payload.data : {};
   // ★ P3-3：上游返回无法识别的状态时，回退用**该会话上一次已知状态**，
   //   而不是硬写 "waiting" —— 否则一个已经「已扫码」的会话会因为一次异常/空响应
   //   在 UI 上跳回「等待扫码…」，用户以为自己的扫码没生效。
@@ -1336,41 +1533,41 @@ export async function pollDoubaoWorkQr(flowId) {
   const status = mapped || sess.lastStatus || "waiting";
   if (mapped) sess.lastStatus = mapped;
   const description = String(data.description || payload?.message || "").trim();
-  // ★ 1a：识别「上游风控拒绝了无签名扫码请求」的实测话术，转成可执行的指引。
-  //   参考实现 README 的已知限制：Passport 扫码带 sign/a_bogus/x-tt-passport-aid-sign
-  //   三层签名，无签名请求能出码、但 App 确认环节会被拒（典型话术：
-  //   「服务繁忙，请重启客户端或重装后重试」）。用户看到这句只会以为是自己客户端坏了，
-  //   所以这里**判为终态失败**并给出两条明确出路（换 Cookie 导入 / 配好签名命令）。
-  //   文案里带「拒绝」——login-poller 的终态正则认它，能立刻失败并露出「重新生成二维码」，
-  //   而不是空转重试 3 次后仍显示同一句话。
+
+  // ⑧ 过期判定：服务端不总给过期状态码，实测实现靠 description 里的 expired / 过期 判。
+  //    文案带 expired —— login-poller 的终态正则认它，能立刻失败而不是空转重试。
+  if (status === "expired" || status === "canceled" || /expired|过期/i.test(description)) {
+    qrSessions.delete(key);
+    throw new Error(`二维码已过期（expired）${description ? `：${description}` : ""}，请重新生成`);
+  }
+
+  // ★ 风控话术识别（保留，但口径已修正）：上游若真在确认环节拒绝，回的是
+  //   「服务繁忙，请重启客户端或重装后重试」这类话术 —— 用户看到只会以为是自己客户端坏了。
+  //   所以判为终态失败并给出明确出路。
+  //   ★ 2026-11-14：此前的注释把这句话术归因于「没签名」。按实测实现对照后确认
+  //     这条链路**不需要签名**，真因是 aid 用错面 / 缺 CSRF 头 / cookie 只收一跳（已修）。
+  //     这里保留识别是为了「万一上游因别的原因拒绝」时仍能给出人话，而不是空转重试。
+  //   文案里带「拒绝」——login-poller 的终态正则认它，能立刻失败并露出「重新生成二维码」。
   const riskHint = `${description} ${String(data.redirect_url || "")}`;
   if (/服务繁忙|重启客户端|重装后重试|\brisk\b|风控/i.test(riskHint)) {
     qrSessions.delete(key);
     throw new Error(
-      "豆包暂不信任无签名的扫码请求（上游风控拒绝）。请改用下方「粘贴 Cookie 导入」，"
+      "豆包暂不接受本次扫码确认（上游风控拒绝）。请改用下方「粘贴 Cookie 导入」，"
       + "或配置 DOUBAO_QR_SIGN_CMD 环境变量接入外部签名后重试",
     );
   }
-  // redirect_url 与 message 都透出给前端（Lead 要求），存在会话上供 pollResultHandler 读取
-  if (data.redirect_url) sess.message = String(data.redirect_url);
-  else if (description) sess.message = description;
-
-  if (status === "expired" || status === "canceled") {
-    qrSessions.delete(key);
-    // 文案里带 expired：login-poller 的终态判定正则认它，能立即失败而不是空转重试 3 次
-    throw new Error(`二维码已过期（expired）${description ? `：${description}` : ""}，请重新生成`);
+  // redirect_url 与 message 都透出给前端，存在会话上供 pollResultHandler 读取
+  if (data.redirect_url) {
+    sess.redirectUrl = String(data.redirect_url);
+    sess.message = String(data.redirect_url);
+  } else if (description) {
+    sess.message = description;
   }
 
   if (status === "confirmed") {
-    const cookie = collectSetCookies(res);
-    if (!cookie) {
-      // ★ P3-2 与参考实现的差异（有意）：参考实现 qr.go 在 confirmed 时，
-      //   即使 collectCookies 返回空串也会把 status 置为 confirmed 并让面板显示「成功」，
-      //   实际却没有任何账号入库 —— 用户看到成功、列表里没有号，属于「静默失败」。
-      //   这里选择更诚实的做法：直接抛错，把「确认了但没拿到 Cookie」如实暴露，
-      //   并引导用户走 Cookie 导入（login-poller 会把它作为终态失败呈现）。
-      throw new Error("二维码已确认但上游未下发 Cookie，请改用 Cookie 导入");
-    }
+    // ★ 关键一步：跟随 redirect_url 逐跳收 Set-Cookie（sessionid 等在这条链上下发）。
+    //   收不全就抛错并说明缺哪几个名 —— 不拿一个「看着成功、实际不可用」的账号入库。
+    const cookie = await collectQrCookies(sess);
     let accessToken = cookie;
     try {
       accessToken = normalizeDoubaoWorkCookie(cookie);
