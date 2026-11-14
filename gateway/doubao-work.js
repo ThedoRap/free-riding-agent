@@ -1205,6 +1205,29 @@ export async function doubaoWorkModels(cookie = "", meta = {}, { force = false }
  */
 export async function doubaoWorkCheckin(cookie, meta = {}) {
   if (!cookie) return { ok: false, message: "缺少 Cookie" };
+  // ① 回查官方活动详情（幂等安全）：已签如实报，不打签到接口
+  //   （活动详情里的 daily_checkin.checked_in_today 是官方判定的权威状态）
+  try {
+    const detailUrl = buildUpstreamUrl(`${WEB_BASE}/alice/ug/campaign/v3/detail/`, { cookie, deviceId: meta?.deviceId, webId: meta?.webId });
+    const dRes = await directFetch(detailUrl, {
+      method: "POST",
+      headers: webHeaders(cookie, { "Content-Type": "application/json", Accept: "application/json" }),
+      body: JSON.stringify({ campaign_group_code: CHECKIN_SCENE }),
+      signal: AbortSignal.timeout(15_000),
+    });
+    let dPayload = null;
+    if (dRes.ok) {
+      try { dPayload = JSON.parse(await dRes.text()); } catch { dPayload = null; }
+    }
+    const task = dPayload?.data?.tasks?.find?.((t) => t?.campaign_code === "daily_signin");
+    const checked = task?.daily_checkin?.checked_in_today === true;
+    if (checked) {
+      const days = task?.daily_checkin?.continuous_days || 0;
+      return { ok: true, reward: task?.daily_checkin?.reward?.reward_amount ? `${task.daily_checkin.reward.reward_amount} 积分` : "", message: `官方确认今日已签到${days ? `（连续 ${days} 天）` : ""}` };
+    }
+  } catch {
+    // 回查失败不阻断签到主流程
+  }
   const url = buildUpstreamUrl(CHECKIN_URL, { cookie, deviceId: meta?.deviceId, webId: meta?.webId });
   try {
     const res = await directFetch(url, {
@@ -1238,9 +1261,12 @@ export async function doubaoWorkCheckin(cookie, meta = {}) {
     if (/already|已签到/.test(msg)) {
       return { ok: true, reward: rewardText, message: "今日已签到" };
     }
-    // 710010702 = 当前账号未命中签到活动（无任务），不是错误
+    // 710010702 = 上游未放行签到（2026-11-15 实测：活动详情里有 daily_signin 任务、
+    //   item/reward/claim 也恒「领取结果确认中」不下账 —— 与 GitHub doubaowork2api
+    //   同款边界：该账号需在官方客户端/App 完成一次签到，web 侧纯 HTTP 不放行）。
+    //   如实报状态，不算成功也不算失败，用户在官方端签完后本任务的回查会确认。
     if (code === 710010702) {
-      return { ok: true, reward: "", message: "当前无可用签到活动" };
+      return { ok: true, reward: "", message: "签到未放行（710010702）：请在豆包官方客户端/App 完成今日签到，之后本任务回查会确认到账" };
     }
     // ★ 上游业务话术（payload.message / msg）是给人看的结果说明（「今日已签到」这类），
     //   保留用于判断语义；但非 200 或没有业务话术时，不把原始 body 回显到面板
