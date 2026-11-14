@@ -438,7 +438,8 @@ function buildUpstreamUrl(base, { cookie, deviceId, webId }) {
   }
   // ★ device_id 缺失时用 cookie 哈希派生（doubao2api buildURL 同口径）：
   //   豆包按 device 维度做风控，同一 Cookie 每次都该带同一个 device。
-  const dev = String(deviceId || "").trim() || shortHash(cookie);
+  // ★ device_id 兜底链:显式 deviceId → webId(客户端面账号只有 webId)→ cookie 哈希(最后手段,会被风控拒)
+  const dev = String(deviceId || "").trim() || String(webId || "").trim() || shortHash(cookie);
   u.searchParams.set("device_id", dev);
   u.searchParams.set("fp", `verify_${dev}`);
   u.searchParams.set("tea_uuid", dev);
@@ -1268,16 +1269,29 @@ function campaignSkillId(campaignType) {
   }
 }
 
-/** 从 recommend_prompts 元素(JSON 串)里取可发送的 prompt（sendQuery/send_query/prompt）。 */
-function pickRecommendPrompt(rows) {
-  for (const raw of rows || []) {
+/**
+ * 从 recommend_prompts 里取可自动执行的 prompt。
+ * ★ 优先选**不依赖文件上传**的条目（含「上传/粘贴」的会引导模型等待附件，任务卡死）；
+ *   全部依赖上传时在首条后拼「直接生成示例」兜底指令。
+ */
+function pickRecommendPrompt(t) {
+  const rows = t.recommendPrompts || [];
+  const prompts = [];
+  for (const raw of rows) {
     if (typeof raw !== "string" || !raw.trim()) continue;
-    if (!raw.trim().startsWith("{")) return raw;
-    try {
-      const obj = JSON.parse(raw);
-      const q = obj?.sendQuery || obj?.send_query || obj?.prompt || "";
-      if (q) return String(q);
-    } catch { /* 非 JSON 按原文 */ }
+    let q = raw;
+    if (raw.trim().startsWith("{")) {
+      try {
+        const obj = JSON.parse(raw);
+        q = String(obj?.sendQuery || obj?.send_query || obj?.prompt || "");
+      } catch { /* 非 JSON 按原文 */ }
+    }
+    if (q.trim()) prompts.push(q.trim());
+  }
+  const noUpload = prompts.find((q) => !/上传|粘贴|我上传/.test(q));
+  if (noUpload) return noUpload;
+  if (prompts.length) {
+    return prompts[0] + "（没有文件可上传，请直接用合理的示例内容完成任务，不要等待文件。）";
   }
   return "";
 }
@@ -1485,12 +1499,25 @@ function buildDoubaoWorkTaskBody({ prompt, skillId = 0, modelKey = "" }) {
  *      device_id} → msg/complete
  * 流结束后留 4s 收尾窗再停轮询。
  */
+// 任务聊天 UA/版本（客户端 manifest 真实版本 2.36.19；模型按版本放行文档等能力）
+const TASK_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.7727.149 Safari/537.36 SamanthaDoubaoWork/2.36.19";
+const TASK_PC_VERSION = "2.36.19";
+const TASK_RUNTIME_VERSION = "3.45.7";
+
 async function runTaskChat(cookie, meta, prompt, skillId, modelKey) {
-  const url = buildUpstreamUrl(CHAT_URL, { cookie, deviceId: meta?.deviceId, webId: meta?.webId });
+  // ★ 异步任务模式:拿到 agent_id/conversation_id 即断流,任务在服务端继续执行
+  //   (官方客户端同款;流保持只会白等——文档生成是分钟级长任务)
+  const stopEarly = { v: false };
+  const url0 = buildUpstreamUrl(CHAT_URL, { cookie, deviceId: meta?.deviceId, webId: meta?.webId });
+  const u = new URL(url0);
+  u.searchParams.set("pc_version", TASK_PC_VERSION);
+  u.searchParams.set("doubao_pc_version", TASK_PC_VERSION);
+  u.searchParams.set("runtime_version", TASK_RUNTIME_VERSION);
+  const url = u.toString();
   const body = buildDoubaoWorkTaskBody({ prompt, skillId, modelKey });
   const res = await directFetch(url, {
     method: "POST",
-    headers: webHeaders(cookie, { "Content-Type": "application/json", Accept: "text/event-stream" }),
+    headers: webHeaders(cookie, { "Content-Type": "application/json", Accept: "text/event-stream", "User-Agent": TASK_UA }),
     body: JSON.stringify(body),
     // 任务流可能长跑（生成文档/表格），给足 8 分钟
     signal: AbortSignal.timeout(480_000),
@@ -1555,7 +1582,9 @@ async function runTaskChat(cookie, meta, prompt, skillId, modelKey) {
     let beginSeq = 0;
     const seen = new Set();
     let rounds = 0;
-    while (!stopToolLoop.v && rounds < 40) {
+    const loopStart = Date.now();
+    // 断流模式下任务在服务端执行数分钟,轮询保持活跃接住工具调用(10 分钟时间闸)
+    while (!stopToolLoop.v && rounds < 200 && Date.now() - loopStart < 600_000) {
       const bodyReq = { agent_id: agentId, agent_type: "1", limit: 100 }; // agent_type 必须是字符串
       if (beginSeq > 0) bodyReq.begin_seq = beginSeq;
       const page = await toolPost("/alice/office/tool_local/msg/fetch_agent_miss", bodyReq).catch(() => null);
@@ -1605,7 +1634,7 @@ async function runTaskChat(cookie, meta, prompt, skillId, modelKey) {
   const reader = res.body.getReader();
   const dec = new TextDecoder();
   let buf = "", text = "", endType = 0, lastError = "";
-  let agentId = "";
+  let agentId = "", convId = "";
   const takeText = (block) => {
     if (!agentId) {
       // agent_id 在帧 JSON 的任意位置（meta/顶层/ext 都出现过），原文正则兜底抓取
@@ -1615,6 +1644,18 @@ async function runTaskChat(cookie, meta, prompt, skillId, modelKey) {
         if (process.env.DOUBAO_WORK_TASK_DEBUG) console.error("[task-debug] agent_id(正则) =", agentId.slice(0, 14));
         runToolLoop(agentId).catch((e) => logWarn("doubao-work", `工具轮询异常：${String(e?.message || e).slice(0, 150)}`));
       }
+    }
+    if (!convId) {
+      const cm = block.match(/"conversation_id":\s*"?(\d{10,})"?/);
+      if (cm) { convId = cm[1]; if (process.env.DOUBAO_WORK_TASK_DEBUG) console.error("[task-debug] conv_id =", convId); }
+    }
+    // ② 两者都到手 → 断流(任务在服务端继续执行),工具轮询继续收尾
+    if (agentId && convId && !stopEarly.v) {
+      stopEarly.v = true;
+      (async () => {
+        await new Promise((r) => setTimeout(r, 3000));
+        try { await reader.cancel(); } catch { /* */ }
+      })();
     }
     for (const line of block.split("\n")) {
       if (!line.startsWith("data:")) continue;
@@ -1657,11 +1698,14 @@ async function runTaskChat(cookie, meta, prompt, skillId, modelKey) {
     }
   }
   takeText(buf);
-  // 收尾窗：流结束后工具通道可能还有最后一两轮，留 4s
-  await new Promise((r) => setTimeout(r, 4000));
-  stopToolLoop.v = true;
-  if (lastError) return { ok: false, text, error: lastError };
-  return { ok: true, text, error: "", endType };
+  // 收尾窗：流自然结束时留 4s 让工具通道收最后一轮;
+  // 断流模式(stopEarly)下任务还在服务端执行,轮询由自身时间闸结束,这里不停。
+  if (!stopEarly.v) {
+    await new Promise((r) => setTimeout(r, 4000));
+    stopToolLoop.v = true;
+  }
+  if (lastError) return { ok: false, text, error: lastError, convId };
+  return { ok: true, text, error: "", endType, convId };
 }
 
 /** 任务筛选：跳过已领、签到/工作领域（无推荐 prompt 或需人工）、里程碑。 */
@@ -1686,6 +1730,25 @@ async function waitTaskDone(cookie, meta, code, timeoutMs = 180_000) {
   return false;
 }
 
+/** 会话操作（clear / archive，对齐客户端与 Doubao2API ConversationAction）。 */
+async function doubaoWorkConversationAction(cookie, meta, action, conversationId) {
+  if (!conversationId) return;
+  const pathMap = { clear: "/alice/conversation/clear", archive: "/alice/conversation/archive", pin: "/alice/conversation/pin", unpin: "/alice/conversation/unpin", update: "/alice/conversation/update" };
+  const path = pathMap[action];
+  if (!path) throw new Error("不支持的会话操作: " + action);
+  const url = buildUpstreamUrl(path, { cookie, deviceId: meta?.deviceId, webId: meta?.webId });
+  const body = { conversation_id: conversationId };
+  if (action === "update") body.name = meta?.name || "";
+  const res = await directFetch(url, {
+    method: "POST",
+    headers: webHeaders(cookie, { "Content-Type": "application/json", Accept: "application/json" }),
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(20_000),
+  });
+  const payload = safeJson(await res.text());
+  if (Number(payload?.code) !== 0) throw new Error(`会话操作被拒 (code=${payload?.code}): ${String(payload?.msg || "")}`);
+}
+
 /**
  * 每日任务自动执行：登记→真实跑推荐 prompt（对应技能）→等完成→领取。
  * 只执行任务自身允许的推荐提示词，不伪造完成行为；每个任务结果如实回报。
@@ -1701,13 +1764,14 @@ export async function doubaoWorkAutoTasks(cookie, meta = {}, { maxTasks = 3 } = 
     const detail = await doubaoWorkCampaignDetail(cookie, meta);
     const runnable = detail.tasks.filter(shouldAutoRunTask).slice(0, Math.max(1, Math.min(10, maxTasks)));
     for (const t of runnable) {
-      const result = { code: t.code, title: t.title, status: "", reward: t.rewards[0]?.amount || 0, reason: "" };
+      const result = { code: t.code, title: t.title, status: "", reward: t.rewards[0]?.amount || 0, reason: "", convId: "" };
+      let run = null;
       try {
         if (t.status === TASK_STATUS_COMPLETED) {
           const claim = await claimReward(cookie, meta, t.instanceTaskId, t.code);
           result.status = claim.pending ? "pending" : "claimed";
         } else {
-          const prompt = pickRecommendPrompt(t.recommendPrompts);
+          const prompt = pickRecommendPrompt(t);
           if (!prompt) {
             result.status = "skipped";
             result.reason = "任务没有可自动执行的推荐提示词";
@@ -1715,18 +1779,18 @@ export async function doubaoWorkAutoTasks(cookie, meta = {}, { maxTasks = 3 } = 
             const taskId = await doubaoWorkStartTask(cookie, meta, t.code).catch(() => "");
             const skill = campaignSkillId(t.type);
             const modelKey = ""; // ★ 不指定模型:上游默认的工作 agent 模型才会发起工具调用(轻量 flash 只输出文本,实测工具通道零调用)
-            const run = await runTaskChat(cookie, meta, prompt, skill, modelKey);
+            run = await runTaskChat(cookie, meta, prompt, skill, modelKey);
             if (!run.ok) {
               result.status = "failed";
               result.reason = run.error || "任务流执行失败";
             } else {
-              const done = await waitTaskDone(cookie, meta, t.code, 180_000);
+              const done = await waitTaskDone(cookie, meta, t.code, 600_000);
               if (done) {
                 const claim = await claimReward(cookie, meta, taskId || t.instanceTaskId, t.code);
                 result.status = claim.pending ? "pending" : "claimed";
               } else {
                 result.status = "not_completed";
-                result.reason = "上游未在 3 分钟内把任务标记完成（可能仍在异步结算）";
+                result.reason = "上游 10 分钟内未把任务标记完成（可能仍在异步执行）";
               }
             }
           }
@@ -1735,6 +1799,14 @@ export async function doubaoWorkAutoTasks(cookie, meta = {}, { maxTasks = 3 } = 
         result.status = "failed";
         result.reason = String(err?.message || err).slice(0, 160);
       }
+      // 会话清理(clear 清空消息 + archive 归档):自动任务不留在会话列表(用户要求)
+      if (run?.convId) {
+        // 自动任务的会话不留列表：清空消息 + 归档（用户要求：任务太多自动删）
+        for (const action of ["clear", "archive"]) {
+          await doubaoWorkConversationAction(cookie, meta, action, run.convId).catch(() => {});
+        }
+      }
+      if (process.env.DOUBAO_WORK_TASK_DEBUG && run?.text) console.error("[task-debug] 模型回复:", JSON.stringify(run.text.slice(0, 150)));
       results.push(result);
       logInfo("doubao-work", `每日任务 ${t.code}: ${result.status}${result.reason ? " — " + result.reason : ""}`);
       await new Promise((r) => setTimeout(r, 1000));
