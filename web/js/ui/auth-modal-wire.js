@@ -83,11 +83,14 @@ function restoreInputs(body, snap) {
   }
 }
 
-/** 打开渠道目录（弹层 A） */
-export function openCatalog(onPick, onLogin) {
-  modalState.family = null;
-  modalState.provider = null;
-  // ★ 通用登录调度的状态变化要反映到卡片上（authUrl / userCode / 等待文案）
+/**
+ * 把「登录状态变化 → 重渲染弹层 body」的接线抽出来，给两个入口共用：
+ *   · openCatalog()        —— 从「添加账号」进，先看渠道目录
+ *   · openAuthModalFor()   —— 从账号行「重新登录」进，直接落到某渠道的登录卡
+ * 卡片内容由登录状态驱动（authUrl / qrUrl / userCode / status），漏了这段接线，
+ * 弹层就会停在初始卡不更新（这正是把两处逻辑抽成一处的理由）。
+ */
+function wireLoginState(onLogin) {
   configureLoginActions({
     onState: () => {
       // 重渲染弹层 body（轻量：只换 body，不动弹层壳）
@@ -102,6 +105,21 @@ export function openCatalog(onPick, onLogin) {
       bindBodyHandlers(body, modalState.family, modalState.provider, onLogin);
     },
   });
+}
+
+/**
+ * 打开渠道目录（弹层 A）。
+ *
+ * ★ 入参签名 2026-11-14 修正：原为 `openCatalog(onPick, onLogin)`，但唯一调用方
+ *   （accounts.js）传的是**一个对象** `openCatalog({ onLogin })` → `onLogin` 实际是
+ *   undefined → **登录成功后页面从不刷新**（新账号要手动刷新才出现；「重新登录」
+ *   更是看不到凭据已更新）。而且 `onPick` 全程没被调用过（目录点击由内部处理）。
+ *   现在统一为对象参数，调用点写法不用改就生效。
+ */
+export function openCatalog({ onLogin = null } = {}) {
+  modalState.family = null;
+  modalState.provider = null;
+  wireLoginState(onLogin);
 
   // 渠道目录是大网格（20+ 渠道），560px 会挤成很长一列 → 用 md（800px）
   const handle = openModal(catalogHtml(), { title: "添加账号", subtitle: "选择一个渠道", size: "md" });
@@ -114,6 +132,32 @@ export function openCatalog(onPick, onLogin) {
     modalState.provider = provider;
     renderAuthBody(handle, family, provider, onLogin);
   });
+  return handle;
+}
+
+/**
+ * 直接打开「某渠道某 provider 的登录弹层」（跳过渠道目录）。
+ *
+ * 用途：账号行的「重新登录」——用户已经知道是哪个渠道，不该再从 40 多个渠道里挑一次。
+ * 登录成功后**不会新建账号**：调用方（accounts.js）会先打上重登标记，
+ * `importAccount` 消费该标记后按 replaceId 覆盖原账号（见 accounts-service.js:325）。
+ *
+ * @param {string} family
+ * @param {string} provider
+ * @param {{ onLogin?: Function|null, onClose?: Function|null, title?: string }} [opts]
+ */
+export function openAuthModalFor(family, provider, { onLogin = null, onClose = null, title = "登录" } = {}) {
+  modalState.family = family;
+  modalState.provider = provider;
+  wireLoginState(onLogin);
+  const label = FAMILIES[family]?.label || provider;
+  const handle = openModal("", {
+    title: `${title} · ${label}`,
+    subtitle: "登录成功后凭据会写回该账号（同一渠道不会新建重复账号）",
+    size: "md",
+    onClose,
+  });
+  renderAuthBody(handle, family, provider, onLogin);
   return handle;
 }
 

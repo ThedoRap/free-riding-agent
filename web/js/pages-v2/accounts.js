@@ -3,7 +3,8 @@
  *
  * ── C1 范围（Lead 重新划的）
  *   ① 表格层：family-tab / page / page-jump / account-toggle / goto-custom / channel-tab（6 个）
- *   ② 行操作：13 个 data-*（4 无条件 + 6 条件显示）
+ *   ② 行操作：15 个 data-*（4 无条件 + 6 条件显示 + 2 新增）
+ *      ★ 2026-11-14 新增：data-relogin（重新登录）与 data-edit-account（编辑备注名）
  *   ③ 页级操作：probe-accounts / refresh-statuses / reload（3 个）
  *   C2b-2 已加：弹层入口（data-act="open-catalog" → 目录 → 登录卡 → 7 组件流程分发）
  *   C2b-3 已加：taskPanel（data-task-auto / data-task-time / data-run-family-tasks 3 个）
@@ -25,20 +26,22 @@
  *   OpenDesign    a.provider === "opendesign"         L591
  *   其余 4 个      无条件                              L873-877
  *
- * ── C1 未接的三项（显式提示，不静默）
- *   ★ C3 后清理：data-account-logs / data-edit-account / data-relogin 三个按钮已移除
- *     （「渲染了但功能未接」= 假功能，比按钮不存在更糟）。
- *     它们列为 docs/feature-parity-accounts.md 第四节的「已知未接项」。
+ * ── C1 三项的现状（2026-11-14 复核）
+ *   ★ C3 曾把 data-account-logs / data-edit-account / data-relogin 三个按钮整体移除
+ *     （「渲染了但功能未接」= 假功能，比按钮不存在更糟）。现按需求方要求补回两项：
+ *       · data-edit-account —— 已接：弹小弹层改备注名 → PUT /api/accounts/:id { label }
+ *       · data-relogin      —— 已接：打重登标记 → 直接打开该渠道登录弹层 → 凭据写回原账号
+ *       · data-account-logs —— 仍不做（日志页已有全局视图，需求方已确认）
  */
 
 import { apiGet, apiPost, apiPut, apiDelete, errorMessage } from "../core/api.js";
 import { esc } from "../dom.js";
 import { icon } from "../icons.js";
 import { toast } from "../toast.js";
-import { FAMILIES, providerMeta, CUSTOM_FAMILIES } from "../data/channels.js";
+import { FAMILIES, providerMeta, CUSTOM_FAMILIES, needsLoginCard } from "../data/channels.js";
 import { groupQuotaRows } from "../quota-group.js";
-import { confirmModal } from "../components/modal.js";
-import { openCatalog } from "../ui/auth-modal-wire.js";
+import { confirmModal, openModal } from "../components/modal.js";
+import { openCatalog, openAuthModalFor } from "../ui/auth-modal-wire.js";
 
 const PAGE_SIZE = 50;
 
@@ -62,6 +65,14 @@ const state = {
 let container = null;
 /** 本页所有监听挂在这个 controller 上，destroy 时一次 abort 全清。 */
 let bindAbort = null;
+
+/**
+ * 当前正在进行的「重新登录」会话（同一 provider 只允许一个）。
+ * 存在的理由见 handleRelogin 的注释：重登标记按 provider 索引，
+ * 同时开两个同 provider 的弹层会导致标记交叉、凭据写错账号。
+ * 页面 destroy 时不需要额外清理 —— 弹层本身会随页面卸载一起消失。
+ */
+let reloginSession = null;
 
 // ════════════════════════════════════════════════════════════
 // 工具
@@ -223,6 +234,136 @@ async function handleDelete(id) {
     setBusy(id, null);
     paint();
   }
+}
+
+/**
+ * 「重新登录」：打开该账号所属渠道的登录弹层，登录成功把新凭据写回**这个账号**。
+ *
+ * ── 为什么不会产生重复账号
+ *   `POST /api/accounts/:id/relogin` 会打上「重登标记」（provider → accountId，15 分钟有效）。
+ *   `importAccount()` 在写库前消费该标记，取到 accountId 就当 replaceId 用
+ *   （accounts-service.js:325 `const targetId = replaceId || peekReloginMark(provider)`），
+ *   于是新凭据覆盖老账号的记录（label / 中继绑定 / 任务配置都保留），不新建。
+ *   两条入池路径都吃这个标记：弹层登录卡（login-poller → importAccount）
+ *   与「或手动粘贴凭据」导入卡（POST /api/accounts → importAccount）。
+ *
+ * ── 为什么关弹层要撤销标记
+ *   标记在 15 分钟内有效。用户点开弹层又关掉（没登完）时若不撤销，
+ *   接下来该渠道**任何一次正常添加账号**的登录都会被判成重登，
+ *   把新号的凭据写进这个老账号（用户会看到「刚加的号不见了」）。所以关闭时撤销。
+ *
+ * ── 为什么同一 provider 只允许一个重登弹层（审计 P3-1）
+ *   重登标记的键是 **provider**，不是账号 id。若同 provider 停了两个重登弹层
+ *   （行按钮在下一次 paint 前还没 disabled，连点两次；或同渠道两个账号先后点开），
+ *   标记会被后一次覆盖/交叉消费 → 新号凭据写进上一个账号。所以开新的之前先关旧的，
+ *   并且**等旧的撤销落地**再打新标记（否则旧弹层的 cancel 可能晚于新的 /relogin 到达，
+ *   把刚打上的标记清掉 → 重登退化成「新建账号」）。
+ */
+async function handleRelogin(id) {
+  const a = state.accounts.find((x) => x.id === id);
+  if (!a) return;
+  const provider = a.provider;
+  const fam = familyOf(a);
+  if (!needsLoginCard(provider)) {
+    // 防御：只支持「粘贴凭据导入」的渠道没有登录卡，重登无意义 → 如实提示，不静默
+    toast.info("该渠道只支持粘贴凭据导入，没有可重走的登录流程；请用「编辑」旁的导入卡或重新添加账号");
+    return;
+  }
+
+  // 同一 provider 已有重登弹层在开 → 先关掉它，并等它的标记撤销落地（见上方注释）
+  if (reloginSession && reloginSession.provider === provider) {
+    const prev = reloginSession;
+    reloginSession = null;
+    prev.handle?.close();                       // 触发它的 onClose → 撤销旧标记
+    await prev.closed.catch(() => {});          // 等撤销完成，再打新标记
+  }
+
+  try {
+    await apiPost(`/api/accounts/${id}/relogin`, {});
+  } catch (err) {
+    toast.error(errorMessage(err));
+    return;
+  }
+  setBusy(id, "relogin");
+  paint();
+
+  let resolveClosed;
+  const session = {
+    provider,
+    accountId: id,
+    handle: null,
+    succeeded: false,
+    closed: new Promise((r) => { resolveClosed = r; }),
+  };
+  session.handle = openAuthModalFor(fam, provider, {
+    title: "重新登录",
+    onLogin: async () => {
+      session.succeeded = true;
+      toast.success("登录成功，凭据已写回该账号");
+      await load();
+    },
+    onClose: async () => {
+      try {
+        if (reloginSession === session) reloginSession = null;
+        setBusy(session.accountId, null);
+        paint();
+        if (session.succeeded) return;
+        try {
+          await apiPost("/api/accounts/relogin/cancel", { provider });
+        } catch { /* 取消失败无害：标记 15 分钟后自然过期 */ }
+      } finally {
+        // 必须放 finally：异常路径也要放行等待方，否则 handleRelogin 会永久挂住
+        resolveClosed();
+      }
+    },
+  });
+  reloginSession = session;
+}
+
+/** 「编辑」：改备注名（后端 PUT /api/accounts/:id 支持 label，上限 64 字）。 */
+async function handleEditAccount(id) {
+  const a = state.accounts.find((x) => x.id === id);
+  if (!a) return;
+  const handle = openModal(
+    `<div class="field-row">
+       <div class="field-row__label">
+         <label class="field-row__text" for="acc-label-input">备注名</label>
+         <span class="field-row__hint">最多 64 字；留空则列表里显示「未命名账号」</span>
+       </div>
+       <div class="field-row__control">
+         <input class="input" id="acc-label-input" type="text" maxlength="64" value="${esc(a.label || "")}" data-autofocus>
+       </div>
+     </div>
+     <div class="modal-actions">
+       <button type="button" class="btn" data-act="cancel">取消</button>
+       <button type="button" class="btn btn-primary" data-act="save">保存</button>
+     </div>`,
+    { title: `编辑账号 · ${a.label || a.provider}`, size: "sm" },
+  );
+  // ★ 生命周期护栏：addEventListener 必须带 signal（页面销毁时随 bindAbort 一起断开）
+  const save = async () => {
+    const label = String(handle.overlay.querySelector("#acc-label-input")?.value ?? "").trim();
+    const saveBtn = handle.overlay.querySelector('[data-act="save"]');
+    if (saveBtn) saveBtn.disabled = true;
+    try {
+      await apiPut(`/api/accounts/${id}`, { label });
+      toast.success("备注名已保存");
+      handle.close();
+      await load();
+    } catch (err) {
+      toast.error(errorMessage(err));
+      if (saveBtn) saveBtn.disabled = false;
+    }
+  };
+  handle.overlay.addEventListener("click", async (e) => {
+    const act = e.target.closest("[data-act]")?.dataset.act;
+    if (act === "cancel") { handle.close(); return; }
+    if (act === "save") await save();
+  }, { signal: bindAbort?.signal });
+  // 输入框是 data-autofocus（打开即可打字）→ 回车提交是用户预期，不该逼人去点按钮
+  handle.overlay.addEventListener("keydown", async (e) => {
+    if (e.key === "Enter" && e.target?.id === "acc-label-input") { e.preventDefault(); await save(); }
+  }, { signal: bindAbort?.signal });
 }
 
 async function saveOpencodePlan(id, plan, el) {
@@ -948,12 +1089,24 @@ function detailActions(a, s) {
     acts.push(`<button class="btn btn--sm btn--ghost act-secondary" type="button" data-refresh="${esc(a.id)}" ${busy === "refresh" ? "disabled" : ""} title="重新获取该账号的 access token">刷新凭据</button>`);
   }
 
-  // ★ 已移除 3 个「渲染了但功能未接」的按钮（C3 后清理假功能）：
-  //   · 调用记录（旧页面有 account-logs 面板，新页没有）
-  //   · 编辑（旧页面 openEditAccount 弹层，新页没有）
-  //   · 重登（旧页面 startRelogin + reloginBanner，新页没有）
-  //   这三项在 docs/feature-parity-accounts.md 第四节列为「已知未接项」。
-  //   移除按钮而不是改文案 —— 「暂未开放」仍然是点了没得到想要的东西。
+  // ── 重新登录（2026-11-14 接上；旧页 startRelogin + reloginBanner 的等价物）
+  //   与「刷新凭据」并存：refreshable 的渠道只需续期（轻），但续期端点失效、
+  //   账号被踢、或上游改了登录协议时，只能重走一次完整登录（重）。
+  //   ★ 失效账号突出显示：status === credential_invalid 时给 primary 样式。
+  const needsRelogin = a.status === "credential_invalid";
+  if (fam !== "custom" && !CUSTOM_FAMILIES.has(fam) && needsLoginCard(a.provider)) {
+    acts.push(`<button class="btn btn--sm ${needsRelogin ? "btn--primary" : "btn--ghost"} act-secondary" type="button" data-relogin="${esc(a.id)}" ${busy === "relogin" ? "disabled" : ""} title="${needsRelogin
+      ? "凭据已失效：重走一次该渠道登录，新凭据写回本账号"
+      : "重走一次该渠道登录流程，新凭据写回本账号（不会新建重复账号）"}">重新登录</button>`);
+  }
+
+  // ── 编辑备注名（旧页 openEditAccount 的等价物；后端 PUT /api/accounts/:id 早已支持 label）
+  acts.push(`<button class="btn btn--sm btn--ghost act-secondary" type="button" data-edit-account="${esc(a.id)}" ${busy === "edit" ? "disabled" : ""} title="修改备注名">编辑</button>`);
+
+  // ★ 「渲染了但功能未接」的按钮一律不留（假功能比按钮不存在更糟）。当前状态：
+  //   · 调用记录 —— 仍未接（日志页已有全局视图，需求方已确认不做）
+  //   · 编辑     —— 已接（data-edit-account → PUT /api/accounts/:id { label }）
+  //   · 重登     —— 已接（data-relogin → POST /api/accounts/:id/relogin + 打开该渠道登录弹层）
   acts.push(`<button class="btn btn--sm btn--danger act-main" type="button" data-delete="${esc(a.id)}" ${busy === "delete" ? "disabled" : ""}>删除</button>`);
 
   return `<div class="acc-detail__actions">${acts.join("")}</div>`;
@@ -1156,6 +1309,7 @@ export async function render(target) {
 
       const el = e.target.closest(
         "[data-family-tab], [data-channel-tab], [data-page], [data-act], [data-usage], [data-run-tasks], [data-refresh], [data-delete], [data-od-save], [data-refresh-statuses], [data-probe-accounts], " +
+        "[data-relogin], [data-edit-account], " +
         "[data-run-family-tasks], [data-new-channel], [data-edit-channel], [data-cancel-channel], [data-add-channel-key], [data-remove-key], [data-test-key], [data-fetch-models], [data-create-channel], [data-delete-channel]"
       );
       if (!el) return;
@@ -1183,6 +1337,8 @@ export async function render(target) {
       if (el.dataset.runTasks) { await handleTasks(el.dataset.runTasks); return; }
       if (el.dataset.refresh) { await handleRefresh(el.dataset.refresh); return; }
       if (el.dataset.delete) { await handleDelete(el.dataset.delete); return; }
+      if (el.dataset.relogin) { await handleRelogin(el.dataset.relogin); return; }
+      if (el.dataset.editAccount) { await handleEditAccount(el.dataset.editAccount); return; }
       if (el.dataset.odSave) { await saveOdSession(el.dataset.odSave); return; }
 
       // ── C2b-3 任务面板
@@ -1199,9 +1355,8 @@ export async function render(target) {
       if (el.dataset.createChannel !== undefined) { await saveChannel(el); return; }
       if (el.dataset.deleteChannel) { await deleteChannel(el.dataset.deleteChannel); return; }
 
-      // C1 未接的三个（显式提示，不静默）
-      // ★ 三个占位分支已删除（对应按钮也已移除，见 detailActions 的注释）
-      //   data-account-logs / data-edit-account / data-relogin
+      // C1 三项现状：调用记录仍未接（不做，日志页有全局视图）；
+      //   编辑 / 重登已于 2026-11-14 接上（见 detailActions 的注释）
   }, sig);
 
   target.addEventListener("change", async (e) => {
