@@ -29,9 +29,11 @@ import * as labNew from "./pages-v2/lab.js";
  *    「改了 CSS 但页面上没变」的经典假象。2026-11-14 修 .term-* 时补上版本号。 */
 const STYLE_OLD = "/assets/styles.css?v=20261109-ds1";
 // ★ 每次改 app.css 都必须提这个版本号，否则已访问过的浏览器会继续用缓存的旧 CSS，
-//   「改了但页面没变」。本次（-5）对应：卡内 ghost 按钮补边框 + .card__head--with-logo
-//   覆盖 justify-content（logo 与标题被 space-between 顶到两端那个「很怪」的卡头）。
-const STYLE_NEW = "/assets/app.css?v=20261114-5";
+//   「改了但页面没变」。本次（-7）对应：
+//     · 卡内 ghost 按钮补边框，且高度/字号与主按钮统一（同一表单内动作等高）
+//     · .card__head--with-logo 覆盖 justify-content（logo 与标题被 space-between 顶到两端）
+//     · .card__titles 内 h3/p 归零外边距（标题与描述被默认 margin 撑出一条缝）
+const STYLE_NEW = "/assets/app.css?v=20261114-7";
 
 const ROUTES = {
   overview: {

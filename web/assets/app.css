@@ -675,6 +675,17 @@ button, input, select, textarea {
   border-bottom: 1px solid var(--color-line-subtle);
 }
 .card__titles { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+/* ★★ 标题/描述块必须归零子元素外边距（2026-11-14 用户截图反馈「还是很奇怪」）
+   `.card__titles` 的意图是「两行紧贴，只隔 gap: 2px」，但 `.card__title` 是 <h3>、
+   `.card__desc` 是 <p>，两者都带浏览器默认 margin（1em 0）；相邻块的外边距折叠后
+   仍留下约 14px，于是标题与描述被撑成「看起来分成两行、中间一条缝」。
+   加 logo 之前这只是「头稍微松」，加了 logo 之后立刻显形：
+   logo 在头里垂直居中，正好落进那条缝 → 看起来它既不对齐标题、也不对齐描述
+   （截图里就是这个观感）。这里让 gap: 2px 真正生效。
+   作用域**只收 h3 / p**（而不是 `.card__titles > *`）：这两个标签才带浏览器默认外边距，
+   其余子元素（`div.card__title`、badge 等）本来就无外边距，不该被一并归零。 */
+.card__titles > h3,
+.card__titles > p { margin: 0; }
 .card__title {
   font-size: var(--font-lg);
   font-weight: var(--weight-semibold);
@@ -1228,6 +1239,12 @@ button, input, select, textarea {
   background: var(--color-bg-elev);
   border-color: var(--color-line-strong);
   color: var(--color-ink-1);
+  /* ★ 与主按钮同尺寸（2026-11-14 用户截图：同一表单里主按钮 40px、次要按钮 32px，
+     叠在一起"一高一矮"显得不齐）。层级改由**填充/边框**表达（primary 实心 accent、
+     secondary 描边），不再靠尺寸差 —— 同一个表单内的动作按钮应等高。
+     btn--sm 的复制类小按钮（code-display 里）不受影响。 */
+  height: var(--size-control-lg);
+  font-size: var(--font-md);
 }
 .card--auth .btn--ghost:hover {
   background: var(--color-bg-hover);
