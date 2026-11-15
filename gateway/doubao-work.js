@@ -262,7 +262,7 @@ function homeDir(workspace) {
  * @param {boolean} [p.flatten]      首轮是否把历史压成一段
  * @param {string} [p.reasoningEffort] 请求级思考强度（0–4）
  */
-export function buildDoubaoWorkBody({ messages = [], model, conversationId = "", flatten = true, reasoningEffort = "" }) {
+export function buildDoubaoWorkBody({ messages = [], model, conversationId = "", flatten = true, reasoningEffort = "", workMode = true }) {
   if (!Array.isArray(messages) || messages.length === 0) {
     throw new Error("messages 不能为空");
   }
@@ -330,7 +330,10 @@ export function buildDoubaoWorkBody({ messages = [], model, conversationId = "",
   const option = {
     create_time_ms: Date.now(),
     answer_with_suggest: false,
-    agent_mode: 1,
+    // ★ 双模式（doubao2api 同构）：workMode=true → agent_mode=1/conversation_mode=2
+    //   （工作模式，含搜索与文件产物倾向）；false → agent_mode=0/conversation_mode=0
+    //   （普通对话，纯文本直出无文件倾向——HTML/代码类请求的正解）。
+    agent_mode: workMode ? 1 : 0,
     need_deep_think: 10001,
     unique_key: uuid(),
     start_seq: 0,
@@ -342,7 +345,7 @@ export function buildDoubaoWorkBody({ messages = [], model, conversationId = "",
     support_lazy_fetch_stream: true,
     is_old_user: true,
     message_storage_type: 0,
-    conversation_mode: 2,
+    conversation_mode: workMode ? 2 : 0,
   };
 
   // ★ model_item_key 三处一致（README 明确列为硬约束）：
@@ -376,10 +379,10 @@ export function buildDoubaoWorkBody({ messages = [], model, conversationId = "",
     mention_skill_list: "[]",
     mention_plugin_list: "[]",
     mention_ext: "[{}]",
-    conversation_mode: "2",
+    conversation_mode: workMode ? "2" : "0",
     mode_id: WORK_MODE.modeId,
     model_item_key: model.key,
-    agent_mode: "1",
+    agent_mode: workMode ? "1" : "0",
     reasoning_effort: effort,
     provider_id: "",
   };
@@ -412,15 +415,17 @@ export function buildDoubaoWorkBody({ messages = [], model, conversationId = "",
       localConnectors: [],
     }),
   };
-  option.general_task_param = generalTaskParam;
-  option.ext = {
-    general_task_param: JSON.stringify(generalTaskParam),
-    use_deep_think: "10001",
-    agent_mode: "1",
-    is_finish: "1",
-    conversation_init_option: JSON.stringify({ need_ack_conversation: true }),
-    commerce_credit_config_enable: "0",
-  };
+  if (workMode) {
+    option.general_task_param = generalTaskParam;
+    option.ext = {
+      general_task_param: JSON.stringify(generalTaskParam),
+      use_deep_think: "10001",
+      agent_mode: "1",
+      is_finish: "1",
+      conversation_init_option: JSON.stringify({ need_ack_conversation: true }),
+      commerce_credit_config_enable: "0",
+    };
+  }
 
   body.option = option;
   return body;
@@ -723,12 +728,30 @@ export async function callDoubaoWorkChat({ cookie, bodyBuffer, modelId, meta = {
     typeof body?.metadata?.conversation_id === "string" ? body.metadata.conversation_id.trim() : "";
   const priorConversationId = explicitConversationId || existing?.conversationId || "";
 
+  // ★ 双模式自动判定：文件/代码生成类请求走「普通对话模式」（workMode=false，
+  //   纯文本直出无文件倾向——工作模式的此类请求触发沙箱依赖恒空响应/「出了点
+  //   问题」，实测 2026-11-15）。metadata.doubao_mode='work'|'chat' 显式覆盖。
+  const lastUserText = (() => {
+    const msgs = Array.isArray(body.messages) ? body.messages : [];
+    for (let i = msgs.length - 1; i >= 0; i -= 1) {
+      if (msgs[i]?.role === "user") {
+        const c = msgs[i].content;
+        return typeof c === "string" ? c : Array.isArray(c) ? c.map((x) => x?.text || "").join("") : "";
+      }
+    }
+    return "";
+  })();
+  const wantsFile = /(创建|生成|写|做|制作)[^\n]{0,16}(HTML|网页|文件|Excel|表格|文档|PPT|PPTX|代码|脚本|页面|SVG)|\bHTML\b|SVG\s*动画/i.test(lastUserText);
+  const modeReq = String(body?.metadata?.doubao_mode || "").trim().toLowerCase();
+  const workMode = modeReq === "chat" ? false : modeReq === "work" ? true : !wantsFile;
+
   const upstreamBody = buildDoubaoWorkBody({
     messages: Array.isArray(body.messages) ? body.messages : [],
     model,
     conversationId: priorConversationId,
     flatten: true,
     reasoningEffort: body.reasoning_effort || "",
+    workMode,
   });
 
   const url = buildUpstreamUrl(CHAT_URL, {
@@ -1800,7 +1823,7 @@ export async function doubaoWorkAutoTasks(cookie, meta = {}, { maxTasks = 3 } = 
             const taskId = await doubaoWorkStartTask(cookie, meta, t.code).catch(() => "");
             const skill = campaignSkillId(t.type);
             const modelKey = ""; // ★ 不指定模型:上游默认的工作 agent 模型才会发起工具调用(轻量 flash 只输出文本,实测工具通道零调用)
-            run = await runTaskChat(cookie, meta, prompt, skill, modelKey);
+            run = await doubaoAgentTurn({ cookie, meta, prompt, skillId: skill, modelKey, session: null });
             if (!run.ok) {
               result.status = "failed";
               result.reason = run.error || "任务流执行失败";
@@ -2078,9 +2101,9 @@ async function doubaoAgentTurn({ cookie, meta, prompt, skillId = 0, modelKey = "
   }
   takeText(buf);
   stopPoll.v = true;
+  if (session) rememberAgentSession(convId || session.convId, { agentId, convId, sandboxId, workspace });
   if (lastError && !text) throw new Error(lastError);
-  if (session) rememberAgentSession(convId || session.convId, { agentId, convId });
-  return { text, reasoning, toolCalls, convId, agentId, endType };
+  return { text, reasoning, toolCalls, convId, agentId, endType, sandboxId, workspace };
 }
 
 /**
