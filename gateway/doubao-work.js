@@ -6,6 +6,11 @@ import { directFetch } from "../net/direct-fetch.js";
 import { logInfo, logWarn } from "./logbuf.js";
 import { signAid, DOUBAO_APP_KEY } from "./doubao-aid-sign.js";
 import { execSandboxTool } from "./doubao-task-toolbox.js";
+import {
+  convertMessagesWithTools, toolChoiceInstruction,
+  parseToolCallsXml, filterToolCalls, stripToolCallBlocks,
+  createToolCallStreamFilter,
+} from "./doubao-tool-calling.js";
 
 /**
  * 豆包「工作模式」（Doubao Work）网页协议通道。
@@ -719,8 +724,26 @@ export async function callDoubaoWorkChat({ cookie, bodyBuffer, modelId, meta = {
     }
     return "";
   })();
-  const wantsFile = /(创建|生成|写|做|制作)[^\n]{0,16}(HTML|网页|文件|Excel|表格|文档|PPT|PPTX|代码|脚本|页面|SVG)|\bHTML\b|SVG\s*动画/i.test(lastUserText);
+  const wantsFileRaw = /(创建|生成|写|做|制作)[^\n]{0,16}(HTML|网页|文件|Excel|表格|文档|PPT|PPTX|代码|脚本|页面|SVG)|\bHTML\b|SVG\s*动画/i.test(lastUserText);
   const modeReq = String(body?.metadata?.doubao_mode || "").trim().toLowerCase();
+
+  // ★ 文本仿真工具循环（2026-11-15）：豆包聊天上游没有原生 tool_calls 通道
+  //   （doubao2api / doubao-work.py / 本网关 tool_local 三路独立证实），body.tools
+  //   非空时走提示词注入 + <tool_call> 解析（移植自 doubao2api tool_calling.py）。
+  //   调用方拿到标准 tool_calls 后自行执行、以 role=tool 回传续接 —— 客户端驱动
+  //   的标准 OpenAI 循环。toolMode 下不开上游会话续聊（压平文本会与上游历史重复）。
+  const toolsArr = Array.isArray(body.tools) ? body.tools : [];
+  const toolMode = toolsArr.length > 0;
+  let toolPromptMsgs = null;
+  if (toolMode) {
+    const { prompt, dropped } = convertMessagesWithTools(body.messages, toolsArr);
+    if (dropped && process.env.DOUBAO_WORK_TASK_DEBUG) {
+      console.error(`[tool-calling] 历史超长丢旧段 dropped=${dropped}`);
+    }
+    const choiceInstr = toolChoiceInstruction(body.tool_choice, toolsArr);
+    toolPromptMsgs = [{ role: "user", content: prompt + (choiceInstr ? `\n\n${choiceInstr}` : "") }];
+  }
+  const wantsFile = toolMode ? false : wantsFileRaw;
   const workMode = modeReq === "chat" ? false : modeReq === "work" ? true : !wantsFile;
 
   // ★ 文件生成类请求注入「文本直出」引导（与极简形态配套——实测 9603 字 HTML 直出）
@@ -740,6 +763,8 @@ export async function callDoubaoWorkChat({ cookie, bodyBuffer, modelId, meta = {
   //   200+正常回复；同刻全参形态恒空——上游对全参形态的某个字段降权）。
   //   多轮压平（flatten）与 conversation_id 续聊逻辑保留。
   const upstreamMessagesFlat = (() => {
+    // toolMode：历史+工具签名已压成单条 user 文本（含调用方 system 与工具结果）
+    if (toolMode) return toolPromptMsgs;
     const msgs = Array.isArray(body.messages) ? body.messages : [];
     // 文件生成类请求注入「文本直出」引导（实测必要：无引导时模型转文件路径挂起）
     if (!wantsFile) return msgs;
@@ -750,10 +775,13 @@ export async function callDoubaoWorkChat({ cookie, bodyBuffer, modelId, meta = {
     });
   })();
 
+  // toolMode 每轮都是全量压平文本，续用上游 conversation_id 会与历史重复
+  const upstreamConversationId = toolMode ? "" : priorConversationId;
+
   const built = buildDoubaoWorkBody({
     messages: upstreamMessagesFlat,
     model,
-    conversationId: priorConversationId,
+    conversationId: upstreamConversationId,
     flatten: true,
     reasoningEffort: body.reasoning_effort || "",
   });
@@ -868,6 +896,16 @@ export async function callDoubaoWorkChat({ cookie, bodyBuffer, modelId, meta = {
         headers: { "content-type": "application/json; charset=utf-8" },
       });
     }
+    // ★ toolMode：全文解析 <tool_call> 块 → OpenAI tool_calls；正文 strip 块
+    //   strip 后为空且解析出了 tool_calls → content 置空（OpenAI 标准并存形态）；
+    //   解析失败 → 保原文给调用方（比空 content 可诊断）。
+    let messageContent = text;
+    let toolCallsOut = null;
+    if (toolMode) {
+      toolCallsOut = filterToolCalls(parseToolCallsXml(text, toolsArr), toolsArr);
+      const stripped = stripToolCallBlocks(text);
+      messageContent = stripped || (toolCallsOut ? "" : text);
+    }
     const payload = {
       id,
       object: "chat.completion",
@@ -879,10 +917,11 @@ export async function callDoubaoWorkChat({ cookie, bodyBuffer, modelId, meta = {
         index: 0,
         message: {
           role: "assistant",
-          content: text,
+          content: messageContent,
+          ...(toolCallsOut ? { tool_calls: toolCallsOut } : {}),
           ...(reasoning ? { reasoning_content: reasoning } : {}),
         },
-        finish_reason: "stop",
+        finish_reason: toolCallsOut ? "tool_calls" : "stop",
       }],
       // ★ 豆包 SSE 不返回 usage（README 已知限制 ②），按输出字符 ÷ CHARS_PER_TOKEN 估算。
       usage: {
@@ -938,13 +977,42 @@ export async function callDoubaoWorkChat({ cookie, bodyBuffer, modelId, meta = {
       // 首帧先给 role：OpenAI 客户端（含官方 SDK 的流式累加器）靠
       // choices[0].delta.role 建立消息对象，缺这帧时部分客户端会把首段内容丢掉。
       await write(chatChunk(id, created, { role: "assistant", content: "" }, null, modelName, convId));
+      // ★ toolMode：流式里 <tool_call> 块缓冲不外发（CatPaw 同构），块外正文直发
+      const toolFilter = toolMode ? createToolCallStreamFilter() : null;
       await pumpDoubaoStream(res.body, {
-        onText: async (t) => { wrote = true; if (!ended) await write(chatChunk(id, created, { content: t }, null, modelName, convId)); },
+        onText: async (t) => {
+          const vis = toolFilter ? toolFilter.push(t) : t;
+          if (vis) { wrote = true; if (!ended) await write(chatChunk(id, created, { content: vis }, null, modelName, convId)); }
+        },
         onReasoning: async (t) => { if (!ended) await write(chatChunk(id, created, { reasoning_content: t }, null, modelName, convId)); },
         onConversation: (c, s) => { convId = c || convId; setConversation(convKey, c, s); },
         onFinish: (et, b) => { endType = et; brief = b; },
       });
       if (ended) return; // 熔断已交付，跳过重复收尾
+      // ★ toolMode 收尾：取回残留正文与块，解析成标准 tool_calls 增量下发
+      //   （CatPaw 形态：先 id+name 一帧，再 arguments 一帧），finish=tool_calls。
+      if (toolFilter) {
+        const fin = toolFilter.finish();
+        if (fin.tail && !ended) {
+          wrote = true;
+          await write(chatChunk(id, created, { content: fin.tail }, null, modelName, convId));
+        }
+        const tc = filterToolCalls(parseToolCallsXml(fin.blocks.join("\n"), toolsArr), toolsArr);
+        if (tc?.length) {
+          for (let i = 0; i < tc.length; i += 1) {
+            const call = tc[i];
+            await write(chatChunk(id, created, {
+              tool_calls: [{ index: i, id: call.id, type: "function", function: { name: call.function.name, arguments: "" } }],
+            }, null, modelName, convId));
+            await write(chatChunk(id, created, {
+              tool_calls: [{ index: i, function: { arguments: call.function.arguments } }],
+            }, null, modelName, convId));
+          }
+          await write(chatChunk(id, created, {}, "tool_calls", modelName, convId));
+          await write("data: [DONE]\n\n");
+          return;
+        }
+      }
       // brief 兜底（同非流式口径）：只有 end_type != 1 且正文一个字节都没出来时才用 brief。
       // end_type=1 时 brief 是重复的完整答案，忽略它，走下面的「(空响应)」。
       if (endType !== 1 && !wrote && brief) {
