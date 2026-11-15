@@ -55,25 +55,75 @@ function buildCallExample(tools) {
 const TOOL_RESULT_TEMPLATE = "[工具调用结果]\n{name} 返回：{content}";
 
 /** OpenAI tools 数组 → 压缩 TS-like 签名（≤12 个全展开参数签名）。 */
+/** >12 个工具时的核心工具识别（写入/执行/检索类优先展示——Agent 客户端
+ *  动辄声明数百工具，全量描述会把任务稀释；2026-11-16 实测 384 工具下模型
+ *  对「生成 SVG」走平台内置心智零调用）。 */
+const CORE_TOOL_RE = /^(write|create|edit|read|bash|glob|grep|search|web_?search|web_?fetch|fetch|todo|list|apply|multi_?edit|notebook)/i;
 export function formatToolsForPrompt(tools) {
+  const fns = (tools || []).filter((t) => t && t.type === "function" && t.function?.name);
   const lines = [];
-  const expandAll = (tools || []).length <= 12;
-  for (const tool of tools || []) {
-    if (!tool || tool.type !== "function") continue;
-    const func = tool.function || {};
-    const name = func.name || "unknown";
-    const desc = func.description || "";
-    const params = func.parameters || {};
-    if (expandAll) {
-      const sig = compressParams(params);
+  if (fns.length <= 12) {
+    for (const tool of fns) {
+      const func = tool.function;
+      const desc = func.description || "";
+      const sig = compressParams(func.parameters);
       const shortDesc = desc.length > 120 ? desc.slice(0, 120) + "..." : desc;
-      lines.push(`- ${name}${sig}: ${shortDesc}`);
-    } else {
+      lines.push(`- ${func.name}${sig}: ${shortDesc}`);
+    }
+    return lines.join("\n");
+  }
+  // >12：核心区（带签名+短描述）+ 名字区（纯名字，同样可调用）
+  const core = fns.filter((t) => CORE_TOOL_RE.test(t.function.name)).slice(0, 20);
+  const coreNames = new Set(core.map((t) => t.function.name));
+  const rest = fns.filter((t) => !coreNames.has(t.function.name));
+  if (core.length) {
+    lines.push("### 优先使用（核心工具）");
+    for (const tool of core) {
+      const func = tool.function;
+      const desc = func.description || "";
+      const sig = compressParams(func.parameters);
       const shortDesc = desc.length > 80 ? desc.slice(0, 80) + "..." : desc;
-      lines.push(`- ${name}: ${shortDesc}`);
+      lines.push(`- ${func.name}${sig}: ${shortDesc}`);
+    }
+  }
+  if (rest.length) {
+    lines.push("### 其余可用工具（仅名字，同样可调用）");
+    for (let i = 0; i < rest.length; i += 8) {
+      lines.push(rest.slice(i, i + 8).map((t) => t.function.name).join(" · "));
     }
   }
   return lines.join("\n");
+}
+
+/** 产物交付指令：任务要求生成图片/SVG/文件/代码且工具集里有写入类工具时，
+ *  强制「调工具交付」心智——豆包对生成类任务默认走平台内置文生图/文件能力
+ *  （纯文本通道拿不到产物，模型还自以为完成了）。 */
+const ARTIFACT_TASK_RE = /(画|做|生成|创建|制作|写|保存|输出)[^\n]{0,24}(图|SVG|图片|图像|插画|海报|文件|文档|代码|脚本|网页|HTML|页面|表格|PPT|演示)/i;
+const WRITE_TOOL_RE = /^(write|create_file|write_file|write_to_file|edit|apply|save|notebook_edit)/i;
+export function buildArtifactDirective(tools, taskText) {
+  const hasWrite = (tools || []).some((t) => t?.type === "function" && WRITE_TOOL_RE.test(t.function?.name || ""));
+  if (!hasWrite || !ARTIFACT_TASK_RE.test(taskText || "")) return "";
+  return `## 本任务的产物交付要求（最高优先级）
+你没有内置的图片生成/文件创建/沙箱能力。这个任务要求产出图片/SVG/文件/代码，唯一正确的做法是**调用上面列出的写入类工具**（如 Write/write_file/edit），把完整成品内容作为工具参数传入。禁止：只在正文里描述画面或内容、声称「已生成/生成完成/已绘制/见图」、走任何内置生成能力。回复必须是：简短结论 + <tool_call> 调用写入工具。`;
+}
+
+/** 产物任务 few-shot：一对 [user]/[assistant] 示例（用真实写入工具名与真实参数名），
+ *  插在 system 之后、真实历史之前——教格式更教「产物=调工具」心智。 */
+export function buildArtifactFewshot(tools) {
+  const tool = (tools || []).find((t) => t?.type === "function" && WRITE_TOOL_RE.test(t.function?.name || ""));
+  if (!tool) return null;
+  const name = tool.function.name;
+  const props = tool.function.parameters?.properties || {};
+  const pathKey = ["file_path", "path", "filename", "file"].find((k) => props[k]) || "file_path";
+  const contentKey = ["content", "body", "data"].find((k) => props[k]) || "content";
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200"><circle cx="100" cy="100" r="80" fill="red"/></svg>';
+  const call = { name, arguments: {} };
+  call.arguments[pathKey] = "red-circle.svg";
+  call.arguments[contentKey] = svg;
+  return [
+    "[user]: 画一张SVG图片：一个红色圆形，保存为 red-circle.svg",
+    `[assistant]: <tool_call>\n${JSON.stringify(call)}\n</tool_call>`,
+  ];
 }
 
 function compressParams(params) {
@@ -361,6 +411,28 @@ function truncateToolResult(content, maxChars = MAX_TOOL_RESULT_CHARS) {
   return content.length > maxChars ? content.slice(0, maxChars) + "…(截断)" : content;
 }
 
+/** content 归一为纯文本：字符串原样；内部 parts 数组（messages-server 的
+ *  systemToInternal/文本块形状 {type:'text',text}）join 取 text；其余 JSON 化。
+ *  此前 system 的 parts 数组被模板字符串化成 "[object Object]"——384 工具的
+ *  ZCode 会话里整个 system 提示词变垃圾（2026-11-16 实测根因）。 */
+function contentToText(content) {
+  if (content == null) return "";
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((p) => {
+        if (p == null) return "";
+        if (typeof p === "string") return p;
+        if (typeof p.text === "string") return p.text;
+        return "";
+      })
+      .filter(Boolean)
+      .join("\n");
+  }
+  if (typeof content === "object") return JSON.stringify(content);
+  return String(content);
+}
+
 function joinLen(parts) {
   return parts.join("\n\n").length;
 }
@@ -389,7 +461,7 @@ function dropOldRounds(parts, maxChars) {
  * - role:tool 结果 → 可读文本
  * - 超过 maxChars 丢最旧段（首条 user=原始任务尽量保留）
  */
-export function convertMessagesWithTools(messages, tools, maxToolRounds = TOOL_MAX_ROUNDS_DEFAULT, maxChars = MAX_PROMPT_CHARS) {
+export function convertMessagesWithTools(messages, tools, maxToolRounds = TOOL_MAX_ROUNDS_DEFAULT, maxChars = MAX_PROMPT_CHARS, fewshotParts = null) {
   const toolSystem = buildToolSystemPrompt(tools);
   const parts = [];
   let firstUserMsg = null;
@@ -399,26 +471,27 @@ export function convertMessagesWithTools(messages, tools, maxToolRounds = TOOL_M
     const role = msg?.role || "";
     const content = msg?.content ?? "";
     if (role === "system") {
-      if (content) { parts.push(`[system]: ${content}\n\n${toolSystem}`); injected = true; }
+      const sysText = contentToText(content);
+      if (sysText) { parts.push(`[system]: ${sysText}\n\n${toolSystem}`); injected = true; }
       continue;
     }
     if (role === "tool") {
       const name = msg.name || "unknown_tool";
-      const c = typeof content === "string" ? content : JSON.stringify(content ?? "");
+      const c = contentToText(content);
       parts.push(TOOL_RESULT_TEMPLATE.replace("{name}", name).replace("{content}", truncateToolResult(c)));
       continue;
     }
     if (role === "assistant") {
       if (msg.tool_calls?.length) {
         parts.push(`[assistant]: ${reconstructToolCallsXml(msg.tool_calls)}`);
-      } else if (content) {
-        const text = typeof content === "string" ? content : Array.isArray(content) ? content.map((p) => (p?.type === "text" ? p.text : "")).join("") : "";
+      } else {
+        const text = contentToText(content);
         if (text) parts.push(`[assistant]: ${text}`);
       }
       continue;
     }
     if (role === "user") {
-      const text = typeof content === "string" ? content : Array.isArray(content) ? content.map((p) => (p?.type === "text" ? p.text : "")).join("") : "";
+      const text = contentToText(content);
       if (text) {
         if (firstUserMsg === null) firstUserMsg = text;
         parts.push(`[user]: ${text}`);
@@ -428,6 +501,11 @@ export function convertMessagesWithTools(messages, tools, maxToolRounds = TOOL_M
 
   // 调用方没发 system 消息时，工具提示词独立前置（否则模型完全不知道工具协议）
   if (!injected) parts.unshift(`[system]: ${toolSystem}`);
+
+  // few-shot 示例插在首个 system 段之后、真实历史之前（python 版同款位置）
+  if (Array.isArray(fewshotParts) && fewshotParts.length) {
+    parts.splice(parts[0]?.startsWith("[system]:") ? 1 : 0, 0, ...fewshotParts);
+  }
 
   let finalParts = parts;
   let dropped = 0;

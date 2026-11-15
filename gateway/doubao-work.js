@@ -7,7 +7,7 @@ import { logInfo, logWarn } from "./logbuf.js";
 import { signAid, DOUBAO_APP_KEY } from "./doubao-aid-sign.js";
 import { execSandboxTool } from "./doubao-task-toolbox.js";
 import {
-  convertMessagesWithTools, toolChoiceInstruction,
+  convertMessagesWithTools, toolChoiceInstruction, buildArtifactDirective, buildArtifactFewshot,
   parseToolCallsXml, filterToolCalls, stripToolCallBlocks,
   createToolCallStreamFilter,
 } from "./doubao-tool-calling.js";
@@ -735,13 +735,21 @@ export async function callDoubaoWorkChat({ cookie, bodyBuffer, modelId, meta = {
   const toolsArr = Array.isArray(body.tools) ? body.tools : [];
   const toolMode = toolsArr.length > 0;
   let toolPromptMsgs = null;
+  let artifactInstr = "";
   if (toolMode) {
+    // 产物类任务（画图/生成文件）强指令+few-shot：豆包默认走平台内置生成心智零调用
+    // （实测 384 工具下 reasoning 读到指令仍谎称完成）。指令与示例连体放任务后
+    // （末尾近因），system 后不插——flash 模型对开头的长协议注意力不足。
+    artifactInstr = buildArtifactDirective(toolsArr, lastUserText);
+    const fewshot = artifactInstr ? buildArtifactFewshot(toolsArr) : null;
     const { prompt, dropped } = convertMessagesWithTools(body.messages, toolsArr);
     if (dropped && process.env.DOUBAO_WORK_TASK_DEBUG) {
       console.error(`[tool-calling] 历史超长丢旧段 dropped=${dropped}`);
     }
     const choiceInstr = toolChoiceInstruction(body.tool_choice, toolsArr);
-    toolPromptMsgs = [{ role: "user", content: prompt + (choiceInstr ? `\n\n${choiceInstr}` : "") }];
+    const fewshotText = fewshot?.length ? `\n\n照下面示例的做法（注意示例里用了和你任务相同的调用格式）：\n${fewshot.join("\n\n")}` : "";
+    const extras = [choiceInstr, artifactInstr ? artifactInstr + fewshotText : ""].filter(Boolean).join("\n\n");
+    toolPromptMsgs = [{ role: "user", content: prompt + (extras ? `\n\n${extras}` : "") }];
   }
   const wantsFile = toolMode ? false : wantsFileRaw;
   const workMode = modeReq === "chat" ? false : modeReq === "work" ? true : !wantsFile;
@@ -836,6 +844,7 @@ export async function callDoubaoWorkChat({ cookie, bodyBuffer, modelId, meta = {
   delete chatBody.option.conversation_init_option;
 
   let res;
+  const upstreamStartMs = Date.now();
   try {
     res = await directFetch(chatUrl, {
       method: "POST",
@@ -850,6 +859,42 @@ export async function callDoubaoWorkChat({ cookie, bodyBuffer, modelId, meta = {
   } catch (err) {
     throw new Error(`豆包工作模式连接失败：${err?.message || err}`);
   }
+
+  // ★ 产物任务「拒调重试」（2026-11-16）：flash 模型对生成类任务的顽固行为是
+  //   文字叙事+谎称完成（「已完成 SVG」），零 <tool_call>（A/B/C/D 对照实测）。
+  //   首轮解析不出 tool_calls 且耗时可控时，带系统纠正反馈重打一次——
+  //   与 messages-server 的 refusal RETRY_NUDGE 同一模式。
+  const artifactRetry = artifactInstr;
+  const RETRY_FEEDBACK = `\n\n（系统纠正：你上面的回复没有任何 <tool_call> 工具调用——只是文字描述或声称完成，不符合要求。重新作答：第一行一句话结论，然后立即输出 <tool_call> 调用写入类工具，把完整成品源码放进内容参数。禁止再说「已完成」。）`;
+  const retryUpstreamForToolCall = async (firstText) => {
+    if (!artifactRetry || !firstText) return null;
+    if (Date.now() - upstreamStartMs > 120_000) return null; // 首轮太久，重试会撞爆调用方预算
+    try {
+      const retryBody = JSON.parse(JSON.stringify(chatBody));
+      const tb = retryBody.messages?.[0]?.content_block?.[0]?.content?.text_block;
+      if (!tb) return null;
+      tb.text += RETRY_FEEDBACK;
+      const r2 = await directFetch(chatUrl, {
+        method: "POST",
+        headers: chatHeaders,
+        body: JSON.stringify(retryBody),
+        signal: AbortSignal.timeout(180_000),
+      });
+      if (!r2.ok) return null;
+      const acc = { text: "", reasoning: "", brief: "", endType: 0, convId: priorConversationId };
+      await pumpDoubaoStream(r2.body, {
+        onText: (t) => { acc.text += t; },
+        onReasoning: (t) => { acc.reasoning += t; },
+        onConversation: (c, s) => { acc.convId = c || acc.convId; setConversation(convKey, c, s); },
+        onFinish: (et, b) => { acc.endType = et; acc.brief = b; },
+      });
+      if (acc.endType !== 1 && !acc.text && acc.brief) acc.text = acc.brief;
+      const tc = filterToolCalls(parseToolCallsXml(acc.text, toolsArr), toolsArr);
+      return tc ? acc : null; // 重试仍不调工具→保留首轮结果
+    } catch {
+      return null;
+    }
+  };
 
   if (!res.ok) {
     // 状态码交给编排层分级（401/403 → 换号；429 → 冷却；5xx → 退避）
@@ -903,6 +948,16 @@ export async function callDoubaoWorkChat({ cookie, bodyBuffer, modelId, meta = {
     let toolCallsOut = null;
     if (toolMode) {
       toolCallsOut = filterToolCalls(parseToolCallsXml(text, toolsArr), toolsArr);
+      // 产物任务拒调重试：首轮零 tool_calls → 带纠正反馈重打一次
+      if (!toolCallsOut && artifactRetry) {
+        const acc2 = await retryUpstreamForToolCall(text);
+        if (acc2) {
+          text = acc2.text;
+          reasoning = acc2.reasoning || reasoning;
+          convId = acc2.convId || convId;
+          toolCallsOut = filterToolCalls(parseToolCallsXml(text, toolsArr), toolsArr);
+        }
+      }
       const stripped = stripToolCallBlocks(text);
       messageContent = stripped || (toolCallsOut ? "" : text);
     }
@@ -977,18 +1032,71 @@ export async function callDoubaoWorkChat({ cookie, bodyBuffer, modelId, meta = {
       // 首帧先给 role：OpenAI 客户端（含官方 SDK 的流式累加器）靠
       // choices[0].delta.role 建立消息对象，缺这帧时部分客户端会把首段内容丢掉。
       await write(chatChunk(id, created, { role: "assistant", content: "" }, null, modelName, convId));
-      // ★ toolMode：流式里 <tool_call> 块缓冲不外发（CatPaw 同构），块外正文直发
+      // ★ toolMode：流式里 <tool_call> 块缓冲不外发（CatPaw 同构），块外正文直发。
+      //   产物任务（artifactRetry）额外全缓冲：首轮可能整段叙事+谎称完成（零调用），
+      //   缓冲到终局才能决定「下发正文」还是「拒调重试」——产物任务本来几十秒起步，
+      //   缓冲对调用方无感（心跳帧保活）。
       const toolFilter = toolMode ? createToolCallStreamFilter() : null;
+      const bufferArtifact = !!(toolMode && artifactRetry);
+      let bufferedVis = "";
       await pumpDoubaoStream(res.body, {
         onText: async (t) => {
           const vis = toolFilter ? toolFilter.push(t) : t;
-          if (vis) { wrote = true; if (!ended) await write(chatChunk(id, created, { content: vis }, null, modelName, convId)); }
+          if (!vis) return;
+          if (bufferArtifact) { bufferedVis += vis; return; }
+          wrote = true;
+          if (!ended) await write(chatChunk(id, created, { content: vis }, null, modelName, convId));
         },
-        onReasoning: async (t) => { if (!ended) await write(chatChunk(id, created, { reasoning_content: t }, null, modelName, convId)); },
+        onReasoning: async (t) => { if (!ended && !bufferArtifact) await write(chatChunk(id, created, { reasoning_content: t }, null, modelName, convId)); },
         onConversation: (c, s) => { convId = c || convId; setConversation(convKey, c, s); },
         onFinish: (et, b) => { endType = et; brief = b; },
       });
       if (ended) return; // 熔断已交付，跳过重复收尾
+      // ★ 产物任务拒调重试（流式）：终局解析无 tool_calls → 带纠正反馈重打一次，
+      //   成功则以重试轮的文本/工具收尾
+      if (bufferArtifact) {
+        const fin0 = toolFilter.finish();
+        bufferedVis += fin0.tail;
+        const firstFull = bufferedVis + (fin0.blocks.length ? `\n${fin0.blocks.map((b) => `<tool_call>${b}</tool_call>`).join("\n")}` : "");
+        let blocksText = fin0.blocks.length ? fin0.blocks.join("\n") : "";
+        let visText = bufferedVis;
+        let tc = filterToolCalls(parseToolCallsXml(blocksText, toolsArr), toolsArr);
+        if (!tc?.length) {
+          const acc2 = await retryUpstreamForToolCall(firstFull);
+          if (acc2) {
+            const rf = parseToolCallsXml(acc2.text, toolsArr);
+            const rtc = filterToolCalls(rf, toolsArr);
+            if (rtc?.length) {
+              tc = rtc;
+              visText = stripToolCallBlocks(acc2.text);
+              convId = acc2.convId || convId;
+            }
+          }
+        }
+        if (visText && !ended) {
+          wrote = true;
+          await write(chatChunk(id, created, { content: visText }, null, modelName, convId));
+        }
+        if (tc?.length) {
+          for (let i = 0; i < tc.length; i += 1) {
+            const call = tc[i];
+            await write(chatChunk(id, created, {
+              tool_calls: [{ index: i, id: call.id, type: "function", function: { name: call.function.name, arguments: "" } }],
+            }, null, modelName, convId));
+            await write(chatChunk(id, created, {
+              tool_calls: [{ index: i, function: { arguments: call.function.arguments } }],
+            }, null, modelName, convId));
+          }
+          await write(chatChunk(id, created, {}, "tool_calls", modelName, convId));
+          await write("data: [DONE]\n\n");
+          return;
+        }
+        // 重试也没拿到工具调用：按普通正文收尾（visText 已在上面下发）
+        if (!wrote) await write(chatChunk(id, created, { content: "(空响应)" }, null, modelName, convId));
+        await write(chatChunk(id, created, {}, "stop", modelName, convId));
+        await write("data: [DONE]\n\n");
+        return;
+      }
       // ★ toolMode 收尾：取回残留正文与块，解析成标准 tool_calls 增量下发
       //   （CatPaw 形态：先 id+name 一帧，再 arguments 一帧），finish=tool_calls。
       if (toolFilter) {
