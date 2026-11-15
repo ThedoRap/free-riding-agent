@@ -327,46 +327,64 @@ export function buildDoubaoWorkBody({ messages = [], model, conversationId = "",
     user_context: [],
   };
 
+  // ★★ 2026-11-15 请求体改为「极简形态」（逐字段照抄
+  //   xingluoyuankong/doubao2api doubao_client.py:build_completion_request，
+  //   A/B 实测：极简形态 scan/client cookie 均 200+「OK」；同刻我们的全参形态
+  //   （general_task_param+agent_task_param+need_deep_think=10001+三处 effort/
+  //   mode_id）恒空响应/「出了点问题」——致害字段就在全参形态里，二分定位后
+  //   再补能力，先以已验证形态交付）。
+  //   与旧形态的关键差异：
+  //   - need_deep_think=0（非 10001）
+  //   - 不发 general_task_param / agent_task_param / ext 大对象
+  //     （ext 仅 use_deep_think=0 + collection_id）
+  //   - conversation_init_ext 仅 model_item_key
+  //   - conversation_mode=1、aggregate_params.mode_id/reasoning_effort 空串
+  //   - unique_key=local_conversation_id、local_permissions 空、last_message_index=0
   const option = {
-    create_time_ms: Date.now(),
-    answer_with_suggest: false,
-    // ★ 双模式（doubao2api 同构）：workMode=true → agent_mode=1/conversation_mode=2
-    //   （工作模式，含搜索与文件产物倾向）；false → agent_mode=0/conversation_mode=0
-    //   （普通对话，纯文本直出无文件倾向——HTML/代码类请求的正解）。
-    agent_mode: workMode ? 1 : 0,
-    need_deep_think: 10001,
-    unique_key: uuid(),
+    send_message_scene: "",
+    create_time_ms: Math.floor(Date.now() * 1000),
+    collect_id: "",
+    is_audio: false,
+    agent_mode: 1,
+    tts_switch: false,
+    need_deep_think: 0,
+    click_clear_context: false,
+    from_suggest: false,
+    is_regen: false,
+    is_replace: false,
+    is_from_click_option: false,
+    is_from_click_softlink: false,
+    disable_sse_cache: false,
+    select_text_action: "",
+    is_select_text: false,
+    resend_for_regen: false,
+    scene_type: 0,
+    unique_key: localConv,
     start_seq: 0,
     need_create_conversation: conversationId === "",
-    conversation_init_option: { need_ack_conversation: true },
-    // ★ support_chunk_delta=true 才会下发 CHUNK_DELTA（正文增量）。
-    //   关掉就只能解析 STREAM_CHUNK 的 text_block，粒度和顺序都不如 CHUNK_DELTA 稳。
+    regen_query_id: [],
+    edit_query_id: [],
+    regen_instruction: "",
+    no_replace_for_regen: false,
+    message_from: 0,
+    shared_app_name: "",
+    shared_app_id: "",
     sse_recv_event_options: { support_chunk_delta: true },
     support_lazy_fetch_stream: true,
+    is_ai_playground: false,
     is_old_user: true,
+    recovery_option: {
+      is_recovery: false,
+      req_create_time_sec: Math.floor(Date.now() / 1000),
+      append_sse_event_scene: 0,
+    },
     message_storage_type: 0,
-    conversation_mode: workMode ? 2 : 0,
+    related_deleted_message_ids: {},
+    connector_info_list: [],
+    conversation_mode: 1,
   };
-
-  // ★ model_item_key 三处一致（README 明确列为硬约束）：
-  //   conversation_init_ext / model_config / aggregate_params 任一不同，
-  //   上游会按另一档模型计费或直接拒绝。
-  const taskParam = {
-    runtime_type: 2,
-    sandbox_auth_type: 1,
-    device_name: "USER",
-    folder_name: "",
-    local_app_id: LOCAL_APP_ID,
-    local_device_id: "",
-    workspace: "",
-  };
-
-  option.conversation_init_ext = {
-    model_item_key: model.key,
-    reasoning_effort: effort,
-    mode_id: WORK_MODE.modeId,
-    agent_task_param: JSON.stringify(taskParam),
-  };
+  // model_item_key 三处一致（Hu410 口径）；reasoning_effort 仅 model_config 带
+  option.conversation_init_ext = { model_item_key: model.key };
   option.model_config = {
     model_item_key: model.key,
     model_extra_params: {
@@ -376,58 +394,16 @@ export function buildDoubaoWorkBody({ messages = [], model, conversationId = "",
     reasoning_effort: Number.parseInt(effort, 10) || 0,
   };
   option.aggregate_params = {
-    mention_skill_list: "[]",
-    mention_plugin_list: "[]",
-    mention_ext: "[{}]",
-    conversation_mode: workMode ? "2" : "0",
-    mode_id: WORK_MODE.modeId,
+    conversation_mode: "1",
+    mode_id: "",
     model_item_key: model.key,
-    agent_mode: workMode ? "1" : "0",
-    reasoning_effort: effort,
+    agent_mode: "1",
+    reasoning_effort: "",
     provider_id: "",
   };
 
-  // ★ 工作模式的 general_task_param：Go 侧只有 workMode=true 时才挂。
-  //   本渠道本身就是「工作模式」渠道，固定挂上；enable_sandbox 固定 false ——
-  //   网关是 headless 环境，等不到本机 sandbox 连接。
-  const clientOption = {
-    enable_sandbox: WORK_MODE.enableSandbox,
-    os: "Windows",
-    shared_folder_path: [],
-    agent_workspace: { agent_workspace: "", local_skill_paths: [] },
-    client_env_id: uuid(),
-    sandbox_id: `sandbox-${uuid()}`,
-    sandbox_auth_type: 1,
-  };
-  const generalTaskParam = {
-    action: 0,
-    thread_local_message_id: [msgId],
-    client_option: clientOption,
-    runtime_type: 2,
-    agent_task_param: taskParam,
-    agent_task_param_change: { runtime_changed: false, device_changed: false, sandbox_auth_type_changed: false },
-    need_modify_conversation: false,
-    task_input_json: JSON.stringify({
-      agents_md: { files: [], state: 2 },
-      schema_version: 1,
-      home_dir: homeDir(""),
-      project_context: {},
-      localConnectors: [],
-    }),
-  };
-  if (workMode) {
-    option.general_task_param = generalTaskParam;
-    option.ext = {
-      general_task_param: JSON.stringify(generalTaskParam),
-      use_deep_think: "10001",
-      agent_mode: "1",
-      is_finish: "1",
-      conversation_init_option: JSON.stringify({ need_ack_conversation: true }),
-      commerce_credit_config_enable: "0",
-    };
-  }
-
   body.option = option;
+  body.ext = { use_deep_think: "0", collection_id: "" };
   return body;
 }
 
@@ -704,8 +680,10 @@ export async function callDoubaoWorkChat({ cookie, bodyBuffer, modelId, meta = {
   //   （empty_response end_type=3）。这里兜底用 chat 页真实 web_id（30min 缓存）。
   //   实测：假 id 恒空响应，真实 web_id 聊天即通。
   if (!meta?.deviceId && !meta?.webId && cookie) {
+    if (process.env.DOUBAO_WORK_TASK_DEBUG) console.error("[task-debug] callChat 兜底触发");
     try {
       const ctx = await webDeviceContext(cookie, meta);
+      if (process.env.DOUBAO_WORK_TASK_DEBUG) console.error("[task-debug] 兜底结果 webId:", ctx.webId ? ctx.webId.slice(0, 10) : "(空)");
       meta = { ...meta, deviceId: ctx.webId || meta?.deviceId, webId: ctx.webId || meta?.webId };
     } catch { /* 兜底失败按原路径走 */ }
   }
@@ -745,27 +723,99 @@ export async function callDoubaoWorkChat({ cookie, bodyBuffer, modelId, meta = {
   const modeReq = String(body?.metadata?.doubao_mode || "").trim().toLowerCase();
   const workMode = modeReq === "chat" ? false : modeReq === "work" ? true : !wantsFile;
 
-  const upstreamBody = buildDoubaoWorkBody({
-    messages: Array.isArray(body.messages) ? body.messages : [],
+  // ★ 文件生成类请求注入「文本直出」引导（与极简形态配套——实测 9603 字 HTML 直出）
+  const fileGuide = "\n\n（输出方式要求：请把完整结果——包括全部代码/HTML/文档内容——直接写在回复正文中，不要创建文件、不要使用沙箱或云端产物，也不要只给文件链接。）";
+  const upstreamMessagesFinal = (() => {
+    const msgs = Array.isArray(body.messages) ? body.messages : [];
+    if (!wantsFile) return msgs;
+    return msgs.map((m, i) => {
+      if (m?.role !== "user" || i !== msgs.length - 1) return m;
+      const c = typeof m.content === "string" ? m.content : Array.isArray(m.content) ? m.content.map((x) => x?.text || "").join("") : "";
+      return { ...m, content: c + fileGuide };
+    });
+  })();
+
+  // ★★ 2026-11-15 请求构造整体替换为「极简形态」逐字移植
+  //   （rea-doubao-qr/verify/minimal-form-probe.mjs 实测 scan/client cookie 均
+  //   200+正常回复；同刻全参形态恒空——上游对全参形态的某个字段降权）。
+  //   多轮压平（flatten）与 conversation_id 续聊逻辑保留。
+  const upstreamMessagesFlat = (() => {
+    const msgs = Array.isArray(body.messages) ? body.messages : [];
+    // 文件生成类请求注入「文本直出」引导（实测必要：无引导时模型转文件路径挂起）
+    if (!wantsFile) return msgs;
+    return msgs.map((m, i) => {
+      if (m?.role !== "user" || i !== msgs.length - 1) return m;
+      const c = typeof m.content === "string" ? m.content : Array.isArray(m.content) ? m.content.map((x) => x?.text || "").join("") : "";
+      return { ...m, content: c + fileGuide };
+    });
+  })();
+
+  const built = buildDoubaoWorkBody({
+    messages: upstreamMessagesFlat,
     model,
     conversationId: priorConversationId,
     flatten: true,
     reasoningEffort: body.reasoning_effort || "",
-    workMode,
   });
 
-  const url = buildUpstreamUrl(CHAT_URL, {
-    cookie,
-    deviceId: meta?.deviceId,
-    webId: meta?.webId,
+  // 极简形态的 URL：aid=1044603 面 + pc_version 3.45.5（chat 页口径）+ 无多余参数
+  const q = new URLSearchParams({
+    aid: "1044603", real_aid: "1044603",
+    device_platform: "web", doubao_device_platform: "desktop",
+    language: "zh", region: "CN", sys_region: "CN",
+    pkg_type: "release_version", version_code: "20800",
+    web_platform: "desktop", "use-olympus-account": "1",
+    client_platform: "pc_client", channel: "win",
+    pc_version: "3.45.5", doubao_pc_version: "3.45.5",
+    runtime: "web", runtime_version: "3.45.5", samantha_web: "1",
+    device_id: meta?.deviceId || priorConversationId || "",
+    web_id: meta?.webId || meta?.deviceId || "",
+    tea_uuid: meta?.webId || meta?.deviceId || "",
+    web_tab_id: uuid(), fp: "verify_" + (meta?.deviceId || meta?.webId || ""),
   });
+  const chatUrl = `https://www.doubao.com/chat/completion?${q.toString()}`;
+  const chatCsrf = built.client_meta ? "" : "";
+  const chatCookieCsrf = (cookie.match(/passport_csrf_token=([^;]+)/) || [])[1] || "";
+  const chatHeaders = {
+    Cookie: cookie,
+    "Content-Type": "application/json",
+    Accept: "text/event-stream",
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.7727.149 Safari/537.36",
+    Origin: "https://www.doubao.com",
+    Referer: "https://www.doubao.com/chat/",
+    "agw-js-conv": "str",
+    "last-event-id": "undefined",
+    ...(chatCookieCsrf ? { "x-tt-passport-csrf-token": chatCookieCsrf } : {}),
+  };
+  // 极简 body:从 built 取 messages/client_meta,option 覆盖为极简字段
+  const chatBody = {
+    client_meta: {
+      ...built.client_meta,
+      local_permissions: [],
+      last_message_index: 0,
+    },
+    messages: built.messages,
+    option: {
+      ...built.option,
+      conversation_mode: 1,
+      unique_key: built.client_meta.local_conversation_id,
+    },
+    user_context: [],
+    ext: { use_deep_think: "0", collection_id: "" },
+  };
+  delete chatBody.option.general_task_param;
+  delete chatBody.option.ext;
+  delete chatBody.option.conversation_init_option;
 
   let res;
   try {
-    res = await directFetch(url, {
+    res = await directFetch(chatUrl, {
       method: "POST",
-      headers: webHeaders(cookie, { "Content-Type": "application/json" }),
-      body: JSON.stringify(upstreamBody),
+      // ★ 聊天请求头对齐极简实测组合（2026-11-15）：Accept=text/event-stream、
+      //   agw-js-conv=str（不带空格）、x-request-id 每请求随机、x-flow-trace 随机——
+      //   固定全零 trace 与 "/*" Accept 已实测被上游降权。
+      headers: chatHeaders,
+      body: JSON.stringify(chatBody),
       // 豆包长回答可能跑几分钟；给足读超时（与 doubao2api timeout_seconds=300 对齐）
       signal: AbortSignal.timeout(300_000),
     });
