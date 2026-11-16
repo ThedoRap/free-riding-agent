@@ -316,6 +316,17 @@ async function dispatch(act, btn, onLogin) {
   //   `cancel` 保留给 officeace 等既有分支，两者行为一致，新代码统一用 login-cancel。
   // ══════════════════════════════════════════════════════
   if (act === "login-cancel") {
+    // ★ 两种语义共用同一个 act，按当前登录态区分（不能只按按钮名猜）：
+    //   · 已成功（status==="success"）：这是卡上的「完成并关闭」，
+    //     只关弹层，**不能**发「已取消本次登录」—— 用户刚登录成功，
+    //     收到「已取消」会以为账号没进池；也不调 cancelProviderLogin，
+    //     那会把成功态清成空，重开卡片时看不到「已登录」的事实。
+    //   · 其它：真正的取消，停轮询 + 重置状态（原行为不变）。
+    const state = loginStateOf(provider) || {};
+    if (state.status === "success") {
+      closeModal();
+      return;
+    }
     const { cancelProviderLogin } = await import("../accounts/login-actions.js");
     cancelProviderLogin(provider);
     toast.info("已取消本次登录");

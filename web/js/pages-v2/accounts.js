@@ -41,6 +41,7 @@ import { toast } from "../toast.js";
 import { FAMILIES, providerMeta, CUSTOM_FAMILIES, needsLoginCard } from "../data/channels.js";
 import { groupQuotaRows } from "../quota-group.js";
 import { quotaRemainPercent, fmtCredit } from "../ui.js";
+import { loginStateOf } from "../accounts/login-actions.js";
 import { confirmModal, openModal } from "../components/modal.js";
 import { openCatalog, openAuthModalFor } from "../ui/auth-modal-wire.js";
 
@@ -305,9 +306,18 @@ async function handleRelogin(id) {
     },
     // ★ 审计 P1-1：login-actions 的多数成功路径只调 onRefresh（不调 onLogin），
     //   所以必须单独接一条「只刷新列表」的通道，否则这些渠道登录成功后列表不更新。
-    //   这里刻意不发 toast、不动 succeeded：这条通道也会在「中途状态变化」时被调到
-    //   （cline 的 onRerender），发成功提示会是假的。
-    onListRefresh: async () => { await load(); },
+    //   这条通道刻意不发 toast、也不直接置 succeeded：它也会在「中途状态变化」时被调到
+    //   （cline 的 onRerender），无条件置位会把「中途」当「成功」。
+    //   ★ 但必须把「确实成功了」这一事实带进来 —— 否则 OAuth/扫码这些只走
+    //     onRefresh 的渠道成功后，关弹层时仍会打 /relogin/cancel 撤掉重登标记，
+    //     用户下一次登录就被判成「新建账号」而不是写回本账号。
+    //     判据用登录状态本身（login-actions 的终态是 status==="success"），
+    //     不用回调次数猜。
+    onListRefresh: async () => {
+      const st = loginStateOf(provider) || {};
+      if (st.status === "success") session.succeeded = true;
+      await load();
+    },
     onClose: async () => {
       try {
         if (reloginSession === session) reloginSession = null;

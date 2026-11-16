@@ -83,6 +83,28 @@ function buildOAuth({ provider, flow = {} }) {
   //   这类服务端轮询渠道改成只显示进度/状态，不再假装能粘贴。
   const isServerPolled = SERVER_POLLED_OAUTH.has(provider);
   if (isServerPolled) {
+    // ★ 已完成的卡：不再给「打开 / 重新打开授权页」。
+    //   用户报「已经登录成功为什么还是重新打开授权页」——
+    //   授权链接是一次性的、flow 已经跑完，再摆一个「重新打开授权页」当主按钮
+    //   等于让用户以为刚才那次没生效。已完成时主按钮换成「完成并关闭」，
+    //   副按钮才是「再登录一次」（明确的、有副作用的重新发起）。
+    //   status 由 login-actions 的 SSE 成功分支写入（同时清掉 authUrl/flowId），
+    //   这里不自己判 authUrl 是否为空 —— 那是上游契约，不能二次猜测。
+    if (isDone) {
+      return loginCardShell({
+        title: `${name} · 授权登录`,
+        desc: "授权已完成，账号已加入账号池",
+        kind: "login",
+        body: `${stepList(["打开授权页", "在浏览器完成授权", "等待网关入池"], 2)}
+          ${statusLine({ text: statusText || "登录成功，账号已入池", tone: "success" })}
+          ${hintBox({ lines: [
+            "凭据已保存，可以直接关闭本窗口",
+            "需要更换账号时，点下方「再登录一次」重新发起授权",
+          ] })}`,
+        actions: `${primaryBtn("完成并关闭", "login-cancel", `data-provider="${provider}"`)}
+          ${ghostBtn("再登录一次", "login-start", `data-provider="${provider}"`)}`,
+      });
+    }
     return loginCardShell({
       title: `${name} · 授权登录`,
       desc: "在打开的页面完成授权，网关会自动接收结果",

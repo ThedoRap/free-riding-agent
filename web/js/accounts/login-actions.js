@@ -248,6 +248,11 @@ export async function startOauthLogin(provider) {
       authUrl: data.authUrl,
       flowId: data.flowId,
       message: "等待用户在浏览器完成登录…",
+      // ★ 必须清掉上一轮的 tone / step：setLogin 是**合并**补丁，
+      //   成功态留下的 tone:"success" 会让 buildOAuth 的 isDone 继续为真
+      //   → 点「再登录一次」后卡片仍渲染成「已完成」，用户点了没反应。
+      tone: null,
+      step: null,
     });
     if (!navigateLoginTab(loginTab, data.authUrl)) {
       closePendingLoginTab(provider, loginTab);
@@ -277,9 +282,26 @@ function subscribeOauthFlow(provider, flowId) {
         // ★ 成功后写成功态而非清空：setLogin 的 status==="success" 分支会把整张
         //   卡重置回初始态（清掉 authUrl / message），用户刚授权完就看到卡「弹回
         //   未登录的样子」，只能靠 toast 猜结果 —— 这也是 CodeBuddy 卡「没反应」的
-        //   观感之一。这里改走普通合并补丁，让卡显示「登录成功」并把步骤条推到末步；
-        //   用户下次点「重新打开授权页」仍可重新发起（startOauthLogin 会覆盖状态）。
-        logins.set(provider, { ...(logins.get(provider) || {}), status: "success", message: message || "登录成功", step: 2, tone: "success" });
+        //   观感之一。这里改走普通合并补丁，让卡显示「登录成功」并把步骤条推到末步。
+        //
+        // ★★ 必须同时**清掉 authUrl / flowId**（2026-11-16 用户报「已经登录成功
+        //   为什么还是重新打开授权页」的根因）：
+        //   授权链接是一次性的，flow 已经走完。留着它，卡的渲染分支（buildOAuth）
+        //   只看 hasAuthUrl 就继续画「打开授权页 / 重新打开授权页」，
+        //   用户看到的就是「明明成功了，还让我再授权」。
+        //   清掉之后 hasAuthUrl=false、status=success → 卡片走「已完成」形态
+        //   （主按钮变成「完成并关闭」），语义与事实一致。
+        //   需要重新授权时点主按钮 → startOauthLogin 会重新 POST /oauth/start
+        //   拿一条新链接，不受影响。
+        logins.set(provider, {
+          ...(logins.get(provider) || {}),
+          status: "success",
+          message: message || "登录成功，账号已入池",
+          step: 2,
+          tone: "success",
+          authUrl: null,
+          flowId: null,
+        });
         onStateChange?.(provider, logins.get(provider));
         toast.success(message || "登录成功");
         onRefresh?.();
