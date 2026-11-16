@@ -1149,20 +1149,36 @@ function usageHtml(q, s) {
   // 单行进度条：口径与额度页 creditBar 一致（条长 = 剩余比例）。
   // 余额型行（有 balance、used 恒 0）没有分母，不画条 —— 否则恒满格。
   const bar = (name, v) => {
-    const t = Number(v.total) || 0;
+    const total = Number(v.total) || 0;
     const used = Math.max(0, Number(v.used) || 0);
     const balanceOnly = v.balance != null && !v.percent && !used;
     if (balanceOnly || (v.percent && v.used == null)) {
-      return `<div class="quota-row"><span class="quota-row__k">${esc(name)}</span><span class="num tiny">余额 ${esc(fmtCredit(v.balance ?? t))}</span></div>`;
+      return `<div class="quota-row"><span class="quota-row__k">${esc(name)}</span><span class="num tiny">余额 ${esc(fmtCredit(v.balance ?? total))}</span></div>`;
     }
-    const pct = v.percent ? Math.max(0, 100 - used) : (t > 0 ? Math.round((t - used) / t * 100) : 0);
+    const pct = v.percent ? Math.max(0, 100 - used) : (total > 0 ? Math.round((total - used) / total * 100) : 0);
     return `<div class="quota-row"><span class="quota-row__k">${esc(name)}</span><div class="meter" style="width:100px"><div class="meter-fill${pct <= 10 ? " is-bad" : pct <= 30 ? " is-warn" : ""}" style="width:${pct}%"></div></div><span class="num tiny">${pct}%</span></div>`;
   };
 
+  // ── 单条排序：**还有额度的排前面，已用尽的沉底** ──────────────────
+  // ★ 用户报「全是百分之 0 的积分」（2026-11-16，第三个同类问题）：
+  //   CodeBuddy 一个账号 63 项额度，上游按发放顺序返回，**先发的先耗尽**。
+  //   于是 slice(0,6) 取到的头 6 项全是 used == total 的历史包，
+  //   整块明细满屏 0%，而账号实际还剩 8414 分（在后面的 Bonus Pack 里）。
+  //   数据没错、总口径也对（账号行显示 77%），但明细的阅读顺序在撒谎。
+  //   排序键：剩余比例降序 → 有余额的先出现；同比例时保持原顺序（稳定）。
+  const remainRatio = (v) => {
+    const total = Number(v.total) || 0;
+    const used = Math.max(0, Number(v.used) || 0);
+    if (v.percent) return Math.max(0, (100 - used) / 100);
+    if (total <= 0) return v.balance != null ? 1 : 0;   // 纯余额：视为有额度
+    return Math.max(0, Math.min(1, (total - used) / total));
+  };
+  const sortedSingles = [...singles].sort((a, b) => remainRatio(b.q) - remainRatio(a.q));
+
   return `<div class="quota-bars">
     ${batches.map((b) => `<div class="quota-row"><span class="quota-row__k">${esc(b.label)} ×${b.count}</span><span class="num tiny">${b.used === null ? `${b.count} 项 · 已用满 ${b.fullCount} 项` : `合计 ${b.total * b.count} · 已用 ${b.used}`}</span></div>`).join("")}
-    ${singles.slice(0, 6).map((x) => bar(x.name, x.q)).join("")}
-    ${singles.length > 6 ? `<details class="quota-more"><summary>另有 ${singles.length - 6} 项额度</summary></details>` : ""}
+    ${sortedSingles.slice(0, 6).map((x) => bar(x.name, x.q)).join("")}
+    ${sortedSingles.length > 6 ? `<details class="quota-more"><summary>另有 ${sortedSingles.length - 6} 项额度（按剩余比例降序，已用尽的排在最后）</summary></details>` : ""}
   </div>`;
 }
 
