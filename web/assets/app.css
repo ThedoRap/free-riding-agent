@@ -1956,6 +1956,9 @@ body.nav-open { overflow: hidden; }
 .usage-fill.warn { background: var(--color-warning); }
 .usage-wrap { display: flex; flex-direction: column; gap: var(--space-1); }
 .usage-top { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-2); }
+/* 明细行：总口径在 .usage-top，逐项额度（限时/永久/各窗口）缩进挂在下面。
+   必须视觉从属，否则用户会先读到「限时积分 0」而误以为整个账号没额度。 */
+.usage-detail { margin-top: var(--space-2); padding-left: var(--space-3); border-left: 2px solid var(--color-line-subtle); }
 
 /* 骨架屏 / 空态 / 统计卡 —— ui.js 的 loadingBlock / emptyState / statCard */
 .loading-block { display: flex; flex-direction: column; gap: var(--space-2); }

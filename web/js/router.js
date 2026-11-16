@@ -35,7 +35,10 @@ const STYLE_OLD = "/assets/styles.css?v=20261109-ds1";
 //     · 卡内 ghost 按钮补边框，且高度/字号与主按钮统一
 //     · 卡 body 内的动作按钮与输入框同宽
 //     · .card__head--with-logo 覆盖 justify-content + .card__titles 内 h3/p 归零外边距
-const STYLE_NEW = "/assets/app.css?v=20261114-9";
+// ★ 每次改 app.css 都必须提这个版本号，否则已访问过的浏览器会继续用缓存的旧 CSS，
+//   「改了但页面没变」。本次（-10）对应：
+//     · .usage-detail 额度明细缩进（额度页账号行的总口径与逐项额度的视觉从属）
+const STYLE_NEW = "/assets/app.css?v=20261116-10";
 
 const ROUTES = {
   overview: {

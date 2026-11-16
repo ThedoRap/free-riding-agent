@@ -79,8 +79,42 @@ function planDetailsBlock(item) {
   </div>`).join("");
 }
 
-/** 一个账号的一行摘要：剩余 N（积分）/ 剩余 N%（比例）/ 每日配额 / 查询失败 / 备注。 */
-function accountLine(item) {
+/**
+ * 账号摘要行的**主数字**：统一口径的一行内联版本。
+ *
+ * 与 creditHeadline 同源（都从 creditTotals 的结果出发），但刻意渲染成
+ * 单行文本而不是大数字块 —— 账号摘要行是列表项，高度必须可控。
+ * 账号页的「额度」列读的就是同一个 remainPct，两页必然一致。
+ */
+function headlineInline(t) {
+  if (t.displayKind === "museweb") return museWebCreditBlock(t);
+  const pctOf = (remain, total) => (Number(total) > 0 ? Math.round((Number(remain) / Number(total)) * 100) : 0);
+  const tone = (p) => (p <= 10 ? "color:var(--color-danger)" : p <= 30 ? "color:var(--color-warning)" : "");
+
+  // 每日配额：口径是「今天还剩多少 / 日额」
+  if (t.dailyQuota) {
+    const quota = Number(t.dailyQuota.quota) || 0;
+    const rem = Math.max(0, Math.min(Number(t.remaining) || 0, quota));
+    const pct = pctOf(rem, quota);
+    return `<span class="tiny" style="${tone(pct)}">今日剩余 ${esc(fmtNumber(rem))} / ${esc(fmtNumber(quota))}（${pct}%）</span>`;
+  }
+  // 百分比轴：上游只给比例，没有绝对量
+  if (t.percentMode) {
+    const pct = Math.max(0, Math.min(100, Math.round(Number(t.remaining) || 0)));
+    return `<span class="tiny" style="${tone(pct)}">剩余 ${pct}%</span>`;
+  }
+  // 仅余额：没有分母，给余额不给比例（画条只会永远满格）
+  if (t.hasTrueTotal === false) {
+    return `<span class="tiny">余额 ${esc(fmtNumber(t.remaining))}</span>`;
+  }
+  // 有真分母：剩余 / 总量 + 比例 —— 与账号页的百分比同源
+  const pct = pctOf(t.remaining, t.total);
+  return `<span class="tiny" style="${tone(pct)}">剩余 ${esc(fmtNumber(t.remaining))} / ${esc(fmtNumber(t.total))}（${pct}%）</span>`;
+}
+
+/** 一个账号的一行摘要：剩余 N（积分）/ 剩余 N%（比例）/ 每日配额 / 查询失败 / 备注。
+ *  导出仅为可测试（纯函数，无副作用、不读模块 state）。 */
+export function accountLine(item) {
   const name = item.label || "未命名账号";
   if (item.error) {
     return `<div class="usage-top"><span class="field-row__text">${esc(name)}</span><span class="tiny" style="color:var(--color-danger)">${esc(item.error)}</span></div>`;
@@ -98,9 +132,20 @@ function accountLine(item) {
     const cls = pct <= 10 ? "color:var(--color-danger)" : "";
     return `<div class="usage-top"><span class="field-row__text">${esc(name)}${tag}</span><span class="tiny" style="${cls}">今日剩余 ${esc(fmtNumber(rem))} / ${esc(fmtNumber(quota))}（${pct.toFixed(0)}%）</span></div>`;
   }
+  // ── 主数字：**统一口径**（与账号页同一个函数），再挂明细 ──────────
+  // ★ 这里曾经是「有明细就直接渲染明细、不显示总口径」，于是同一账号：
+  //     账号页 12%（限时 0 + 永久 764 = 764/6600）
+  //     额度页 「限时积分 剩余 0 / 共 2100」
+  //   用户读到的第一个数字是 0，自然认为两页对不上（报「还是不一样、显示 0%」）。
+  //   明细是**补充信息**，必须排在总口径之后 —— 否则最先看到的是某一行而不是结论。
+  // ★ 外层 usage-wrap 包住两段：视图函数必须单根节点（check-regression G5b），
+  //   裸返回两个兄弟节点会让调用方拼出的段落结构错位。
   const bars = `${planDetailsBlock(item)}${quotaBars(item, { maxVisible: 4 })}`;
   if (bars) {
-    return `<div class="usage-top"><span class="field-row__text">${esc(name)}${tag}</span><span>${bars}</span></div>`;
+    return `<div class="usage-wrap">
+      <div class="usage-top"><span class="field-row__text">${esc(name)}${tag}</span><span>${headlineInline(t)}</span></div>
+      <div class="usage-detail">${bars}</div>
+    </div>`;
   }
   if (t.percentMode) {
     const pct = Math.max(0, Math.min(100, Number(t.remaining) || 0));
