@@ -34,6 +34,8 @@ import {
   creditHeadline,
   museWebCreditBlock,
   quotaBars,
+  creditTotals,
+  quotaRemainPercent,
   fmtCredit,
   fmtToken,
   formatDateTime,
@@ -54,27 +56,11 @@ let container = null;
 let bindAbort = null;
 
 // ════════════════════════════════════════════════════════════
-// 积分口径（旧 L47-65 逐字）
+// 积分口径（唯一实现在 ui.js::creditTotals，账号页共用）
 // ════════════════════════════════════════════════════════════
 
 function fmtNumber(value) {
   return fmtCredit(value);
-}
-
-/**
- * 账号积分口径：优先用后端归一后的 creditSummary（所有渠道同一个算法），
- * 后端没给（老数据）时才在本地按「Total Points 优先、否则 credits 当剩余」兜底。
- */
-function creditTotals(item) {
-  if (item.creditSummary) return item.creditSummary;
-  const totalPoints = item.quotas?.["Total Points"];
-  const total = Number(totalPoints?.total) || 0;
-  if (total > 0) {
-    const used = Math.min(Math.max(0, Number(totalPoints?.used) || 0), total);
-    return { remaining: Math.max(0, total - used), total, used, hasTotal: true, hasTrueTotal: true, percentMode: false };
-  }
-  // 兜底路径同样要标 hasTrueTotal:false —— 没有真分母，不能画比例条
-  return { remaining: Number(item.credits) || 0, total: 0, used: 0, hasTotal: false, hasTrueTotal: false, percentMode: false };
 }
 
 /**

@@ -40,6 +40,7 @@ import { icon } from "../icons.js";
 import { toast } from "../toast.js";
 import { FAMILIES, providerMeta, CUSTOM_FAMILIES, needsLoginCard } from "../data/channels.js";
 import { groupQuotaRows } from "../quota-group.js";
+import { quotaRemainPercent, fmtCredit } from "../ui.js";
 import { confirmModal, openModal } from "../components/modal.js";
 import { openCatalog, openAuthModalFor } from "../ui/auth-modal-wire.js";
 
@@ -97,21 +98,21 @@ function quotaForAccount(a, s) {
   return (s.quotas || []).find((q) => q.id === a.id) || null;
 }
 
-/** 额度已用百分比（无分母时返回 null） */
+/**
+ * 额度剩余百分比（无分母时返回 null）。
+ *
+ * ── 为什么不再自己遍历 quotas 求和
+ *   本函数此前把 quotas 里**每一行**的 total/used 相加，而额度页用的是
+ *   后端 `summarizeQuota` 的口径（批次型全加、窗口型取最紧、余额型不算比例）。
+ *   两页各写一套，必然对不上 —— 实测同一账号：
+ *     · CodeBuddy 53~77 个 Bonus Pack（多数已用满）：账号页 66%，额度页 0%
+ *     · Trae 主包用满但另一包还剩 200：            账号页 84%，额度页 100%
+ *     · 只报余额的渠道（CatPaw/AutoClaw/Accio）：  账号页 0%， 额度页 100%
+ *   现在统一走 ui.js::quotaRemainPercent（额度页同源），方向也统一成**剩余**比例，
+ *   进度条越短越危险。
+ */
 function usagePercent(a, s) {
-  const q = quotaForAccount(a, s);
-  if (!q) return null;
-  const quotas = q.quotas || {};
-  let total = 0;
-  let used = 0;
-  for (const [name, v] of Object.entries(quotas)) {
-    if (name === "Total Points" || name === "累计消耗") continue;
-    if (!v) continue;
-    const t = Number(v.total);
-    if (Number.isFinite(t) && t > 0) { total += t; used += Math.max(0, Number(v.used) || 0); }
-  }
-  if (total <= 0) return null;
-  return Math.min(100, Math.round(used / total * 100));
+  return quotaRemainPercent(quotaForAccount(a, s));
 }
 
 /** 字段行：label（含说明）+ 控件（与 settings.js 的同名实现一致） */
@@ -1135,9 +1136,15 @@ function usageHtml(q, s) {
     .map(([name, v]) => ({ name, q: v }));
   const { singles, batches } = groupQuotaRows(rows);
 
+  // 单行进度条：口径与额度页 creditBar 一致（条长 = 剩余比例）。
+  // 余额型行（有 balance、used 恒 0）没有分母，不画条 —— 否则恒满格。
   const bar = (name, v) => {
     const t = Number(v.total) || 0;
     const used = Math.max(0, Number(v.used) || 0);
+    const balanceOnly = v.balance != null && !v.percent && !used;
+    if (balanceOnly || (v.percent && v.used == null)) {
+      return `<div class="quota-row"><span class="quota-row__k">${esc(name)}</span><span class="num tiny">余额 ${esc(fmtCredit(v.balance ?? t))}</span></div>`;
+    }
     const pct = v.percent ? Math.max(0, 100 - used) : (t > 0 ? Math.round((t - used) / t * 100) : 0);
     return `<div class="quota-row"><span class="quota-row__k">${esc(name)}</span><div class="meter" style="width:100px"><div class="meter-fill${pct <= 10 ? " is-bad" : pct <= 30 ? " is-warn" : ""}" style="width:${pct}%"></div></div><span class="num tiny">${pct}%</span></div>`;
   };
@@ -1165,8 +1172,8 @@ function accountRow(a, s) {
     <td>${statusBadge(a)}</td>
     <td class="col-num">
       ${pct === null
-        ? `<span class="muted">—</span>`
-        : `<div class="meter-row"><div class="meter"><div class="meter-fill${pct >= 90 ? " is-bad" : pct >= 70 ? " is-warn" : ""}" style="width:${pct}%"></div></div><span class="num">${pct}%</span></div>`}
+        ? `<span class="muted" title="该渠道上游只返回当前余额，没有总额度，无法计算占比">—</span>`
+        : `<div class="meter-row" title="剩余 ${pct}%（与额度页同一口径）"><div class="meter"><div class="meter-fill${pct <= 10 ? " is-bad" : pct <= 30 ? " is-warn" : ""}" style="width:${pct}%"></div></div><span class="num">${pct}%</span></div>`}
     </td>
     <td class="col-num muted">${open ? "▾" : "▸"}</td>
   </tr>`;

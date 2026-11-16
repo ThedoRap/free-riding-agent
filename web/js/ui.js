@@ -215,6 +215,70 @@ export function museWebCreditBlock(summary) {
   </div>`;
 }
 
+/**
+ * 账号额度总口径（**唯一实现**，账号页与额度页共用）。
+ *
+ * ── 为什么必须只有一个实现
+ *   这里曾经是两份：额度页用本函数，账号页自己遍历 `quotas` 逐行求和。
+ *   两套算法对同一份数据必然得出不同结论，实测：
+ *     · CodeBuddy（53~77 个 Bonus Pack，多数已用满）→ 账号页 66% / 额度页 0%
+ *     · Trae（主包用满、另一包还剩 200）           → 账号页 84% / 额度页 100%
+ *     · 只报余额的渠道（CatPaw/AutoClaw/Accio）     → 账号页 0%  / 额度页 100%
+ *   口径只能有一个出处，页面不许再自己推导。
+ *
+ * ── 数据来源
+ *   优先后端归一后的 `creditSummary`（quota-service.summarizeQuota，
+ *   所有渠道同一算法：批次型全加、窗口型取最紧、余额型不算比例）；
+ *   老数据没有该字段时才本地兜底。
+ *
+ * @returns {{remaining:number, total:number, used:number, hasTotal:boolean,
+ *            hasTrueTotal:boolean, percentMode:boolean, remainPct:number|null,
+ *            dailyQuota?:object, displayKind?:string}}
+ */
+export function creditTotals(item) {
+  if (item?.creditSummary) return item.creditSummary;
+  const totalPoints = item?.quotas?.["Total Points"];
+  const total = Number(totalPoints?.total) || 0;
+  if (total > 0) {
+    const used = Math.min(Math.max(0, Number(totalPoints?.used) || 0), total);
+    const remaining = Math.max(0, total - used);
+    return {
+      remaining, total, used,
+      hasTotal: true,
+      hasTrueTotal: true,
+      percentMode: false,
+      remainPct: total > 0 ? (remaining / total) * 100 : null,
+    };
+  }
+  // 兜底路径同样要标 hasTrueTotal:false —— 没有真分母，不能画比例条
+  return {
+    remaining: Number(item?.credits) || 0,
+    total: 0,
+    used: 0,
+    hasTotal: false,
+    hasTrueTotal: false,
+    percentMode: false,
+    remainPct: null,
+  };
+}
+
+/**
+ * 剩余百分比（0~100），无分母时 null。
+ *
+ * 与额度页同向、同源：进度条长度 = 剩余比例，越短越危险。
+ * museweb 是双轴（每周比例 + 永久词元），没有单一比例，返回 null 由调用方另作展示。
+ */
+export function quotaRemainPercent(item) {
+  if (!item || item.error) return null;
+  const t = creditTotals(item);
+  if (t.displayKind === "museweb") return null;
+  // 后端明确判定「没有真分母」（只报余额）：不画比例，如实返回 null。
+  if (t.hasTrueTotal === false && !t.percentMode && !t.dailyQuota) return null;
+  const pct = Number(t.remainPct);
+  if (!Number.isFinite(pct)) return null;
+  return Math.max(0, Math.min(100, Math.round(pct)));
+}
+
 export function quotaBars(item, { maxVisible = 6, groupBatches = false } = {}) {
   const now = Date.now();
   const rows = Object.entries(item?.quotas || {})

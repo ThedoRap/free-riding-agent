@@ -56,6 +56,45 @@ const PRIMARY_PREFERENCE = ["可用积分", "剩余积分", "积分额度", "套
 const ADDITIVE_KEYS = ["附加额度"];
 
 /**
+ * 多行需要**全部相加**的渠道：每一行是独立发放的额度批次，总量就是求和。
+ *
+ * 与「多窗口」互斥（见 WINDOWED_FAMILIES）：这里的行不是同一份额度的多个
+ * 观察窗口，而是真的多份可用额度 —— 少算一行就会把余额报小。
+ *
+ *   codebuddy      Monthly（补量包）+ Bonus Pack 1..N 各是独立额度。
+ *                  实测 12 个账号：各包的 total/used 求和得到的 remaining
+ *                  与上游顶层 TotalCredits **逐分相等**（2251.53 = 6604 - 4352.47），
+ *                  所以这批行才是权威口径。
+ *                  注意排除 AGGREGATE_KEYS 里的 "Total Points" —— 它的 total
+ *                  字段存的是**剩余**（见 accounts/usage.js 的 P0 注释），
+ *                  既不能加进分母，也不能当分子（加进去就恒 100%，
+ *                  正是用户看到的「额度显示异常、两边都一样数字」）。
+ *   trae          每月登录赠送 / 老用户福利 / 签到奖励 … 各是自己的一包
+ *                 （实测 500 全用光 + 1000 用掉 800 → 真实剩余 200，
+ *                   旧口径只取主行得 0，页面显示「剩余 0」）
+ *   xiaohuanxiong 限时积分 + 永久积分 是两份独立额度
+ *                 （实测限时 0 + 永久 764 → 真实剩余 764，旧口径显示 0）
+ *
+ * 为什么不按行名判断「是不是批次」：trae 的「每月登录赠送」含「每月」、
+ * codebuddy 的「Monthly」是补量包刷新周期 —— 用正则会把它们误判成窗口。
+ * 显式白名单是唯一不会误伤的做法。
+ */
+const SUM_ALL_FAMILIES = new Set(["codebuddy", "trae", "xiaohuanxiong"]);
+
+/**
+ * 多行是**同一份额度的时间窗口**的渠道：绝不加总，剩余比例取最紧的那个。
+ *
+ * zcode 的 `5小时窗口(28000)` 与 `周限额(140000)` 数量级都不同，加起来毫无意义；
+ * 旧口径只取主行（5小时窗口 0/28000）→ 页面恒显 100%，
+ * 而周限额其实已经用掉 3273（剩 97.66%）。用户看到的就是「额度显示异常」。
+ *
+ * 其余渠道（kimiwork / kimicode / ollama / opendesign / antigravity / opencode）
+ * 的上行都是 `percent: true`，已由 percentRows 的最紧窗口逻辑覆盖，
+ * 列在这里只是为了将来它们改回数值型时仍然正确。
+ */
+const WINDOWED_FAMILIES = new Set(["zcode", "kimiwork", "kimicode", "ollama", "opendesign", "antigravity", "opencode"]);
+
+/**
  * 从 quota 表里取「当前余额」。
  *
  * 只报余额的渠道（Loomy / CatPaw / MiniMax / AutoClaw / KukuAI）会把余额塞进
@@ -93,6 +132,9 @@ const PROVIDERS_WITH_TRUE_TOTAL = new Set([
   "ollama",      // included.allowance_usd / balance_usd
   "commandcode", // monthlyCredits + monthlyCreditsGranted（上游直接给总额度）
   "opendesign",  // 额度按百分比展示（coding-plan-usage 的 used/limit 换算），有真分母
+  "xiaohuanxiong", // 限时包 + 永久奖励都是「发放总量 / 已用」，真分母
+  "doubao",      // 活动赠送额度：上游给 total_amount + used（实测 2242 / 13）
+  "dumate",      // totalPoints + usedPoints（实测 15400 / 3.9）
 ]);
 
 /**
@@ -294,6 +336,73 @@ export function summarizeQuota(quotas, family = null, totalsOverride = null) {
   const additive = numericRows
     .filter(([name]) => name !== main.name && ADDITIVE_KEYS.includes(name))
     .map(toNumbers);
+
+  // ── 批次型渠道：numericRows 的每一行都是独立发放的额度，必须全部相加 ──
+  // 与 additive 的区别：additive 是「主额度之外的额外买量」（Qoder），
+  // 这里连主行一起全加 —— 因为根本没有「主行」这回事，行与行地位相同。
+  if (family && SUM_ALL_FAMILIES.has(family)) {
+    // 排除聚合行：它的 total 是「剩余」（余额语义），加进分母会把总和算小、
+    // 加进分子会让剩余恒等于总量。其余行才是逐笔额度。
+    const packRows = numericRows.filter(([name]) => !AGGREGATE_KEYS.includes(name));
+    const all = (packRows.length > 0 ? packRows : numericRows).map(toNumbers);
+    const sumTotal = round2(all.reduce((sum, x) => sum + x.total, 0));
+    const sumUsed = round2(all.reduce((sum, x) => sum + x.used, 0));
+    const sumRemain = round2(all.reduce((sum, x) => sum + x.remaining, 0));
+    const hasTrueTotal = PROVIDERS_WITH_TRUE_TOTAL.has(family);
+    const numericPct = sumTotal > 0 ? (sumRemain / sumTotal) * 100 : null;
+    const percentPct = bindingPct(percentRows);
+    const bindList = (hasTrueTotal ? [numericPct, percentPct] : [percentPct])
+      .filter((v) => v !== null && v !== undefined);
+    return {
+      remaining: sumRemain,
+      total: sumTotal,
+      used: sumUsed,
+      hasTotal: true,
+      hasTrueTotal,
+      balanceOnly: false,
+      // 多行同权时 primaryName 没有单一含义 —— 如实标成「合计」，
+      // 让前端不去暗示「这是某一项的余额」。
+      primaryName: "合计",
+      percentMode: false,
+      remainPct: bindList.length ? round2(Math.min(...bindList)) : null,
+      summedRows: all.length,
+    };
+  }
+
+  // ── 窗口型渠道：多行是同一份额度的时间窗口，剩余取最紧的那个 ──
+  // 旧口径只取主行（zcode 的 5 小时窗口 0/28000）→ 页面恒 100%，
+  // 而真正该看的是更紧的周限额窗口。这里把「最紧窗口」当主数字。
+  if (family && WINDOWED_FAMILIES.has(family) && numericRows.length > 1) {
+    const all = numericRows.map(toNumbers);
+    const tightest = all.reduce((worst, row) => {
+      const pct = row.total > 0 ? row.remaining / row.total : 1;
+      const worstPct = worst.total > 0 ? worst.remaining / worst.total : 1;
+      return pct < worstPct ? row : worst;
+    }, all[0]);
+    const hasTrueTotal = PROVIDERS_WITH_TRUE_TOTAL.has(family);
+    const numericPct = tightest.total > 0 ? (tightest.remaining / tightest.total) * 100 : null;
+    const percentPct = bindingPct(percentRows);
+    const bindList = (hasTrueTotal ? [numericPct, percentPct] : [percentPct])
+      .filter((v) => v !== null && v !== undefined);
+    return {
+      remaining: tightest.remaining,
+      total: tightest.total,
+      used: tightest.used,
+      hasTotal: true,
+      hasTrueTotal,
+      balanceOnly: false,
+      primaryName: tightest.name,
+      percentMode: false,
+      remainPct: bindList.length ? round2(Math.min(...bindList)) : null,
+      // 让前端知道还有别的窗口（否则用户以为只有这一个额度）
+      windows: all.map((row) => ({
+        name: row.name,
+        remaining: row.remaining,
+        total: row.total,
+        used: row.used,
+      })),
+    };
+  }
 
   const total = round2(main.total + additive.reduce((sum, x) => sum + x.total, 0));
   const used = round2(main.used + additive.reduce((sum, x) => sum + x.used, 0));

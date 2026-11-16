@@ -144,6 +144,8 @@ protocol/kimi-desktop/evidence-bundle.json
 !scripts/check-modal-smoke.mjs
 # 账号页行操作契约（拦「按钮渲染了但没有分派落点」这个 C3 清理时暴露的坑）。
 !scripts/check-accounts-actions.mjs
+# 额度口径单一来源（拦「账号页与额度页各写一套算法 → 两边数字对不上」）。
+!scripts/check-quota-single-source.mjs
 # OpenDesign 导入行为断言（浏览器档，验 meta.session 真的进 body）。
 !scripts/check-opendesign-import.mjs
 # 生产冒烟（需 PROD_URL + Chrome，不进 CI）。
