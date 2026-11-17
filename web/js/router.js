@@ -36,9 +36,12 @@ const STYLE_OLD = "/assets/styles.css?v=20261109-ds1";
 //     · 卡 body 内的动作按钮与输入框同宽
 //     · .card__head--with-logo 覆盖 justify-content + .card__titles 内 h3/p 归零外边距
 // ★ 每次改 app.css 都必须提这个版本号，否则已访问过的浏览器会继续用缓存的旧 CSS，
-//   「改了但页面没变」。本次（-10）对应：
-//     · .usage-detail 额度明细缩进（额度页账号行的总口径与逐项额度的视觉从属）
-const STYLE_NEW = "/assets/app.css?v=20261116-10";
+//   「改了但页面没变」。本次（-11）对应：
+//     · 补 .tone-0 ~ .tone-7 图表色板（此前完全不存在 → 饼图扇区实心黑）
+//       浅色/深色主题各一套；tone-7 用玫瑰粉以与 tone-3 紫拉开 ΔE（7.1 → 40+）
+//     · .heat-cell.lv1~lv4 在浅色主题下补四档绿（原来被 html[data-theme] 高优先级压平成一色）
+//     · 新增 .heat-grid：热力图从 flex-wrap 散点改为列优先 7 行网格
+const STYLE_NEW = "/assets/app.css?v=20261117-11";
 
 const ROUTES = {
   overview: {
