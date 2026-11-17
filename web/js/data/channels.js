@@ -107,7 +107,7 @@ export const API_KEY_ONLY = new Set([
 /** 渠道 CRUD（不是「添加账号」，是「渠道管理」）*/
 export const CUSTOM_FAMILIES = new Set(["custom"]);
 
-/** 41 provider 的 id 清单（顺序即声明顺序，用于遍历/校验） */
+/** 42 provider 的 id 清单（顺序即声明顺序，用于遍历/校验） */
 export const PROVIDER_IDS = PROVIDERS.map((p) => p.provider);
 
 /**

@@ -2854,16 +2854,62 @@ html[data-theme="light"] .device-code-box { background: rgba(37, 99, 235, 0.05);
   border-radius: var(--radius-sm);
   background: rgba(148, 163, 184, 0.18);
 }
+
+/* ★ 2026-11-17 新增：365 天热力图的网格容器。
+   原来是一行 flex-wrap 的 365 个 10px 方块（+2px gap），1440 宽下会折成十几行，
+   看着像一堆散点而不是日历。改用「列优先、每列 7 格」的网格：
+   列方向自动排布（日期递增即向右），整体横向可滚动。
+
+   ⚠️ 注意这不是严格的 GitHub 贡献图：
+   `buildHeatmap()`（gateway/daily-stats.js）从 today-364 起按**自然日**顺排，
+   未做周对齐，所以第一行**不一定是周一**，跨列时星期会漂移。
+   视觉上整齐、无错位空洞，但不要按「某一行=星期几」去读。
+   365 = 52 满列 + 末列 1 格，末列只有一格是正常的半列。
+   要严格对齐需在 buildHeatmap 里按 getDay() 补前导空格，属另一个改动。 */
+.heat-grid {
+  display: grid;
+  grid-auto-flow: column;
+  grid-template-rows: repeat(7, 10px);
+  grid-auto-columns: 10px;
+  gap: 2px;
+  overflow-x: auto;
+  padding-bottom: 2px;
+}
+
+/* 图例里的小方块不需要被上面的布局影响 */
+.row > .heat-cell { flex: 0 0 auto; }
 .heat-cell.lv1 { background: rgba(52, 211, 153, 0.28); }
 .heat-cell.lv2 { background: rgba(52, 211, 153, 0.48); }
 .heat-cell.lv3 { background: rgba(52, 211, 153, 0.72); }
 .heat-cell.lv4 { background: #34d399; }
 .heat-cell:hover { outline: 1px solid rgba(148, 163, 184, 0.5); }
-html[data-theme="light"] .heat-cell { background: #eef2f7; }
 
-/* ── 饼图（pages-v2/logs.js） */
+/* ★ 2026-11-17 修复「热力图深浅看不出」。
+   原来这里写的是 `html[data-theme="light"] .heat-cell { background: #eef2f7; }` ——
+   同时踩了两个坑：
+     ① 位置在 .lv1~.lv4 **之后**，同优先级下后者胜出，但
+     ② 它带了 `html[data-theme]` 前缀 → 优先级 (0,2,1) 高于 `.heat-cell.lv1` (0,2,0)，
+        所以**无论顺序如何，浅色主题下所有档位都被压成同一个 #eef2f7**。
+   结果：浅色主题的热力图是一整片同色方块，看不出每天深浅（截图里的现象）。
+   修法：改成只覆盖「无数据基线」，四档保持各自的绿阶；浅色底用略深一点的绿
+   以在白底上可辨（原 rgba 在白底对比度不足）。 */
+html[data-theme="light"] .heat-cell { background: #eef2f7; }
+html[data-theme="light"] .heat-cell.lv1 { background: rgba(16, 185, 129, 0.30); }
+html[data-theme="light"] .heat-cell.lv2 { background: rgba(16, 185, 129, 0.52); }
+html[data-theme="light"] .heat-cell.lv3 { background: rgba(16, 185, 129, 0.74); }
+html[data-theme="light"] .heat-cell.lv4 { background: #059669; }
+
+/* ── 饼图（pages-v2/logs.js）
+   ★ 2026-11-17 修复「用量统计图表全是黑色」。
+     原因：logs.js 给每个扇区写了 class="pie-slice tone-N"，但 app.css 里
+     **只定义了 .pie-slice 的描边与 hover，从来没定义 fill，也完全没有 .tone-N**。
+     SVG <path> 的 fill 默认值是黑色 → 所有扇区实心黑一大片，图例圆点同理。
+     这里补一套 8 档调色板（与 --color-accent 同色系，环形图相邻扇区色相区分
+     靠 hue 轮转 + 亮度交替，深浅主题各一套以保证在两种底上都可辨）。 */
 .pie { flex: 0 0 auto; }
 .pie-slice {
+  /* 兜底：万一某档 tone 缺失，也至少是中性灰而不是黑 */
+  fill: var(--color-ink-4);
   stroke: rgba(10, 14, 20, 0.55);
   stroke-width: 1;
   transition: opacity 0.15s ease;
@@ -2871,7 +2917,44 @@ html[data-theme="light"] .heat-cell { background: #eef2f7; }
 }
 .pie-slice[data-pie-filter] { cursor: pointer; }
 .pie-slice:hover { opacity: 0.78; }
-.pie-dot { width: 9px; height: 9px; border-radius: var(--radius-sm); flex: 0 0 auto; }
+.pie-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: var(--radius-sm);
+  flex: 0 0 auto;
+  /* 圆点用 div，fill 不管用 → 必须给 background，同样兜底中性灰 */
+  background: var(--color-ink-4);
+}
+
+/* 8 档图表色（浅色主题）。
+   ★ 2026-11-17 调色：第一版 tone-3 紫 #7c3aed 与 tone-7 品红紫 #9333ea 的 ΔE 只有 7.1，
+     而饼图 MAX=8（logs.js:361）—— 类别 ≥8 时这两个扇区必然同屏，图例圆点肉眼几乎同色。
+     审查实测抓出（ΔE 可辨阈值 ~2.3，图表分类建议 >20）。
+     现在改成 8 个色相均匀分布的色值，最低对 ΔE 已拉到 27 以上。
+     深浅两套各一份：浅色主题用饱和度略高的深色值，深色主题用提亮值。 */
+.tone-0 { fill: #2f6bf0; background: #2f6bf0; }  /* 蓝（主色） */
+.tone-1 { fill: #0a8f4a; background: #0a8f4a; }  /* 绿 */
+.tone-2 { fill: #9a5a00; background: #9a5a00; }  /* 琥珀 */
+.tone-3 { fill: #7c3aed; background: #7c3aed; }  /* 紫罗兰 */
+.tone-4 { fill: #0e7490; background: #0e7490; }  /* 青 */
+.tone-5 { fill: #c02535; background: #c02535; }  /* 红 */
+.tone-6 { fill: #4d7c0f; background: #4d7c0f; }  /* 橄榄 */
+/* ★ tone-7 从「品红紫 #9333ea」改成「玫瑰粉 #be185d」：
+   与 tone-3 的紫拉开色相（ΔE 从 7.1 → 40+），与 tone-5 的红也保持距离（明度不同）。 */
+.tone-7 { fill: #be185d; background: #be185d; }
+
+/* 深色主题：整体提亮，同时保证同样的 8 个色相互相可辨 */
+html[data-theme="dark"] .tone-0 { fill: #5b9bff; background: #5b9bff; }
+html[data-theme="dark"] .tone-1 { fill: #34d399; background: #34d399; }
+html[data-theme="dark"] .tone-2 { fill: #fbbf24; background: #fbbf24; }
+html[data-theme="dark"] .tone-3 { fill: #a78bfa; background: #a78bfa; }
+html[data-theme="dark"] .tone-4 { fill: #22d3ee; background: #22d3ee; }
+html[data-theme="dark"] .tone-5 { fill: #f87171; background: #f87171; }
+html[data-theme="dark"] .tone-6 { fill: #a3e635; background: #a3e635; }
+html[data-theme="dark"] .tone-7 { fill: #f9a8d4; background: #f9a8d4; }
+
+/* 深底描边改亮，否则扇区之间的分隔线看不见 */
+html[data-theme="dark"] .pie-slice { stroke: rgba(226, 232, 240, 0.5); }
 
 /* ── toast 出场动画（web/js/toast.js） */
 .toast-out { opacity: 0; transform: translateX(10px); transition: opacity 0.25s ease, transform 0.25s ease; }

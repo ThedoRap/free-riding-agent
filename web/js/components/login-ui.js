@@ -63,6 +63,24 @@ export const LOGIN_RELAY_SELECT_ID = "login-relay-select";
 export const IMPORT_RELAY_SELECT_ID = "import-relay-select";
 
 /**
+ * 渲染「登录出网通道」这一行的 HTML（供任何卡片模板复用）。
+ *
+ * ★ 2026-11-17：抽成公共函数的理由。
+ *   新弹层的卡走 auth-card.js::loginCardShell，旧组件走本文件::loginShell，
+ *   两套模板各写一份中继行 → 迁移时只给旧模板加了、新模板漏了，于是
+ *   「添加账号」这条最常走的路径（新模板）**从头到尾没有中继选择器**
+ *   （用户报「添加账号不能指定节点了」）。现在两边都调这个函数，
+ *   要漏就一起漏，不会再出现「一套有一套没有」。
+ *
+ * @param {string} [selectId] 选择器 id（登录卡 / 导入卡用不同 id，避免同页重复）
+ * @returns {string} 没有可选值时返回空串（不渲染空下拉）
+ */
+export function relayRowHtml(selectId = LOGIN_RELAY_SELECT_ID) {
+  if (!relaySelectHtml) return "";
+  return `<div class="form-row"><label>登录出网通道</label><select id="${esc(selectId)}">${relaySelectHtml}</select></div>`;
+}
+
+/**
  * 读取「登录出网通道」选择器的当前值。
  *
  * ── 为什么必须有这个导出（2026-11-04）──────────────────────────
@@ -107,9 +125,7 @@ export function currentLoginRelayId(selectId = LOGIN_RELAY_SELECT_ID, ctx) {
 export function loginShell({ title, desc = "", method = "token", iconName = "", body = "", attrs = "", noRelay = false, relaySelectId = "" }) {
   const glyph = iconName || methodMeta(method).icon;
   const selectId = relaySelectId || LOGIN_RELAY_SELECT_ID;
-  const relayRow = !noRelay && relaySelectHtml
-    ? `<div class="form-row"><label>登录出网通道</label><select id="${esc(selectId)}">${relaySelectHtml}</select></div>`
-    : "";
+  const relayRow = noRelay ? "" : relayRowHtml(selectId);
   return `<div class="auth-card login-card" ${attrs}>
     <div class="auth-head">
       <span class="auth-icon">${icon(glyph, 18)}</span>

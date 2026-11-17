@@ -150,19 +150,17 @@ export function authModalHtml(family, provider, flow = {}, options = {}) {
 </article>`;
   } else if (API_KEY_ONLY.has(active)) {
     const meta = providerMeta(active);
-    // ★ 豆包工作模式不是「API Key」而是「整段 Cookie」：
-    //   卡片文案必须说清粘贴什么，否则用户会去豆包后台找并不存在的 API Key。
-    const isCookie = COOKIE_IMPORT_PROVIDERS.has(active);
+    // ★ 2026-11-17：删掉了这里的 isCookie 分支（原注释说「豆包工作模式不是 API Key
+    //   而是整段 Cookie」）。那个判断其实恒为 false —— doubao-work **不在**
+    //   API_KEY_ONLY 集合里（它有自己的扫码登录卡 + 下方 Cookie 兜底卡），
+    //   所以 this 分支只服务真正的纯 API Key 渠道，文案固定即可。
+    //   留着那个永不成立的分支会让下一个人以为这里处理 Cookie 渠道。
     card = importCard({
-      title: isCookie ? `${meta?.familyLabel || active} · 导入 Cookie` : `${meta?.familyLabel || active} · 导入 API Key`,
-      desc: isCookie
-        ? "粘贴完整 Cookie（F12 → Network → 任一 doubao.com 请求 → Request Headers → Cookie 整段复制）"
-        : "该渠道只支持粘贴 API Key 导入，没有浏览器登录流程",
+      title: `${meta?.familyLabel || active} · 导入 API Key`,
+      desc: "该渠道只支持粘贴 API Key 导入，没有浏览器登录流程",
       provider: active,
-      tokenLabel: isCookie ? "Cookie" : "API Key",
-      placeholder: isCookie
-        ? "sessionid=...; sid_tt=...; ttwid=...; s_v_web_id=...; odin_tt=...; passport_csrf_token=..."
-        : "粘贴 API Key",
+      tokenLabel: "API Key",
+      placeholder: "粘贴 API Key",
       apiKeyOnly: true,
       extraFields: importExtraFieldsOf(active),
     });
@@ -170,36 +168,36 @@ export function authModalHtml(family, provider, flow = {}, options = {}) {
     card = loginCardFor(active, flow);
   }
 
-  // 双卡布局（登录卡 + 导入卡兜底），与旧页面 auth-grid 语义一致但用新组件
-  // ★ 豆包工作模式靠这张兜底卡提供「第二种加号方式」（扫码 / 粘贴 Cookie）：
-  //   它的登录卡是扫码（qr-poll），凭据形态是整段 Cookie，所以文案按 Cookie 定制。
+  // 双卡布局（登录卡 + 导入卡兜底）。
+  //
+  // ★ 2026-11-17 收窄：兜底导入卡只在**真的有第二条路**的渠道上渲染。
+  //   此前条件是 `!API_KEY_ONLY.has(active)` —— 只要有登录流程就再渲染一张
+  //   「或手动粘贴凭据」，让用户粘 accessToken。审计结果：
+  //     · 36 个有登录流程的渠道里，35 个的真实凭据是 OAuth token / 扫码 session，
+  //       普通用户**根本拿不到** accessToken —— 这张卡粘了也用不了，纯占版面；
+  //     · 只有 doubao-work 是真 Cookie 导入（扫码被上游 Passport 风控拒绝时，
+  //       粘贴 Cookie 是唯一还能走通的退路）。
+  //   所以现在只给 doubao-work 渲染兜底卡（它的登录卡是扫码，凭据形态是整段 Cookie，
+  //   文案按 Cookie 定制）；其余渠道弹层回归单卡。
   const fallbackIsCookie = COOKIE_IMPORT_PROVIDERS.has(active);
-  // ★ 1c：扫码失败时把「粘贴 Cookie」这张卡**提到推荐位**。
-  //   上游风控拒绝无签名扫码（豆包 Passport 三层签名）时，扫码这条基本走不通，
-  //   用户此刻最需要的是「换一条路」的明确指路，而不是自己去理解失败文案。
+  // ★ 扫码失败时把「粘贴 Cookie」这张卡提到推荐位：
+  //   上游风控拒绝无签名扫码（豆包 Passport 三层签名）时扫码基本走不通，
+  //   用户此刻需要「换一条路」的明确指路，而不是自己去理解失败文案。
   const qrFailed = flow?.status === "failed";
   // ★ 用途区分（2026-11-14 打磨）：从「重新登录」进来的弹层，第二张卡的语义不是「添加账号」
   //   而是「用凭据更新这个账号」→ 文案换口径、并隐藏「备注名」（重登不该改名）。
   const isRelogin = options?.purpose === "relogin";
-  const fallbackImport = (!API_KEY_ONLY.has(active) && !CUSTOM_FAMILIES.has(family))
+  const fallbackImport = fallbackIsCookie
     ? importCard({
-      title: fallbackIsCookie
-        ? (qrFailed
-          ? "推荐：粘贴 Cookie 导入"
-          : (isRelogin ? "或用 Cookie 更新凭据" : "或粘贴 Cookie 导入"))
-        : (isRelogin ? "或用凭据更新这个账号" : "或手动粘贴凭据"),
-      desc: fallbackIsCookie
-        ? (qrFailed
-          ? "扫码被上游风控拒绝时改用这条：登录 www.doubao.com 后，F12 → Network → 任一请求 → Request Headers → 复制整段 Cookie"
-          : "扫码确认失败时用这条：登录 www.doubao.com 后，F12 → Network → 任一请求 → Request Headers → 复制整段 Cookie")
-        : (isRelogin
-          ? `粘贴新的 accessToken / Cookie，保存后覆盖这个 ${esc(providerMeta(active)?.familyLabel || active)} 账号的凭据（不会新建账号）`
-          : "登录流程走不通时，可直接粘贴 accessToken / Cookie"),
+      title: qrFailed
+        ? "推荐：粘贴 Cookie 导入"
+        : (isRelogin ? "或用 Cookie 更新凭据" : "或粘贴 Cookie 导入"),
+      desc: qrFailed
+        ? "扫码被上游风控拒绝时改用这条：登录 www.doubao.com 后，F12 → Network → 任一请求 → Request Headers → 复制整段 Cookie"
+        : "扫码确认失败时用这条：登录 www.doubao.com 后，F12 → Network → 任一请求 → Request Headers → 复制整段 Cookie",
       provider: active,
-      tokenLabel: fallbackIsCookie ? "Cookie" : "accessToken",
-      placeholder: fallbackIsCookie
-        ? "sessionid=...; sid_tt=...; ttwid=...; s_v_web_id=...; odin_tt=...; passport_csrf_token=..."
-        : "粘贴凭据",
+      tokenLabel: "Cookie",
+      placeholder: "sessionid=...; sid_tt=...; ttwid=...; s_v_web_id=...; odin_tt=...; passport_csrf_token=...",
       // 重登场景不需要备注名（改名走账号行的「编辑」）
       hideLabel: isRelogin,
       extraFields: importExtraFieldsOf(active),

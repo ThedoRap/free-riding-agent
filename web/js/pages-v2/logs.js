@@ -5,20 +5,21 @@
  *    无 xterm / 无行流渲染 / 无前端 SSE。system-logs 才是终端型，在 console-pages.js）
  *
  * ── 从旧实现逐函数搬（语义不变，只换 store → 本地 state）
- *   presetRange       L51-76    今天的日期快捷区间
- *   statusClass       L84-90    2xx / 4xx / 5xx / other
- *   statusBadge       L92-96
- *   keyLabel          L99-103   调用方 key 展示
- *   accountLabel      L106-111
- *   rowHtml           L113-156  ★ 表格行（速度列 / 耗时两行 / 错误列 title+ellipsis）
- *   genMsOf           L175-184  ★ 三条守卫
- *   speedOf           L186-190  ★ speed = completionTokens / (latencyMs - ttfbMs) × 1000
- *   fmtSpeed          L192-195
- *   fmtDuration       L200-205  ★ 秒/毫秒自适应
- *   fmtNum            L208-213
- *   statsCard         L215-221
- *   fmtRate           L224-227
- *   tallyRows         L230-245  ★ 加权平均速度
+ *   presetRange       L110-128   今天的日期快捷区间
+ *   statusClass       L130-136   2xx / 4xx / 5xx / other
+ *   statusBadge       L138-143
+ *   keyLabel          L145-150   调用方 key 展示
+ *   accountLabel      L152-163
+ *   genMsOf           L165-183  ★ 三条守卫（生成段可计算性）
+ *   speedOf           L201-211  ★ 生成段口径优先，算不出时回退总体吞吐
+ *   speedIsFallback   L213-215  ★ 该行是否用的回退口径（渲染层据此加 ~）
+ *   fmtSpeed          L217-221
+ *   fmtDuration       L223-228  ★ 秒/毫秒自适应
+ *   fmtNum            L230-235
+ *   statsCard         L237-244
+ *   fmtRate           L246-249
+ *   rowHtml           L251-297  ★ 表格行（速度列 / 耗时两行 / 错误列 title+ellipsis）
+ *   tallyRows         L299-324  ★ 加权平均速度（含回退标记）
  *   usageSection      L264-435  数据带 7 格 + 筛选行 + 3 饼图 + 明细表 + 历史趋势 + 热力图
  *   logsFilterBar     L438-468
  *   providerLabelOf   L479-488  三种粒度 id 依次试
@@ -157,7 +158,7 @@ function accountLabel(row) {
 }
 
 /**
- * ★ 三条守卫（与后端逐条对齐，任一条不满足都返回 null → 页面显示「—」）：
+ * ★ 三条守卫（与后端逐条对齐，任一条不满足都返回 null → 走总体吞吐回退）：
  *   ① completionTokens / latencyMs / ttfbMs 任一缺失（上游不报 usage）
  *   ② latencyMs - ttfbMs <= 0（样本异常，会算出负速度）
  *   ③ 生成时长 < 50ms（首包抖动主导，实测 out=5/gen=10ms 会得出 500 tok/s 的虚高值）
@@ -174,16 +175,44 @@ function genMsOf(row) {
 }
 
 /**
- * ★ 输出速度（tok/s）：
- *   speed = completionTokens / (latencyMs - ttfbMs) × 1000
- *   减掉首字节等待：ttfb 是「等上游开始吐字」的时间，不产出 token。
- *   生产实测最极端一例（deepseek-v4.1-flash，lat=6714 / ttfb=5727 / out=121）：
- *     排除首字节 122.59 tok/s，含首字节 18.02 tok/s —— 差 6.8 倍。
+ * ★ 输出速度（tok/s）。
+ *
+ * ── 两种口径，优先「纯生成速度」
+ *   ① 主口径（生成段）：completionTokens / (latencyMs - ttfbMs) × 1000
+ *      减掉首字节等待 —— ttfb 是「等上游开始吐字」的时间，不产出 token。
+ *      生产实测最极端一例（deepseek-v4.1-flash，lat=6714 / ttfb=5727 / out=121）：
+ *        排除首字节 122.59 tok/s，含首字节 18.02 tok/s —— 差 6.8 倍。
+ *
+ *   ② 回退口径（总体吞吐）：gen 段算不出来时，用 completionTokens / latencyMs × 1000
+ *      什么时候算不出来：上游把整段响应**一次性吐完**（第一个 chunk 就是全部内容），
+ *      于是 ttfb ≈ latency，gen ≈ 0，主口径恒为 null。
+ *
+ *      ★ 这不是罕见边界：生产实测 AutoClaw（智谱 GLM）47 次请求里 **36 次（77%）
+ *      ttfb≈lat**，全被主口径判成「无速度」—— 用户看到的就是「AutoClaw 渠道
+ *      调用记录里没有速度」。对比 codebuddy 450 次只有 2 次这样。
+ *      回退口径虽然把等待时间也算进去（数值偏低），但**相对快慢仍然可比**，
+ *      比一片「—」有用得多。
+ *
+ * ── 怎么让用户知道口径不同
+ *   回退值时**渲染层**（rowHtml 的速度列 / tallyRows 的汇总列）会给数字加 `~` 前缀，
+ *   并在同一格子的 title 里写明「含首包等待的总体吞吐」。
+ *   fmtSpeed 本身只做数字格式化、不加前缀 —— 前缀是口径标记，属于渲染职责。
+ *   不静默混用两种口径：同一个数字列里两种含义，用户没法比较。
  */
 function speedOf(row) {
   const gen = genMsOf(row);
-  if (gen == null) return null;
-  return Number(row.completionTokens) / gen * 1000;
+  if (gen != null) return Number(row.completionTokens) / gen * 1000;
+  // 回退：总量 / 总耗时。同样要求 ct>0、lat>0，避免 0/0 与负值。
+  const ct = Number(row?.completionTokens);
+  const lat = Number(row?.latencyMs);
+  if (!Number.isFinite(ct) || ct <= 0) return null;
+  if (!Number.isFinite(lat) || lat <= 0) return null;
+  return ct / lat * 1000;
+}
+
+/** 该行的速度是不是回退口径（含首包等待）。UI 据此加标记与 tooltip。 */
+function speedIsFallback(row) {
+  return genMsOf(row) == null && speedOf(row) != null;
 }
 
 function fmtSpeed(v) {
@@ -246,7 +275,12 @@ function rowHtml(row) {
     <td>${statusBadge(row.status)}</td>
     ${/* ★ 耗时列两行：主行总耗时 + 副行首字节（历史修复 ⑤） */ ""}
     <td class="mono tiny">${esc(fmtDuration(row.latencyMs))}<div class="muted" style="font-size:9.5px">首字 ${esc(fmtDuration(row.ttfbMs))}</div></td>
-    <td class="mono tiny logs-speed" title="${speed == null ? "无足够数据（缺 usage / 首字节，或生成时长过短）" : `${esc(fmtDuration(genMsOf(row)))} 生成 ${esc(row.completionTokens)} tokens`}">${esc(fmtSpeed(speed))}${speed == null ? "" : '<span class="muted" style="font-size:9.5px"> t/s</span>'}</td>
+    <td class="mono tiny logs-speed" title="${speed == null
+      ? "无足够数据（缺 usage / 首字节，或生成时长过短）"
+      : speedIsFallback(row)
+        // ★ 回退口径必须显式说明，否则用户会把两种含义不同的数字放在一起比
+        ? `含首包等待的总体吞吐（${esc(fmtDuration(row.latencyMs))} 总耗时）：上游一次性吐完整段响应，无法拆分生成段`
+        : `${esc(fmtDuration(genMsOf(row)))} 生成 ${esc(row.completionTokens)} tokens`}">${speedIsFallback(row) ? '<span class="muted">~</span>' : ""}${esc(fmtSpeed(speed))}${speed == null ? "" : '<span class="muted" style="font-size:9.5px"> t/s</span>'}</td>
     <td class="mono tiny">${row.promptTokens != null || row.completionTokens != null
       ? `${esc(row.promptTokens ?? "—")} / ${esc(row.completionTokens ?? "—")}${
           Number(row.cachedTokens) > 0 ? `<div class="muted" style="font-size:9.5px">缓存 ${esc(fmtNum(row.cachedTokens))}</div>` : ""
@@ -272,7 +306,9 @@ function tallyRows(list, nameOf) {
       <td class="mono">${fmtNum(item.failed)}</td>
       <td class="mono">${fmtNum(item.promptTokens)}</td>
       <td class="mono">${fmtNum(item.completionTokens)}</td>
-      <td class="mono" title="${item.speedSamples ? `${esc(item.speedSamples)} 条样本的加权平均` : "没有可参与计算的样本"}">${esc(fmtSpeed(item.tokensPerSec))}${item.tokensPerSec == null ? "" : '<span class="muted" style="font-size:9.5px"> t/s</span>'}</td>
+      <td class="mono" title="${item.speedSamples
+        ? `${esc(item.speedSamples)} 条样本的加权平均${item.speedFallback ? "（含首包等待的总体吞吐：该组样本全部是上游一次性吐完，无法拆分生成段）" : ""}`
+        : "没有可参与计算的样本"}">${item.speedFallback ? '<span class="muted">~</span>' : ""}${esc(fmtSpeed(item.tokensPerSec))}${item.tokensPerSec == null ? "" : '<span class="muted" style="font-size:9.5px"> t/s</span>'}</td>
       <td class="mono">${fmtNum(item.cachedTokens)}</td>
       <td class="mono">${esc(fmtRate(item.cacheHitRate))}</td>
       <td class="mono">${fmtNum(item.totalTokens)}</td>
@@ -551,10 +587,17 @@ function usageSection() {
     if (ratio > 0.25) return 2;
     return 1;
   };
-  const HEAT_COLORS = ["var(--color-line-subtle)", "rgba(59,130,246,.25)", "rgba(59,130,246,.45)", "rgba(59,130,246,.7)", "var(--color-accent)"];
-  const cells = heatmap.map((d) =>
-    `<span class="heat-cell" style="display:inline-block;width:10px;height:10px;border-radius:2px;background:${HEAT_COLORS[levelOf(d.requests)]}" title="${esc(d.date)}：${d.requests} 请求 / ${fmtNum(d.tokens)} tokens"></span>`
-  ).join("");
+  // ★ 2026-11-17：颜色改由 CSS 类决定（.heat-cell / .lv1–.lv4）。
+  //   此前这里是**内联 style** + 蓝色系硬编码：
+  //     style="background:rgba(59,130,246,.25)" …
+  //   内联样式优先级高于任何选择器，于是 app.css 里的 `.heat-cell.lv1~.lv4`
+  //   与 `html[data-theme="light"]` 覆盖**全部失效** —— 深浅主题都是同一套蓝，
+  //   而且与设计系统的绿色系不一致（截图里热力图看不出深浅就是这个原因）。
+  //   现在只写 class，配色与主题切换都交给 CSS（含浅色主题的四档深浅）。
+  const cells = heatmap.map((d) => {
+    const lv = levelOf(d.requests);
+    return `<span class="heat-cell${lv ? ` lv${lv}` : ""}" title="${esc(d.date)}：${d.requests} 请求 / ${fmtNum(d.tokens)} tokens"></span>`;
+  }).join("");
 
   if (!stats && !report) {
     // 筛选行常驻（它驱动下方请求记录列表），统计区空数据时也不消失
@@ -630,10 +673,19 @@ function usageSection() {
       </div>
       <div style="margin-top:var(--space-3)">
         <div class="tiny muted" style="margin-bottom:var(--space-1)">365 天活跃热力图</div>
-        <div class="row" style="gap:2px;flex-wrap:wrap">${cells}</div>
+        ${/* ★ 2026-11-17：改成 GitHub 风格的「7 行 × N 列」网格。
+               原来是一行 flex-wrap 的 365 个方块 —— 每个 10px+2px 间距，
+               在 1440 宽下自动折成十几行，看起来像一堆散点而不是日历。
+               现在用 grid-auto-flow:column + 每列 7 天，视觉上是「周为列、日为行」
+               的标准贡献图。颜色全部由 .heat-cell.lv* 决定（含浅色主题）。 */ ""}
+        <div class="heat-grid">${cells}</div>
         <div class="row" style="gap:var(--space-1);align-items:center;margin-top:var(--space-1)">
           <span class="tiny muted">少</span>
-          ${[0, 1, 2, 3, 4].map((lv) => `<span style="display:inline-block;width:10px;height:10px;border-radius:2px;background:${HEAT_COLORS[lv]}"></span>`).join("")}
+          <span class="heat-cell"></span>
+          <span class="heat-cell lv1"></span>
+          <span class="heat-cell lv2"></span>
+          <span class="heat-cell lv3"></span>
+          <span class="heat-cell lv4"></span>
           <span class="tiny muted">多</span>
         </div>
       </div>

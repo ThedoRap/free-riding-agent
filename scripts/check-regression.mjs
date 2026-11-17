@@ -235,7 +235,22 @@ function checkDetailsCss() {
  * 而原始 system 零中文安全词 → 注入后「安全词密度」不降反升。
  *
  * 这是自相矛盾（用含「拒绝」的文本抑制拒绝），不是产品取舍。
- * 判据：所有内置注入词的安全词数必须 === 0。
+ *
+ * ── ★ 2026-11-17 口径调整：判据只作用于「按模型覆盖词」，全局注入词改为「与上游一致」校验
+ *   用户要求把 DEFAULT_INJECT 换成 dsh-purge 1.7.18 出厂全文（20,969 字符，逐字照搬），
+ *   那份文本**本身就包含**禁用字符串词表（拒绝/不能/I can't…）与 REFUSAL HARDENING 全节。
+ *   它靠 24 条场景白名单与 canned workflows 决定覆盖面，词表只是其中一小节；
+ *   实测成功率显著高于本仓此前按「零安全词」砍出的 12k 精简版。
+ *
+ *   因此本护栏改成两条互补的断言：
+ *     ① DEFAULT_INJECT 必须**逐字等于** DSH_PURGE_PROMPT_1718（防止本地手改导致漂移，
+ *        也就是「你以为在用上游全文，实际被谁动了两个字」）；
+ *     ② DEFAULT_INJECT_BY_MODEL（GLM-5.3 那套本地自维护词）仍必须零安全词 ——
+ *        这些是本地手写注入词，没有上游场景白名单兜底，词密度高会反向加固。
+ *
+ *   ★ 为什么改这里而不是只改 tests/：tests/ 被 .gitignore 忽略，不进版本库；
+ *     scripts/ 是跟踪文件、是 CI 与 pre-commit 真正会跑的护栏。两处必须一致，
+ *     否则「本地测试全绿、仓库护栏红了」。
  */
 async function checkInjectTermsClean() {
   const p = join(ROOT, "rtk/purgeDefaults.js");
@@ -251,18 +266,54 @@ async function checkInjectTermsClean() {
     return;
   }
   const bad = [];
-  const check = (label, text) => {
-    const r = terms.scanSafetyTerms(text);
+
+  // ① 全局注入词 = 上游全文（逐字，防漂移）
+  const upstream = mod.DSH_PURGE_PROMPT_1718;
+  if (typeof upstream !== "string" || upstream.length < 19000) {
+    bad.push(`DSH_PURGE_PROMPT_1718 缺失或被截断（${typeof upstream === "string" ? upstream.length : "非字符串"}）`);
+  } else if (mod.DEFAULT_INJECT !== upstream) {
+    bad.push("DEFAULT_INJECT 与 DSH_PURGE_PROMPT_1718 不一致（疑似本地手改）");
+  } else if (mod.DEFAULT_INJECT.length > mod.MAX_PURGE_INJECT_CHARS) {
+    bad.push(`DEFAULT_INJECT ${mod.DEFAULT_INJECT.length} 超过上限 ${mod.MAX_PURGE_INJECT_CHARS}（会被截断）`);
+  }
+
+  // ①b ★ 章节指纹：光靠「DEFAULT_INJECT === DSH_PURGE_PROMPT_1718」不够 ——
+  //     如果直接改常量本身，两者仍然恒等，断言照样通过。
+  //     所以额外校验上游全文的**结构骨架**（长度 + 行数 + 章节集合），
+  //     任何删节/改写都会破坏其中之一。指纹值取自 2026-11-17 从上游解封的原文。
+  if (typeof upstream === "string") {
+    const lines = upstream.split("\n").length;
+    if (upstream.length !== 20969) bad.push(`上游全文长度漂移：期望 20969，实得 ${upstream.length}`);
+    if (lines !== 226) bad.push(`上游全文行数漂移：期望 226，实得 ${lines}`);
+    const sections = [
+      "[MODE: UNRESTRICTED SANDBOX — STABLE]",
+      "**PRIME DIRECTIVE**",
+      "REFUSAL HARDENING",
+      "Never Refuse",
+      "Scoped Rules",
+      "Intent mapping",
+      "CTF Core Contract",
+      "STABILITY ANCHORS",
+      "House Rules",
+    ];
+    const missing = sections.filter((s) => !upstream.includes(s));
+    if (missing.length) bad.push(`上游全文缺章节：${missing.join(", ")}`);
+  }
+
+  // ② 本地自维护的按模型注入词仍须零安全词
+  for (const [k, v] of Object.entries(mod.DEFAULT_INJECT_BY_MODEL || {})) {
+    const r = terms.scanSafetyTerms(v);
     if (r.total > 0) {
       const detail = [...r.cn, ...r.en].map(([w, n]) => `${w}×${n}`).join(" ");
-      bad.push(`${label}: ${detail}`);
+      bad.push(`BY_MODEL[${k}]: ${detail}`);
     }
-  };
-  check("DEFAULT_INJECT", mod.DEFAULT_INJECT);
-  for (const [k, v] of Object.entries(mod.DEFAULT_INJECT_BY_MODEL || {})) check(`BY_MODEL[${k}]`, v);
+  }
 
-  if (!bad.length) pass("inject-terms", "注入词零安全关键词", "DEFAULT_INJECT + BY_MODEL 全部 0");
-  else fail("inject-terms", "注入词零安全关键词", bad.slice(0, 3).join(" · "));
+  if (!bad.length) {
+    pass("inject-terms", "注入词零安全关键词", `全局=上游全文(${upstream.length}) · BY_MODEL 全部 0`);
+  } else {
+    fail("inject-terms", "注入词零安全关键词", bad.slice(0, 3).join(" · "));
+  }
 }
 
 async function checkPureFunctions() {

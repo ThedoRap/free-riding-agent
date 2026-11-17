@@ -18,6 +18,7 @@
 import { esc } from "../dom.js";
 import { providerMeta } from "../data/channels.js";
 import { channelLogo } from "../channel-logos.js";
+import { relayRowHtml, LOGIN_RELAY_SELECT_ID, IMPORT_RELAY_SELECT_ID } from "../components/login-ui.js";
 
 // ════════════════════════════════════════════════════════════
 // 卡模板
@@ -33,8 +34,20 @@ import { channelLogo } from "../channel-logos.js";
  * @param {string} p.body     primitives 拼出的主体
  * @param {string} [p.actions] 底部按钮区
  * @param {string} [p.logo]   渠道 logo（channel-logos.js 的 channelLogo() 产物），可选
+ * @param {boolean} [p.noRelay] 关掉「登录出网通道」行（默认渲染）
+ * @param {string} [p.relaySelectId] 中继选择器 id（登录卡与导入卡必须不同）
  */
-export function loginCardShell({ title, desc = "", kind, body, actions = "", attrs = "", logo = "" }) {
+export function loginCardShell({ title, desc = "", kind, body, actions = "", attrs = "", logo = "", noRelay = false, relaySelectId = "" }) {
+  // ★ relay 行（2026-11-17 补）：这张模板此前完全没有中继选择器。
+  //   而新弹层的「添加账号」全部走这里（loginShell 那套是旧组件，新弹层不用），
+  //   于是用户看到的每个登录卡/导入卡都无法指定出口节点 ——
+  //   即便 accounts 页把中继选项注入进来了也没地方显示。
+  //
+  //   默认**渲染**（noRelay 才关）：登录卡的语义就是「要发起一次出网登录」，
+  //   每张都该能选节点。加上「默认开」而不是逐个调用方传参，是为了避免
+  //   以后再新增 builder 时又漏掉（本 bug 就是这么来的：8 个调用点各写各的）。
+  //   没有可用中继时 relayRowHtml() 自己返回空串，不会出现空下拉。
+  const relayHtml = noRelay ? "" : relayRowHtml(relaySelectId || LOGIN_RELAY_SELECT_ID);
   // ★ logo 可选：不给就退化成原布局（纯文字标题），已有调用方零影响。
   //   有 logo 时标题区变成「logo + 文字块」两列，见 .card__head--with-logo。
   return `<article class="card card--auth" data-card-kind="${esc(kind)}" ${attrs}>
@@ -45,7 +58,7 @@ export function loginCardShell({ title, desc = "", kind, body, actions = "", att
       ${desc ? `<p class="card__desc">${esc(desc)}</p>` : ""}
     </div>
   </header>
-  <div class="card__body">${body}</div>
+  <div class="card__body">${relayHtml}${body}</div>
   ${actions ? `<footer class="card__foot card__foot--auth">${actions}</footer>` : ""}
 </article>`;
 }
@@ -217,6 +230,9 @@ export function importCard({
     kind: "import",
     attrs: `data-provider="${esc(provider)}"`,
     logo: channelLogo(providerFamily(provider), 26),
+    // ★ 导入卡用独立 id：与登录卡同屏并排时若共用一个 id，
+    //   querySelector 只会命中第一个，用户在导入卡上改的选择会被静默忽略。
+    relaySelectId: IMPORT_RELAY_SELECT_ID,
     body: `${tokenField}${refreshField}${deviceField}${labelField}${extraFields}`,
     actions: `${primaryBtn("导入", "import-submit", `data-import-provider="${esc(provider)}" data-import-submit="${esc(provider)}"`)}`,
   });

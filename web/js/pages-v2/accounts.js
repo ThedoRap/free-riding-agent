@@ -42,6 +42,7 @@ import { FAMILIES, providerMeta, CUSTOM_FAMILIES, needsLoginCard } from "../data
 import { groupQuotaRows } from "../quota-group.js";
 import { quotaRemainPercent, fmtCredit } from "../ui.js";
 import { loginStateOf } from "../accounts/login-actions.js";
+import { setLoginRelayOptions } from "../components/login-ui.js";
 import { confirmModal, openModal } from "../components/modal.js";
 import { openCatalog, openAuthModalFor } from "../ui/auth-modal-wire.js";
 
@@ -97,6 +98,36 @@ function hasTasksForProvider(provider, s) {
 
 function quotaForAccount(a, s) {
   return (s.quotas || []).find((q) => q.id === a.id) || null;
+}
+
+/**
+ * 「登录出网通道」下拉的选项 HTML。
+ *
+ * ★ 2026-11-17 修复：这段曾经整段丢失。
+ *   旧实现 web/js/pages/accounts.js 在 render() 里调 `setLoginRelayOptions(relayOptions(null))`，
+ *   把中继列表注入 login-ui 的模块级变量，loginShell 渲染每张登录卡时读它。
+ *   C3 迁移到 pages-v2 时这个调用**没带过来**（全仓 grep setLoginRelayOptions 零调用），
+ *   于是 relaySelectHtml 恒为空串 → 登录卡上的「登录出网通道」**根本不渲染**
+ *   → currentLoginRelayId() 恒返回 "" → 所有登录请求都不带 relayId，
+ *   走全局中继/直连。用户看到的就是「添加账号不能指定节点了」。
+ *
+ * @param {string|null} selected 当前选中项（账号重登时可用账号已绑定的中继）
+ */
+function relayOptionsHtml(selected = null) {
+  const relays = (state.relays || []).filter((r) => r.enabled && !r.mock);
+  return [
+    `<option value="">全局中继 / 直连</option>`,
+    ...relays.map((r) => `<option value="${esc(r.id)}"${selected === r.id ? " selected" : ""}>${esc(r.name)}（${esc(r.type || "")}）</option>`),
+  ].join("");
+}
+
+/**
+ * 把中继选项推给 login-ui（登录卡渲染时读）。
+ * 必须在每次「登录卡可能被打开」之前调用：页面首次渲染、以及每次 load() 之后
+ * （中继可能刚被增删改）。
+ */
+function syncRelayOptions(selected = null) {
+  setLoginRelayOptions(relayOptionsHtml(selected));
 }
 
 /**
@@ -161,6 +192,9 @@ async function load() {
     state.customChannels = channelsData?.channels || [];
     state.loading = false;
     state.error = null;
+    // 中继列表可能刚变（增删改）：刷新后立刻同步给登录卡，否则登录卡上的
+    // 「登录出网通道」还是上一次的候选集（新加的中继选不到）。
+    syncRelayOptions();
     revealNewAccounts(prevIds);
     paint();
   } catch (err) {
@@ -303,7 +337,10 @@ async function handleDelete(id) {
  *   （accounts-service.js:325 `const targetId = replaceId || peekReloginMark(provider)`），
  *   于是新凭据覆盖老账号的记录（label / 中继绑定 / 任务配置都保留），不新建。
  *   两条入池路径都吃这个标记：弹层登录卡（login-poller → importAccount）
- *   与「或手动粘贴凭据」导入卡（POST /api/accounts → importAccount）。
+ *   与粘贴凭据导入卡（POST /api/accounts → importAccount）。
+ *   ★ 2026-11-17：粘贴凭据兜底卡已收窄 —— 只给「纯 API-Key 渠道 + doubao-work」
+ *     渲染（`web/js/ui/auth-modal.js` 的 fallbackIsCookie）。其余渠道重登只能走登录卡，
+ *     这条标记对它们而言只有登录卡一条消费路径。
  *
  * ── 为什么关弹层要撤销标记
  *   标记在 15 分钟内有效。用户点开弹层又关掉（没登完）时若不撤销，
@@ -343,6 +380,11 @@ async function handleRelogin(id) {
     return;
   }
   setBusy(id, "relogin");
+  // ★ 重登时预选中该账号已绑定的中继：用户点「重新登录」通常就是要用同一条出网
+  //   通道再走一遍（换 IP 会被上游判成新设备）。不预选的话每次都得手动再选一次，
+  //   而漏选会静默走全局中继/直连 —— 这是「重登后老账号被判失效」的常见来源。
+  //   这里必须放在 openAuthModalFor 之前：loginShell 在渲染那一刻读模块级选项表。
+  syncRelayOptions(a.relayId || null);
   paint();
 
   let resolveClosed;
@@ -378,6 +420,11 @@ async function handleRelogin(id) {
       try {
         if (reloginSession === session) reloginSession = null;
         setBusy(session.accountId, null);
+        // ★ 清掉重登时做的中继预选（handleRelogin 里 syncRelayOptions(a.relayId)）。
+        //   不清的话，这个账号绑定的中继会泄漏到同页下一次「添加账号」的弹层上 ——
+        //   用户不留神就把**新账号**绑到了**别的账号**的出网通道（换节点登录会被
+        //   上游判成新设备）。取消路径与成功路径都要清。
+        syncRelayOptions();
         paint();
         if (session.succeeded) return;
         try {
@@ -1395,6 +1442,11 @@ export async function render(target) {
   state.loading = true;
   state.error = null;
   paint();
+
+  // ★ 登录卡的中继选项必须在「可能打开登录弹层」之前就位：
+  //   用户点「添加账号」→ 目录 → 登录卡，走的是事件委托，中间不会经过 load()。
+  //   首帧这里先同步一次空的（state.relays 还没拉到），随后 load() 成功后会再同步。
+  syncRelayOptions();
 
   // ── 事件委托：每次 render 重建，destroy 时一次 abort 全清
   //   ★ 原来的 `let bound = false` + `if (!bound)` 有两个问题：

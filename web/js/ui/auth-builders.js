@@ -474,7 +474,10 @@ function buildPlatformChoice({ provider, flow = {} }) {
     kind: "login",
     body: `${authStatusLine(flow)}
       ${hintBox({ lines: [
-        "要直接粘贴 API Key / token 导入，请用旁边（窄屏为下方）的「或手动粘贴凭据」卡",
+        // ★ 2026-11-17：删掉了「要直接粘贴 API Key / token 导入，请用旁边的
+        //   『或手动粘贴凭据』卡」。兜底导入卡已收窄到「纯 API-Key 渠道 + doubao-work」，
+        //   这 9 个 platform 渠道（zcode-bigmodel / zcode-zai / catpaw / trae / trae-intl /
+        //   qoder-cn / qoder-intl / dumate / kuku）已经没有那张卡，留着就是死链指引。
         "浏览器登录成功后会自动发现该账号持有的全部套餐",
       ] })}`,
     actions: `${primaryBtn("浏览器登录", "login-start", `data-provider="${provider}"`)}`,
@@ -486,15 +489,15 @@ function buildGeneric({ provider, flow = {} }) {
   const name = displayName(provider);
   return loginCardShell({
     title: `${name} · 登录`,
-    desc: "点「开始登录」走该渠道的浏览器 / 扫码流程；要直接粘贴凭据请用旁边的导入卡",
+    // ★ 2026-11-17：desc 原来写「要直接粘贴凭据请用旁边的导入卡」，那张卡已删，指引同步去掉
+    desc: "点「开始登录」走该渠道的浏览器 / 扫码流程",
     kind: "login",
     body: `${authStatusLine(flow)}
       ${hintBox({ lines: [
         "这张卡是兜底：该渠道没有专属登录卡，流程由通用调度按 provider 决定",
-        "粘贴 accessToken / session / Cookie 请用旁边（窄屏为下方）的「或手动粘贴凭据」卡",
       ] })}`,
     // ★ 原「用凭据完成」act=login-complete 同样没有落点（会掉进通用调度）→ 删掉，
-    //   只留唯一的 login-start 主动作；导入路径统一由并排的导入卡承担。
+    //   只留唯一的 login-start 主动作。
     actions: `${primaryBtn("开始登录", "login-start", `data-provider="${provider}"`)}`,
   });
 }

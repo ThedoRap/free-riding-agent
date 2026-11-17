@@ -783,19 +783,57 @@ export function generationMs(row) {
 
 /** 速度累加器：只存「分子和分母」，最后再除，天然就是加权平均。 */
 function newSpeedAcc() {
-  return { tokens: 0, genMs: 0, samples: 0 };
+  // 两套分母分开累计：
+  //   genMs  —— 纯生成段（首选口径，跨行加权平均）
+  //   latMs  —— 总耗时（回退口径，仅当这一组**没有任何**生成段样本时才用）
+  // 混在一起累加会让同一组里两种含义的数字相加，得出既不等于生成速度、
+  // 也不等于总体吞吐的第三个值。
+  return { tokens: 0, genMs: 0, samples: 0, latTokens: 0, latMs: 0, latSamples: 0 };
 }
 function addSpeed(acc, row) {
   const gen = generationMs(row);
-  if (gen == null) return;
-  acc.tokens += Number(row.completionTokens);
-  acc.genMs += gen;
-  acc.samples++;
+  if (gen != null) {
+    acc.tokens += Number(row.completionTokens);
+    acc.genMs += gen;
+    acc.samples++;
+    return;
+  }
+  // 回退样本：上游一次性吐完整段（ttfb≈lat），生成段算不出来。
+  // 生产实测 AutoClaw（智谱 GLM）47 次里 36 次属于这一类 —— 不收进来，
+  // 该渠道的汇总速度就永远是空（用户报「AutoClaw 调用记录里没有速度」）。
+  const ct = Number(row?.completionTokens);
+  const lat = Number(row?.latencyMs);
+  if (!Number.isFinite(ct) || ct <= 0) return;
+  if (!Number.isFinite(lat) || lat <= 0) return;
+  acc.latTokens += ct;
+  acc.latMs += lat;
+  acc.latSamples++;
 }
 function finishSpeed(acc) {
-  if (!acc.samples || !acc.genMs) return { tokensPerSec: null, speedSamples: 0 };
-  // 保留 2 位小数；genMs 已在守卫里确保 > 0
-  return { tokensPerSec: Math.round(acc.tokens / acc.genMs * 1000 * 100) / 100, speedSamples: acc.samples };
+  if (acc.samples && acc.genMs) {
+    // 保留 2 位小数；genMs 已在守卫里确保 > 0
+    return { tokensPerSec: Math.round(acc.tokens / acc.genMs * 1000 * 100) / 100, speedSamples: acc.samples };
+  }
+  // 这一组完全没有生成段样本 → 用总体吞吐（含首包等待）。
+  // 口径只在组内统一，不与「有生成段样本」的组做算术混合。
+  if (acc.latSamples && acc.latMs) {
+    return {
+      tokensPerSec: Math.round(acc.latTokens / acc.latMs * 1000 * 100) / 100,
+      speedSamples: acc.latSamples,
+      speedFallback: true,
+    };
+  }
+  return { tokensPerSec: null, speedSamples: 0 };
+}
+
+/**
+ * 对一组请求记录算加权速度（测试与运维脚本用的组合入口）。
+ * 等价于 newSpeedAcc → 逐行 addSpeed → finishSpeed。
+ */
+export function aggregateSpeed(rows) {
+  const acc = newSpeedAcc();
+  for (const row of rows || []) addSpeed(acc, row);
+  return finishSpeed(acc);
 }
 
 export async function summarizeRequests({ family = null, status = null, model = null, statusClass = null, group = null, keyId = null, accountId = null, from = null, to = null } = {}) {

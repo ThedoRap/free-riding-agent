@@ -28,6 +28,53 @@ export function isPathInsideRoot(rootPath, candidate) {
   return resolved.startsWith(resolvedRoot);
 }
 
+/**
+ * 给 JS 里的相对 import 打版本戳 —— **按目标文件自己的 mtime**，不是按父文件的。
+ *
+ * ── 为什么必须按目标文件（2026-11-17 事故）
+ *   原来的写法用**当前文件**的 mtime 当戳：
+ *     a.js (mtime=100) 里写 `import "./login-ui.js"` → 改写为 `./login-ui.js?v=<100>`
+ *     c.js (mtime=200) 里写 `import "./login-ui.js"` → 改写为 `./login-ui.js?v=<200>`
+ *   同一个 login-ui.js 就有了两个不同 URL，浏览器按 **URL** 缓存模块实例
+ *   → **同一模块被实例化两次**，各自持有独立的模块级变量。
+ *
+ *   实测后果（本次排查）：login-ui.js 被加载成 3 个实例
+ *     /js/components/login-ui.js?v=mwkd0mff
+ *     /js/components/login-ui.js?v=mwjct52h
+ *     /js/components/login-ui.js?v=mwjcsx5l
+ *   accounts.js 调 setLoginRelayOptions() 写进实例 A，
+ *   而弹层渲染走的是实例 B → 中继选择器永远渲染不出来（relaySelectHtml 恒空）。
+ *   同类隐患：任何「用模块级变量做跨模块通信」的地方都会静默失效。
+ *
+ *   改成按**目标文件** mtime 取戳后，任何父模块引用同一个文件都会得到同一个戳，
+ *   模块实例必然唯一。mtime 变化仍然会换 URL，缓存失效能力不变。
+ *
+ * ── 目标文件不存在时怎么办
+ *   保留裸路径不改写（宁可让浏览器自己 404，也不伪造一个戳掩盖真实错误）。
+ */
+async function stampRelativeImports(text, fromFile) {
+  const re = /(\bfrom\s*|\bimport\s*\(\s*)(["'])(\.\.?\/[^"']+?\.m?js)\2/g;
+  const specs = new Set();
+  for (const m of text.matchAll(re)) specs.add(m[3]);
+  if (specs.size === 0) return text;
+
+  const { dirname, resolve } = await import("node:path");
+  const stamps = new Map();
+  for (const spec of specs) {
+    const target = resolve(dirname(fromFile), spec);
+    // 穿越防护同样适用于 import 目标：只允许 web/ 内
+    if (!isPathInsideRoot(WEB_ROOT, target)) continue;
+    const st = await fs.stat(target).catch(() => null);
+    if (st) stamps.set(spec, Math.floor(st.mtimeMs).toString(36));
+  }
+  if (stamps.size === 0) return text;
+
+  return text.replace(re, (whole, head, quote, spec) => {
+    const stamp = stamps.get(spec);
+    return stamp ? `${head}${quote}${spec}?v=${stamp}${quote}` : whole;
+  });
+}
+
 export async function serveStatic(req, res, urlPath) {
   let relative = urlPath === "/" ? "index.html" : urlPath.replace(/^\/+/, "");
   let candidate;
@@ -58,12 +105,8 @@ export async function serveStatic(req, res, urlPath) {
     // `?v=<文件 mtime>`。mtime 一变 URL 就变，浏览器必须重新拉。
     // 只动相对路径（`./` / `../`），不动裸包名与绝对 URL。
     if (ext === ".js" || ext === ".mjs") {
-      const stamp = Math.floor(stat.mtimeMs).toString(36);
       const text = body.toString("utf8");
-      const stamped = text.replace(
-        /(\bfrom\s*|\bimport\s*\(\s*)(["'])(\.\.?\/[^"']+?\.m?js)\2/g,
-        (_m, head, quote, spec) => `${head}${quote}${spec}?v=${stamp}${quote}`
-      );
+      const stamped = await stampRelativeImports(text, candidate);
       if (stamped !== text) body = Buffer.from(stamped, "utf8");
     }
     res.writeHead(200, {
