@@ -135,29 +135,85 @@ function setBusy(id, key) {
 // ════════════════════════════════════════════════════════════
 // 数据
 // ════════════════════════════════════════════════════════════
+/**
+ * 拉账号列表（+ 中继 / 设置 / 自定义渠道）并**立刻重绘**。
+ *
+ * ★ 为什么不在这里等 /api/quotas
+ *   那个端点是**逐账号去上游查额度**（quota-service::queryAllQuotas），慢得很：
+ *   本地 2199 个号实测 9.1s，线上 56 个号 1.5–4.3s。它曾经和账号列表挤在同一个
+ *   Promise.all 里 → paint() 被它拖住 → 「改完备注名 / 加完账号，页面一动不动」，
+ *   用户以为没刷新就去按 F5（而 F5 之后数据其实早就是新的了）。
+ *   现在列表先出来（几百毫秒），额度回来再补一次重绘（见 loadQuotas）。
+ */
 async function load() {
   try {
-    const [accountsData, relaysData, settings, channelsData, quotasData] = await Promise.all([
+    const [accountsData, relaysData, settings, channelsData] = await Promise.all([
       apiGet("/api/accounts"),
       apiGet("/api/relays"),
       apiGet("/api/settings").catch(() => null),
       apiGet("/api/custom-channels").catch(() => ({ channels: [] })),
-      apiGet("/api/quotas").catch(() => ({ quotas: [] })),
     ]);
+    // 重载前后对比 id 集合：新导入的账号要主动翻到它所在的页（见 revealNewAccounts）
+    const prevIds = new Set(state.accounts.map((a) => a.id));
     state.accounts = accountsData?.accounts || [];
     state.relays = relaysData?.relays || [];
     state.settings = settings;
     state.customChannels = channelsData?.channels || [];
-    state.quotas = quotasData?.quotas || [];
     state.loading = false;
     state.error = null;
+    revealNewAccounts(prevIds);
     paint();
   } catch (err) {
     state.loading = false;
     state.error = errorMessage(err);
     paint();
     toast.error(state.error);
+    return;
   }
+  // 额度不 await：慢接口不该挡住列表；失败就保留上一次的值（不闪成「—」）
+  loadQuotas();
+}
+
+/** 额度（逐账号查上游）：单独跑，回来再补一次重绘。同一时刻只允许一个在飞。 */
+let quotasInFlight = null;
+function loadQuotas() {
+  if (quotasInFlight) return quotasInFlight;
+  quotasInFlight = (async () => {
+    try {
+      const data = await apiGet("/api/quotas");
+      state.quotas = data?.quotas || [];
+      paint();
+    } catch {
+      // 额度查询失败不影响账号列表可用性：静默保留旧值
+    } finally {
+      quotasInFlight = null;
+    }
+  })();
+  return quotasInFlight;
+}
+
+/**
+ * 新导入的账号主动翻到它那一页。
+ *
+ * 为什么需要：导入是 `accounts.push(record)` 追加到 accounts.json 末尾
+ * （accounts-service.js:348），而列表按数组原序分页 —— 账号一多，新号就落在
+ * **最后一页**。用户点「添加账号」→ 登录成功 → 回到第 1 页，什么都看不到，
+ * 体感就是「没刷新」。这里在重载后对比 id 集合，有新增就把页码挪过去。
+ *
+ * @param {Set<string>} prevIds 重载前的账号 id（首次加载时为空集，不做跳转）
+ */
+function revealNewAccounts(prevIds) {
+  if (prevIds.size === 0) return;
+  const added = state.accounts.filter((a) => !prevIds.has(a.id));
+  if (added.length === 0) return; // 重登/改备注：id 不变，原地更新即可
+  const target = added[added.length - 1];
+  // 当前渠道筛选会把它藏起来时先退回「全部」，否则跳页也看不见
+  if (state.activeFamily !== "__all__" && state.activeFamily !== familyOf(target)) {
+    state.activeFamily = "__all__";
+    state.activeProvider = null;
+  }
+  const idx = visibleAccounts(state).findIndex((a) => a.id === target.id);
+  if (idx >= 0) state.page = Math.floor(idx / PAGE_SIZE) + 1;
 }
 
 // ════════════════════════════════════════════════════════════
@@ -1246,6 +1302,16 @@ function pager(page, totalPages, total) {
   </div>`;
 }
 
+/** 当前筛选下的账号列表（view 与 revealNewAccounts 共用，避免两处口径漂移） */
+function visibleAccounts(s) {
+  if (s.activeFamily === "__all__") return s.accounts;
+  const cfg = FAMILIES[s.activeFamily];
+  return s.accounts.filter(
+    (a) => familyOf(a) === s.activeFamily
+      && (!cfg?.channels?.length || cfg.channels.length <= 1 || a.provider === s.activeProvider),
+  );
+}
+
 function view() {
   if (state.loading && state.accounts.length === 0) {
     return `<div class="page">
@@ -1266,9 +1332,7 @@ function view() {
 
   const isAll = state.activeFamily === "__all__";
   const cfg = isAll ? null : FAMILIES[state.activeFamily];
-  const list = isAll
-    ? state.accounts
-    : state.accounts.filter((a) => familyOf(a) === state.activeFamily && (!cfg?.channels?.length || cfg.channels.length <= 1 || a.provider === state.activeProvider));
+  const list = visibleAccounts(state);
 
   const totalPages = Math.max(1, Math.ceil(list.length / PAGE_SIZE));
   const page = Math.min(Math.max(1, state.page), totalPages);
