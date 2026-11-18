@@ -3256,6 +3256,25 @@ html[data-theme="dark"] .heat-cell.lv4 { background: #34d399; }
 }
 .auto-refresh:has(input:checked) .auto-refresh__hint { color: var(--color-accent); }
 
+/* ★ 2026-11-18：胶囊内的时间输入（模型页「定时刷新」用）。
+   胶囊默认 32px 高，里面再塞一个 32px 的 input 会把胶囊撑高并顶破圆角。
+   这里把时间框压到 24px、去边框、透明底 —— 视觉上只是胶囊里的一个数字。 */
+.auto-refresh__time {
+  width: 92px;
+  min-height: 24px;
+  height: 24px;
+  padding: 0 var(--space-1);
+  border: 1px solid transparent;
+  background: transparent;
+  font-size: var(--font-sm);
+  font-variant-numeric: tabular-nums;
+  color: var(--color-ink-2);
+  cursor: pointer;
+}
+.auto-refresh__time:hover:not(:disabled) { border-color: var(--color-line); background: var(--color-bg-elev); }
+.auto-refresh__time:focus { border-color: var(--color-accent); box-shadow: none; }
+.auto-refresh__time:disabled { color: var(--color-ink-4); cursor: not-allowed; }
+
 /* 窄屏：用量统计的分区全部回退成单列（并排会挤成一条细缝） */
 @media (max-width: 900px) {
   .stats-charts,

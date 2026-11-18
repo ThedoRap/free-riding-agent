@@ -37,6 +37,12 @@ import {
   normalizeTaskTime,
   timeToMinutes,
 } from "./task-definitions.js";
+// ★ 默认时刻常量来自 settings-service（它拥有这个配置项）。
+//   这里静态 import 会让 settings-service 整个模块（含 panel-auth-service / rtk/*）
+//   在调度器加载时就被拉起 —— 那是既有的事实（本文件早已依赖它），
+//   而 runModelRefreshAutoTick 里的 `import("./settings-service.js")` 只是模块缓存命中。
+//   已验证：settings-service 的依赖链不引用 tasks-service，无循环依赖。
+import { DEFAULT_MODEL_REFRESH_TIME } from "./settings-service.js";
 
 /**
  * 账号任务服务：按 provider family/channel 分派签到、领取、活跃会话。
@@ -730,6 +736,8 @@ export async function runSchedulerTick(now = new Date()) {
   }
 
   const ran = await runWorkbuddyTravelAutoTick(now);
+  // 上游模型定时刷新：与 autoTasks 分开处理（全局操作，无账号维度）
+  await runModelRefreshAutoTick(config, clock, ran);
   for (const { task, time } of due) {
     try {
       const results = await runAllTasks({
@@ -772,6 +780,135 @@ export async function runSchedulerTick(now = new Date()) {
 
 let schedulerTimer = null;
 let schedulerKick = null;
+
+/**
+ * 上游模型定时刷新（2026-11-18，用户需求「模型列表能不能设置个时间每天定时刷新上游模型」）。
+ *
+ * ── 为什么独立于 autoTasks
+ *   TASK_DEFINITIONS 里的每个任务都是「按 provider 遍历账号」执行（签到/领积分），
+ *   而刷新模型是**全局的**：refreshAllModels 自己扫所有渠道，没有账号维度。
+ *   塞进去会让 runAllTasks 拿到空 providers，语义和错误处理都不对。
+ *
+ * ── 幂等
+ *   用 config.modelRefreshLastRun（YYYY-MM-DD）记录最近一次自动执行的日期，
+ *   与 task-scheduler.json 的 runs 同一思路：进程重启不会同一天重复刷。
+ *   写回 config 用 saveSettings，避免直接碰配置文件。
+ *
+ * ── 失败处理
+ *   上游个别渠道刷新失败不该让整轮失败 —— refreshAllModels 内部已经逐渠道
+ *   收集结果，这里只记日志。失败时**不写 lastRun**，让下一次 tick 重试。
+ */
+/**
+ * 模型刷新正在执行（防重入）。
+ *
+ * ── 为什么必须有（2026-11-18 审查 P1）
+ *   scheduler 是裸 setInterval(60_000)，`run()` 没有「上一轮还没跑完」的守卫；
+ *   而 refreshAllModels **串行扫全部渠道**，单渠道超时 20~30s，渠道一多一轮就
+ *   超过 60s。于是下一个 tick 时三道闸门全过（lastRun 还没写）→ 并发堆叠
+ *   多轮全量刷新，上游被打成筛子。手动「刷新上游」按钮也没有与定时互斥。
+ *
+ *   加一个模块级 in-flight 标志：这一轮没结束，下一轮直接跳过。
+ *   注意不能用「跳过并记账」的方式 —— 那种写法在慢成功路径下仍会重叠。
+ */
+let modelRefreshInFlight = false;
+
+/**
+ * 失败退避：连续失败时不要每分钟重试。
+ *
+ * ── 为什么要退避（同一轮审查）
+ *   原设计「全部失败不写 lastRun，下一分钟重试」在**瞬时**故障下是对的，
+ *   但两类**永久性**失败会被无限重试：①该渠道唯一账号被禁用（正是本次新加的
+ *   功能）→ 拿不到凭据 → ok:false；②unsupported 的内置渠道永远 skipped。
+ *   叠加起来就是「每分钟一次全量刷新 + 每分钟一条 failed task-log」，
+ *   task-log.jsonl 还没有轮转。实测最坏情况：一整天的日志风暴。
+ *
+ *   策略：连续失败 N 次后放弃当天（写 lastRun 消费配额），次日再试。
+ *   瞬时故障通常 1~2 次内恢复，不会误杀。
+ */
+const MODEL_REFRESH_MAX_ATTEMPTS = 3;
+let modelRefreshFailStreak = 0;
+
+async function runModelRefreshAutoTick(config, clock, ran) {
+  if (config.modelRefreshEnabled !== true) return;
+  const time = normalizeTaskTime(config.modelRefreshTime) || DEFAULT_MODEL_REFRESH_TIME;
+  if (clock.minutes < timeToMinutes(time)) return;
+  if (config.modelRefreshLastRun === clock.dateKey) return;
+  // 防重入：上一轮（可能超过一个 tick）还没结束
+  if (modelRefreshInFlight) return;
+
+  modelRefreshInFlight = true;
+  try {
+    const { refreshAllModels } = await import("./model-refresh-service.js");
+    const results = await refreshAllModels({});
+    // 「跳过」不算失败（unsupported 渠道本来就不支持动态刷新），
+    // 否则内置渠道多的部署会永远 okCount===0，天天进失败分支。
+    const attempted = results.filter((r) => r && !r.skipped);
+    const okCount = attempted.filter((r) => r.ok !== false).length;
+    const realFailed = attempted.filter((r) => r.ok === false);
+
+    const allFailed = attempted.length > 0 && okCount === 0;
+    if (allFailed) {
+      modelRefreshFailStreak += 1;
+      const giveUp = modelRefreshFailStreak >= MODEL_REFRESH_MAX_ATTEMPTS;
+      logWarn("tasks", `上游模型定时刷新全部失败（${realFailed.length} 个渠道），第 ${modelRefreshFailStreak}/${MODEL_REFRESH_MAX_ATTEMPTS} 次${giveUp ? "，今天不再重试" : "，稍后重试"}`);
+      await appendTaskLog({
+        trigger: "scheduled",
+        task: "modelRefresh",
+        status: "failed",
+        message: `计划 ${time} 触发，${realFailed.length} 个渠道全部失败（第 ${modelRefreshFailStreak} 次${giveUp ? "，已放弃今日" : ""}）：${realFailed.slice(0, 3).map((r) => r.provider).join(", ")}`,
+      });
+      if (giveUp) {
+        // 消费掉今天的配额，避免每分钟重试到午夜
+        const { saveSettings } = await import("./settings-service.js");
+        await saveSettings({ modelRefreshLastRun: clock.dateKey });
+        modelRefreshFailStreak = 0;
+      }
+      return;
+    }
+
+    modelRefreshFailStreak = 0;
+    const { saveSettings } = await import("./settings-service.js");
+    await saveSettings({ modelRefreshLastRun: clock.dateKey });
+    ran.push({ key: "modelRefresh", time, accounts: 0, providers: okCount });
+    await appendTaskLog({
+      trigger: "scheduled",
+      task: "modelRefresh",
+      status: "scheduled",
+      message: `计划 ${time} 触发，刷新 ${okCount} 个渠道${realFailed.length ? `（${realFailed.length} 个失败）` : ""}`,
+    });
+    logInfo("tasks", `上游模型定时刷新完成：${okCount} 个渠道成功${realFailed.length ? `，${realFailed.length} 个失败` : ""}`);
+  } catch (err) {
+    /**
+     * ★ 2026-11-18 审查补：catch 路径也要有放弃上限。
+     *
+     * per-channel 失败会进 results 不 throw，所以常规故障已被上面的退避覆盖；
+     * 但**持续性抛错**（accounts.json 结构损坏、磁盘故障导致 saveSettings 反复失败）
+     * 会每分钟重试 + 每分钟一条日志，没有当日上限。
+     * 这里复用同一计数器与上限：达到后消费当天配额，次日再试。
+     */
+    modelRefreshFailStreak += 1;
+    const giveUp = modelRefreshFailStreak >= MODEL_REFRESH_MAX_ATTEMPTS;
+    logWarn("tasks", `上游模型定时刷新失败（第 ${modelRefreshFailStreak}/${MODEL_REFRESH_MAX_ATTEMPTS} 次${giveUp ? "，今天不再重试" : ""}）：${err.message || err}`);
+    await appendTaskLog({
+      trigger: "scheduled",
+      task: "modelRefresh",
+      status: "failed",
+      message: `${err.message || String(err)}（第 ${modelRefreshFailStreak} 次${giveUp ? "，已放弃今日" : ""}）`,
+    });
+    if (giveUp) {
+      try {
+        const { saveSettings } = await import("./settings-service.js");
+        await saveSettings({ modelRefreshLastRun: clock.dateKey });
+      } catch (saveErr) {
+        // 连落盘都失败：记一条，但不再抛（否则 finally 之后的拒绝会被 setInterval 吞掉）
+        logWarn("tasks", `模型定时刷新放弃标记落盘失败：${saveErr.message || saveErr}`);
+      }
+      modelRefreshFailStreak = 0;
+    }
+  } finally {
+    modelRefreshInFlight = false;
+  }
+}
 
 /**
  * 后台调度器：每分钟检查计划；只有 autoTasks 有任一项开启时才执行。

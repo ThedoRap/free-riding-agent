@@ -561,13 +561,36 @@ async function toggleAccountEnabled(input) {
   const label = container?.querySelector(`[data-account-enable-label="${CSS.escape(id)}"]`);
   try {
     await apiPut(`/api/accounts/${id}`, { enabled: next });
-    // 只改本地这一行，不整页重绘：重绘会把用户展开的详情收起来
+    /**
+     * ★ 2026-11-18 修（用户报「我要禁用某个指定的账号好像无法禁用」）。
+     *
+     * 原实现只改 DOM（标签文字 / 行 class），**没有回写 state.accounts**。
+     * 后果：任何一次 paint()（切渠道、翻页、展开别的账号）都会拿旧的
+     * `a.enabled === true` 重新渲染 → 开关弹回「启用中」，用户以为没生效；
+     * 数据带里「启用 N / 已关闭 M」也一直不变。
+     *
+     * 现在先写回 state（paint 的数据源），再只更新受影响的那几处 DOM，
+     * 仍然不整页重绘 —— 整页重绘会把用户展开的详情收起来。
+     */
+    const target = state.accounts.find((a) => a.id === id);
+    if (target) target.enabled = next;
     if (label) {
       label.textContent = next ? "启用中" : "已关闭";
       label.classList.toggle("muted", !next);
     }
+    input.closest(".ctrl")?.setAttribute("title", next
+      ? "启用中：参与选号与轮换"
+      : "已关闭：不参与选号，不接任何请求");
     const row = container?.querySelector(`[data-account-row="${CSS.escape(id)}"]`);
     row?.classList.toggle("is-disabled", !next);
+    // 名称前的灰点也要跟着变，否则切渠道再回来会和行样式对不上
+    const nameEl = row?.querySelector(".acc-name");
+    if (nameEl) {
+      const dot = nameEl.querySelector(".acc-off-dot");
+      if (!next && !dot) nameEl.insertAdjacentHTML("afterbegin", '<span class="acc-off-dot" title="已关闭：不参与选号"></span>');
+      else if (next && dot) dot.remove();
+    }
+    refreshEnabledStrip();
     toast.success(next ? "已启用：该账号重新参与选号" : "已关闭：该账号不再接请求（凭据保留）");
   } catch (err) {
     // 失败要把开关拨回去，否则界面与后端不一致
@@ -576,6 +599,45 @@ async function toggleAccountEnabled(input) {
   } finally {
     input.disabled = false;
   }
+}
+
+/**
+ * 只重算数据带里的「账号 / 启用」两格。
+ *
+ * toggleAccountEnabled 刻意不整页重绘（会收起展开的详情），但「已关闭 N 个」
+ * 必须跟着变，否则用户改完看不到任何汇总反馈，会怀疑操作没生效。
+ *
+ * ── ★ 2026-11-18 审查修：口径必须与 dataStrip 调用处一致
+ *   dataStrip 收到的是 **visibleAccounts(state)**（当前渠道/筛选后的列表，
+ *   见 view() 里 `const list = visibleAccounts(state)` → `${dataStrip(list)}`）。
+ *   第一版这里用 `state.accounts`（全量）—— 于是在某个渠道 tab 下切开关时，
+ *   数据带会从「3 个账号 / 2 启用」瞬间跳成全局的「27 / 25」，与页头
+ *   「共 3 个账号」直接矛盾。修复前只是数字不动，修复后反而显示错值。
+ *
+ * ── 为什么按 label 文本定位而不是 cells[0]/cells[1]
+ *   下标依赖 dataStrip() 的格子顺序，顺序一变就静默写错格（且没有任何报错）。
+ *   按 `.strip__label` 的文案定位，新增/重排格子都不会张冠李戴。
+ */
+function refreshEnabledStrip() {
+  const strip = container?.querySelector(".strip");
+  if (!strip) return;
+  const list = visibleAccounts(state);          // 与 dataStrip 同源
+  const total = list.length;
+  const enabled = list.filter((a) => a.enabled !== false).length;
+  const famCount = new Set(list.map((a) => familyOf(a))).size;
+
+  const cellByLabel = (label) => [...strip.querySelectorAll(".strip__cell")]
+    .find((cell) => (cell.querySelector(".strip__label")?.textContent || "").trim() === label);
+  const setCell = (label, value, sub) => {
+    const cell = cellByLabel(label);
+    if (!cell) return;
+    const v = cell.querySelector(".strip__value");
+    const s = cell.querySelector(".strip__sub");
+    if (v) v.textContent = String(value);
+    if (s) { s.textContent = sub; s.title = sub; }
+  };
+  setCell("账号", total, `覆盖 ${famCount} 个渠道`);
+  setCell("启用", enabled, `已关闭 ${total - enabled}`);
 }
 
 // ════════════════════════════════════════════════════════════

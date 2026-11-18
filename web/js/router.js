@@ -52,7 +52,7 @@ const STYLE_OLD = "/assets/styles.css?v=20261109-ds1";
 //       .stats-trend-row（趋势与热力图并排）；热力图去掉 14px 上限改为铺满整行
 //     · 饼图卡改三列 + 饼图与图例上下排列（图例拿到整卡宽度）
 //     · .tag-primary：额度页主口径标记
-const STYLE_NEW = "/assets/app.css?v=20261118-3";
+const STYLE_NEW = "/assets/app.css?v=20261118-4";
 
 const ROUTES = {
   overview: {

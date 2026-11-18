@@ -22,7 +22,7 @@
  *   .bdg → .badge / .mdl-fold → .disclosure（新语言已内置 32px 高度）
  */
 
-import { apiGet, apiPost, errorMessage } from "../core/api.js";
+import { apiGet, apiPost, apiPut, errorMessage } from "../core/api.js";
 import { esc, copyText } from "../dom.js";
 import { toast } from "../toast.js";
 import { icon } from "../icons.js";
@@ -53,6 +53,10 @@ const state = {
   collapsedProviders: null,
   // ▲ 分组草稿字段（groupDraft/groupProvider/groupModel）已于 2026-11-18 移除：
   //   本页不再有分组写操作，唯一入口是分组管理页。
+  /** 上游模型定时刷新（2026-11-18）：服务端 /api/settings 的 modelRefresh* 字段 */
+  modelRefreshEnabled: false,
+  modelRefreshTime: "03:30",
+  modelRefreshLastRun: null,
 };
 
 let container = null;
@@ -323,6 +327,23 @@ function view() {
     <div class="page-head__actions">
       <button class="btn btn--md btn--ghost" type="button" data-fold-all="expand">全部展开</button>
       <button class="btn btn--md btn--ghost" type="button" data-fold-all="collapse">全部折叠</button>
+      ${/* ★ 2026-11-18：上游模型定时刷新（用户需求「能不能设置个时间每天定时刷新上游模型」）。
+             放在「刷新上游」左边：两者是同一件事的手动/自动两种触发方式，
+             放一起用户才知道「不点按钮也能每天自动刷」。
+             开关 + 时间由服务端 /api/settings 的 modelRefresh* 字段驱动。 */ ""}
+      <label class="auto-refresh" title="${state.modelRefreshEnabled
+        ? `每天 ${esc(state.modelRefreshTime)} 自动刷新全部渠道的上游模型${state.modelRefreshLastRun ? `（上次自动刷新：${esc(state.modelRefreshLastRun)}）` : ""}`
+        : "开启后每天在指定时间自动刷新上游模型"}">
+        <input type="checkbox" data-model-refresh-enabled ${state.modelRefreshEnabled ? "checked" : ""}>
+        <span>定时刷新</span>
+        <input class="input auto-refresh__time" type="time" data-model-refresh-time value="${esc(state.modelRefreshTime)}"
+          ${state.modelRefreshEnabled ? "" : "disabled"} aria-label="定时刷新时刻">
+        ${/* 「上次自动刷新」放在胶囊里而不是另起一行：它只在开启后才有意义，
+               塞进 title 又看不见。有值时显示日期，让用户能确认定时真的在跑。 */ ""}
+        ${state.modelRefreshEnabled && state.modelRefreshLastRun
+          ? `<span class="auto-refresh__hint" title="最近一次自动刷新上游模型的日期">上次 ${esc(state.modelRefreshLastRun.slice(5))}</span>`
+          : ""}
+      </label>
       <button class="btn btn--md btn--primary" type="button" data-refresh-models>${icon("refresh", 12)} 刷新上游</button>
     </div>
   </header>
@@ -386,12 +407,19 @@ function paint() {
 
 async function load() {
   try {
-    const [data, groupsData] = await Promise.all([
+    const [data, groupsData, settings] = await Promise.all([
       apiGet("/api/models"),
       apiGet("/api/groups").catch(() => ({ groups: [] })),
+      // 定时刷新的开关/时间存在 settings 里；取不到就保持默认（关、03:30）
+      apiGet("/api/settings").catch(() => null),
     ]);
     state.data = data;
     state.groups = groupsData?.groups || [];
+    if (settings) {
+      state.modelRefreshEnabled = settings.modelRefreshEnabled === true;
+      state.modelRefreshTime = settings.modelRefreshTime || "03:30";
+      state.modelRefreshLastRun = settings.modelRefreshLastRun || null;
+    }
     state.loading = false;
     state.error = null;
   } catch (err) {
@@ -405,6 +433,32 @@ async function load() {
  * 保留这段说明是为了让后来者看到「这里曾有第二套 CRUD」以及为什么删掉
  * （见 groupPanel 上方的注释）。数据仍读 /api/groups，只是只读展示。
  */
+
+/**
+ * 保存「上游模型定时刷新」的两个字段（2026-11-18）。
+ *
+ * 只 PUT 变化的那个字段，避免把另一项覆盖成旧值（两个控件可能先后触发）。
+ * 成功后同步 state 并重绘，让「定时刷新」胶囊的提示文案立刻更新。
+ */
+async function saveModelRefresh(patch) {
+  try {
+    await apiPut("/api/settings", patch);
+    if (patch.modelRefreshEnabled !== undefined) state.modelRefreshEnabled = patch.modelRefreshEnabled;
+    if (patch.modelRefreshTime !== undefined) state.modelRefreshTime = patch.modelRefreshTime;
+    paint();
+    if (patch.modelRefreshEnabled !== undefined) {
+      toast.success(patch.modelRefreshEnabled
+        ? `已开启：每天 ${state.modelRefreshTime} 自动刷新上游模型`
+        : "已关闭定时刷新");
+    } else {
+      toast.success(`定时刷新时间已改为每天 ${state.modelRefreshTime}`);
+    }
+  } catch (err) {
+    toast.error(errorMessage(err));
+    // 失败要把控件拨回真实状态
+    paint();
+  }
+}
 
 function showRefreshResults(results) {
   if (!results.length) {
@@ -562,10 +616,19 @@ export async function render(target) {
     //   页头有「去分组管理」链接。原因见 groupPanel 上方注释。
   }, sig);
 
-  target.addEventListener("change", (e) => {
+  target.addEventListener("change", async (e) => {
     if (e.target.id === "model-sort") {
       state.sortBy = e.target.value || "default";
       paint();
+      return;
+    }
+    // ★ 2026-11-18：定时刷新开关 / 时间
+    if (e.target.dataset.modelRefreshEnabled !== undefined) {
+      await saveModelRefresh({ modelRefreshEnabled: e.target.checked });
+      return;
+    }
+    if (e.target.dataset.modelRefreshTime !== undefined) {
+      await saveModelRefresh({ modelRefreshTime: e.target.value });
       return;
     }
   }, sig);

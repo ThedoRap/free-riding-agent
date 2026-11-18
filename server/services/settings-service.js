@@ -10,6 +10,8 @@ import { MAX_PURGE_INJECT_CHARS } from "../../rtk/purge.js";
 import { setSystemLogRetentionHours } from "../../gateway/logbuf.js";
 
 const DEFAULT_SYSTEM_LOG_RETENTION_HOURS = 24;
+/** 上游模型定时刷新的默认时刻：凌晨 3:30，避开 00:10~01:30 的签到高峰。 */
+export const DEFAULT_MODEL_REFRESH_TIME = "03:30";
 /** 复读重试上限：再多也不划算（每次重试都是一次真实上游消耗）。 */
 export const MAX_LOOP_RETRY_COUNT = 2;
 
@@ -116,6 +118,10 @@ export async function getSettings() {
     // 由 TASK_KEYS 派生：新增任务不必再改这里（见 normalizeAutoTasks 的说明）
     autoTasks: normalizeAutoTasks(autoTasks),
     autoTaskTimes,
+    // 上游模型定时刷新（2026-11-18）：与 autoTasks 分开，因为它是全局操作而非按账号任务
+    modelRefreshEnabled: config.modelRefreshEnabled === true,
+    modelRefreshTime: normalizeTaskTime(config.modelRefreshTime) || DEFAULT_MODEL_REFRESH_TIME,
+    modelRefreshLastRun: typeof config.modelRefreshLastRun === "string" ? config.modelRefreshLastRun : null,
     panelAuth: {
       enabled: Boolean(config.panelAuth?.enabled),
       username: config.panelAuth?.username || "admin",
@@ -270,6 +276,44 @@ export async function saveSettings(patch) {
       times[key] = time;
     }
     next.autoTaskTimes = times;
+  }
+
+  /**
+   * 上游模型定时刷新（2026-11-18 新增）。
+   *
+   * ── 为什么不复用 autoTasks
+   *   `autoTasks` 的每个任务都是**按 provider 遍历账号**执行的（签到、领积分…），
+   *   而刷新模型是**全局操作**（refreshAllModels 扫所有渠道），没有账号维度。
+   *   塞进 TASK_DEFINITIONS 会让 runAllTasks 拿一个空 providers 去跑，语义错位。
+   *
+   * ── 字段
+   *   modelRefreshEnabled  boolean  开关（默认关，避免用户不知情时打上游）
+   *   modelRefreshTime     "HH:MM"  每天的执行时刻（默认 03:30，避开签到高峰）
+   *   modelRefreshLastRun  "YYYY-MM-DD"  最近一次自动执行的日期，由调度器写
+   *                                      （防进程重启后同一天重复刷）
+   */
+  if (patch.modelRefreshEnabled !== undefined) {
+    next.modelRefreshEnabled = patch.modelRefreshEnabled === true;
+  }
+  if (patch.modelRefreshTime !== undefined) {
+    const time = normalizeTaskTime(patch.modelRefreshTime);
+    if (!time) {
+      const err = new Error("modelRefreshTime 必须是 HH:MM");
+      err.code = "validation_failed";
+      throw err;
+    }
+    next.modelRefreshTime = time;
+  }
+  // modelRefreshLastRun 由调度器内部写入（不是用户配置项），
+  // 但仍要走 saveSettings 以便统一落盘与锁；只接受 YYYY-MM-DD。
+  if (patch.modelRefreshLastRun !== undefined) {
+    const v = patch.modelRefreshLastRun;
+    if (v !== null && !/^\d{4}-\d{2}-\d{2}$/.test(String(v))) {
+      const err = new Error("modelRefreshLastRun 必须是 YYYY-MM-DD 或 null");
+      err.code = "validation_failed";
+      throw err;
+    }
+    next.modelRefreshLastRun = v === null ? null : String(v);
   }
 
   if (patch.panelAuth !== undefined && patch.panelAuth !== null) {
