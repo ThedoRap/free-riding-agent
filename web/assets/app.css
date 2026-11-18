@@ -1735,6 +1735,22 @@ body.nav-open { overflow: hidden; }
 .acc-sub { font-size: var(--font-xs); color: var(--color-ink-3); line-height: 1.3; }
 .acc-fam { color: var(--color-ink-2); white-space: nowrap; }
 
+/* ★ 2026-11-18：已关闭账号的行标识。
+   没有它时「关掉的账号」和「正常账号」长得完全一样，只能展开详情看开关 ——
+   关掉一批账号后完全看不出哪几个是关的（数据带只给总数）。
+   做法：整行降透明度（仍可读可点）+ 名称前加一个小灰点。 */
+tr.is-disabled > td { opacity: 0.55; }
+tr.is-disabled:hover > td { opacity: 0.8; }
+.acc-off-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-right: var(--space-1);
+  border-radius: var(--radius-pill);
+  background: var(--color-ink-4);
+  vertical-align: middle;
+}
+
 /* 额度条：56px 宽 + 百分比数字 */
 .meter-row { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-2); }
 .meter { width: 56px; height: 6px; border-radius: var(--radius-pill); background: var(--color-bg-soft); overflow: hidden; flex: 0 0 auto; }

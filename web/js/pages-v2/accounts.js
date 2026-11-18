@@ -542,6 +542,42 @@ async function bindIp(id, ip) {
   }
 }
 
+/**
+ * 启用 / 关闭单个账号（2026-11-18）。
+ *
+ * ── 为什么需要（用户报「账号管理能不能整个启用关闭某个账号」）
+ *   后端 `updateAccount` 从第一天就支持 `patch.enabled`，账号数据带里也在统计
+ *   「启用 N / 已关闭 M」，但界面上从来没有开关 —— 只能删掉再重新登录，
+ *   或者去改 accounts.json。这是「数据与统计都有、就差一个入口」的典型缺口。
+ *
+ * ── 关闭的语义（与 listEnabledAccounts 对齐）
+ *   关掉后该账号不参与选号、不接请求，但**保留凭据与额度数据**：
+ *   再打开就立刻可用，不需要重新登录。这和「删除」是两件事。
+ */
+async function toggleAccountEnabled(input) {
+  const id = input.dataset.accountEnable;
+  const next = input.checked;
+  input.disabled = true;
+  const label = container?.querySelector(`[data-account-enable-label="${CSS.escape(id)}"]`);
+  try {
+    await apiPut(`/api/accounts/${id}`, { enabled: next });
+    // 只改本地这一行，不整页重绘：重绘会把用户展开的详情收起来
+    if (label) {
+      label.textContent = next ? "启用中" : "已关闭";
+      label.classList.toggle("muted", !next);
+    }
+    const row = container?.querySelector(`[data-account-row="${CSS.escape(id)}"]`);
+    row?.classList.toggle("is-disabled", !next);
+    toast.success(next ? "已启用：该账号重新参与选号" : "已关闭：该账号不再接请求（凭据保留）");
+  } catch (err) {
+    // 失败要把开关拨回去，否则界面与后端不一致
+    input.checked = !next;
+    toast.error(errorMessage(err));
+  } finally {
+    input.disabled = false;
+  }
+}
+
 // ════════════════════════════════════════════════════════════
 // 任务面板（C2b-3，从旧 taskPanel L1595-1640 搬）
 // ════════════════════════════════════════════════════════════
@@ -1143,10 +1179,13 @@ function chips(s) {
 function channelTabs(s) {
   const cfg = FAMILIES[s.activeFamily];
   if (!cfg || cfg.channels.length <= 1) return "";
+  // ★ 高亮必须与 visibleAccounts 用**同一个**兜底值，否则会出现
+  //   「列表有账号、但没有任何标签高亮」的错位（activeProvider 还是 null）。
+  const active = s.activeProvider || defaultChannelOf(s.activeFamily, s.accounts);
   return `<div class="row" style="gap:var(--space-2)" role="tablist">
     ${cfg.channels.map((c) => {
       const n = s.accounts.filter((a) => a.provider === c.provider).length;
-      const on = c.provider === s.activeProvider;
+      const on = c.provider === active;
       return `<button class="chip${on ? " is-on" : ""}" type="button" role="tab" aria-selected="${on}" data-channel-tab="${esc(c.provider)}">
         <span class="chip__count">${n}</span><span>${esc(c.label)}</span>
       </button>`;
@@ -1187,6 +1226,18 @@ function detailControls(a, s) {
     </label>` : "";
 
   return `<div class="acc-detail__controls">
+    ${/* ★ 2026-11-18：启用开关（用户报「账号管理能不能整个启用关闭某个账号」）。
+           后端 PUT /api/accounts/:id 早就支持 { enabled }，前端一直没有入口 ——
+           数据带里甚至已在统计「已关闭 N 个」，却没有办法去关。
+           关掉后该账号被 listEnabledAccounts 过滤，不再参与选号、不接请求。 */ ""}
+    <label class="ctrl" title="${a.enabled === false ? "已关闭：不参与选号，不接任何请求" : "启用中：参与选号与轮换"}">
+      <span class="ctrl__k">状态</span>
+      <span class="switch">
+        <input type="checkbox" data-account-enable="${esc(a.id)}" ${a.enabled === false ? "" : "checked"}>
+        <span class="switch__track"></span>
+      </span>
+      <span class="tiny ${a.enabled === false ? "muted" : ""}" data-account-enable-label="${esc(a.id)}">${a.enabled === false ? "已关闭" : "启用中"}</span>
+    </label>
     <label class="ctrl"><span class="ctrl__k">中继</span>
       <select class="select ctrl__select" data-bind-relay="${esc(a.id)}" style="max-width:190px">${relayOpts}</select>
     </label>
@@ -1292,9 +1343,12 @@ function accountRow(a, s) {
   const pct = usagePercent(a, s);
   const q = quotaForAccount(a, s);
 
-  const mainRow = `<tr class="is-clickable${open ? " is-active" : ""}" data-account-row="${esc(a.id)}" data-account-toggle="${esc(a.id)}" aria-expanded="${open}">
+  // ★ 2026-11-18：已关闭的账号行加 is-disabled（整行降透明度 + 名称前置灰点），
+  //   否则「关掉的账号」和「正常账号」长得一样，只能靠展开详情看开关状态。
+  const disabled = a.enabled === false;
+  const mainRow = `<tr class="is-clickable${open ? " is-active" : ""}${disabled ? " is-disabled" : ""}" data-account-row="${esc(a.id)}" data-account-toggle="${esc(a.id)}" aria-expanded="${open}">
     <td>
-      <div class="acc-name">${esc(a.label) || "未命名账号"}</div>
+      <div class="acc-name">${disabled ? '<span class="acc-off-dot" title="已关闭：不参与选号"></span>' : ""}${esc(a.label) || "未命名账号"}</div>
       <div class="acc-sub">${esc(meta?.label || a.providerLabel || a.provider)}${a.accessTokenTail ? ` · <span class="num">${esc(a.accessTokenTail)}</span>` : ""}</div>
     </td>
     <td class="acc-fam">${esc(familyLabel(fam))}</td>
@@ -1349,13 +1403,42 @@ function pager(page, totalPages, total) {
   </div>`;
 }
 
+/**
+ * 多 provider 渠道（codebuddy 的国内版/国际版、zcode 的 5 个供应商等）默认选中哪个。
+ *
+ * ── 为什么需要（用户报「比如 codebuddy 他不是有国内版跟国际版吗
+ *   默认选择第一个国际版 不然我点进去没账号啊」）
+ *   `state.activeProvider` 初始是 `null`，切渠道时也被重置成 `null`，
+ *   而 visibleAccounts 的判据是 `a.provider === s.activeProvider` ——
+ *   `null` 不等于任何 provider，于是**所有多 provider 渠道点进去都是空列表**。
+ *   用户看到的「没账号」不是数据丢了，是筛选把全部账号都排除了。
+ *
+ * ── 选谁
+ *   优先「**真的还有账号**」的那个 provider，而不是机械取渠道数组第一个：
+ *     · codebuddy 数组顺序是 [国内版, 国际版]，但账号可能只在国际版 →
+ *       取国内版会让用户继续看到空列表（等于没修）；
+ *     · 账号全在该渠道下唯一的 provider 时，取哪个都一样。
+ *   多个都有账号时按 `cfg.channels` 的声明顺序（面板上从左到右的显示顺序），
+ *   行为可预测。一个都没有时退回第一个，让标签高亮与列表（空）保持一致。
+ */
+function defaultChannelOf(family, accounts = []) {
+  const cfg = FAMILIES[family];
+  const channels = cfg?.channels || [];
+  if (channels.length === 0) return null;
+  const withAccounts = channels.find((c) => accounts.some((a) => a.provider === c.provider));
+  return (withAccounts || channels[0]).provider;
+}
+
 /** 当前筛选下的账号列表（view 与 revealNewAccounts 共用，避免两处口径漂移） */
 function visibleAccounts(s) {
   if (s.activeFamily === "__all__") return s.accounts;
   const cfg = FAMILIES[s.activeFamily];
+  // ★ 2026-11-18：多 provider 渠道在 activeProvider 为空时按「有账号的那个」兜底，
+  //   不再把整个列表过滤空（见 defaultChannelOf 的注释）。
+  const provider = s.activeProvider || defaultChannelOf(s.activeFamily, s.accounts);
   return s.accounts.filter(
     (a) => familyOf(a) === s.activeFamily
-      && (!cfg?.channels?.length || cfg.channels.length <= 1 || a.provider === s.activeProvider),
+      && (!cfg?.channels?.length || cfg.channels.length <= 1 || a.provider === provider),
   );
 }
 
@@ -1531,6 +1614,9 @@ export async function render(target) {
 
       const plan = e.target.closest("[data-opencode-plan]");
       if (plan) { await saveOpencodePlan(plan.dataset.opencodePlan, plan.value, plan); return; }
+      // ★ 2026-11-18：账号启用 / 关闭（详情控件区的 switch）
+      const enableToggle = e.target.closest("[data-account-enable]");
+      if (enableToggle) { await toggleAccountEnabled(enableToggle); return; }
       const relay = e.target.closest("[data-bind-relay]");
       if (relay) { await bindRelay(relay.dataset.bindRelay, relay.value); return; }
       const ipSel = e.target.closest("[data-bind-ip-select]");
