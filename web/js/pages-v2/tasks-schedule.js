@@ -78,7 +78,7 @@ function scheduleRow(task) {
       : /* ★ 历史口径③：不写内联 min-height ——
            原内联值 32px 优先级高于任何选择器，让移动端 44px 规则完全失效。 */
         `<input class="input" type="time" data-schedule-time="${esc(task.key)}" value="${esc(task.time)}" aria-label="${esc(task.label)}执行时间" style="width:118px">`}</td>
-    <td class="tiny muted mono">${esc(task.lastRun || "—")}</td>
+    <td class="tiny muted mono col-num">${esc(task.lastRun || "—")}</td>
     <td class="col-num">
       <button class="btn btn--sm btn--ghost" type="button" data-schedule-run="${esc(task.key)}" title="立即执行（不受计划时间限制）">${icon("sparkles", 12)} 立即执行</button>
     </td>

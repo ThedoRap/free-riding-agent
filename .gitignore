@@ -37,6 +37,11 @@ web-test/
 captcha-189.mjs
 probe-*.mjs
 check-*.mjs
+# ★ 例外（2026-11-18）：这是 CI 必须能跑的护栏，被上面那条规则一并忽略 →
+#   clone 出来的仓库没有它，check-regression 的 guards-tracked 永远红灯，
+#   而 AGENTS.md 又要求「护栏全绿才能部署」，等于流程自锁。
+#   只放行这一个具体文件，不放开整个 check-*.mjs 家族。
+!scripts/check-purge-effectiveness.mjs
 
 # 部署 / 运维脚本
 ssh-*.mjs

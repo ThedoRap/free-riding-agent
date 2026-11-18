@@ -5,31 +5,33 @@
  *    无 xterm / 无行流渲染 / 无前端 SSE。system-logs 才是终端型，在 console-pages.js）
  *
  * ── 从旧实现逐函数搬（语义不变，只换 store → 本地 state）
- *   presetRange       L110-128   今天的日期快捷区间
- *   statusClass       L130-136   2xx / 4xx / 5xx / other
- *   statusBadge       L138-143
- *   keyLabel          L145-150   调用方 key 展示
- *   accountLabel      L152-163
- *   genMsOf           L165-183  ★ 三条守卫（生成段可计算性）
- *   speedOf           L201-211  ★ 生成段口径优先，算不出时回退总体吞吐
- *   speedIsFallback   L213-215  ★ 该行是否用的回退口径（渲染层据此加 ~）
- *   fmtSpeed          L217-221
- *   fmtDuration       L223-228  ★ 秒/毫秒自适应
- *   fmtNum            L230-235
- *   statsCard         L237-244
- *   fmtRate           L246-249
- *   rowHtml           L251-297  ★ 表格行（速度列 / 耗时两行 / 错误列 title+ellipsis）
- *   tallyRows         L299-324  ★ 加权平均速度（含回退标记）
- *   usageSection      L264-435  数据带 7 格 + 筛选行 + 3 饼图 + 明细表 + 历史趋势 + 热力图
- *   logsFilterBar     L438-468
- *   providerLabelOf   L479-488  三种粒度 id 依次试
- *   providerNameOf    L494-499
- *   pieChart          L515-589  ★ SVG 手绘环形图（不引图表库）
- *   totalPages/pageList/pagerHtml L591-631
- *   familyTabs        L650-692  按请求量降序，前 8 个 + 「更多」下拉
- *   view              L694-733
- *   refresh           L735-773  ★ 三个请求共用一份 filterParams（口径一致）
- *   syncAutoTimer     L871-884  15 秒静默刷新
+ * ── 函数地图（按出现顺序；★ = 有历史修复，改动前先读函数内注释）
+ *   presetRange        今天的日期快捷区间
+ *   statusClass        2xx / 4xx / 5xx / other
+ *   statusBadge
+ *   keyLabel           调用方 key 展示
+ *   accountLabel
+ *   genMsOf            ★ 四条守卫（生成段可计算性：缺字段 / gen<=0 / gen<50ms / 速度>500）
+ *   speedOf            ★ 生成段口径优先，算不出时回退总体吞吐
+ *   speedIsFallback    ★ 该行是否用的回退口径（渲染层据此加 ~）
+ *   fmtSpeed
+ *   fmtDuration        ★ 秒/毫秒自适应
+ *   fmtNum
+ *   statsCard
+ *   fmtRate
+ *   rowHtml            ★ 表格行（速度列 / 耗时两行 / 错误列 title+ellipsis / col-num 对齐）
+ *   tallyRows          ★ 加权平均速度（含回退标记）
+ *   buildHeatGrid      ★ 365 天热力图几何与分档（周对齐 + 唯一值排名）
+ *   usageSection       数据带 7 格 + 筛选行 + 3 饼图 + 明细表 + 历史趋势 + 热力图
+ *   logsFilterBar
+ *   providerLabelOf    三种粒度 id 依次试
+ *   providerNameOf
+ *   pieChart           ★ SVG 手绘环形图（不引图表库）
+ *   totalPages / pageList / pagerHtml
+ *   familyTabs         按请求量降序，前 8 个 + 「更多」下拉
+ *   view
+ *   filterParams       ★ 列表/统计/报表共用同一份（口径一致的前提）
+ *   syncAutoTimer      15 秒静默刷新
  *
  * ── 3 个端点
  *   GET /api/logs?limit&offset&family&group&keyId&statusClass&model&from&to
@@ -53,6 +55,53 @@ import {
 const PAGE_SIZES = [50, 100, 200];
 /** 速度守卫：生成时长 < 50ms 时首包抖动主导，不计算（与后端 gateway/request-log.js 同口径） */
 const SPEED_MIN_GEN_MS = 50;
+/**
+ * 速度上限：超过这个值说明「生成段」不可信，退回总体吞吐。
+ *
+ * ── 为什么需要（用户报「速度有时候显示 7000 t/s」）
+ *   取样：`GET /api/logs?limit=200&offset=0`（生产网关 2026-11-18 05:36 前后
+ *   最近 200 条）。该批次里 `lat - ttfb >= 50ms` 的样本有 49 条算出 > 500 t/s，
+ *   最高 21278 t/s。（分布属于那次取样，不是长期统计；复核请用同一份日志重跑。）
+ *   逐条看过原始数据后确认根因：
+ *
+ *     out=227 lat=5205 ttfb=5109 → gen=96ms → 2364 t/s
+ *     promptTokens=783577 cachedTokens=783488（缓存命中 99.99%）
+ *
+ *   不是数据错：ttfb 那 5.1 秒几乎全花在 78 万 token 的 prefill 上，
+ *   上游随后把 227 个 token **一次性**塞进少数几个 chunk 发完（96ms）。
+ *   于是 ct/(lat-ttfb) 数学上成立，但它测的是「最后一个 chunk 的到达间隔」，
+ *   不是逐 token 的生成速率 —— 对一个用户问「这个渠道多快」毫无意义。
+ *
+ *   gen < 50ms 的旧守卫拦不住这类：96ms 远大于 50ms。
+ *   按输出量分桶统计也证实了这一点（各桶虚高比例相近），
+ *   所以判据只能是「算出来的值在物理上不可能」而不是「样本多小」。
+ *
+ * ── 为什么取 500
+ *   主流推理服务单流稳态输出普遍在 20~150 t/s；本地小模型极限约 300 t/s。
+ *   超过 500 t/s 的单流基本都来自「一次性吐完」，不是真实吞吐。
+ *   这类样本退回总体吞吐（ct/lat），数值偏低但与相对快慢仍然可比。
+ */
+const SPEED_MAX_PLAUSIBLE = 500;
+
+/**
+ * ★ 四条守卫（与后端逐条对齐，任一条不满足都返回 null → 走总体吞吐回退）：
+ *   ① completionTokens / latencyMs / ttfbMs 任一缺失（上游不报 usage）
+ *   ② latencyMs - ttfbMs <= 0（样本异常，会算出负速度）
+ *   ③ 生成时长 < 50ms（首包抖动主导，实测 out=5/gen=10ms 会得出 500 tok/s 的虚高值）
+ *   ④ 算出的速度 > 500 t/s（上游一次性吐完，见 SPEED_MAX_PLAUSIBLE）
+ */
+function genMsOf(row) {
+  const ct = Number(row?.completionTokens);
+  const lat = Number(row?.latencyMs);
+  const ttfb = Number(row?.ttfbMs);
+  if (!Number.isFinite(ct) || ct <= 0) return null;
+  if (!Number.isFinite(lat) || !Number.isFinite(ttfb)) return null;
+  const gen = lat - ttfb;
+  if (!Number.isFinite(gen) || gen <= 0 || gen < SPEED_MIN_GEN_MS) return null;
+  // ④ 物理上限：一次性吐完的样本退回总体吞吐
+  if ((ct / gen) * 1000 > SPEED_MAX_PLAUSIBLE) return null;
+  return gen;
+}
 /** 渠道标签最多平铺 8 个，其余收进「更多」下拉 */
 const VISIBLE_TABS = 8;
 
@@ -184,23 +233,6 @@ function accountLabel(row) {
 }
 
 /**
- * ★ 三条守卫（与后端逐条对齐，任一条不满足都返回 null → 走总体吞吐回退）：
- *   ① completionTokens / latencyMs / ttfbMs 任一缺失（上游不报 usage）
- *   ② latencyMs - ttfbMs <= 0（样本异常，会算出负速度）
- *   ③ 生成时长 < 50ms（首包抖动主导，实测 out=5/gen=10ms 会得出 500 tok/s 的虚高值）
- */
-function genMsOf(row) {
-  const ct = row?.completionTokens;
-  const lat = row?.latencyMs;
-  const ttfb = row?.ttfbMs;
-  if (ct == null || lat == null || ttfb == null) return null;
-  const gen = Number(lat) - Number(ttfb);
-  if (!Number.isFinite(gen) || gen <= 0 || gen < SPEED_MIN_GEN_MS) return null;
-  if (!Number.isFinite(Number(ct)) || Number(ct) <= 0) return null;
-  return gen;
-}
-
-/**
  * ★ 输出速度（tok/s）。
  *
  * ── 两种口径，优先「纯生成速度」
@@ -308,15 +340,17 @@ function rowHtml(row) {
     </td>
     <td class="mono tiny">${esc(row.relayId ? String(row.relayId).slice(0, 12) : "直连")}${row.relayIp ? `<div class="muted">${esc(row.relayIp)}</div>` : ""}</td>
     <td>${statusBadge(row.status)}</td>
-    ${/* ★ 耗时列两行：主行总耗时 + 副行首字节（历史修复 ⑤） */ ""}
-    <td class="mono tiny">${esc(fmtDuration(row.latencyMs))}<div class="muted" style="font-size:9.5px">首字 ${esc(fmtDuration(row.ttfbMs))}</div></td>
-    <td class="mono tiny logs-speed" title="${speed == null
-      ? "无足够数据（缺 usage / 首字节，或生成时长过短）"
+    ${/* ★ 耗时列两行：主行总耗时 + 副行首字节（历史修复 ⑤）。
+         col-num 必须与表头一致（表头「耗时/速度/tokens」都是 col-num 右对齐）；
+         此前只有表头带、单元格没带 → 表头右对齐、内容左对齐，整块看起来错位。 */ ""}
+    <td class="mono tiny col-num">${esc(fmtDuration(row.latencyMs))}<div class="muted" style="font-size:9.5px">首字 ${esc(fmtDuration(row.ttfbMs))}</div></td>
+    <td class="mono tiny logs-speed col-num" title="${speed == null
+      ? "无足够数据（缺 usage / 首字节，生成时长过短，或上游一次性吐完导致速度超出物理上限）"
       : speedIsFallback(row)
         // ★ 回退口径必须显式说明，否则用户会把两种含义不同的数字放在一起比
         ? `含首包等待的总体吞吐（${esc(fmtDuration(row.latencyMs))} 总耗时）：上游一次性吐完整段响应，无法拆分生成段`
         : `${esc(fmtDuration(genMsOf(row)))} 生成 ${esc(row.completionTokens)} tokens`}">${speedIsFallback(row) ? '<span class="muted">~</span>' : ""}${esc(fmtSpeed(speed))}${speed == null ? "" : '<span class="muted" style="font-size:9.5px"> t/s</span>'}</td>
-    <td class="mono tiny">${row.promptTokens != null || row.completionTokens != null
+    <td class="mono tiny col-num">${row.promptTokens != null || row.completionTokens != null
       ? `${esc(row.promptTokens ?? "—")} / ${esc(row.completionTokens ?? "—")}${
           Number(row.cachedTokens) > 0 ? `<div class="muted" style="font-size:9.5px">缓存 ${esc(fmtNum(row.cachedTokens))}</div>` : ""
         }`
@@ -341,7 +375,7 @@ function tallyRows(list, nameOf) {
       <td class="mono">${fmtNum(item.failed)}</td>
       <td class="mono">${fmtNum(item.promptTokens)}</td>
       <td class="mono">${fmtNum(item.completionTokens)}</td>
-      <td class="mono" title="${item.speedSamples
+      <td class="mono col-num" title="${item.speedSamples
         ? `${esc(item.speedSamples)} 条样本的加权平均${item.speedFallback ? "（含首包等待的总体吞吐：该组样本全部是上游一次性吐完，无法拆分生成段）" : ""}`
         : "没有可参与计算的样本"}">${item.speedFallback ? '<span class="muted">~</span>' : ""}${esc(fmtSpeed(item.tokensPerSec))}${item.tokensPerSec == null ? "" : '<span class="muted" style="font-size:9.5px"> t/s</span>'}</td>
       <td class="mono">${fmtNum(item.cachedTokens)}</td>

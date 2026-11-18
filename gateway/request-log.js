@@ -750,7 +750,7 @@ function pickDisplayName(names) {
  *   排除首字节 122.59 tok/s，含首字节 18.02 tok/s —— 差 6.8 倍。
  * 两种口径的全量平均差 51%（模拟 12 条样本），所以只能取排除首字节的那种。
  *
- * ── 三条守卫（缺一条就会算出荒谬值）──────────────────────
+ * ── 五道守卫（缺一条就会算出荒谬值）──────────────────────
  *   ① completionTokens 缺失（上游不报 usage）→ 不计入
  *      （生产 20 万条里 1351 条，占 0.68%）
  *   ② latencyMs / ttfbMs 缺失 → 不计入
@@ -758,6 +758,8 @@ function pickDisplayName(names) {
  *      若不过滤会算出负速度（实测 ttfb 超 latency 100ms 时得 -1000 tok/s）
  *   ④ 生成时长 < 50ms（首包抖动主导）→ 不计入
  *      实测 out=5 / gen=10ms → 500 tok/s，虚高十倍
+ *   ⑤ 算出的速度 > 500 t/s（上游一次性吐完）→ 不计入，走总体吞吐回退
+ *      详见下方 SPEED_MAX_PLAUSIBLE 的注释
  *
  * ── 为什么聚合用加权平均而不是算术平均 ───────────────────
  * 算术平均会让「一次 1 token 的极短请求」和「一次 1 万 token 的长请求」等权，
@@ -768,16 +770,50 @@ function pickDisplayName(names) {
  * 所以这里累加「总 completionTokens」与「总 genMs」，最后一次性相除。
  */
 const SPEED_MIN_GEN_MS = 50;
+/**
+ * 速度物理上限：超过就判为「上游一次性吐完」，退回总体吞吐。
+ *
+ * ── 为什么加（2026-11-18，用户报「速度有时候显示 7000 t/s」）
+ *   取样：`GET /api/logs?limit=200&offset=0`（生产网关，2026-11-18 05:36 前后
+ *   的最近 200 条记录）。复算方式：对每条取 ct/(lat-ttfb)*1000。
+ *   该批次里 gen >= 50ms 的样本，有 49 条算出 > 500 t/s，最高 21278。
+ *   （这两个数是**当时那 200 条的分布**，不是长期统计；要复核请用同一份
+ *   日志重跑上面的公式。）
+ *
+ *   逐条查原始数据后确认不是脏数据，而是口径失效：
+ *     out=227 lat=5205 ttfb=5109 gen=96 → 2364 t/s
+ *     promptTokens=783577 cachedTokens=783488（缓存命中 99.99%）
+ *   ⚠ 这条样本与用户截图里那行（2364.6 t/s）逐字吻合；另一条
+ *     out=1298 lat=4907 ttfb=4846 复算得 21278.7，与上面的「最高」一致。
+ *   ttfb 那 5.1 秒几乎全花在 78 万 token 的 prefill 上，上游随后把 227 个
+ *   token 一次性塞进少数 chunk 发完（96ms）。ct/(lat-ttfb) 于是测的是
+ *   「最后一个 chunk 的到达间隔」，不是逐 token 生成速率。
+ *   按输出量分桶统计虚高比例相近 → 判据只能是「值在物理上不可能」。
+ *
+ *   主流服务单流稳态 20~150 t/s，本地小模型极限约 300；500 以上基本都是
+ *   一次吐完。这类样本退回总体吞吐（ct/lat），偏低但相对快慢仍可比。
+ *
+ * ── 已知边界（2026-11-18 审查提出）
+ *   回退口径本身**没有上限**。若将来接入真的能跑 500~2000 t/s 的渠道
+ *   （Cerebras / Groq 这类），它们会整体被判成「一次性吐完」而降级到总体吞吐，
+ *   数值仍然诚实（带 ~ 标记），只是不再反映该渠道的真实优势。
+ *   届时需要按渠道配置白名单，而不是继续抬高全局阈值。
+ *
+ * ⚠ 前端 web/js/pages-v2/logs.js 的 genMsOf 必须与此保持一致。
+ */
+const SPEED_MAX_PLAUSIBLE = 500;
 
 /** 单条记录的可计算性判定：返回 genMs 或 null。前后端必须用同一套判定。 */
 export function generationMs(row) {
-  const ct = row?.completionTokens;
-  const lat = row?.latencyMs;
-  const ttfb = row?.ttfbMs;
-  if (ct == null || lat == null || ttfb == null) return null;
-  const gen = Number(lat) - Number(ttfb);
+  const ct = Number(row?.completionTokens);
+  const lat = Number(row?.latencyMs);
+  const ttfb = Number(row?.ttfbMs);
+  if (!Number.isFinite(ct) || ct <= 0) return null;
+  if (!Number.isFinite(lat) || !Number.isFinite(ttfb)) return null;
+  const gen = lat - ttfb;
   if (!Number.isFinite(gen) || gen <= 0 || gen < SPEED_MIN_GEN_MS) return null;
-  if (!Number.isFinite(Number(ct)) || Number(ct) <= 0) return null;
+  // 物理上限：一次性吐完的样本走回退口径
+  if ((ct / gen) * 1000 > SPEED_MAX_PLAUSIBLE) return null;
   return gen;
 }
 
