@@ -38,7 +38,7 @@ export function renderAutoclawOauthCard() {
     attrs: "data-acl-oauth",
     body: `
       <div class="form-row"><label>验证方式</label>
-        <select data-acl-vendor>
+        <select class="select" data-acl-vendor>
           <option value="zai" ${state.vendor === "zai" ? "selected" : ""}>Zai 账号</option>
           <option value="google" ${state.vendor === "google" ? "selected" : ""}>Google 账号</option>
         </select>

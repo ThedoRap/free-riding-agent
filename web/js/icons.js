@@ -8,6 +8,7 @@ const PATHS = {
   arrowRight: '<path d="M5 12h14"/><path d="m13 6 6 6-6 6"/>',
   check: '<path d="m20 6-11 11-5-5"/>',
   chevronDown: '<path d="m6 9 6 6 6-6"/>',
+  chevronRight: '<path d="m9 6 6 6-6 6"/>',
   clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
   cloud: '<path d="M17.5 19H7a5 5 0 1 1 .8-9.9A6 6 0 0 1 19 11.5a3.8 3.8 0 0 1-1.5 7.5Z"/>',
   copy: '<rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/>',
@@ -24,6 +25,8 @@ const PATHS = {
   plus: '<path d="M12 5v14"/><path d="M5 12h14"/>',
   // 手机：用于「短信验证码」这类登录方式的语义图标（见 components/login-ui.js）
   phone: '<rect x="6.5" y="2.5" width="11" height="19" rx="2.6"/><path d="M10.5 18.5h3"/>',
+  // 插头：账号页空状态用（此前 icon("plug") 返回空串 → 空状态缺图标）
+  plug: '<path d="M9 2v6"/><path d="M15 2v6"/><path d="M6 8h12v3a6 6 0 0 1-6 6 6 6 0 0 1-6-6V8Z"/><path d="M12 17v5"/>',
   refresh: '<path d="M20 6v5h-5"/><path d="M4 18v-5h5"/><path d="M6.1 9a7 7 0 0 1 11.3-2.2L20 11"/><path d="M17.9 15a7 7 0 0 1-11.3 2.2L4 13"/>',
   rocket: '<path d="M4.5 16.5c-1.5 1.3-2 5-2 5s3.7-.5 5-2c.7-.9.7-2.2-.1-3-.8-.8-2-.8-2.9-.1Z"/><path d="m12 15-3-3a22 22 0 0 1 2-3.9A12.8 12.8 0 0 1 21.2 2.8c0 2.4-.8 7.3-5.3 10.2A22 22 0 0 1 12 15Z"/><path d="M9 12H4s.6-3.2 2-4c1.5-.9 5 0 5 0"/><path d="M12 15v5s3.2-.6 4-2c.9-1.5 0-5 0-5"/>',
   search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.6-3.6"/>',

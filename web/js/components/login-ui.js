@@ -77,7 +77,16 @@ export const IMPORT_RELAY_SELECT_ID = "import-relay-select";
  */
 export function relayRowHtml(selectId = LOGIN_RELAY_SELECT_ID) {
   if (!relaySelectHtml) return "";
-  return `<div class="form-row"><label>登录出网通道</label><select id="${esc(selectId)}">${relaySelectHtml}</select></div>`;
+  // ★ 2026-11-17：选择器必须带 class="select"。
+  //   此前这里是裸 `<select>`，没有任何样式类 —— app.css 里 .select 定义了完整的
+  //   边框/圆角/高度/hover/focus，但这条规则靠 class 命中，裸标签完全不匹配，
+  //   于是渲染成浏览器原生下拉（灰色 3D 内凹边框 + 直角 + 无主题色），
+  //   在一张全是设计系统控件的卡片里格格不入（用户截图指出）。
+  //   同时 label 补 for，点文字也能聚焦到选择器。
+  return `<div class="form-row">
+    <label for="${esc(selectId)}">登录出网通道</label>
+    <select class="select" id="${esc(selectId)}">${relaySelectHtml}</select>
+  </div>`;
 }
 
 /**

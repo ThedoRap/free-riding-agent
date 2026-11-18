@@ -56,6 +56,120 @@ const PRIMARY_PREFERENCE = ["可用积分", "剩余积分", "积分额度", "套
 const ADDITIVE_KEYS = ["附加额度"];
 
 /**
+ * 额度窗口的**统一中文命名**（2026-11-17）。
+ *
+ * ── 为什么要归一
+ *   同一个「时间窗口」概念，各渠道解析器各起了一套名字，页面上并排出现：
+ *     Ollama      → "Session" / "Weekly"      （英文，且与其它渠道不同构）
+ *     OpenCode    → "Rolling" / "Weekly" / "Monthly"
+ *     OpenDesign  → "5 小时窗口" / "7 天窗口"   （数字与单位之间带空格）
+ *     KimiCode    → "5小时窗口" / "周限额"      （无空格，且周叫「限额」）
+ *     ZCode       → "5小时窗口" / "周限额"
+ *     CommandCode → "5小时窗口" / "周窗口"
+ *   用户提出「能不能统一点都用中文」。所以这里定义唯一一套命名，
+ *   所有解析器都从这里取标签，不再各写各的字面量。
+ *
+ * ── 命名规则（按窗口长度，不按渠道）
+ *   ≤ 1 天  → 「N 小时窗口」
+ *   7 天左右 → 「周窗口」
+ *   30 天左右 → 「月窗口」
+ *   其它     → 「N 天窗口」
+ *   数字与「小时/天」之间**留空格**（与 OpenDesign 一致，视觉更清爽）。
+ */
+export const WINDOW_LABELS = {
+  fiveHour: "5 小时窗口",
+  weekly: "周窗口",
+  monthly: "月窗口",
+};
+
+/** 按秒数取窗口标准名；识别不了时退回「N 小时窗口」/「窗口 N」。 */
+export function windowLabelBySeconds(secs, fallbackIndex = 0) {
+  const n = Number(secs);
+  if (!Number.isFinite(n) || n <= 0) return `窗口 ${fallbackIndex + 1}`;
+  const hours = n / 3600;
+  if (hours <= 1.05) return "1 小时窗口";
+  if (hours <= 24.05) return `${Math.round(hours)} 小时窗口`;
+  const days = n / 86400;
+  if (days >= 6.5 && days <= 7.5) return WINDOW_LABELS.weekly;
+  if (days >= 27 && days <= 31) return WINDOW_LABELS.monthly;
+  return `${Math.round(days)} 天窗口`;
+}
+
+/**
+ * 主窗口的挑选规则（2026-11-17 用户口径）。
+ *
+ * ── 为什么不是「最紧窗口」
+ *   原来的实现一律取「剩余比例最小的窗口」当主数字。对 ZCode 这类
+ *   **5 小时窗口是真正的限速闸门**的渠道是对的，但对用户报的这个场景就不对了：
+ *
+ *     Ollama 5 小时窗口 剩 2.11%（马上要刷新）／周窗口 剩 61.02%
+ *     → 主数字显示 2%，用户以为「额度快没了」，其实周额度还很宽裕，
+ *       5 小时窗口两小时后自动刷回来。用户原话：
+ *       「剩余额度应该拿周额度的进度条 不是五小时的」。
+ *
+ * ── 规则
+ *   有周窗口 → 主口径 = 周窗口（它才是「这一周还能用多少」的真实答案）。
+ *   没周窗口 → 退到最紧窗口（保持 ZCode 之类的原行为不变）。
+ *
+ *   两个数字都会出现在页面上（windows 数组），所以「5 小时窗口剩 2%」
+ *   不会丢，只是不再霸占主进度条。
+ */
+function pickPrimaryWindow(windows, tightest) {
+  if (!Array.isArray(windows) || windows.length === 0) return tightest;
+  const weekly = windows.find((w) => canonicalWindowLabel(w.name) === WINDOW_LABELS.weekly);
+  return weekly || tightest;
+}
+/**
+ * 把历史/异构的窗口名映射到统一命名。
+ * 解析器已经把英文名写进 quotas 的（Ollama 的 Session/Weekly、
+ * OpenCode 的 Rolling/Weekly/Monthly），在汇总前过一次这里即可，
+ * 不必回改每个解析器（它们可能被单独引用）。
+ */
+const LEGACY_WINDOW_ALIASES = new Map([
+  ["Session", WINDOW_LABELS.fiveHour],
+  ["session", WINDOW_LABELS.fiveHour],
+  ["5小时窗口", WINDOW_LABELS.fiveHour],
+  ["5 小时窗口", WINDOW_LABELS.fiveHour],
+  ["Weekly", WINDOW_LABELS.weekly],
+  ["weekly", WINDOW_LABELS.weekly],
+  ["周限额", WINDOW_LABELS.weekly],
+  ["周窗口", WINDOW_LABELS.weekly],
+  ["7 天窗口", WINDOW_LABELS.weekly],
+  ["7天窗口", WINDOW_LABELS.weekly],
+  ["Monthly", WINDOW_LABELS.monthly],
+  ["monthly", WINDOW_LABELS.monthly],
+  ["月限额", WINDOW_LABELS.monthly],
+  ["30 天窗口", WINDOW_LABELS.monthly],
+  ["Rolling", "滚动窗口"],
+]);
+
+/** 取窗口的标准中文名（非窗口类额度名原样返回）。 */
+export function canonicalWindowLabel(name) {
+  const key = String(name || "").trim();
+  return LEGACY_WINDOW_ALIASES.get(key) || key;
+}
+
+/** 该标签是否属于「时间窗口」类（用于窗口型渠道的判定与展示）。 */
+export function isWindowLabel(name) {
+  const key = String(name || "").trim();
+  if (LEGACY_WINDOW_ALIASES.has(key)) return true;
+  return /窗口|周限额|周窗口|滚动/.test(key);
+}
+
+/** 窗口的「宽窄」排序键：小的排前面（5 小时 → 周 → 月）。识别不了给 Infinity。 */
+export function windowRank(name) {
+  const key = canonicalWindowLabel(name);
+  const hours = /^(\d+)\s*小时窗口$/.exec(key);
+  if (hours) return Number(hours[1]);
+  if (key === WINDOW_LABELS.weekly) return 24 * 7;
+  if (key === WINDOW_LABELS.monthly) return 24 * 30;
+  const days = /^(\d+)\s*天窗口$/.exec(key);
+  if (days) return Number(days[1]) * 24;
+  if (key === "滚动窗口") return 1;
+  return Infinity;
+}
+
+/**
  * 多行需要**全部相加**的渠道：每一行是独立发放的额度批次，总量就是求和。
  *
  * 与「多窗口」互斥（见 WINDOWED_FAMILIES）：这里的行不是同一份额度的多个
@@ -166,15 +280,16 @@ export function buildOpenDesignQuotas(data = {}) {
       quotas[label] = { used: Math.round(Math.max(0, Math.min(100, percent)) * 10) / 10, total: 100, percent: true, resetAt: w.resetAt || null };
     }
   };
-  addWindow("5 小时窗口", data.fiveHour);
-  addWindow("7 天窗口", data.sevenDay);
+  addWindow(WINDOW_LABELS.fiveHour, data.fiveHour);
+  addWindow(WINDOW_LABELS.weekly, data.sevenDay);
   if (Array.isArray(data.windows)) {
     data.windows.forEach((w, index) => {
-      // 实测窗口只给 durationSeconds，按它命名；上游给了 label/name 则优先
+      // 实测窗口只给 durationSeconds，按它命名；上游给了 label/name 则优先。
+      // ★ 2026-11-17：命名统一走 windowLabelBySeconds（见 WINDOW_LABELS 注释），
+      //   原来这里写死 "5 小时窗口" / "7 天窗口"，与 KimiCode 的「5小时窗口/周限额」
+      //   并存 —— 同一概念两套写法。
       const secs = Number(w?.durationSeconds);
-      const byDuration = Number.isFinite(secs) && secs > 0
-        ? (secs === 18000 ? "5 小时窗口" : secs === 604800 ? "7 天窗口" : `${Math.round(secs / 3600)} 小时窗口`)
-        : "";
+      const byDuration = Number.isFinite(secs) && secs > 0 ? windowLabelBySeconds(secs, index) : "";
       const base = String(w?.label || w?.name || w?.window || w?.kind || byDuration || `窗口 ${index + 1}`);
       // 重名不覆盖：后者加序号后缀
       let label = base;
@@ -302,18 +417,59 @@ export function summarizeQuota(quotas, family = null, totalsOverride = null) {
     return pct === null ? null : round2(pct);
   };
 
-  // ── 纯百分比渠道（KimiWork Free / OpenCode 等）：无积分数，只有比例 ──
+  // ── 纯百分比渠道：无积分数，只有比例 ────────────────────────────────
   if (numericRows.length === 0) {
-    const remainPct = bindingPct(percentRows) ?? 0;
+    // ★ 2026-11-17：**多窗口的百分比渠道也要走窗口口径**。
+    //   此前这里对任何纯百分比渠道都直接 `primaryName = percentRows[0][0]`、
+    //   `remaining = bindingPct(...)`（最紧窗口）。于是同一类型的三个渠道：
+    //     Ollama      2 行 → primaryName "Session"（5 小时窗口，剩 2.11%）
+    //     OpenDesign  2 行 → primaryName "5 小时窗口"（剩 0%，7 天窗口已用尽却不作主）
+    //     KimiCode    2 行 → primaryName "5小时窗口"
+    //   用户看到「本质同一种计费方式，额度页却三种样子」。
+    //   现在：≥2 个窗口时统一按 WINDOWED 口径 —— 主数字取**最紧窗口**（真实闸门），
+    //   并额外带 windows 数组让前端列出全部窗口；单窗口渠道行为不变。
+    const remainPctAll = bindingPct(percentRows) ?? 0;
+    const windows = percentRows.map(([name, v]) => {
+      const total = Number(v.total) || 100;
+      const used = Math.min(Math.max(0, Number(v.used) || 0), total);
+      return {
+        name: canonicalWindowLabel(name),
+        rawName: name,
+        remaining: round2(total - used),
+        total: round2(total),
+        used: round2(used),
+        resetAt: v.resetAt || null,
+      };
+    });
+    // 主窗口：先按窗口宽窄排序（5 小时 → 周 → 月），再取剩余比例最小的那个。
+    // 为什么不是纯「最小比例」：比例相同的极罕见，但窗口长度是稳定的排序键，
+    // 让「5 小时窗口 / 周窗口」永远以同一顺序出现。
+    const sorted = [...windows].sort((a, b) => windowRank(a.rawName) - windowRank(b.rawName));
+    const tightest = windows.reduce(
+      (worst, row) => (row.remaining / (row.total || 100) < worst.remaining / (worst.total || 100) ? row : worst),
+      windows[0],
+    );
+    // ★ 主口径优先取周窗口（见 pickPrimaryWindow 注释）；剩余比例仍是「最紧窗口」，
+    //   因为 remainPct 的语义是「还有多少余量可用」，取最紧才对得起这个判断。
+    const primary = pickPrimaryWindow(windows, tightest);
+    const primaryPct = Number.isFinite(Number(primary?.remaining)) ? Number(primary.remaining) : remainPctAll;
     return {
-      remaining: remainPct,
+      remaining: round2(primaryPct),
       total: 100,
-      used: round2(100 - remainPct),
+      used: round2(100 - primaryPct),
       hasTotal: true,
       hasTrueTotal: true, // 分母是 100%，真实的百分比轴
-      primaryName: percentRows[0][0],
+      primaryName: canonicalWindowLabel(primary?.name ?? percentRows[0][0]),
       percentMode: true,
-      remainPct,
+      // remainPct 保持「最紧窗口」语义（决定是否告警/是否跳过该账号）
+      remainPct: remainPctAll,
+      ...(windows.length > 1
+        ? { windows: sorted, primaryWindow: canonicalWindowLabel(primary?.name ?? "") }
+        : {}),
+      // ★ 两个字段都给：primaryName 是通用口径（数值/百分比渠道都有），
+      //   primaryWindow 是窗口型专用。前端统一读 primaryWindow || primaryName，
+      //   少一个字段就会出现「这个渠道没标主口径」的差集（实测 OpenDesign 漏标）。
+      ...(windows.length > 1 ? {} : { primaryWindow: canonicalWindowLabel(primary?.name ?? "") }),
     };
   }
 
@@ -372,35 +528,55 @@ export function summarizeQuota(quotas, family = null, totalsOverride = null) {
   // ── 窗口型渠道：多行是同一份额度的时间窗口，剩余取最紧的那个 ──
   // 旧口径只取主行（zcode 的 5 小时窗口 0/28000）→ 页面恒 100%，
   // 而真正该看的是更紧的周限额窗口。这里把「最紧窗口」当主数字。
+  //
+  // ★ 2026-11-17：标签归一到 WINDOW_LABELS（「5 小时窗口 / 周窗口 / 月窗口」），
+  //   windows 按窗口宽窄排序后再输出 —— 三个窗口型渠道并排时结构完全一致。
   if (family && WINDOWED_FAMILIES.has(family) && numericRows.length > 1) {
-    const all = numericRows.map(toNumbers);
+    const all = numericRows.map((row) => {
+      const t = toNumbers(row);
+      const resetAt = row[1]?.resetAt || null;
+      return { ...t, name: canonicalWindowLabel(t.name), rawName: row[0], resetAt };
+    });
     const tightest = all.reduce((worst, row) => {
       const pct = row.total > 0 ? row.remaining / row.total : 1;
       const worstPct = worst.total > 0 ? worst.remaining / worst.total : 1;
       return pct < worstPct ? row : worst;
     }, all[0]);
+    // ★ 主口径优先周窗口（Ollama/OpenDesign/KimiCode/ZCode 都有周窗口）
+    const primary = pickPrimaryWindow(all, tightest);
     const hasTrueTotal = PROVIDERS_WITH_TRUE_TOTAL.has(family);
-    const numericPct = tightest.total > 0 ? (tightest.remaining / tightest.total) * 100 : null;
+    const numericPct = primary.total > 0 ? (primary.remaining / primary.total) * 100 : null;
     const percentPct = bindingPct(percentRows);
     const bindList = (hasTrueTotal ? [numericPct, percentPct] : [percentPct])
       .filter((v) => v !== null && v !== undefined);
-    return {
-      remaining: tightest.remaining,
-      total: tightest.total,
-      used: tightest.used,
-      hasTotal: true,
-      hasTrueTotal,
-      balanceOnly: false,
-      primaryName: tightest.name,
-      percentMode: false,
-      remainPct: bindList.length ? round2(Math.min(...bindList)) : null,
-      // 让前端知道还有别的窗口（否则用户以为只有这一个额度）
-      windows: all.map((row) => ({
+    const windows = [...all]
+      .sort((a, b) => windowRank(a.rawName) - windowRank(b.rawName))
+      .map((row) => ({
         name: row.name,
         remaining: row.remaining,
         total: row.total,
         used: row.used,
-      })),
+        resetAt: row.resetAt,
+      }));
+    // 「最紧窗口」仍用于 remainPct（告警/选号闸门），主数字用周窗口
+    const tightestPct = tightest.total > 0 ? (tightest.remaining / tightest.total) * 100 : null;
+    const gateList = (hasTrueTotal ? [tightestPct, percentPct] : [percentPct])
+      .filter((v) => v !== null && v !== undefined);
+    return {
+      remaining: primary.remaining,
+      total: primary.total,
+      used: primary.used,
+      hasTotal: true,
+      hasTrueTotal,
+      balanceOnly: false,
+      primaryName: primary.name,
+      percentMode: false,
+      remainPct: gateList.length ? round2(Math.min(...gateList)) : null,
+      // 让前端知道还有别的窗口（否则用户以为只有这一个额度）
+      windows,
+      // 主数字是不是「周窗口」：用户要求额度页的主数字优先反映周窗口
+      //   （Ollama 的 5 小时窗口常常只剩 2%，而真正决定「还能不能用一天」的是周窗口）。
+      primaryWindow: primary.name,
     };
   }
 
@@ -1308,7 +1484,10 @@ export function buildMuseWebCreditDetails(q) {
 }
 
 const DAILY_QUOTA_NAME_RE = /今日|每日|当天|日结|daily/i;
-const MONTHLY_QUOTA_NAME_RE = /每月|月度|月限额|monthly/i;
+// ★ 2026-11-17：标签统一后月度窗口叫「月窗口」（原来是「月限额」）。
+//   正则必须同时认两套，否则改名当天所有月度窗口会被判成 kind="window"，
+//   pickPaceCandidate / representative 的月优先逻辑随即失效（选号排序跟着错）。
+const MONTHLY_QUOTA_NAME_RE = /每月|月度|月限额|月窗口|monthly/i;
 const DAY_MS = 24 * 60 * 60_000;
 const DAILY_RESET_OFFSET_MS = 8 * 60 * 60_000;
 
@@ -1434,8 +1613,28 @@ export function quotaExpiryMeta(quotas) {
   if (future.length) {
     const daily = future.find((item) => item.daily);
     const monthly = future.find((item) => item.kind === "monthly");
-    // 今日桶独立优先；OpenCode 等多窗口套餐由月限额代表账号总到期时间。
-    const representative = daily || monthly || future[0];
+    /**
+     * 账号「总到期时间」用哪一条额度桶代表。
+     *
+     * ★ 2026-11-18 修（用户报「OpenDesign 到期时间比 CodeBuddy 早，却先用 CodeBuddy」）：
+     *   原来的顺序是 `daily || monthly || future[0]` —— 对**百分比双窗口渠道**
+     *   （Ollama / OpenDesign / KimiCode）来说 future[0] 就是**5 小时窗口**，
+     *   于是 `quotaExpiry.expiresAt` 被写成「几小时后」。
+     *
+     *   这个字段是账号页/额度页展示的「到期」，也是外部判断「谁该先烧」的第一印象。
+     *   写成 5 小时窗口之后：
+     *     · 页面上 OpenDesign 显示「今天 09:44 到期」，而它的真实约束是周窗口 11-24；
+     *     · 用户拿这个数字去和 CodeBuddy 的 Bonus Pack（11-23）比，得出
+     *       「OpenDesign 更晚，为什么先烧 CodeBuddy」的困惑 —— 而排序其实用的是
+     *       paceName（周窗口），两者口径不一致。
+     *
+     *   修法：**百分比渠道优先用节奏窗口代表总到期**（与 quotaPriority 的口径对齐），
+     *   其次才是 daily / monthly / 最早的 future。积分制渠道行为完全不变。
+     */
+    const paceCandidate = mode === "percent" && paceName
+      ? future.find((item) => item.name === paceName)
+      : null;
+    const representative = paceCandidate || daily || monthly || future[0];
     return { state: "time_limited", expiresAt: representative.expiresAt, candidates, mode, paceName };
   }
   const past = candidates

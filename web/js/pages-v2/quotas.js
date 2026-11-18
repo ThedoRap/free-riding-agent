@@ -98,10 +98,22 @@ function headlineInline(t) {
     const pct = pctOf(rem, quota);
     return `<span class="tiny" style="${tone(pct)}">今日剩余 ${esc(fmtNumber(rem))} / ${esc(fmtNumber(quota))}（${pct}%）</span>`;
   }
-  // 百分比轴：上游只给比例，没有绝对量
+  // 百分比轴：上游只给比例，没有绝对量。
+  // ★ 2026-11-17：标出这是哪个窗口（后端主口径 = 周窗口），并把其它窗口一并列出。
+  //   三个同类渠道（Ollama / OpenDesign / KimiCode）此前一行显示成
+  //   「剩余 2%」「剩余 0%」「剩余 100%」，看不出区别在哪 —— 其实是窗口不同。
   if (t.percentMode) {
     const pct = Math.max(0, Math.min(100, Math.round(Number(t.remaining) || 0)));
-    return `<span class="tiny" style="${tone(pct)}">剩余 ${pct}%</span>`;
+    const win = t.primaryWindow || "";
+    const others = Array.isArray(t.windows) ? t.windows.filter((w) => w.name !== win) : [];
+    const othersText = others.length
+      ? ` <span class="tiny muted">（${others.map((w) => {
+          const wt = Number(w.total) || 100;
+          const wu = Math.min(Math.max(0, Number(w.used) || 0), wt);
+          return `${esc(w.name)} ${Math.round(((wt - wu) / wt) * 100)}%`;
+        }).join(" · ")}）</span>`
+      : "";
+    return `<span class="tiny" style="${tone(pct)}">${win ? `${esc(win)}剩余 ` : "剩余 "}${pct}%</span>${othersText}`;
   }
   // 仅余额：没有分母，给余额不给比例（画条只会永远满格）
   if (t.hasTrueTotal === false) {
@@ -276,10 +288,36 @@ function familyCard(family, items, s) {
     <div class="credit-foot">上游只返回当前余额，没有总额度，无法计算占比</div>`);
   }
   if (percent.length > 0) {
+    // ★ 2026-11-17：卡片头的百分比口径要带上「主窗口 + 全部窗口」，
+    //   与单账号行（accountLine → headlineInline）保持同一套信息量。
+    //   原来卡片头只给一个光秃秃的百分比，用户看不出这个渠道是 5 小时窗口
+    //   还是周窗口在用尽 —— 而三个同类渠道恰恰就是在这里长得不一样。
+    const sample = percent[0].t;
+    const wins = Array.isArray(sample.windows) ? sample.windows : [];
+    const winSummary = wins.length
+      ? ` · ${wins.map((w) => {
+          const wt = Number(w.total) || 100;
+          const wu = Math.min(Math.max(0, Number(w.used) || 0), wt);
+          const pct = Math.round(((wt - wu) / wt) * 100);
+          return `${esc(w.name)} ${pct}%`;
+        }).join(" · ")}`
+      : "";
     parts.push(
       numeric.length > 0 || daily.length > 0 || balanceOnly.length > 0
-        ? `<div class="tiny muted">另有 ${percent.length} 个比例口径账号 · 最紧窗口剩余 <strong>${minPct.toFixed(0)}%</strong></div>`
-        : creditHeadline({ remaining: minPct ?? 0, total: 100, used: 100 - (minPct ?? 0), hasTotal: true, percentMode: true }),
+        ? `<div class="tiny muted">另有 ${percent.length} 个比例口径账号 · 最紧窗口剩余 <strong>${minPct.toFixed(0)}%</strong>${winSummary}</div>`
+        : `${creditHeadline({
+            remaining: minPct ?? 0,
+            total: 100,
+            used: 100 - (minPct ?? 0),
+            hasTotal: true,
+            percentMode: true,
+            primaryWindow: sample.primaryWindow,
+            windows: wins,
+          })}${wins.length ? `<div class="credit-foot">${wins.map((w) => {
+            const wt = Number(w.total) || 100;
+            const wu = Math.min(Math.max(0, Number(w.used) || 0), wt);
+            return `${esc(w.name)} 剩 ${Math.round(((wt - wu) / wt) * 100)}%`;
+          }).join(" · ")}</div>` : ""}`,
     );
   }
   if (numeric.length === 0 && daily.length === 0 && balanceOnly.length === 0 && percent.length === 0 && errors === 0) {

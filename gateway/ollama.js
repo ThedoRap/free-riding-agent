@@ -51,7 +51,11 @@ export function parseOllamaBalance(json) {
   }
 
   // 五小时与 Weekly 都展示；零值加购不生成额度行，选号规则见 accounts/selection.js。
-  for (const [key, label] of [["session", "Session"], ["weekly", "Weekly"]]) {
+  // ★ 2026-11-17：标签从 "Session" / "Weekly" 改成中文统一命名。
+  //   原来这里是页面上唯一一处英文额度窗口（OpenDesign 用「5 小时窗口」、
+  //   KimiCode/ZCode 用「5小时窗口/周限额」），三个同类渠道三种写法。
+  //   现在与 server/services/quota-service.js 的 WINDOW_LABELS 对齐。
+  for (const [key, label] of [["session", "5 小时窗口"], ["weekly", "周窗口"]]) {
     const window = included[key];
     const remaining = numberOrNull(window?.remaining_percent);
     if (remaining === null) continue;
@@ -83,7 +87,7 @@ export function parseOllamaBalance(json) {
     credits: null,
     quotas,
     ...(Object.keys(quotas).length === 0 ? { note: "上游未返回可识别的额度字段" } : {}),
-    ...(legacy ? { note: allowance !== null ? "上游同时返回美元额度与旧版百分比窗口" : "旧版套餐按 Session / Weekly 剩余百分比展示" } : {}),
+    ...(legacy ? { note: allowance !== null ? "上游同时返回美元额度与旧版百分比窗口" : "旧版套餐按 5 小时窗口 / 周窗口 剩余百分比展示" } : {}),
     ...(allowance !== null ? { quotaUnit: "USD" } : {}),
   };
 }

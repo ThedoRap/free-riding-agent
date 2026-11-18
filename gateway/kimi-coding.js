@@ -255,11 +255,15 @@ export async function kimiCodingUsages(token, meta = {}) {
   const usages = json?.usages && typeof json.usages === "object" ? json.usages : null;
   const windows = {};
   if (usages) {
+    // ★ 2026-11-17：标签统一成与其他窗口型渠道一致的写法
+    //   （数字与单位间留空格、「周限额」改「周窗口」）。
+    //   与 server/services/quota-service.js 的 WINDOW_LABELS 配套；
+    //   summarizeQuota 里还有一层 canonicalWindowLabel 兜底旧数据。
     for (const [key, label] of [
-      ["limit_5h", "5小时窗口"],
-      ["limit_7d", "周限额"],
-      ["limit_month_total", "月限额"],
-      ["limit_month_code", "月Code额度"],
+      ["limit_5h", "5 小时窗口"],
+      ["limit_7d", "周窗口"],
+      ["limit_month_total", "月窗口"],
+      ["limit_month_code", "月 Code 额度"],
     ]) {
       const win = usages[key];
       if (!win || typeof win !== "object") continue;
@@ -300,7 +304,7 @@ export async function kimiCodingUsages(token, meta = {}) {
       const remaining = Number(legacy.remaining);
       if (Number.isFinite(limit) && limit > 0) {
         const used = Number.isFinite(remaining) ? Math.max(0, limit - remaining) : 0;
-        windows["周限额"] = {
+        windows["周窗口"] = {
           usedRatio: Math.min(1, Math.max(0, used / limit)),
           resetAt: legacy.resetTime || legacy.reset_time || null,
         };

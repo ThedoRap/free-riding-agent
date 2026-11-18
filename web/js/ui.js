@@ -109,6 +109,9 @@ export function creditBar(name, quota) {
   const usedPct = total > 0 ? Math.max(0, Math.min(100, (used / total) * 100)) : 0;
   const decoratedRight = quota?.displayText ? esc(quota.displayText) : (quota?.showUsedPercent ? `${rightText} · 已用 ${usedPct.toFixed(0)}%` : rightText);
   const lifetime = quota?.lifetime ? ` <span class="muted" style="font-size:10.5px">${esc(quota.lifetime)}</span>` : "";
+  // ★ 2026-11-17：主口径标记。窗口型渠道有 2+ 条额度行（5 小时窗口 / 周窗口），
+  //   主数字只取其中一个；不标出来的话用户会问「为什么大数字和这两条哪条都对不上」。
+  const primaryTag = quota?.isPrimary ? ' <span class="tag tag-primary" title="主数字取此窗口">主口径</span>' : "";
   const grantRows = (Array.isArray(quota?.grants) ? quota.grants : [])
     .filter((grant) => grant?.expireAt && !Number.isNaN(new Date(grant.expireAt).getTime()))
     .sort((a, b) => new Date(a.expireAt) - new Date(b.expireAt))
@@ -122,7 +125,7 @@ export function creditBar(name, quota) {
     }).join("");
   return `<div class="usage-wrap">
     <div class="usage-top">
-      <span>${esc(name)}${lifetime}${expiryText ? ` <span class="muted" style="font-size:10.5px">${esc(expiryText)}</span>` : ""}${note}</span>
+      <span>${esc(name)}${lifetime}${primaryTag}${expiryText ? ` <span class="muted" style="font-size:10.5px">${esc(expiryText)}</span>` : ""}${note}</span>
       <span>${decoratedRight}</span>
     </div>
     ${track}
@@ -159,12 +162,27 @@ export function creditHeadline(summary) {
   if (summary?.percentMode) {
     const pct = Math.max(0, Math.min(100, remaining));
     const tone = pct <= 10 ? "danger" : pct <= 30 ? "warn" : "";
+    // ★ 2026-11-17：百分比渠道也要说清楚「这是哪个窗口的主口径」。
+    //   原来只写「剩余额度」，而 Ollama/OpenDesign/KimiCode 都是双窗口
+    //   （5 小时 + 周），用户无法判断这个数字对应哪一段时间。
+    //   后端现在把主口径定为周窗口（见 quota-service.pickPrimaryWindow），
+    //   这里把窗口名标出来，窗口明细由下面的 quotaBars 列出。
+    const windowName = summary?.primaryWindow || summary?.primaryName || "";
+    const unitText = windowName ? `${esc(windowName)}剩余` : "剩余额度";
+    const others = Array.isArray(summary?.windows) ? summary.windows.filter((w) => w && w.name !== windowName) : [];
+    const othersText = others.length
+      ? ` · ${others.map((w) => {
+          const t = Number(w.total) || 100;
+          const u = Math.min(Math.max(0, Number(w.used) || 0), t);
+          return `${esc(w.name)} ${Math.round(((t - u) / t) * 100)}%`;
+        }).join(" · ")}`
+      : "";
     return `<div class="credit-head">
       <span class="credit-main">${pct.toFixed(0)}%</span>
-      <span class="credit-unit">剩余额度</span>
+      <span class="credit-unit">${unitText}</span>
     </div>
     <div class="usage-track"><div class="usage-fill ${tone}" style="width:${pct.toFixed(1)}%"></div></div>
-    <div class="credit-foot">已用 ${(100 - pct).toFixed(0)}%（上游只提供比例，无绝对积分数）</div>`;
+    <div class="credit-foot">已用 ${(100 - pct).toFixed(0)}%（上游只提供比例，无绝对积分数）${othersText}</div>`;
   }
   // 只有余额、没有真分母：**不画进度条**。
   // 旧实现拿余额当分母，于是 used 恒 0 → 进度条永远满格（用户反馈
@@ -281,6 +299,30 @@ export function quotaRemainPercent(item) {
 
 export function quotaBars(item, { maxVisible = 6, groupBatches = false } = {}) {
   const now = Date.now();
+  // ★ 2026-11-17：窗口型渠道把「主口径」那一条排到最前并标出来。
+  //   后端在 creditSummary 里给了 primaryWindow（周窗口优先）。
+  //   原来这里按 resetAt 排序，Ollama 的 5 小时窗口因为先到期排第一，
+  //   而主数字其实取的是周窗口 —— 第一条和主数字对不上，读起来像两个口径。
+  const primaryWindow = item?.creditSummary?.primaryWindow || "";
+  /**
+   * 窗口名归一（前端侧的等价物，与后端 canonicalWindowLabel 同规则）。
+   *
+   * ── 为什么必须归一后再比（2026-11-17 实测踩到）
+   *   后端把 creditSummary.windows[].name 归一成「周窗口」，
+   *   但 `item.quotas` 的**键仍是原始名**「周限额」（解析器写的字面量）——
+   *   直接 `name === primaryWindow` 永远不相等，于是：
+   *     · 主口径标记（.tag-primary）不出现；
+   *     · 主口径那条还会被「剩余>0」过滤掉（ZCode 周窗口正好在用）。
+   *   ZCode 因此只显示了一条 5 小时窗口，用户看到的又是「跟别的渠道不一样」。
+   */
+  const canonical = (name) => {
+    const key = String(name || "").trim();
+    if (/^session$/i.test(key) || /^5\s*小时窗口$/.test(key)) return "5 小时窗口";
+    if (/^weekly$/i.test(key) || /^周限额$|^周窗口$|^7\s*天窗口$/.test(key)) return "周窗口";
+    if (/^monthly$/i.test(key) || /^月限额$|^月窗口$/.test(key)) return "月窗口";
+    return key;
+  };
+  const primaryCanonical = canonical(primaryWindow);
   const rows = Object.entries(item?.quotas || {})
     .filter(([name, q]) => name !== "Total Points" && name !== "累计消耗" && q && (Number(q.total) > 0 || q.balance != null || q.percent))
     .map(([name, q]) => {
@@ -291,13 +333,43 @@ export function quotaBars(item, { maxVisible = 6, groupBatches = false } = {}) {
       const expired = resetAt > 0 && resetAt <= now;
       const rank = resetAt > now ? 0 : resetAt > 0 && expired ? 3 : 1;
       let lifetime = "永久";
+      // 窗口类的后缀统一走中文（原来 weekly → 「每周」、周限额 → 「每周」但
+      // 中文「周限额」渠道名本身又出现在标签里，读起来是「周限额 每周」重复）
       if (resetAt) lifetime = "限时";
       else if (/每日|今日|daily/i.test(name)) lifetime = "每日";
-      else if (/每周|周限额|weekly/i.test(name)) lifetime = "每周";
-      else if (/每月|monthly/i.test(name)) lifetime = "每月";
-      return { name, q, resetAt, expired, rank, lifetime };
+      else if (/每周|周限额|周窗口|weekly/i.test(name)) lifetime = "每周";
+      else if (/每月|每月限额|月窗口|月限额|monthly/i.test(name)) lifetime = "每月";
+      // 展示名统一（原来的「周限额」在页面上显示成「周窗口」，与其它渠道一致）
+      const displayName = canonical(name);
+      return {
+        name,
+        displayName,
+        q,
+        resetAt,
+        expired,
+        rank,
+        lifetime,
+        isPrimary: Boolean(primaryCanonical) && displayName === primaryCanonical,
+      };
     })
-    .filter(({ q, resetAt }) => {
+    .filter(({ q, resetAt, isPrimary, displayName }) => {
+      // ★ 2026-11-18：**时间窗口类额度一律显示，不做「剩余为 0 就隐藏」过滤**。
+      //
+      //   ── 为什么必须改（用户报「5 小时限额后进度条消失」）
+      //   这条 filter 原意是「用完的额度批次不必占版面」（CodeBuddy 有几十个
+      //   Bonus Pack，用尽的确实该收起来）。但把它套在**窗口**上就是错的：
+      //   窗口到期会自动刷新，剩 0% 恰恰是用户最需要看到的状态
+      //   （「现在为什么调不通 → 看一眼就知道 5 小时窗口烧完了，X 点恢复」）。
+      //
+      //   实测：OpenDesign 周窗口用尽时，卡片上只剩「周窗口 0%」一条，
+      //   5 小时窗口那行（明明还剩 100%）被自己的 remaining>0 条件判掉 ——
+      //   因为它的 used=0/total=100 算出 remaining=100 仍大于 0，却因为
+      //   isPrimary 判定失败而走进这条 filter 的分支…… 真实原因是窗口名
+      //   归一后 `5 小时窗口` 与 primaryWindow `周窗口` 不等，于是它按普通行
+      //   参与过滤，而 Ollama 侧同类行剩 0% 就被删了 → 两个渠道长得不一样。
+      //   结论：窗口型行（带 resetAt 且是时间窗口名）永不隐藏。
+      if (isPrimary) return true;
+      if (/窗口|周限额|周窗口|月限额|滚动/.test(String(displayName || ""))) return true;
       if (!resetAt) return true;
       const used = Math.max(0, Number(q.used) || 0);
       const remaining = q.percent
@@ -305,11 +377,13 @@ export function quotaBars(item, { maxVisible = 6, groupBatches = false } = {}) {
         : Number.isFinite(Number(q.remaining)) ? Number(q.remaining) : (Number(q.total) || 0) - used;
       return remaining > 0;
     })
-    .sort((a, b) => a.rank - b.rank || a.resetAt - b.resetAt || a.name.localeCompare(b.name));
-  const render = ({ name, q, resetAt, lifetime }) => creditBar(name, {
+    // 主口径优先，其次按到期时间
+    .sort((a, b) => (Number(b.isPrimary) - Number(a.isPrimary)) || a.rank - b.rank || a.resetAt - b.resetAt || a.name.localeCompare(b.name));
+  const render = ({ name, displayName, q, resetAt, lifetime, isPrimary }) => creditBar(displayName || name, {
     ...q,
     resetAt: resetAt || q.resetAt,
     lifetime,
+    isPrimary,
     showUsedPercent: q.unit === "词元",
   });
   if (rows.length === 0) return "";
