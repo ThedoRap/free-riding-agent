@@ -1,13 +1,14 @@
 /**
  * 模型目录页（pages-v2，C4 批 2）
  *
- * ── 页面类型：**混合型**（列表 + 分组 CRUD）
+ * ── 页面类型：**列表型**（列表 + 只读分组摘要）
  *   列表：7 格数据带 + 按渠道折叠分组的模型表格 + 标签筛选 + 排序 + 搜索
- *   表单：手动汇聚分组（建成员 → 保存 → PUT/POST /api/groups）
+ *   分组：**只读**展示当前有哪些手动分组，写操作全部在「分组管理」页
+ *         （2026-11-18：本页原有的第二套分组 CRUD 已删除，理由见 groupPanel）
  *
  * ── 纯函数已抽到 web/js/models-utils.js（可用 Node 单测）
  *   isFreeModel / hasRate / TAG_DEFS / modelTagKeys / sortModels /
- *   rateCoverage / matches / providerOptions / ratesSourceText
+ *   rateCoverage / matches / ratesSourceText
  *
  * ── 三个已知问题（task-13 / 68cd042 修过，重写会回归 → 本页写成硬约束）
  *   ① 折叠头 **32px**：channelLogo(fam, 20) 返回 34px 盒子会把它撑到 34
@@ -21,15 +22,15 @@
  *   .bdg → .badge / .mdl-fold → .disclosure（新语言已内置 32px 高度）
  */
 
-import { apiGet, apiPost, apiPut, apiDelete, errorMessage } from "../core/api.js";
+import { apiGet, apiPost, errorMessage } from "../core/api.js";
 import { esc, copyText } from "../dom.js";
 import { toast } from "../toast.js";
 import { icon } from "../icons.js";
 import { channelLogo } from "../channel-logos.js";
-import { confirmModal, openModal } from "../components/modal.js";
+import { openModal } from "../components/modal.js";
 import { familyMeta, providerTag, emptyState, loadingBlock, rateBadge } from "../ui.js";
 import {
-  isFreeModel, hasRate, TAG_DEFS, modelTagKeys, sortModels, rateCoverage, matches, providerOptions, ratesSourceText,
+  isFreeModel, hasRate, TAG_DEFS, modelTagKeys, sortModels, rateCoverage, matches, ratesSourceText,
 } from "../models-utils.js";
 
 const state = {
@@ -50,9 +51,8 @@ const state = {
    * 为什么默认全折叠：78 个模型全展开实测 #view.scrollHeight = 4156px（4.6 屏）。
    */
   collapsedProviders: null,
-  groupDraft: { id: null, name: "", strategy: "sticky", members: [] },
-  groupProvider: "",
-  groupModel: "",
+  // ▲ 分组草稿字段（groupDraft/groupProvider/groupModel）已于 2026-11-18 移除：
+  //   本页不再有分组写操作，唯一入口是分组管理页。
 };
 
 let container = null;
@@ -85,84 +85,49 @@ export function sectionRefreshButton(family, inFlight = inFlightSectionRefresh) 
   } title="只刷新该渠道的上游模型目录（按渠道 provider 调用，不做全量）">${icon("refresh", 13)} 刷新</button>`;
 }
 
+/**
+ * 手动汇聚分组 — **只读摘要**（2026-11-18）。
+ *
+ * ── 为什么删掉这里的 CRUD（用户报「模型里的手动汇聚分组 不要跟分组管理冲突」）
+ *   这一页和「分组管理」页（pages-v2/groups.js）各有一整套新建 / 编辑 / 删除 /
+ *   加成员 / 删成员的实现，写的是同一份 `groups.json`。两处并存的实际代价：
+ *     · 两份实现必然漂移：分组管理支持启用开关、到期优先开关、成员上下移、
+ *       权重、连通性测试；模型页这一套全都没有（成员连顺序都不能调）。
+ *       用户在模型页编辑一次，等于把分组降级成一个功能子集。
+ *     · 「编辑」的语义在两个页面不一样：模型页覆盖式保存成员列表，
+ *       分组管理页带权重和顺序 —— 后者辛苦配的顺序被前者一保存就抹平。
+ *     · 同一件事有两个入口，用户不知道该信哪个（本次反馈的直接原因）。
+ *
+ *   所以数据层不变（都走 /api/groups，后端 updateHandler 是合并式的，安全），
+ *   但**界面只留一个管理入口**：本页只展示「当前有哪些分组、各自几个成员」，
+ *   所有写操作跳转到分组管理页。想改分组 → 去那一页。
+ */
 function groupPanel() {
-  const options = providerOptions(state.data);
-  const providerId = state.groupProvider || options[0]?.provider || "";
-  const current = options.find((o) => o.provider === providerId);
-  const modelId = state.groupModel || current?.models?.[0]?.id || "";
-  const memberChips = state.groupDraft.members
-    .map((member, index) => `<span class="tag">${esc(member.provider)}/${esc(member.model)}<button type="button" data-group-remove-member="${index}" style="border:0;background:transparent;color:inherit;padding:0 0 0 5px;cursor:pointer">×</button></span>`)
-    .join("");
-  const groups = state.groups.length === 0
-    ? `<p class="tiny muted">还没有手动分组。示例：把 CodeBuddy CN 的 glm-5.3 和 ZCode Z.AI 的 GLM-5.3 放进同一个分组，对外直接用 glm-5.3 这个模型名调用。</p>`
-    : `<div class="credit-block" style="gap:var(--space-2)">${state.groups.map((group) => `<div class="card" style="padding:var(--space-3)">
-        <div class="row" style="justify-content:space-between;align-items:flex-start;gap:var(--space-3)">
-          <div style="min-width:0">
-            <div class="row" style="gap:var(--space-2);flex-wrap:wrap">
-              <span class="field-row__text mono">group/${esc(group.name)}</span>
-              <span class="tag">${esc(group.strategy === "round_robin" ? "轮询" : "粘性")}</span>
-              <span class="tag">${group.members.length} 个成员</span>
-            </div>
-            <div class="row" style="gap:var(--space-1);flex-wrap:wrap;margin-top:var(--space-1)">
-              ${group.members.map((m) => `<span class="tag">${esc(m.provider)}/${esc(m.model)}</span>`).join("")}
-            </div>
-          </div>
-          <div class="row" style="gap:var(--space-2);flex:0 0 auto">
-            <button class="btn btn--sm btn--ghost" type="button" data-group-edit="${esc(group.id)}">编辑</button>
-            <button class="btn btn--sm btn--danger" type="button" data-group-delete="${esc(group.id)}">删除</button>
-          </div>
-        </div>
-      </div>`).join("")}</div>`;
+  const total = state.groups.length;
+  const rows = total === 0
+    ? `<p class="tiny muted">还没有手动分组。到「分组管理」页把多个渠道的同一个模型汇成一个分组，对外直接用分组名调用。</p>`
+    : `<div class="row" style="gap:var(--space-2);flex-wrap:wrap">
+        ${state.groups.map((group) => `<span class="tag" title="${esc(group.members.map((m) => `${m.provider}/${m.model}`).join("\n"))}">
+          group/${esc(group.name)}
+          <span class="muted">${group.members.length} 成员</span>
+          ${group.enabled === false ? '<span class="muted">· 已禁用</span>' : ""}
+        </span>`).join("")}
+      </div>`;
 
   return `<section class="card">
     <header class="card__head">
       <div class="card__titles">
-        <div class="card__title">手动汇聚分组（${state.groups.length}）</div>
-        <div class="card__desc">不会自动合并渠道。必须在这里手动添加成员；保存后在下方「已创建的分组」里编辑或删除。</div>
+        <div class="card__title">手动汇聚分组（${total}）</div>
+        <div class="card__desc">这里只展示结果。新建 / 编辑 / 删除 / 调整成员顺序都在「分组管理」页，避免两处各改一份。</div>
       </div>
       <div class="card__actions">
-        <button class="btn btn--sm btn--ghost" type="button" data-group-new>${icon("plus", 13)} 新建分组</button>
+        <a class="btn btn--sm btn--ghost" href="#/groups">${icon("layers", 13)} 去分组管理</a>
       </div>
     </header>
     <div class="card__body">
-      <p class="tiny muted" style="margin-bottom:var(--space-3)">步骤：填分组名 → 选择渠道和模型 → 点「添加成员」（可重复添加不同渠道）→ 保存分组。</p>
-      <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(200px,1fr))">
-        ${fieldRow({ label: "分组名", id: "group-name", control: `<input class="input" id="group-name" type="text" value="${esc(state.groupDraft.name)}" placeholder="glm-5.3" autocomplete="off">` })}
-        ${fieldRow({ label: "策略", id: "group-strategy", control: `<select class="select" id="group-strategy">
-          <option value="sticky" ${state.groupDraft.strategy === "sticky" ? "selected" : ""}>sticky · 会话跟随，失败才切</option>
-          <option value="round_robin" ${state.groupDraft.strategy === "round_robin" ? "selected" : ""}>round_robin · 每次轮换成员</option>
-        </select>` })}
-        <div class="field-row">
-          <div class="field-row__label"><span class="field-row__text">成员</span></div>
-          <div class="field-row__control"><div class="row" style="gap:var(--space-1);flex-wrap:wrap;min-height:38px;align-items:center">${memberChips || '<span class="tiny muted">尚未添加</span>'}</div></div>
-        </div>
-      </div>
-      <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(200px,1fr));margin-top:var(--space-3)">
-        ${fieldRow({ label: "渠道", id: "group-provider", control: `<select class="select" id="group-provider">${options.map((o) => `<option value="${esc(o.provider)}" ${o.provider === providerId ? "selected" : ""}>${esc(o.label)}</option>`).join("")}</select>` })}
-        ${fieldRow({ label: "模型", id: "group-model", control: `<select class="select" id="group-model">${(current?.models || []).map((m) => `<option value="${esc(m.id)}" ${m.id === modelId ? "selected" : ""}>${esc(m.name)}（${esc(m.id)}）</option>`).join("")}</select>` })}
-        <div class="field-row">
-          <div class="field-row__label"><span class="field-row__text">&nbsp;</span></div>
-          <div class="field-row__control"><button class="btn btn--sm btn--ghost" type="button" data-group-add-member>${icon("plus", 13)} 添加成员</button></div>
-        </div>
-      </div>
-      <div class="form-actions">
-        <button class="btn btn--md btn--primary" type="button" data-group-save>${icon("check", 14)} 保存分组</button>
-        ${state.groupDraft.id ? `<button class="btn btn--md btn--ghost" type="button" data-group-new>取消编辑</button>` : ""}
-      </div>
-      <div class="card__title" style="margin-top:var(--space-4);font-size:var(--font-md)">已创建的分组</div>
-      ${groups}
+      ${rows}
     </div>
   </section>`;
-}
-
-function fieldRow({ label, hint, id, control }) {
-  return `<div class="field-row" data-field="${esc(id || "")}">
-    <div class="field-row__label">
-      <label class="field-row__text" for="${esc(id || "")}">${esc(label)}</label>
-      ${hint ? `<span class="field-row__hint">${esc(hint)}</span>` : ""}
-    </div>
-    <div class="field-row__control">${control}</div>
-  </div>`;
 }
 
 function view() {
@@ -435,30 +400,11 @@ async function load() {
   }
 }
 
-async function saveGroup() {
-  const name = container?.querySelector("#group-name")?.value.trim() || state.groupDraft.name;
-  const strategy = container?.querySelector("#group-strategy")?.value || "sticky";
-  const members = state.groupDraft.members;
-  if (!name || members.length === 0) {
-    toast.error("请填写分组名并至少添加一个成员");
-    return;
-  }
-  try {
-    if (state.groupDraft.id) {
-      await apiPut(`/api/groups/${state.groupDraft.id}`, { name, strategy, members });
-    } else {
-      await apiPost("/api/groups", { name, strategy, members });
-    }
-    toast.success("分组已保存");
-    state.groupDraft = { id: null, name: "", strategy: "sticky", members: [] };
-    state.groupProvider = "";
-    state.groupModel = "";
-    await load();
-    paint();
-  } catch (err) {
-    toast.error(errorMessage(err));
-  }
-}
+/*
+ * 分组写操作已于 2026-11-18 从这里移除 —— 唯一入口是「分组管理」页。
+ * 保留这段说明是为了让后来者看到「这里曾有第二套 CRUD」以及为什么删掉
+ * （见 groupPanel 上方的注释）。数据仍读 /api/groups，只是只读展示。
+ */
 
 function showRefreshResults(results) {
   if (!results.length) {
@@ -517,11 +463,11 @@ export async function render(target) {
   const sig = { signal: bindAbort.signal };
 
   target.addEventListener("click", async (e) => {
+    // ★ 2026-11-18：分组写操作的选择器已移除（唯一入口在分组管理页）。
     const el = e.target.closest(
       "[data-act], [data-model-tag], [data-model-tag-clear], [data-fold-provider], [data-fold-all], " +
       "[data-model-tab], [data-model-channel], [data-refresh-models], [data-refresh-channel-provider], " +
-      "[data-copy-model], [data-group-new], [data-group-edit], [data-group-delete], [data-group-add-member], " +
-      "[data-group-remove-member], [data-group-save]"
+      "[data-copy-model]"
     );
     if (!el) return;
 
@@ -611,86 +557,14 @@ export async function render(target) {
       return;
     }
 
-    // ── 分组 CRUD
-    if (el.dataset.groupNew !== undefined) {
-      state.groupDraft = { id: null, name: "", strategy: "sticky", members: [] };
-      state.groupProvider = "";
-      state.groupModel = "";
-      paint();
-      return;
-    }
-    if (el.dataset.groupEdit) {
-      const group = state.groups.find((g) => g.id === el.dataset.groupEdit);
-      if (!group) return;
-      state.groupDraft = { id: group.id, name: group.name, strategy: group.strategy, members: [...group.members] };
-      state.groupProvider = group.members[0]?.provider || "";
-      state.groupModel = group.members[0]?.model || "";
-      paint();
-      return;
-    }
-    if (el.dataset.groupDelete) {
-      const ok = await confirmModal({ title: "删除分组", message: "删除后 group/名称 将不可用。", confirmText: "删除", danger: true });
-      if (!ok) return;
-      try {
-        await apiDelete(`/api/groups/${el.dataset.groupDelete}`);
-        toast.success("分组已删除");
-        await load();
-        paint();
-      } catch (err) {
-        toast.error(errorMessage(err));
-      }
-      return;
-    }
-    if (el.dataset.groupAddMember !== undefined) {
-      const provider = container.querySelector("#group-provider")?.value;
-      const model = container.querySelector("#group-model")?.value;
-      if (!provider || !model) { toast.error("请选择渠道和模型"); return; }
-      const draft = state.groupDraft;
-      if (draft.members.some((m) => m.provider === provider && m.model === model)) {
-        toast.error("该成员已在分组中");
-        return;
-      }
-      const name = container.querySelector("#group-name")?.value || draft.name;
-      const strategy = container.querySelector("#group-strategy")?.value || draft.strategy;
-      state.groupDraft = { ...draft, name, strategy, members: [...draft.members, { provider, model }] };
-      paint();
-      return;
-    }
-    if (el.dataset.groupRemoveMember) {
-      const draft = state.groupDraft;
-      const name = container.querySelector("#group-name")?.value || draft.name;
-      const strategy = container.querySelector("#group-strategy")?.value || draft.strategy;
-      const index = Number(el.dataset.groupRemoveMember);
-      state.groupDraft = { ...draft, name, strategy, members: draft.members.filter((_m, i) => i !== index) };
-      paint();
-      return;
-    }
-    if (el.dataset.groupSave !== undefined) { await saveGroup(); return; }
+    // ▲ 分组写操作（新建/编辑/删除/加成员/删成员/保存）已于 2026-11-18 移除：
+    //   唯一入口是「分组管理」页（pages-v2/groups.js）。本页只读展示分组结果，
+    //   页头有「去分组管理」链接。原因见 groupPanel 上方注释。
   }, sig);
 
   target.addEventListener("change", (e) => {
     if (e.target.id === "model-sort") {
       state.sortBy = e.target.value || "default";
-      paint();
-      return;
-    }
-    if (e.target.id === "group-provider") {
-      const draft = state.groupDraft;
-      const name = container.querySelector("#group-name")?.value || draft.name;
-      const strategy = container.querySelector("#group-strategy")?.value || draft.strategy;
-      const option = providerOptions(state.data).find((o) => o.provider === e.target.value);
-      state.groupDraft = { ...draft, name, strategy };
-      state.groupProvider = e.target.value;
-      state.groupModel = option?.models?.[0]?.id || "";
-      paint();
-      return;
-    }
-    if (e.target.id === "group-model") {
-      const draft = state.groupDraft;
-      const name = container.querySelector("#group-name")?.value || draft.name;
-      const strategy = container.querySelector("#group-strategy")?.value || draft.strategy;
-      state.groupDraft = { ...draft, name, strategy };
-      state.groupModel = e.target.value;
       paint();
       return;
     }

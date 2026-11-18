@@ -41,7 +41,18 @@ const STYLE_OLD = "/assets/styles.css?v=20261109-ds1";
 //       浅色/深色主题各一套；tone-7 用玫瑰粉以与 tone-3 紫拉开 ΔE（7.1 → 40+）
 //     · .heat-cell.lv1~lv4 在浅色主题下补四档绿（原来被 html[data-theme] 高优先级压平成一色）
 //     · 新增 .heat-grid：热力图从 flex-wrap 散点改为列优先 7 行网格
-const STYLE_NEW = "/assets/app.css?v=20261117-11";
+// ★ 本次（-12）对应「用量统计打磨」：
+//     · 热力图重做：周对齐网格 + 星期/月份坐标轴（.heat-wrap/.heat-weekdays/.heat-months）、
+//       圆角 6→2px、空白天基线降到 --color-line-subtle、分档改唯一值排名（JS 的 buildHeatGrid）
+//     · 三饼图改 .pie-grid 卡片网格（.pie-card），图例改四列对齐网格（.pie-legend-row）
+//     · 明细折叠改 .stats-sub（chevron 图标 + 32px 行高 + 计数徽标），替换原生 marker
+//     · 新增 .auto-refresh（自动刷新勾选胶囊 + 「N 秒前刷新」提示）
+// ★ 本次（-13）对应「用量统计三改 + 额度窗口统一」：
+//     · 用量统计重排：.stats-charts（饼图与明细并排）/ .stats-tiles（统计卡网格）/
+//       .stats-trend-row（趋势与热力图并排）；热力图去掉 14px 上限改为铺满整行
+//     · 饼图卡改三列 + 饼图与图例上下排列（图例拿到整卡宽度）
+//     · .tag-primary：额度页主口径标记
+const STYLE_NEW = "/assets/app.css?v=20261118-2";
 
 const ROUTES = {
   overview: {

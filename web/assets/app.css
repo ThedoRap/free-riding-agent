@@ -2323,6 +2323,15 @@ html[data-theme="light"] .channel-logo.has-image { background: #fff; border-colo
 /* 分组 CRUD 里的成员 chip / 账户卡（groupPanel 用） */
 .tag-cu { border-color: var(--color-line); }
 .tag { display: inline-flex; align-items: center; gap: 2px; height: 18px; padding: 0 var(--space-1); border-radius: var(--radius-sm); border: 1px solid var(--color-line); background: var(--color-bg-soft); font-size: var(--font-xs); color: var(--color-ink-2); }
+/* ★ 2026-11-17：主口径标记（pages-v2/quotas + ui.js::quotaBars）。
+   窗口型渠道有 2+ 条额度行，主数字只取其中一条（周窗口优先），
+   不标出来用户会问「大数字和这两条哪条都对不上」。 */
+.tag-primary {
+  border-color: var(--color-accent);
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+  font-weight: var(--weight-medium);
+}
 .bdg { display: inline-flex; align-items: center; height: 20px; padding: 0 var(--space-2); border-radius: var(--radius-pill); border: 1px solid var(--color-line); background: var(--color-bg-soft); font-size: var(--font-xs); color: var(--color-ink-2); }
 .bdg.is-plain { background: transparent; }
 .bdg.is-muted { color: var(--color-ink-3); }
@@ -2837,67 +2846,188 @@ html[data-theme="light"] .device-code-box { background: rgba(37, 99, 235, 0.05);
 .baidu-qr-slot { display: flex; flex-direction: column; align-items: center; gap: 10px; }
 
 /* ── 用量统计：趋势柱 + 365 天热力图（pages-v2/logs.js 在用） */
+/* ★ 2026-11-17 三改：整块重排的分区容器。
+   原布局 1083px 高，四块纵向堆叠（饼图 230 / 明细 110 / 统计卡 80 / 趋势 81 / 热力 183），
+   用户反馈「该紧凑的还是紧凑没解决丑的问题」。现在：
+     .stats-charts    饼图（左，占 2/3）与明细折叠（右，1/3）并排
+     .stats-tiles     六张统计卡改 CSS grid，等宽等高，不再参差
+     .stats-trend-row 趋势与热力图并排（趋势 1fr / 热力图 2fr）
+   目标：同样信息量压到 ~700px。 */
+.stats-body { display: flex; flex-direction: column; gap: var(--space-3); }
+/* ★ 2026-11-17 八改（定稿）：饼图独占一整行 + 明细折叠横向成一条。
+   试过的四版（实测高度 / 副作用）：
+     3 列 + 明细右置 + 饼图上下 ← 图例 18/24 条截断
+     3 列 + 上下排列饼图        ← 卡高 331，整块 1054
+     2 列（第三张单占一行）      ← charts 438
+     2×2（第四项与第三张同行）    ← charts 438（第二行被撑到 215）
+   现在：
+     · 饼图 3 列占满 1098px，每卡 358px → 饼图 108 + 图例 214，**零截断**
+     · 明细折叠从竖排三条改成横排一条（40px），展开时自动跨满整行
+   预计 charts 区 215 + 8 + 40 ≈ 263px（原 355）。 */
+.stats-charts {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-2);
+  align-items: start;
+}
+.stats-charts--plain { grid-template-columns: minmax(0, 1fr); }
+.stats-divider { height: 1px; background: var(--color-line-subtle); }
+/* 六格统计卡：等宽等高，末行不满时也不塌陷。
+   minmax(140px, 1fr) 在 1130px 容器下稳定出 6 列，窄屏自动折行。 */
+.stats-tiles {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: var(--space-2);
+}
+.stats-tiles > .card { padding: var(--space-2) var(--space-3) !important; height: 100%; }
+/* 趋势块：独占一行时柱高 48px，整块约 70px（原来 81px 主要浪费在标题行内边距） */
+.stats-trend-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-3);
+  align-items: start;
+}
+.stats-chart-block { min-width: 0; }
+.stats-heat-block { margin-top: 0; }
+.stats-chart-block__title {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  margin-bottom: var(--space-1);
+  font-size: var(--font-xs);
+  color: var(--color-ink-3);
+}
+/* 趋势柱容器：48px 高，柱宽平分（原来是 fixed 6px + overflow-x） */
+.trend-bars {
+  display: flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 48px;
+}
+.trend-bars > .trend-bar { flex: 1 1 0; min-width: 2px; width: auto !important; }
+
 .trend-bar {
   flex: 1 0 3px;
   min-width: 3px;
-  border-radius: var(--radius-sm);
+  border-radius: 2px 2px 0 0;
   transition: opacity 0.15s ease;
 }
 .trend-bar.is-ok { background: var(--color-success); }
 .trend-bar.is-bad { background: var(--color-danger); }
 .trend-bar.is-empty { background: rgba(148, 163, 184, 0.22); }
 .trend-bar:hover { opacity: 0.75; }
-.heat-cell {
-  display: block;
-  width: 10px;
-  height: 10px;
-  border-radius: var(--radius-sm);
-  background: rgba(148, 163, 184, 0.18);
-}
 
-/* ★ 2026-11-17 新增：365 天热力图的网格容器。
-   原来是一行 flex-wrap 的 365 个 10px 方块（+2px gap），1440 宽下会折成十几行，
-   看着像一堆散点而不是日历。改用「列优先、每列 7 格」的网格：
-   列方向自动排布（日期递增即向右），整体横向可滚动。
-
-   ⚠️ 注意这不是严格的 GitHub 贡献图：
-   `buildHeatmap()`（gateway/daily-stats.js）从 today-364 起按**自然日**顺排，
-   未做周对齐，所以第一行**不一定是周一**，跨列时星期会漂移。
-   视觉上整齐、无错位空洞，但不要按「某一行=星期几」去读。
-   365 = 52 满列 + 末列 1 格，末列只有一格是正常的半列。
-   要严格对齐需在 buildHeatmap 里按 getDay() 补前导空格，属另一个改动。 */
-.heat-grid {
+/* ★ 2026-11-17 重做热力图（用户反馈「显示这么点、颜色怪异」）。
+   三个原来没做对的点：
+     ① 圆角：10px 方块配 6px 圆角读起来是「一堆圆点」而不是贡献图 → 收到 2px；
+     ② 空白天底色 #eef2f7 与卡片白底几乎同亮度，整片糊在一起 → 降到 line-subtle；
+     ③ 没有坐标：看不出哪行是周几、哪列是哪个月 → 补星期轴 + 月份标尺。
+   几何（周对齐、分档）在 JS 的 buildHeatGrid()，这里只管长相。 */
+.heat-wrap {
   display: grid;
-  grid-auto-flow: column;
-  grid-template-rows: repeat(7, 10px);
-  grid-auto-columns: 10px;
-  gap: 2px;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 0 var(--space-2);
+  align-items: start;
+}
+.heat-weekdays {
+  grid-column: 1;
+  grid-row: 1;
+  display: grid;
+  grid-template-rows: repeat(7, 1fr);
+  gap: 3px;
+  /* 与网格首行对齐：月份标尺高(13) + 其下间距(3) */
+  padding-top: 16px;
+  flex: 0 0 auto;
+  align-self: stretch;
+  height: auto;
+}
+.heat-weekdays > span {
+  font-size: 9.5px;
+  line-height: 1.2;
+  color: var(--color-ink-3);
+  text-align: right;
+  min-width: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+}
+/* ★ 格子尺寸随容器宽度自适应（列数固定 53 左右，格子取剩余宽度均分）。
+   窄屏退到 9px 下限后整块横向滚动，不出现「右边一大片空白」。 */
+.heat-body {
+  grid-column: 2;
+  grid-row: 1;
+  min-width: 0;
   overflow-x: auto;
   padding-bottom: 2px;
 }
+.heat-canvas {
+  width: 100%;
+  /* ★ 2026-11-17 二改：去掉 14px max-width。
+     用户反馈「热力图还是没全屏显示，还是显示一点」—— 上一版为了不让格子
+     变成色块墙，给了 898px 上限，结果 1440 视口下右侧空 182px，
+     看起来就是「没铺满」。现在让它吃掉整行宽度（格子 15~18px），
+     宁可格子略大，也要铺满 —— 用户的原话是「全屏显示」。 */
+  min-width: calc(var(--weeks, 53) * 9px + (var(--weeks, 53) - 1) * 3px);
+}
+.heat-months {
+  display: grid;
+  grid-template-columns: repeat(var(--weeks, 53), minmax(0, 1fr));
+  gap: 3px;
+  height: 13px;
+  margin-bottom: 3px;
+  font-size: 9.5px;
+  line-height: 13px;
+  color: var(--color-ink-3);
+  white-space: nowrap;
+}
+.heat-months > span { grid-row: 1; overflow: visible; }
 
-/* 图例里的小方块不需要被上面的布局影响 */
-.row > .heat-cell { flex: 0 0 auto; }
-.heat-cell.lv1 { background: rgba(52, 211, 153, 0.28); }
-.heat-cell.lv2 { background: rgba(52, 211, 153, 0.48); }
-.heat-cell.lv3 { background: rgba(52, 211, 153, 0.72); }
-.heat-cell.lv4 { background: #34d399; }
-.heat-cell:hover { outline: 1px solid rgba(148, 163, 184, 0.5); }
+.heat-grid {
+  display: grid;
+  grid-auto-flow: column;
+  grid-template-rows: repeat(7, auto);
+  grid-auto-columns: minmax(0, 1fr);
+  gap: 3px;
+}
+.heat-cell {
+  display: block;
+  width: 100%;
+  aspect-ratio: 1;
+  border-radius: 2px;
+  /* 无数据基线：比卡片底深一档，才能看出「这里有空白天」而不是渲染缺失 */
+  background: var(--color-line-subtle);
+  transition: outline-color 0.12s ease;
+}
+/* 补位的空位（首列前导 / 末列尾部）完全不画，避免被读成「那天没请求」 */
+.heat-cell.is-blank { background: transparent; }
+.heat-cell:hover { outline: 1px solid var(--color-line-strong); outline-offset: 0; }
 
-/* ★ 2026-11-17 修复「热力图深浅看不出」。
-   原来这里写的是 `html[data-theme="light"] .heat-cell { background: #eef2f7; }` ——
-   同时踩了两个坑：
-     ① 位置在 .lv1~.lv4 **之后**，同优先级下后者胜出，但
-     ② 它带了 `html[data-theme]` 前缀 → 优先级 (0,2,1) 高于 `.heat-cell.lv1` (0,2,0)，
-        所以**无论顺序如何，浅色主题下所有档位都被压成同一个 #eef2f7**。
-   结果：浅色主题的热力图是一整片同色方块，看不出每天深浅（截图里的现象）。
-   修法：改成只覆盖「无数据基线」，四档保持各自的绿阶；浅色底用略深一点的绿
-   以在白底上可辨（原 rgba 在白底对比度不足）。 */
-html[data-theme="light"] .heat-cell { background: #eef2f7; }
-html[data-theme="light"] .heat-cell.lv1 { background: rgba(16, 185, 129, 0.30); }
-html[data-theme="light"] .heat-cell.lv2 { background: rgba(16, 185, 129, 0.52); }
-html[data-theme="light"] .heat-cell.lv3 { background: rgba(16, 185, 129, 0.74); }
-html[data-theme="light"] .heat-cell.lv4 { background: #059669; }
+/* 四档绿阶（浅色主题）：从浅到深，相邻档在白底上可辨。
+   色值按对比度核算过（对卡片白底 / 相对上一档）：
+     lv1 1.66/1.40 · lv2 2.32/1.40 · lv3 3.91/1.68 · lv4 6.54/1.67
+   第一版 lv1 #b7e4cd 相对空白天只差 1.18 倍，肉眼几乎同色（用户反馈「看不出深浅」）。 */
+.heat-cell.lv1 { background: #9ad6b8; }
+.heat-cell.lv2 { background: #55bd8b; }
+.heat-cell.lv3 { background: #1f9268; }
+.heat-cell.lv4 { background: #0a6b48; }
+
+/* 图例：方块固定 11px（不受网格自适应影响），跟热力图同一行末尾对齐 */
+.heat-legend {
+  grid-column: 2;
+  grid-row: 2;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-1);
+  margin-top: var(--space-1);
+}
+.heat-legend .heat-cell {
+  flex: 0 0 auto;
+  width: 11px;
+  height: 11px;
+  aspect-ratio: auto;
+}
 
 /* ── 饼图（pages-v2/logs.js）
    ★ 2026-11-17 修复「用量统计图表全是黑色」。
@@ -2906,12 +3036,44 @@ html[data-theme="light"] .heat-cell.lv4 { background: #059669; }
      SVG <path> 的 fill 默认值是黑色 → 所有扇区实心黑一大片，图例圆点同理。
      这里补一套 8 档调色板（与 --color-accent 同色系，环形图相邻扇区色相区分
      靠 hue 轮转 + 亮度交替，深浅主题各一套以保证在两种底上都可辨）。 */
+
+/* ★ 2026-11-17 第二批：三图布局从「flex 挤在一行」改成卡片网格。
+   原来三块之间只有 gap，没有边界，图例长度不一致时三块高度参差、
+   视觉上像三坨浮在卡片里。现在每块是独立小卡（浅底 + 圆角），
+   标题/图/图例自成一个阅读单元。 */
+.pie-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-2);
+}
+.pie-card {
+  min-width: 0;
+  padding: var(--space-2) var(--space-3) var(--space-3);
+  border: 1px solid var(--color-line-subtle);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-soft);
+}
+.pie-card__title {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  margin-bottom: var(--space-1);
+  font-size: var(--font-sm);
+  font-weight: var(--weight-medium);
+  color: var(--color-ink-1);
+}
+/* 饼图与图例**左右**排列：卡宽 409px（2×2 网格），饼图 108 + 图例 260 都放得下。 */
+.pie-wrap {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-3);
+}
 .pie { flex: 0 0 auto; }
 .pie-slice {
   /* 兜底：万一某档 tone 缺失，也至少是中性灰而不是黑 */
   fill: var(--color-ink-4);
-  stroke: rgba(10, 14, 20, 0.55);
-  stroke-width: 1;
+  stroke: var(--color-bg-elev);
+  stroke-width: 1.5;
   transition: opacity 0.15s ease;
   cursor: default;
 }
@@ -2920,10 +3082,46 @@ html[data-theme="light"] .heat-cell.lv4 { background: #059669; }
 .pie-dot {
   width: 9px;
   height: 9px;
-  border-radius: var(--radius-sm);
+  border-radius: 2px;
   flex: 0 0 auto;
   /* 圆点用 div，fill 不管用 → 必须给 background，同样兜底中性灰 */
   background: var(--color-ink-4);
+}
+
+/* 图例：四列网格（点 / 名称 / 占比 / 数值）。数值右对齐成列，
+   原来用 flex 让百分比和数值各自浮动，长短名称下对不齐。 */
+.pie-legend {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.pie-legend-row {
+  display: grid;
+  grid-template-columns: 9px minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 2px var(--space-1);
+  border-radius: 4px;
+  font-size: var(--font-xs);
+}
+.pie-legend-row[data-pie-filter] { cursor: pointer; }
+.pie-legend-row[data-pie-filter]:hover { background: rgba(148, 163, 184, 0.14); }
+.pie-legend-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--color-ink-2);
+}
+.pie-legend-pct {
+  color: var(--color-ink-3);
+  font-variant-numeric: tabular-nums;
+}
+.pie-legend-val {
+  color: var(--color-ink-2);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
 }
 
 /* 8 档图表色（浅色主题）。
@@ -2953,8 +3151,101 @@ html[data-theme="dark"] .tone-5 { fill: #f87171; background: #f87171; }
 html[data-theme="dark"] .tone-6 { fill: #a3e635; background: #a3e635; }
 html[data-theme="dark"] .tone-7 { fill: #f9a8d4; background: #f9a8d4; }
 
-/* 深底描边改亮，否则扇区之间的分隔线看不见 */
-html[data-theme="dark"] .pie-slice { stroke: rgba(226, 232, 240, 0.5); }
+/* 深底：扇区分隔线用卡片底色，比白色描边干净；四档绿阶换成深底可辨的绿 */
+html[data-theme="dark"] .pie-slice { stroke: var(--color-bg-elev2); }
+html[data-theme="dark"] .heat-cell { background: rgba(148, 163, 184, 0.14); }
+html[data-theme="dark"] .heat-cell.is-blank { background: transparent; }
+html[data-theme="dark"] .heat-cell.lv1 { background: #1d5a43; }
+html[data-theme="dark"] .heat-cell.lv2 { background: #237a58; }
+html[data-theme="dark"] .heat-cell.lv3 { background: #2f9e6e; }
+html[data-theme="dark"] .heat-cell.lv4 { background: #34d399; }
+
+/* ── 统计明细子折叠（按 Key / 渠道 / 分组）
+   ★ 2026-11-17：原来直接 <details><summary> 用浏览器原生 marker ——
+     三角紧贴文字、无内边距、行高只有 17px，三条挤在一起像三行碎字；
+     标题还漏了空格（「按 API Key明细（7 项）」）。
+     现在给 chevron 图标（open 时旋转 90°）+ 统一 32px 行高 + 右侧计数徽标。 */
+/* ★ 明细折叠：横向一条（三条并排），展开时各自向下撑开。
+   原来竖排三条各 32px + 8px 间距 = 110px，内容只有三行字。 */
+.stats-subs {
+  display: flex;
+  flex-direction: row;
+  gap: var(--space-2);
+  align-items: flex-start;
+  flex-wrap: wrap;
+}
+.stats-subs > .stats-sub {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+/* 展开的那条占满整行，表格才有足够宽度 */
+.stats-subs > .stats-sub[open] {
+  flex: 1 1 100%;
+}
+.stats-sub {
+  border: 1px solid var(--color-line-subtle);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+}
+.stats-sub > summary {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: var(--size-control-md);
+  padding: 0 var(--space-3);
+  cursor: pointer;
+  list-style: none;
+  font-size: var(--font-sm);
+  color: var(--color-ink-2);
+  transition: background var(--dur-fast) var(--ease);
+}
+.stats-sub > summary::-webkit-details-marker { display: none; }
+.stats-sub > summary:hover { background: var(--color-bg-soft); }
+.stats-sub > summary .icon { transition: transform var(--dur-fast) var(--ease); flex: 0 0 auto; }
+.stats-sub[open] > summary .icon { transform: rotate(90deg); }
+.stats-sub[open] > summary { color: var(--color-ink-1); }
+.stats-sub__label { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.stats-sub > div { padding: 0 var(--space-3) var(--space-2); }
+/* details[open=false] 时子元素几何占位（同 .stats-fold 的 Chromium 行为），显式收起 */
+.stats-sub:not([open]) > *:not(summary) { display: none !important; }
+
+/* ── 自动刷新（logs 页筛选行）
+   ★ 2026-11-17：用户报「勾了不生效」。机制在跑（15 秒一轮），但没有任何可见反馈，
+     且状态不落盘。现在勾选态存 localStorage，并显示「N 秒前刷新」。 */
+.auto-refresh {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  height: var(--size-control-md);
+  padding: 0 var(--space-3);
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-pill);
+  font-size: var(--font-sm);
+  color: var(--color-ink-2);
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+}
+.auto-refresh:hover { border-color: var(--color-line-strong); }
+.auto-refresh input { margin: 0; accent-color: var(--color-accent); cursor: pointer; }
+.auto-refresh:has(input:checked) {
+  border-color: var(--color-accent);
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+}
+.auto-refresh__hint {
+  font-size: var(--font-xs);
+  color: var(--color-ink-3);
+  font-variant-numeric: tabular-nums;
+}
+.auto-refresh:has(input:checked) .auto-refresh__hint { color: var(--color-accent); }
+
+/* 窄屏：用量统计的分区全部回退成单列（并排会挤成一条细缝） */
+@media (max-width: 900px) {
+  .stats-charts,
+  .stats-trend-row { grid-template-columns: minmax(0, 1fr); }
+  .pie-grid { grid-template-columns: minmax(0, 1fr); }
+}
 
 /* ── toast 出场动画（web/js/toast.js） */
 .toast-out { opacity: 0; transform: translateX(10px); transition: opacity 0.25s ease, transform 0.25s ease; }

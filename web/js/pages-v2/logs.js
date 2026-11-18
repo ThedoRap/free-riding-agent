@@ -81,9 +81,34 @@ const state = {
    * 记住用户的选择（localStorage），否则用户展开一次、翻页又收起 → 反复操作。
    */
   statsOpen: readStatsOpen(),
+  /**
+   * ★ 2026-11-17：自动刷新勾选状态持久化 + 上次刷新时间。
+   *   用户反馈「勾选后不生效」——机制其实在跑（每 15s 发三个请求），但：
+   *     ① 勾选不落盘，切页回来 / 重绘一次就丢了；
+   *     ② 没有任何「刚刚刷新过」的可见反馈，看着像死住了；
+   *     ③ 定时重绘会重建 DOM，把用户展开的明细 <details> 又收起。
+   *   三条一起修：状态存 localStorage、折叠头显示「N 秒前刷新」、paint 时保留 sub 折叠态。
+   */
+  auto: readAuto(),
+  lastRefreshedAt: 0,
 };
 
 const STATS_OPEN_KEY = "fwg-logs-stats-open";
+const AUTO_KEY = "fwg-logs-auto";
+
+function readAuto() {
+  try {
+    return localStorage.getItem(AUTO_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function writeAuto(on) {
+  try {
+    localStorage.setItem(AUTO_KEY, on ? "1" : "0");
+  } catch { /* 静默跳过 */ }
+}
 
 function readStatsOpen() {
   try {
@@ -103,6 +128,7 @@ let container = null;
 let bindAbort = null;
 let searchDebounce = null;
 let autoTimer = null;
+let tickTimer = null;
 
 // ════════════════════════════════════════════════════════════
 // 工具（旧 L51-245 逐字）
@@ -228,8 +254,17 @@ function fmtDuration(ms) {
   return n >= 1000 ? `${(n / 1000).toFixed(1)}s` : `${Math.round(n)}ms`;
 }
 
+/**
+ * 数值缩写。
+ * ★ 2026-11-17：补 B / T 两档。此前只有 M 一档，token 累计到 1e10 以上时
+ *   会显示成「45446.08M」「59483.61M」—— 图例里这一列撑走半个宽度，
+ *   名称被挤到只剩省略号（1440 宽下 23 条图例有 15 条显示成「…」）。
+ *   现在 45446.08M → 45.45B，一行放得下。
+ */
 function fmtNum(value) {
   const n = Number(value) || 0;
+  if (n >= 1e12) return `${(n / 1e12).toFixed(2)}T`;
+  if (n >= 1e9) return `${(n / 1e9).toFixed(2)}B`;
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
   if (n >= 10_000) return `${(n / 1_000).toFixed(1)}k`;
   return String(n);
@@ -403,21 +438,21 @@ export function pieChart(items, nameOf, { size = 168, thickness = 30, field = "t
   const legend = shown.map((entry, index) => {
     const pct = ((entry.value / total) * 100).toFixed(1);
     const filterKey = clickable && entry.item ? String(filterOf(entry.item) ?? "") : "";
-    return `<div class="row"${filterKey ? ` data-pie-filter="${esc(filterKey)}" data-pie-kind="${esc(kind)}"` : ""} style="gap:var(--space-2);cursor:${filterKey ? "pointer" : "default"}">
-      <span class="pie-dot tone-${index % TONES}" style="width:8px;height:8px;border-radius:50%;flex:0 0 auto"></span>
-      <span class="tiny" title="${esc(entry.label)}" style="flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(entry.label)}</span>
-      <span class="tiny muted">${pct}%</span>
-      <span class="tiny mono">${fmtNum(entry.value)}</span>
+    return `<div class="pie-legend-row"${filterKey ? ` data-pie-filter="${esc(filterKey)}" data-pie-kind="${esc(kind)}"` : ""}>
+      <span class="pie-dot tone-${index % TONES}"></span>
+      <span class="pie-legend-name" title="${esc(entry.label)}">${esc(entry.label)}</span>
+      <span class="pie-legend-pct">${pct}%</span>
+      <span class="pie-legend-val mono">${fmtNum(entry.value)}</span>
     </div>`;
   }).join("");
 
-  return `<div class="row" style="gap:var(--space-3);align-items:flex-start;flex-wrap:wrap">
+  return `<div class="pie-wrap">
     <svg class="pie" viewBox="0 0 ${size} ${size}" width="${size}" height="${size}" role="img" aria-label="用量占比">
       ${slices}
       <text x="${cx}" y="${cy - 4}" text-anchor="middle" class="tiny muted">总 tokens</text>
       <text x="${cx}" y="${cy + 14}" text-anchor="middle" class="field-row__text">${fmtNum(total)}</text>
     </svg>
-    <div style="flex:1 1 200px;min-width:180px;display:flex;flex-direction:column;gap:var(--space-1)">${legend}</div>
+    <div class="pie-legend">${legend}</div>
   </div>`;
 }
 
@@ -529,10 +564,104 @@ function logsFilterBar() {
     </div>
     ${state.group !== "all" ? `<button type="button" class="chip is-on" data-log-clear-group title="取消分组筛选">分组：${esc(state.group === "unknown" ? "未分组" : state.group)} ×</button>` : ""}
     ${state.keyId !== "all" ? `<button type="button" class="chip is-on" data-log-clear-key title="取消 API Key 筛选">Key：${esc(selectedKeyLabel)} ×</button>` : ""}
-    <label class="tiny muted" style="display:flex;align-items:center;gap:var(--space-1);white-space:nowrap">
-      <input type="checkbox" data-log-auto ${state.auto ? "checked" : ""}> 自动刷新
+    ${/* ★ 2026-11-17：勾选框加「上次刷新」时间提示 —— 之前勾了没有任何可见反馈，
+           用户以为没生效。15 秒一轮，显示相对时间让用户知道它真的在跑。 */ ""}
+    <label class="auto-refresh" title="每 15 秒静默刷新列表与统计（不影响你正在输入的筛选）">
+      <input type="checkbox" data-log-auto ${state.auto ? "checked" : ""}>
+      <span>自动刷新</span>
+      ${state.auto && state.lastRefreshedAt
+        ? `<span class="auto-refresh__hint" data-auto-hint>${esc(relativeTime(state.lastRefreshedAt))}刷新</span>`
+        : state.auto ? `<span class="auto-refresh__hint" data-auto-hint>等待首次刷新</span>` : ""}
     </label>
   </div>`;
+}
+
+/** 相对时间：「刚刚 / 12 秒前 / 3 分钟前」。自动刷新的 15s 一轮用它给用户可见反馈。 */
+function relativeTime(ts) {
+  const sec = Math.max(0, Math.round((Date.now() - ts) / 1000));
+  if (sec < 3) return "刚刚";
+  if (sec < 60) return `${sec} 秒前`;
+  return `${Math.floor(sec / 60)} 分钟前`;
+}
+
+/**
+ * 365 天热力图几何 + 分档（纯函数，便于单测）。
+ *
+ * ── 为什么不在后端算（2026-11-17 用户反馈后重做）
+ *   `buildHeatmap()` 只保证「365 条、日期递增」，它不该关心排版。网格从**周几**开始、
+ *   前导补几个空格、月份标签落在哪一列，全是渲染职责。
+ *
+ * ── 两个必须修的点
+ *   ① **周对齐**：原来从 today-364 顺排进 `grid-auto-flow: column` 的 7 行网格，
+ *      第一格不是周一 → 每跨一列星期就漂一格，用户没法按「某行=周几」读。
+ *      现在按 getDay() 补前导空格，行号恒等于星期（周一为第 0 行，中国习惯）。
+ *   ② **分档**：原来 lv = n / maxHeat 的线性比值。一天尖峰（实测 4200 vs 常规 600）
+ *      会把其余所有天压到 lv1 —— 图上是一整片同色，被读成「显示这么点」。
+ *      改成**非零日的唯一值排名**映射到 4 档：与分布形状无关，尖峰不再吃掉对比度。
+ *
+ * @param {Array<{date:string, requests:number, tokens:number}>} heatmap 日期递增
+ * @param {{startWeekday?: 0|1}} [opts] 0 = 周日开头（GitHub），1 = 周一开头（默认）
+ */
+export function buildHeatGrid(heatmap, opts = {}) {
+  const startWeekday = opts.startWeekday ?? 1;
+  const list = Array.isArray(heatmap) ? heatmap : [];
+
+  // ── 分档：唯一值排名 → lv1..lv4
+  const uniq = [...new Set(list.filter((d) => Number(d.requests) > 0).map((d) => Number(d.requests)))].sort((a, b) => a - b);
+  const levelOfValue = new Map();
+  if (uniq.length === 1) {
+    // 只有一种非零值：没有可比对象，给中高档 —— 否则「有数据」和「空白天」分不出来
+    levelOfValue.set(uniq[0], 3);
+  } else if (uniq.length > 1) {
+    uniq.forEach((value, index) => {
+      const lv = 1 + Math.round((index / (uniq.length - 1)) * 3);
+      levelOfValue.set(value, Math.min(4, lv));
+    });
+  }
+
+  const rowOf = (dateKey) => {
+    const d = new Date(`${dateKey}T00:00:00`);
+    if (Number.isNaN(d.getTime())) return 0;
+    // 周一=0 … 周日=6
+    return startWeekday === 1 ? (d.getDay() + 6) % 7 : d.getDay();
+  };
+
+  const cells = [];
+  const first = list[0];
+  const lead = first ? rowOf(first.date) : 0;
+  for (let i = 0; i < lead; i += 1) cells.push({ date: null, requests: 0, tokens: 0, level: 0 });
+  for (const day of list) {
+    const requests = Number(day.requests) || 0;
+    cells.push({
+      date: day.date,
+      requests,
+      tokens: Number(day.tokens) || 0,
+      level: requests > 0 ? levelOfValue.get(requests) || 1 : 0,
+    });
+  }
+  // 末尾补齐最后一列（7 格一整列），否则末列缺格看着像渲染失败
+  while (cells.length % 7 !== 0) cells.push({ date: null, requests: 0, tokens: 0, level: 0 });
+
+  const weeks = cells.length / 7;
+
+  // ── 月份标签：某列的第一天换月就在该列打标；相邻标签至少隔 3 列，避免文字重叠
+  const monthLabels = [];
+  let lastMonth = -1;
+  let lastLabelWeek = -99;
+  for (let w = 0; w < weeks; w += 1) {
+    const column = cells.slice(w * 7, w * 7 + 7).find((c) => c.date);
+    if (!column) continue;
+    const month = Number(column.date.slice(5, 7));
+    if (month !== lastMonth) {
+      if (w - lastLabelWeek >= 3 || lastMonth === -1) {
+        monthLabels.push({ week: w, label: `${month}月` });
+        lastLabelWeek = w;
+      }
+      lastMonth = month;
+    }
+  }
+
+  return { cells, weeks, monthLabels, maxRequests: Math.max(0, ...list.map((d) => Number(d.requests) || 0)), activeDays: list.filter((d) => Number(d.requests) > 0).length };
 }
 
 function usageSection() {
@@ -544,9 +673,8 @@ function usageSection() {
   const reportSuccessRate = rt.requests > 0 ? ((rt.success / rt.requests) * 100).toFixed(1) : "0.0";
 
   const table = (title, list, nameOf) => `<div>
-      <div class="tiny muted" style="margin-bottom:var(--space-1)">${esc(title)}</div>
       ${list.length === 0
-        ? `<div class="tiny muted">暂无数据</div>`
+        ? `<div class="tiny muted" style="padding:var(--space-2) 0">暂无数据</div>`
         : `<div class="dt-wrap"><table class="dt table-compact">
             <thead>${TALLY_HEAD}</thead>
             <tbody>${tallyRows(list, nameOf)}</tbody>
@@ -554,19 +682,28 @@ function usageSection() {
     </div>`;
 
   // 有饼图时表格折叠进 details：饼图回答「谁占大头」，表格回答「具体多少」
-  const tableLazy = (title, list, nameOf) => (list.length === 0
-    ? table(title, list, nameOf)
-    : `<details>
-        <summary class="tiny muted">${esc(title)}明细（${list.length} 项）</summary>
+  // ★ 2026-11-17：三条折叠项原来用浏览器原生 marker（三角贴着文字、无内边距、
+  //   标题还少了「明细」前的空格），在卡片里显得脏。现在给 chevron 图标 +
+  //   统一行高 + 右侧计数徽标，三条视觉一致。
+  const tableLazy = (title, list, nameOf, kind = "") => (list.length === 0
+    ? `<details class="stats-sub">
+        <summary>${icon("chevronRight", 13)}<span class="stats-sub__label">${esc(title)}</span><span class="badge">0 项</span></summary>
+        ${table(title, list, nameOf)}
+      </details>`
+    : `<details class="stats-sub"${kind ? ` data-stats-sub="${esc(kind)}"` : ""}>
+        <summary>${icon("chevronRight", 13)}<span class="stats-sub__label">${esc(title)}</span><span class="badge">${list.length} 项</span></summary>
         ${table(title, list, nameOf)}
       </details>`);
 
-  const providerPie = pieChart(stats?.byProvider || [], providerNameOf, { clickable: true });
+  // ★ 2026-11-17：size 168 → 132。三图并排时每张卡只有 ~358px 宽，
+  //   168px 的饼图吃掉一半，图例只剩 152px，长名称全被省略号截掉。
+  //   132px 仍能放下「总 tokens + 数值」两行，且图例拿到 ~188px。
+  const providerPie = pieChart(stats?.byProvider || [], providerNameOf, { clickable: true, size: 96, thickness: 18 });
   const groupPie = pieChart(stats?.byGroup || [], (item) => item.group || "未分组", {
-    clickable: true, kind: "group", filterOf: (item) => item.group || "unknown",
+    clickable: true, kind: "group", size: 96, thickness: 18, filterOf: (item) => item.group || "unknown",
   });
   const keyPie = pieChart(stats?.byKey || [], (item) => item.keyName || item.keyId, {
-    clickable: true, kind: "key", filterOf: (item) => item.keyId || "unknown",
+    clickable: true, kind: "key", size: 96, thickness: 18, filterOf: (item) => item.keyId || "unknown",
   });
 
   // ── 历史区间：趋势柱 + 热力图 ──
@@ -578,26 +715,19 @@ function usageSection() {
     const tone = d.failed > 0 && d.success === 0 ? "var(--color-danger)" : d.requests > 0 ? "var(--color-accent)" : "var(--color-line)";
     return `<div class="trend-bar" style="height:${h}px;width:6px;background:${tone};border-radius:2px 2px 0 0" title="${esc(d.date)}：${d.requests} 请求 / ${fmtNum(d.tokens)} tokens"></div>`;
   }).join("");
-  const maxHeat = Math.max(1, ...heatmap.map((d) => d.requests));
-  const levelOf = (n) => {
-    if (n <= 0) return 0;
-    const ratio = n / maxHeat;
-    if (ratio > 0.75) return 4;
-    if (ratio > 0.5) return 3;
-    if (ratio > 0.25) return 2;
-    return 1;
-  };
-  // ★ 2026-11-17：颜色改由 CSS 类决定（.heat-cell / .lv1–.lv4）。
-  //   此前这里是**内联 style** + 蓝色系硬编码：
-  //     style="background:rgba(59,130,246,.25)" …
-  //   内联样式优先级高于任何选择器，于是 app.css 里的 `.heat-cell.lv1~.lv4`
-  //   与 `html[data-theme="light"]` 覆盖**全部失效** —— 深浅主题都是同一套蓝，
-  //   而且与设计系统的绿色系不一致（截图里热力图看不出深浅就是这个原因）。
-  //   现在只写 class，配色与主题切换都交给 CSS（含浅色主题的四档深浅）。
-  const cells = heatmap.map((d) => {
-    const lv = levelOf(d.requests);
-    return `<span class="heat-cell${lv ? ` lv${lv}` : ""}" title="${esc(d.date)}：${d.requests} 请求 / ${fmtNum(d.tokens)} tokens"></span>`;
-  }).join("");
+
+  // ★ 2026-11-17 重做热力图（用户反馈「显示这么点、颜色怪」）。
+  //   原来的两个毛病：
+  //     ① 分档按 maxHeat 线性比值 → 一天尖峰把其余各天全压到 lv1，整片同色；
+  //     ② buildHeatmap 从 today-364 顺排、不做周对齐 → 网格第一行不是周一，
+  //        星期每跨列漂移，读起来像散点而不是日历。
+  //   现在：
+  //     ① 分档改用「非零日的分位数」，对长尾分布稳定（GitHub 贡献图同思路）；
+  //     ② 前端补齐前导空位，使首列以周一开头、末列为本周，行=星期几恒定。
+  const grid = buildHeatGrid(heatmap);
+  const cells = grid.cells.map((c) => (c.date
+    ? `<span class="heat-cell${c.level ? ` lv${c.level}` : ""}" title="${esc(c.date)}：${c.requests} 请求 / ${fmtNum(c.tokens)} tokens"></span>`
+    : `<span class="heat-cell is-blank" aria-hidden="true"></span>`)).join("");
 
   if (!stats && !report) {
     // 筛选行常驻（它驱动下方请求记录列表），统计区空数据时也不消失
@@ -639,27 +769,44 @@ function usageSection() {
       ${logsFilterBar()}
     </div>
     <details class="stats-fold" data-stats-fold ${state.statsOpen ? "open" : ""}>
-      <summary class="card__body" data-stats-summary>${icon("chevron", 14)}<span class="stats-fold__label">${esc(summary)}</span><span class="tiny muted">展开看详情</span></summary>
-    <div class="card__body">
+      <summary class="card__body" data-stats-summary>${icon("chevronRight", 14)}<span class="stats-fold__label">${esc(summary)}</span><span class="tiny muted">展开看详情</span></summary>
+    <div class="card__body stats-body">
+      ${/* ★ 2026-11-17 三改：整块重排成 2 个紧凑分区。
+             用户反馈「该紧凑的还是紧凑没解决丑的问题」，实测原高度 1083px：
+               饼图 230 + 明细折叠 110 + 分隔 1 + 历史头 20 + 统计卡 80 + 趋势 81 + 热力 183
+             主要浪费：
+               ① 三张饼图各占一整行高度的卡片，图例只用了下半部分；
+               ② 三条明细折叠各自 32px 行高 + 8px 间距，占 110px 而内容只有三行字；
+               ③ 六张统计卡 flex-wrap 高度参差（80/64 混杂，右边还空一截）；
+               ④ 趋势与热力图各占一行，纵向堆叠。
+             现在：饼图与明细折叠左右并排（.stats-charts），趋势与热力图并排
+             （.stats-trend-row），统计卡改 CSS grid 等宽等高。 */ ""}
       ${providerPie || groupPie || keyPie
-        ? `<div class="row" style="gap:var(--space-4);align-items:flex-start;flex-wrap:wrap">
-            ${providerPie ? `<div style="flex:1 1 320px"><div class="tiny muted">按渠道（token 占比）</div>${providerPie}</div>` : ""}
-            ${groupPie ? `<div style="flex:1 1 320px"><div class="tiny muted">按分组（token 占比）</div>${groupPie}</div>` : ""}
-            ${keyPie ? `<div style="flex:1 1 320px"><div class="tiny muted">按 API Key（token 占比）</div>${keyPie}</div>` : ""}
+        ? `<div class="stats-charts">
+            <div class="pie-grid">
+              ${providerPie ? `<div class="pie-card"><div class="pie-card__title">按渠道<span class="tiny muted">token 占比</span></div>${providerPie}</div>` : ""}
+              ${groupPie ? `<div class="pie-card"><div class="pie-card__title">按分组<span class="tiny muted">token 占比</span></div>${groupPie}</div>` : ""}
+              ${keyPie ? `<div class="pie-card"><div class="pie-card__title">按 API Key<span class="tiny muted">token 占比</span></div>${keyPie}</div>` : ""}
+            </div>
+            <div class="stats-subs">
+              ${tableLazy("按 API Key", stats.byKey || [], (item) => item.keyName || item.keyId, "key")}
+              ${tableLazy("按渠道", stats.byProvider || [], providerNameOf, "provider")}
+              ${tableLazy("按分组", stats.byGroup || [], (item) => item.group || "未分组", "group")}
+            </div>
           </div>`
-        : ""}
-      ${tableLazy("按 API Key", stats.byKey || [], (item) => item.keyName || item.keyId)}
-      ${tableLazy("按渠道", stats.byProvider || [], providerNameOf)}
-      ${tableLazy("按分组", stats.byGroup || [], (item) => item.group || "未分组")}
-
-      ${stats && report ? `<hr style="border:0;border-top:1px solid var(--color-line);margin:var(--space-4) 0">` : ""}
+        : `<div class="stats-subs">
+            ${tableLazy("按 API Key", stats.byKey || [], (item) => item.keyName || item.keyId, "key")}
+            ${tableLazy("按渠道", stats.byProvider || [], providerNameOf, "provider")}
+            ${tableLazy("按分组", stats.byGroup || [], (item) => item.group || "未分组", "group")}
+          </div>`}
 
       ${report ? `
-      <div class="row" style="gap:var(--space-2);align-items:center;margin-bottom:var(--space-3)">
+      <div class="stats-divider"></div>
+      <div class="row" style="gap:var(--space-2);align-items:center;margin-bottom:var(--space-2)">
         <span class="badge">历史趋势</span>
         <span class="tiny muted">${esc(report.startDate)} ~ ${esc(report.endDate)} · 跟随同一时间筛选 · 按日聚合</span>
       </div>
-      <div class="row" style="gap:var(--space-2);flex-wrap:wrap">
+      <div class="stats-tiles">
         ${statsCard("请求数", fmtNum(rt.requests), `成功 ${fmtNum(rt.success)} · 失败 ${fmtNum(rt.failed)}`)}
         ${statsCard("成功率", `${reportSuccessRate}%`)}
         ${statsCard("总 tokens", fmtNum(rt.totalTokens))}
@@ -667,26 +814,45 @@ function usageSection() {
         ${statsCard("缓存命中率", fmtRate(report.cacheHitRate), "按区间内 cached/prompt")}
         ${statsCard("主力模型", report.topModel || "—")}
       </div>
-      <div style="margin-top:var(--space-3)">
-        <div class="tiny muted" style="margin-bottom:var(--space-1)">按日趋势</div>
-        ${trend.length ? `<div class="row" style="gap:1px;align-items:flex-end;height:60px;overflow-x:auto">${bars}</div>` : `<div class="tiny muted">这个区间还没有记录</div>`}
+      <div class="stats-trend-row">
+        <div class="stats-chart-block">
+          <div class="stats-chart-block__title">按日趋势</div>
+          ${trend.length ? `<div class="trend-bars">${bars}</div>` : `<div class="tiny muted">这个区间还没有记录</div>`}
+        </div>
       </div>
-      <div style="margin-top:var(--space-3)">
-        <div class="tiny muted" style="margin-bottom:var(--space-1)">365 天活跃热力图</div>
-        ${/* ★ 2026-11-17：改成 GitHub 风格的「7 行 × N 列」网格。
-               原来是一行 flex-wrap 的 365 个方块 —— 每个 10px+2px 间距，
-               在 1440 宽下自动折成十几行，看起来像一堆散点而不是日历。
-               现在用 grid-auto-flow:column + 每列 7 天，视觉上是「周为列、日为行」
-               的标准贡献图。颜色全部由 .heat-cell.lv* 决定（含浅色主题）。 */ ""}
-        <div class="heat-grid">${cells}</div>
-        <div class="row" style="gap:var(--space-1);align-items:center;margin-top:var(--space-1)">
-          <span class="tiny muted">少</span>
-          <span class="heat-cell"></span>
-          <span class="heat-cell lv1"></span>
-          <span class="heat-cell lv2"></span>
-          <span class="heat-cell lv3"></span>
-          <span class="heat-cell lv4"></span>
-          <span class="tiny muted">多</span>
+      <div class="stats-chart-block stats-heat-block">
+        <div class="stats-chart-block__title">
+          365 天活跃热力图
+          <span class="tiny muted">${grid.maxRequests > 0
+            ? `${grid.activeDays} 天有请求 · 单日最高 ${fmtNum(grid.maxRequests)} 请求`
+            : "近一年没有记录"}</span>
+        </div>
+        ${/* ★ GitHub 风格「7 行 × N 列」+ 周对齐 + 月份标尺。
+               格子由 buildHeatGrid() 按 getDay() 补前导空格，行=周几恒定；
+               左侧标 一/三/五，顶部标月份，深浅由 .heat-cell.lv* 决定。
+               ★ 热力图独占整行（不进 stats-trend-row）：用户要求「全屏显示」，
+                 并排时只能拿到 2/3 宽度、格子被压到 10px。 */ ""}
+        <div class="heat-wrap">
+          <div class="heat-weekdays" aria-hidden="true">
+            ${["一", "", "三", "", "五", "", "日"].map((d) => `<span>${d}</span>`).join("")}
+          </div>
+          <div class="heat-body">
+            <div class="heat-canvas" style="--weeks:${grid.weeks}">
+              <div class="heat-months" aria-hidden="true">
+                ${grid.monthLabels.map((m) => `<span style="grid-column:${m.week + 1}">${m.label}</span>`).join("")}
+              </div>
+              <div class="heat-grid">${cells}</div>
+            </div>
+          </div>
+          <div class="heat-legend">
+            <span class="tiny muted">少</span>
+            <span class="heat-cell"></span>
+            <span class="heat-cell lv1"></span>
+            <span class="heat-cell lv2"></span>
+            <span class="heat-cell lv3"></span>
+            <span class="heat-cell lv4"></span>
+            <span class="tiny muted">多</span>
+          </div>
         </div>
       </div>
       ` : ""}
@@ -760,7 +926,10 @@ function paint() {
   const active = document.activeElement;
   const searchWasFocused = active && active.id === "log-search";
   const caret = searchWasFocused ? active.selectionStart : 0;
+  // ★ 子折叠展开态跨重绘保留（见 captureSubs 注释）
+  captureSubs();
   container.innerHTML = view();
+  restoreSubs();
   if (searchWasFocused) {
     const next = container.querySelector("#log-search");
     if (next) {
@@ -809,6 +978,8 @@ async function load() {
     state.stats = stats;
     state.report = report;
     state.families = stats?.families || [];
+    // ★ 自动刷新的可见反馈：「N 秒前刷新」由这个时间戳算出
+    state.lastRefreshedAt = Date.now();
     // 数据收缩后当前页可能越界，拉回最后一页
     state.page = Math.min(state.page, Math.max(1, Math.ceil((data?.total || 0) / state.pageSize)));
   } catch (err) {
@@ -832,6 +1003,27 @@ function syncAutoTimer(sig) {
       if (active && (active.id === "log-search" || active.id === "log-from" || active.id === "log-to")) return;
       load().then(paint);
     }, 15_000);
+  }
+}
+
+/**
+ * ★ 2026-11-17：子折叠（按 Key/渠道/分组明细）的展开态跨重绘保留。
+ *   定时刷新每 15 秒重建一次 innerHTML，若不记录，用户刚展开的表格会被收起 ——
+ *   这是「自动刷新勾了但好像没用」之外的另一半体感问题。
+ */
+let openSubs = new Set();
+
+function captureSubs() {
+  if (!container) return;
+  openSubs = new Set(
+    [...container.querySelectorAll("details.stats-sub[open]")].map((d) => d.dataset.statsSub).filter(Boolean)
+  );
+}
+
+function restoreSubs() {
+  if (!container || openSubs.size === 0) return;
+  for (const el of container.querySelectorAll("details.stats-sub")) {
+    if (el.dataset.statsSub && openSubs.has(el.dataset.statsSub)) el.open = true;
   }
 }
 
@@ -943,7 +1135,10 @@ export async function render(target) {
     }
     if (e.target.dataset.logAuto !== undefined) {
       state.auto = e.target.checked;
+      writeAuto(state.auto);
+      // 立刻重绘一次：让「等待首次刷新 / N 秒前刷新」提示立刻出现
       syncAutoTimer(sig);
+      paint();
       return;
     }
   }, sig);
@@ -976,8 +1171,25 @@ export async function render(target) {
     if (el?.matches?.("[data-stats-fold]")) {
       state.statsOpen = el.open;
       writeStatsOpen(el.open);
+      return;
+    }
+    // ★ 子折叠：记录展开态，供 paint() 还原
+    if (el?.matches?.("details.stats-sub")) {
+      const kind = el.dataset.statsSub;
+      if (kind) {
+        if (el.open) openSubs.add(kind);
+        else openSubs.delete(kind);
+      }
     }
   }, { capture: true, signal: bindAbort.signal });
+
+  // ★ 自动刷新的「N 秒前刷新」需要每秒重算（15s 一轮，秒级刷新才看得出在跑）
+  if (tickTimer) clearInterval(tickTimer);
+  tickTimer = setInterval(() => {
+    const hint = container?.querySelector("[data-auto-hint]");
+    if (!hint || !state.auto || !state.lastRefreshedAt) return;
+    hint.textContent = `${relativeTime(state.lastRefreshedAt)}刷新`;
+  }, 1000);
 
   syncAutoTimer(sig);
   await load();
@@ -987,6 +1199,9 @@ export async function render(target) {
 export function destroy() {
   if (autoTimer) clearInterval(autoTimer);
   autoTimer = null;
+  if (tickTimer) clearInterval(tickTimer);
+  tickTimer = null;
+  openSubs = new Set();
   if (searchDebounce) clearTimeout(searchDebounce);
   searchDebounce = null;
   if (bindAbort) { bindAbort.abort(); bindAbort = null; }
@@ -994,4 +1209,4 @@ export function destroy() {
 }
 
 // 供验收脚本直接调用的纯函数
-export { genMsOf, speedOf, fmtDuration, fmtSpeed, presetRange, statusClass, providerLabelOf };
+export { genMsOf, speedOf, fmtDuration, fmtSpeed, presetRange, statusClass, providerLabelOf, relativeTime };
