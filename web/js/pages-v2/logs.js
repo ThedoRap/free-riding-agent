@@ -413,10 +413,18 @@ function providerNameOf(item) {
 
 /**
  * 饼图（SVG 手绘，不引图表库）。
- * 占比按 `totalTokens` 算（不是请求数）：用户关心的是「额度花在哪」。
+ * 占比按 `field`（默认 totalTokens）算：用户关心的是「额度花在哪」。
  * 全部为 0 时返回空串 —— 画一个全是 0 的圆环会被读成「都差不多」。
+ *
+ * @param {object} [opts.unit] 单位标签，默认 tokens（调用记录页）。
+ *   额度页的积分饼图传 { center: "总积分", suffix: " 积分" } ——
+ *   否则圆环中心会写「总 tokens」而数字其实是积分。标签说谎比没标签更糟。
  */
-export function pieChart(items, nameOf, { size = 168, thickness = 30, field = "totalTokens", clickable = false, kind = "provider", filterOf = (item) => item?.provider } = {}) {
+export function pieChart(items, nameOf, {
+  size = 168, thickness = 30, field = "totalTokens", clickable = false,
+  kind = "provider", filterOf = (item) => item?.provider,
+  unit = { center: "总 tokens", suffix: " tokens" },
+} = {}) {
   const values = items
     .map((item) => ({ item, label: nameOf(item), value: Number(item[field]) || 0 }))
     .filter((entry) => entry.value > 0)
@@ -465,7 +473,7 @@ export function pieChart(items, nameOf, { size = 168, thickness = 30, field = "t
     return `<path d="${path}" class="pie-slice tone-${index % TONES}" fill-rule="evenodd"
         ${filterKey ? `data-pie-filter="${esc(filterKey)}" data-pie-kind="${esc(kind)}"` : ""}
         data-pie-hit="${esc(entry.label)}|${fmtNum(entry.value)}|${pct}">
-        <title>${esc(entry.label)}：${fmtNum(entry.value)} tokens（${pct}%）</title>
+        <title>${esc(entry.label)}：${fmtNum(entry.value)}${esc(unit.suffix)}（${pct}%）</title>
       </path>`;
   }).join("");
 
@@ -483,7 +491,7 @@ export function pieChart(items, nameOf, { size = 168, thickness = 30, field = "t
   return `<div class="pie-wrap">
     <svg class="pie" viewBox="0 0 ${size} ${size}" width="${size}" height="${size}" role="img" aria-label="用量占比">
       ${slices}
-      <text x="${cx}" y="${cy - 4}" text-anchor="middle" class="tiny muted">总 tokens</text>
+      <text x="${cx}" y="${cy - 4}" text-anchor="middle" class="tiny muted">${esc(unit.center)}</text>
       <text x="${cx}" y="${cy + 14}" text-anchor="middle" class="field-row__text">${fmtNum(total)}</text>
     </svg>
     <div class="pie-legend">${legend}</div>

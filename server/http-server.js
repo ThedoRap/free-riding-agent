@@ -27,6 +27,7 @@ import * as authApi from "./api/auth.js";
 import * as apiKeysApi from "./api/api-keys.js";
 import * as loginApi from "./api/login.js";
 import * as quotasApi from "./api/quotas.js";
+import * as creditStatsApi from "./api/credit-stats.js";
 import * as customChannelsApi from "./api/custom-channels.js";
 import { verifySessionCookie } from "./services/panel-auth-service.js";
 import { verifyKey, modelAllowed } from "./services/api-key-service.js";
@@ -335,6 +336,12 @@ export function registerApiRoutes(router) {
     systemLogsApi.systemLogSnapshotHandler(p, ctx, body, req, res, sp)
   );
   router.addRoute("GET", "/api/quotas", () => quotasApi.listHandler());
+  // 今日（或区间）各渠道积分消耗：额度页饼图用（2026-11-20）
+  // ★ 参数顺序与服务端分派一致：(params, ctx, body, req, res, searchParams)
+  //   GET 请求的区间在 URL query 里，取第 6 个参数。
+  router.addRoute("GET", "/api/credit-stats", (p, ctx, body, req, res, searchParams) => creditStatsApi.statsHandler({
+    range: searchParams?.get?.("range") || "today",
+  }));
   router.addRoute("GET", "/api/custom-channels", () => customChannelsApi.listHandler());
   router.addRoute("POST", "/api/custom-channels", (p, ctx, body) => customChannelsApi.createHandler(body));
   router.addRoute("PUT", "/api/custom-channels/:id", (p, ctx, body) => customChannelsApi.updateHandler(p, body));

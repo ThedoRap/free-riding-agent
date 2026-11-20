@@ -8,6 +8,7 @@ import { queryUsage, queryCreditSummary } from "../../accounts/usage.js";
 import { directFetch } from "../../net/direct-fetch.js";
 import { logWarn } from "../../gateway/logbuf.js";
 import { cumulativeSpent } from "./usage-ledger.js";
+import { recordCreditSnapshot } from "../../store/credit-daily-store.js";
 
 /**
  * 积分 / 额度聚合：按 provider 调各自余额接口。
@@ -324,6 +325,20 @@ const DAILY_QUOTA_FAMILIES = new Map([
   // Loomy：客户端每天登录把「每日赠送积分」刷回 5000（accounts/tasks.js 已记录该事实）
   ["loomy", { quota: 5000, label: "每日积分" }],
 ]);
+
+/**
+ * 已知**非积分**的额度单位（2026-11-20，积分消耗统计的单位闸门）。
+ *
+ * ── 为什么是黑名单而不是白名单
+ *   绝大多数渠道的 `summary.unit` 是 undefined（它们本来就算积分）。
+ *   若要求 unit === "积分" 会把全部主流渠道挡在门外，功能等于没做。
+ *   而设了 unit 的渠道目前只有 ollama（"USD"）。
+ *   新单位若不在集合里会按积分处理 —— 方向是「宁可多记一个渠道」，
+ *   因为漏记只是少一行，而把 USD / 词元错记成积分会让整张饼图失去意义。
+ *
+ * ── 维护约定：新增渠道若 result.quotaUnit 不是积分，必须加到这里。
+ */
+const NON_CREDIT_UNITS = new Set(["USD", "usd", "词元", "tokens", "token", "%"]);
 
 /**
  * 把某渠道的 quotas 归成一个统一口径的「剩余积分」，供前后端共用。
@@ -1788,6 +1803,18 @@ export async function queryAllQuotas() {
           },
           note: q.quotaStatus ? `quotaStatus=${q.quotaStatus}` : null,
           museweb: musewebDetails,
+          /**
+           * ★ 2026-11-20：显式声明单位是「词元」，不是积分。
+           *
+           * 此前这里没有 quotaUnit，只有 quotas["Extra Tokens"] 的**行级**
+           * unit: "词元" —— 而 summarizeQuota 不读行级 unit，
+           * 于是 summary.unit 是 undefined，被积分统计的单位闸门当成「积分」放行，
+           * 充值包的词元余额差会以「积分」名义进饼图（审查实测复现）。
+           *
+           * 加在 result 顶层才会经 `if (result.quotaUnit) summary.unit = ...`
+           * 传到 summary，被 NON_CREDIT_UNITS 挡下。
+           */
+          quotaUnit: "词元",
         };
       }
       else if (base.family === "opencode") {
@@ -1991,6 +2018,57 @@ export async function queryAllQuotas() {
       if (JSON.stringify(account.meta?.quotaExpiry || null) !== JSON.stringify(quotaExpiry)) {
         account.meta = { ...(account.meta || {}), quotaExpiry };
         expiryDirty = true;
+      }
+      /**
+       * 记录今天的积分快照（2026-11-20 新增，供额度页「今日积分消耗」饼图）。
+       *
+       * ── 五个条件全满足才记（少一个就会污染积分饼图）
+       *   ① 不是百分比口径：percentMode 的 remaining 是 0..100 的比例，
+       *      差分出来是「百分点」不是积分。
+       *   ② 不是 museweb：它的「额度」是词元充值包 + 周配额百分比，
+       *      没有积分概念。这条是**双保险** —— museweb 分支现在也显式设了
+       *      `quotaUnit: "词元"`（条件 ③ 会挡），但 displayKind 更直接。
+       *   ③ 单位是积分：`summary.unit` 来自 `result.quotaUnit`（本函数上方）。
+       *      已知非积分单位见 NON_CREDIT_UNITS（USD / 词元 / tokens …）。
+       *      ★ 注意：**非积分渠道必须显式设 quotaUnit 才会被挡**。
+       *      museweb 曾经只给 quotas 的「行级」unit: "词元"，而 summarizeQuota
+       *      不读行级 unit —— 于是 summary.unit 是 undefined 被当积分放行，
+       *      充值包词元余额差漏进积分饼图（审查实测复现）。已在该分支补设
+       *      `quotaUnit: "词元"`。新增非积分渠道时同样必须设顶层 quotaUnit。
+       *   ④ remaining 是有限数。
+       *   ⑤ 有实际读到的额度：空 quotas 的兜底 remaining=0 会让每个
+       *      teleagent/codex/claude 账号都写一条「0 消耗」，纯属噪音。
+       *
+       * ── 为什么必须传 account.id
+       *   快照按账号存。同 family 多账号（本机 2105 个 ollama、9 个 family 含
+       *   多 provider）若只按 family 存一个槽，会算出「账号 A 余额 − 账号 B 余额」
+       *   的假消耗（审查实测凭空造出 4700）。
+       *
+       * ── 失败不能影响额度页
+       *   这是旁路统计，写盘失败只记日志，绝不能让整次额度查询报错。
+       */
+      const unitIsCredit = summary.unit === undefined || summary.unit === null
+        || !NON_CREDIT_UNITS.has(String(summary.unit));
+      const hasQuotaRows = result.quotas && Object.keys(result.quotas).length > 0;
+      // museweb 双保险：它的额度是词元充值包 + 周配额百分比，没有积分概念。
+      // 即使将来有人删掉 museweb 分支的 quotaUnit，这条也会挡住。
+      const notTokenLedger = summary.displayKind !== "museweb";
+      if (!summary.percentMode
+        && unitIsCredit
+        && notTokenLedger
+        && hasQuotaRows
+        && Number.isFinite(Number(summary.remaining))) {
+        try {
+          await recordCreditSnapshot(base.family, account.id, summary.remaining, {
+            // Loomy 是每日配额渠道（每天刷回 5000）：余额回升属正常刷新，
+            // 读取侧据此标记「每日额度」而不是当成充值。
+            // 复用 DAILY_QUOTA_FAMILIES 而不是写死字符串 —— 将来新增每日渠道时
+            // 这里会自动跟上，不会漏标。
+            dailyReset: DAILY_QUOTA_FAMILIES.has(base.family),
+          });
+        } catch (e) {
+          logWarn("credit", `记录积分快照失败（不影响额度查询）：${e?.message || e}`);
+        }
       }
       return { ...base, ...result, credits, creditSummary: summary };
     } catch (err) {

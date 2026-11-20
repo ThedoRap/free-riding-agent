@@ -486,6 +486,28 @@ export async function appendRequest(entry) {
         totalTokens: record.totalTokens,
         cachedTokens: record.cachedTokens,
       }).catch(() => {});
+
+      /**
+       * 积分统计的 **token 兜底**采集（2026-11-20）。
+       *
+       * 只给「没有积分口径」的渠道用：它们在额度页只报百分比或什么都不报，
+       * 快照差分算不出积分。这里按每次请求的 token 累加，读取侧把它放进
+       * **独立的 token 组**（不是积分组），页面上单位如实标「tokens」。
+       *
+       * ★ 没有「按倍率换算成积分」这一步：本项目没有可信的 tokens→积分 汇率
+       *   （各渠道的 rateMultiplier 是相对价，不是积分汇率）。硬换算出来的
+       *   数字看着像积分、实际无法与上游面板对账，比不做更糟。
+       *
+       * 有积分口径的渠道也会走到这里（写路径上无法可靠区分渠道类型），
+       * 但读取侧 `familySpend()` 的优先级是「快照 > token」且两者**不相加**，
+       * 所以多记一份 tokens 不会让数字虚高，只在没有快照的日期当兜底。
+       */
+      const tokensForCredit = Number(record.totalTokens)
+        || (Number(record.promptTokens) || 0) + (Number(record.completionTokens) || 0);
+      if (record.family && tokensForCredit > 0) {
+        const { recordCreditTokens } = await import("../store/credit-daily-store.js");
+        await recordCreditTokens(record.family, { tokens: tokensForCredit }).catch(() => {});
+      }
     }
   } catch {
     // 日志失败不影响请求

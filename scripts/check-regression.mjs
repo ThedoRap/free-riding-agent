@@ -521,6 +521,167 @@ async function checkPureFunctions() {
         return out;
       },
     },
+    {
+      /**
+       * 积分消耗口径（2026-11-20，「额度页按渠道统计今日消耗」）。
+       *
+       * ── 为什么这条必须有护栏
+       *   这条需求最容易被改坏的地方不是计算，而是**单位混淆**：
+       *   第一版就把「Loomy 消耗 800 积分」和「Trae 消耗 120000 tokens」
+       *   加成了 total=166060 —— 那个数既不表示积分也不表示 tokens，
+       *   是一张无法解释的图。这类错误在页面上看起来「有数字、有饼」，
+       *   肉眼极难发现，只能靠断言锁住。
+       */
+      id: "credit-stats", file: "store/credit-stats.js",
+      tests: (m) => {
+        const out = [];
+        const { familySpend, familySnapshotSpend, summarizeCreditDays } = m;
+        if (typeof familySpend !== "function" || typeof summarizeCreditDays !== "function") {
+          return [["familySpend/summarizeCreditDays 已导出", false]];
+        }
+        // 造一天的 v2 形状
+        const day = (snapshots = {}, tokens = {}) => ({ version: 2, day: "d", snapshots, tokens });
+
+        // ① 快照差分：首次余额 − 最新余额
+        const snap = familySpend(day({ loomy: { a1: { first: 5000, latest: 4200 } } }), "loomy");
+        out.push(["快照差 = 首次 − 最新", snap.spent === 800 && snap.unit === "credit"]);
+
+        // ② 余额回升 → 计 0 并标记（不做负数：负消耗画进饼图无法解释）
+        const rise = familySpend(day({ loomy: { a1: { first: 100, latest: 5000 } } }), "loomy");
+        out.push(["余额回升计 0 且标记", rise.spent === 0 && rise.suspicious === true]);
+
+        // ③ 无快照 → token 兜底，且单位是 token（不是 credit）
+        const tok = familySpend(day({}, { trae: { tokens: 12000 } }), "trae");
+        out.push(["无快照走 token 兜底且单位为 token", tok.spent === 12000 && tok.unit === "token"]);
+
+        // ④ 两者都在 → 只取快照，**不相加**（双算是这条最危险的错）
+        const both = familySpend(day({ loomy: { a1: { first: 5000, latest: 4000 } } }, { loomy: { tokens: 99999 } }), "loomy");
+        out.push(["快照与 token 并存时不相加", both.spent === 1000 && both.unit === "credit"]);
+
+        // ⑤ ★ 同 family 多账号必须各算各的再相加（P0-1 的回归锁）
+        //   账号A 5000→5000（无消耗）、账号B 300→300（无消耗）→ 总消耗必须是 0。
+        //   旧实现（按 family 存一个 first/latest）会算出 |5000−300|=4700 的假消耗。
+        const multiAcc = familySpend(day({
+          codebuddy: {
+            a1: { first: 5000, latest: 5000 },
+            a2: { first: 300, latest: 300 },
+          },
+        }), "codebuddy");
+        out.push(["同 family 多账号不跨账号相减", multiAcc.spent === 0 && multiAcc.accountCount === 2]);
+
+        // ⑥ 多账号各有消耗 → 相加
+        const multiSpend = familySpend(day({
+          codebuddy: {
+            a1: { first: 5000, latest: 4500 },   // 500
+            a2: { first: 300, latest: 100 },     // 200
+          },
+        }), "codebuddy");
+        out.push(["多账号消耗相加 = 700", multiSpend.spent === 700]);
+
+        // ⑦ 汇总必须分成两组，各有独立 total
+        const summary = summarizeCreditDays([
+          day({
+            loomy: { a1: { first: 5000, latest: 4200 } },
+            codebuddy: { a1: { first: 2000, latest: 1740 } },
+          }, { trae: { tokens: 120000 } }),
+        ]);
+        out.push(["积分组只含快照渠道", summary.credits.total === 1060
+          && summary.credits.rows.map((r) => r.family).sort().join(",") === "codebuddy,loomy"]);
+        out.push(["token 组独立且不含积分", summary.tokens.total === 120000
+          && summary.tokens.rows.length === 1 && summary.tokens.rows[0].family === "trae"]);
+        out.push(["两组 total 不混合（166060 是错误值）",
+          summary.credits.total !== 166060 && summary.tokens.total !== 166060]);
+
+        // ⑧ 多天相加
+        const multiDay = summarizeCreditDays([
+          day({ loomy: { a1: { first: 5000, latest: 4500 } } }),
+          day({ loomy: { a1: { first: 4500, latest: 4000 } } }),
+        ]);
+        out.push(["多天同渠道累加", multiDay.credits.total === 1000]);
+
+        // ⑨ suspicious 按 family 去重（7 天回升 = 1 个渠道，不是 7）
+        const dedupe = summarizeCreditDays([
+          day({ loomy: { a1: { first: 100, latest: 5000 } } }),
+          day({ loomy: { a1: { first: 100, latest: 5000 } } }),
+          day({ loomy: { a1: { first: 100, latest: 5000 } } }),
+        ]);
+        out.push(["suspicious 按渠道去重", dedupe.suspiciousFamilies === 1]);
+
+        // ⑩ 空输入不崩
+        const empty = summarizeCreditDays([]);
+        out.push(["空输入 hasAny=false", empty.hasAny === false && empty.credits.total === 0]);
+
+        return out;
+      },
+    },
+    {
+      /**
+       * 积分闸门：哪些渠道**不该**进积分统计（2026-11-20）。
+       *
+       * ── 为什么这条必须存在（审查抓到的结构性盲区）
+       *   前一版的 12 条断言全在 store/credit-stats.js，测的是「怎么算」，
+       *   而真正会泄漏的是 quota-service 里的**单位闸门** —— 没有任何断言覆盖它。
+       *   结果：museweb 只给 quotas 的行级 unit:"词元"，顶层没有 quotaUnit，
+       *   闸门看到 summary.unit===undefined 就当成积分放行，充值包的词元
+       *   余额差以「积分」名义进了饼图（我当时的「实测词元被挡」只在合成
+       *   测试里成立 —— 手工给 result 设了 unit）。
+       *
+       * ── 为什么不在这里复刻一份闸门逻辑
+       *   第一版本档的写法是「在本文件里写一份 passesGate() 然后喂手工构造的
+       *   summary」，那测的是**我自己写的模拟**，不是真实闸门 ——
+       *   实测把 museweb 分支的 quotaUnit 删掉，本档照样全绿（假断言）。
+       *   所以这里改为直接对**真实源码**做结构断言：
+       *   · museweb 分支必须设顶层 quotaUnit（非积分单位）
+       *   · 闸门必须同时检查 displayKind !== "museweb"（双保险）
+       *   · NON_CREDIT_UNITS 必须含已知非积分单位
+       *   · 闸门必须检查 hasQuotaRows（防 0 消耗噪音）
+       */
+      id: "credit-gate", file: "server/services/quota-service.js",
+      tests: (m) => {
+        const out = [];
+        // readFileSync / join / ROOT 都已在本模块作用域（见文件头 import）
+        const raw = readFileSync(join(ROOT, "server/services/quota-service.js"), "utf8");
+        /**
+         * 先剥注释再断言。
+         *
+         * ★ 为什么必须剥（审查实测的弱点）
+         *   第一版直接对原文跑正则 —— 把 `quotaUnit: "词元"` 那一行**注释掉**
+         *   （而不是删掉），正则会在注释文本里匹配到，6/6 照样全绿。
+         *   断言要盯的是「生效的代码」，不是「提到这个字符串的任意文本」。
+         *   剥掉块注释与整行行注释后再匹配；行尾注释不处理（`code; // 注释`
+         *   里的 code 本来就该被匹配到）。
+         */
+        const src = raw
+          .replace(/\/\*[\s\S]*?\*\//g, "")
+          .replace(/^[ \t]*\/\/.*$/gm, "");
+
+        // ① museweb 分支必须显式设非积分单位（顶层 quotaUnit，不是行级 unit）
+        const start = src.indexOf('family === "museweb"');
+        const end = src.indexOf('family === "opencode"');
+        // 分支边界找不到时 fail-closed：返回 false 而不是拿整段源码去匹配
+        // （否则「museweb 改成 includes(...) 形式」会变成永远通过）
+        const musewebBlock = start >= 0 && end > start ? src.slice(start, end) : "";
+        out.push(["museweb 分支设了顶层 quotaUnit", /quotaUnit:\s*["']词元["']/.test(musewebBlock)]);
+
+        // ② 闸门必须有 displayKind 双保险
+        out.push(["闸门检查 displayKind !== museweb",
+          /summary\.displayKind\s*!==\s*["']museweb["']/.test(src)]);
+
+        // ③ 闸门必须检查「有额度行」，否则空 quotas 的兜底 0 会写噪音
+        out.push(["闸门检查 hasQuotaRows", /hasQuotaRows/.test(src)]);
+
+        // ④ 已知非积分单位必须在黑名单里
+        const unitIdx = src.indexOf("NON_CREDIT_UNITS");
+        const unitBlock = unitIdx >= 0 ? src.slice(unitIdx, unitIdx + 200) : "";
+        out.push(["黑名单含 USD", /USD/.test(unitBlock)]);
+        out.push(["黑名单含 词元", /词元/.test(unitBlock)]);
+
+        // ⑤ summarizeQuota 仍然导出（本档依赖它存在；导出丢了说明结构变了）
+        out.push(["summarizeQuota 仍导出", typeof m.summarizeQuota === "function"]);
+
+        return out;
+      },
+    },
   ];
 
   for (const spec of specs) {
@@ -576,6 +737,8 @@ if (LIST_MODE) {
   console.log("  pure:lab       纯函数 lab（8 条，含徽标三态）");
   console.log("  pure:accounts  纯函数 accounts（11 条，含「同渠道连续」+「组内禁用沉底」）");
   console.log("  pure:custom-icon 纯函数 custom-icon（7 条，图标 data URL 白名单/大小上限）");
+  console.log("  pure:credit-stats 纯函数 credit-stats（12 条，积分/token 分组 + 多账号差分）");
+  console.log("  pure:credit-gate 纯函数 credit-gate（6 条，非积分单位不得进统计）");
   console.log("\n--browser 档（需 preview server + Chrome，不进 CI）：");
   for (const [id, name] of BROWSER_CHECKS) console.log(`  ${id.padEnd(14)} ${name}`);
   console.log("\n退出码：0 全过 · 1 有违规 · 2 无法执行");

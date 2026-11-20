@@ -28,6 +28,7 @@ import { esc } from "../dom.js";
 import { toast } from "../toast.js";
 import { icon } from "../icons.js";
 import { channelLogo } from "../channel-logos.js";
+import { pieChart } from "./logs.js";
 import {
   familyMeta,
   emptyState,
@@ -50,6 +51,11 @@ const state = {
   source: "all",
   collapsed: null,
   quotaPages: {},
+  // ── 积分消耗统计（2026-11-20）
+  creditStats: null,     // /api/credit-stats 的 data
+  creditRange: "today",  // 区间：与调用记录页同一套 preset
+  creditLoading: false,
+  creditError: null,
 };
 
 let container = null;
@@ -396,6 +402,135 @@ export function aggregateQuotaItems(items) {
 }
 
 // ════════════════════════════════════════════════════════════
+// 积分消耗统计卡（2026-11-20，用户要「统计今天各渠道分别用了多少积分」的饼图）
+// ════════════════════════════════════════════════════════════
+
+/** 区间选项：与调用记录页（logs.js 的 presetRange）**同一套语义**。 */
+const CREDIT_RANGES = [
+  ["today", "今天"],
+  ["yesterday", "昨天"],
+  ["7d", "近 7 天"],
+  ["30d", "近 30 天"],
+  ["all", "全部"],
+];
+
+/** 明细行的状态标记：余额回升 / 每日额度渠道。 */
+function warnTag(row) {
+  if (row.suspicious) {
+    return `<span class="tiny" style="color:var(--color-warning)" title="余额比当天首次查询时更高：可能是每日额度刷新、充值，或换了账号">余额回升</span>`;
+  }
+  if (row.dailyReset) {
+    return `<span class="tiny muted" title="该渠道每天刷新额度，零点后会回满">每日额度</span>`;
+  }
+  return "";
+}
+
+/**
+ * 积分消耗卡。
+ *
+ * ── ★ 积分与 token 分两张饼（2026-11-20 一稿的错误）
+ *   两类渠道的单位不同：有余额口径的渠道，消耗是**积分**；只有 token 的渠道，
+ *   消耗是**token 数**。第一版把两者相加得到 total=166060 ——
+ *   这个数既不表示积分也不表示 tokens，是一张无法解释的图。
+ *   现在拆成两个区块、两张饼、两个总量，各自独立。
+ *
+ * ── 三种「没图」的状态必须分开显示（不能都写成 0）
+ *   ① 还没有任何数据（没打开过额度页 → 快照未建立）
+ *   ② 有数据但确实没消耗（余额没变）
+ *   ③ 查询失败
+ *   全写「0 积分」会让用户以为统计坏了。
+ */
+function creditStatsCard(s) {
+  const stats = s.creditStats;
+  const rangeLabel = CREDIT_RANGES.find(([k]) => k === s.creditRange)?.[1] || "今天";
+  const rangeSelect = `<select class="input" style="width:auto" data-credit-range>${CREDIT_RANGES
+    .map(([key, label]) => `<option value="${esc(key)}" ${s.creditRange === key ? "selected" : ""}>${esc(label)}</option>`)
+    .join("")}</select>`;
+
+  const head = `<header class="card__head">
+    <div class="card__titles">
+      <div class="card__title">积分消耗（${esc(rangeLabel)}）</div>
+      <div class="card__desc">按渠道统计消耗。有余额口径的渠道用「当天首次 − 最新」余额差算积分；只报 token 的渠道单列在下方（单位是 token，不是积分）。</div>
+    </div>
+    <div class="card__actions">${rangeSelect}</div>
+  </header>`;
+
+  /** 一组渠道的饼图 + 明细行。unit 决定中心文字与后缀，不能混用。 */
+  const group = (rows, { title, unitLabel, suffix, center }) => {
+    if (!rows.length) return "";
+    const chart = pieChart(rows, (row) => row.label || row.family, {
+      field: "spent", size: 168, thickness: 30, unit: { center, suffix },
+    });
+    const detail = rows.map((row) => `<div class="credit-block" style="padding:var(--space-1) 0">
+      ${channelLogo(row.family, 18)}
+      <div style="flex:1;min-width:0">
+        <div class="field-row__text">${esc(row.label || row.family)} ${warnTag(row)}</div>
+        <div class="tiny muted">
+          消耗 <span class="num">${esc(fmtNumber(row.spent))}</span> ${esc(unitLabel)}
+          ${/* 多账号必须标注：首末余额是各账号**求和**，不标会被当成单一账号的轨迹
+                 （审查实测：A 5000→4500 + B 100→5000 会显示「5100 → 9500」） */ ""}
+          ${row.accountCount > 1 ? ` · ${row.accountCount} 个账号合计` : ""}
+          ${row.first !== null && row.first !== undefined
+            ? ` · 余额 ${esc(fmtNumber(row.first))} → ${esc(fmtNumber(row.latest))}`
+            : ""}
+        </div>
+      </div>
+    </div>`).join("");
+    return `<div style="margin-bottom:var(--space-4)">
+      <div class="tiny muted" style="margin-bottom:var(--space-2)">${esc(title)}</div>
+      ${chart || `<div class="tiny muted">消耗量都太小，画不出占比</div>`}
+      <div style="margin-top:var(--space-2)">${detail}</div>
+    </div>`;
+  };
+
+  const body = (() => {
+    if (s.creditLoading && !stats) {
+      return `<div class="card__body"><div class="sk-row"><div class="sk sk--circle"></div><div class="sk sk--line"></div></div></div>`;
+    }
+    if (s.creditError) {
+      return `<div class="card__body">
+        <div class="tiny" style="color:var(--color-danger)">统计读取失败：${esc(s.creditError)}</div>
+        <button class="btn btn--sm btn--ghost" type="button" data-credit-reload style="margin-top:var(--space-2)">重试</button>
+      </div>`;
+    }
+    if (!stats) {
+      return `<div class="card__body"><div class="tiny muted">正在读取统计…</div></div>`;
+    }
+    if (!stats.hasData) {
+      return `<div class="card__body">
+        <div class="tiny muted">${esc(rangeLabel)}没有积分消耗记录。
+          统计从本功能上线那天起采集：打开额度页或点「刷新全部」后，
+          当天各渠道的余额快照才会建立，之后才能算出消耗。
+          ${stats.lastDay ? `（当前有数据最近一天：${esc(stats.lastDay)}）` : ""}</div>
+      </div>`;
+    }
+
+    const creditRows = stats.credits?.rows || [];
+    const tokenRows = stats.tokens?.rows || [];
+
+    const notes = [];
+    if (stats.suspiciousFamilies > 0) {
+      notes.push(`${stats.suspiciousFamilies} 个渠道余额回升（可能每日刷新/充值），已按 0 计`);
+    }
+    if (stats.firstDay) notes.push(`数据从 ${stats.firstDay} 起`);
+    // ★ 快照法的固有盲区，必须说出来：用户可能对不上上游面板的数字
+    notes.push("按余额差计算，当天首次查询之前的消耗不计入");
+
+    return `<div class="card__body">
+      <div class="credit-total" style="margin-bottom:var(--space-3)">
+        <span class="credit-main">${esc(fmtNumber(stats.credits?.total || 0))}</span>
+        <span class="credit-unit">消耗积分（${creditRows.length} 个渠道）</span>
+      </div>
+      ${group(creditRows, { title: "按积分统计（余额差）", unitLabel: "积分", suffix: " 积分", center: "总积分" })}
+      ${group(tokenRows, { title: "按 token 统计（这些渠道没有积分口径，单位是 token）", unitLabel: "tokens", suffix: " tokens", center: "总 tokens" })}
+      ${notes.length ? `<p class="tiny muted" style="margin-top:var(--space-2)">${notes.map(esc).join(" · ")}</p>` : ""}
+    </div>`;
+  })();
+
+  return `<section class="card" data-credit-stats>${head}${body}</section>`;
+}
+
+// ════════════════════════════════════════════════════════════
 // 视图（旧 L329-455 逐字搬，class 换新设计语言）
 // ════════════════════════════════════════════════════════════
 
@@ -491,6 +626,10 @@ function view() {
     ${cell("可用账号", String(filtered.length - agg.errors), agg.errors ? `${agg.errors} 个不可查询` : "全部可查询", "strip__value--secondary")}
   </div>
 
+  ${/* ★ 2026-11-20：积分消耗统计（放在数据带之后、来源筛选之前 ——
+         它是「今天花了多少」的概览，逻辑上属于顶部摘要，不是某个渠道的明细） */ ""}
+  ${creditStatsCard(state)}
+
   <div class="bar">
     <label class="tiny muted" for="quota-source">来源</label>
     <select id="quota-source" class="input" style="width:auto">${sourceOptions}</select>
@@ -546,6 +685,35 @@ async function load() {
   }
 }
 
+/**
+ * 拉积分消耗统计（2026-11-20）。
+ *
+ * ── 为什么不和 /api/quotas 放同一个 Promise.all
+ *   /api/quotas 是逐账号打上游（线上实测 1.5–4.3s），而 /api/credit-stats
+ *   只读本地按天文件（毫秒级）。绑在一起会让快接口陪慢接口等 ——
+ *   这正是账号页踩过的坑（见 accounts.js::load 的注释）。
+ *   所以统计单独跑、回来再重绘一次。
+ *
+ * ── 抓快照的时机
+ *   /api/quotas 完成后后端才会写入今天的快照（quota-service 的 recordCreditSnapshot）。
+ *   所以统计必须在额度查询**之后**拉，否则「刚刷新的额度」还没进统计。
+ */
+async function loadCreditStats() {
+  if (state.creditLoading) return;
+  state.creditLoading = true;
+  try {
+    const data = await apiGet(`/api/credit-stats?range=${encodeURIComponent(state.creditRange)}`);
+    state.creditStats = data || null;
+    state.creditError = null;
+  } catch (err) {
+    // 统计失败不该让额度页报错 —— 额度本身仍是可用的
+    state.creditError = errorMessage(err);
+  } finally {
+    state.creditLoading = false;
+    paint();
+  }
+}
+
 // ════════════════════════════════════════════════════════════
 // 生命周期
 // ════════════════════════════════════════════════════════════
@@ -576,7 +744,17 @@ export async function render(target) {
       el.innerHTML = `${icon("refresh", 14)} 刷新中…`;
       await load();
       paint();
+      // ★ 额度查询完成后后端才写入今天的最新快照 → 统计必须在这之后重拉，
+      //   否则饼图仍是刷新前那一刻的余额。
+      loadCreditStats();
       // paint 重建了 DOM，原按钮已不在；无需恢复
+      return;
+    }
+    // ★ 2026-11-20：积分统计卡的重试按钮
+    if (el.dataset.creditReload !== undefined) {
+      state.creditError = null;
+      paint();
+      await loadCreditStats();
       return;
     }
     if (el.dataset.quotaCollapse) {
@@ -605,6 +783,15 @@ export async function render(target) {
   }, sig);
 
   target.addEventListener("change", (e) => {
+    // ★ 2026-11-20：积分统计的区间切换（与调用记录页同一套 preset）
+    if (e.target.hasAttribute?.("data-credit-range")) {
+      state.creditRange = e.target.value || "today";
+      state.creditStats = null;      // 切换区间时先清空，避免短暂显示旧区间的数字
+      state.creditError = null;
+      paint();
+      loadCreditStats();
+      return;
+    }
     if (e.target.id !== "quota-source") return;
     // 换来源时重置页码，否则会停在上一来源的第 N 页而在新来源里显示空
     state.source = e.target.value || "all";
@@ -612,8 +799,15 @@ export async function render(target) {
     paint();
   }, sig);
 
+  /**
+   * 初次加载顺序（2026-11-20）：
+   *   ① load()           —— 逐账号查额度（慢，1.5–4.3s），它同时会在后端写入今天的快照
+   *   ② loadCreditStats() —— 读本地按天文件（快），必须在 ① 之后才能看到刚写入的快照
+   * 反过来先拉统计，第一天会永远显示「还没有数据」。
+   */
   await load();
   paint();
+  await loadCreditStats();
 }
 
 export function destroy() {
