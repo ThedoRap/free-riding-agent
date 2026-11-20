@@ -126,15 +126,47 @@ const GLYPH = {
 const ASSET_BASE = "assets/providers";
 
 /**
+ * 属性值转义（只用于自定义图标 data URL）。
+ *
+ * 为什么不直接复用 dom.js 的 esc：本模块是纯字符串拼接、不 import 别的模块
+ * （模型页/额度页/账号页都依赖它，多一层依赖就多一条循环引用的风险）。
+ * 这里要覆盖的只有双引号、尖括号、& 三种会破坏属性或标签的字符 ——
+ * data URL 的字符集是 base64 + `;:,/`，不含引号尖括号，正常情况是恒等转换。
+ */
+function escAttr(value) {
+  return String(value)
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+/**
  * 渠道 logo 标记。
  * 优先用官方图片；没有图片时退化到「品牌色 + 几何图形」的 SVG。
  *
  * @param {string} family 渠道 family id
  * @param {number} size 期望尺寸（像素）
+ * @param {string|null} [customIcon] 用户上传的图标（data URL）。
+ *   自定义渠道（family 形如 `ch-xxxx`）在「添加/编辑渠道」里可上传，
+ *   存在 custom-channels.json 的 `icon` 字段。传了就直接用它渲染 —— 优先于
+ *   下面所有内置路径，因为用户明确表达了「我要这个图标」。
+ *   ★ 值可能来自历史数据（读取侧不校验），所以这里的 <img onerror> 必须
+ *     在失败时退回几何图形，而不是留一块空白。
  */
-export function channelLogo(family, size = 22) {
-  const file = IMAGE[family];
+export function channelLogo(family, size = 22, customIcon = null) {
   const box = size + 14;
+  if (customIcon) {
+    // 写入路径已按白名单校验（服务端 normalizeIcon 只放行 png/jpeg/gif/webp 的
+    // base64 data URL）；但**读取侧不校验**历史值（见上方 JSDoc），所以这里
+    // 仍要 escAttr 转义 + onerror 兜底 —— 脏数据渲染失败时退回几何图形，
+    // 不会留下一块空白，也不会撑破属性。
+    return `<span class="channel-logo has-image" style="--logo-size:${box}px">`
+      + `<img src="${escAttr(customIcon)}" alt="" width="${size}" height="${size}" loading="lazy" `
+      + `onerror="this.parentNode.classList.remove('has-image');this.remove()">`
+      + `</span>`;
+  }
+  const file = IMAGE[family];
   if (file) {
     // 单色 SVG 走 mask：颜色跟随品牌色（<img> 里 currentColor 会变黑，深色主题不可见）
     if (file.endsWith(".svg")) {

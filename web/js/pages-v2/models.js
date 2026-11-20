@@ -270,7 +270,9 @@ function view() {
             if (list.length === 1) {
               const c = list[0];
               const fam = c.family || String(c.provider || "").replace(/-(cn|intl|global|plan|offpeak|start|idle)$/, "");
-              return `${channelLogo(c.family || fam, 14)}<span class="mdl-ch-name">${esc(c.label || c.provider)}</span>`;
+              // p.icon：自定义渠道的用户图标（该 section 的所有模型都属于这条渠道，
+              // 单渠道行直接沿用），内置渠道恒 null → 走原内置路径。
+              return `${channelLogo(c.family || fam, 14, p.icon || null)}<span class="mdl-ch-name">${esc(c.label || c.provider)}</span>`;
             }
             return channels || "—";
           })()}</td>
@@ -286,8 +288,11 @@ function view() {
             <span class="disclosure__caret" aria-hidden="true">${collapsedNow ? "▸" : "▾"}</span>
             ${/* ★ 已知问题 ②：图标 20×20（channelLogo 的 size 参数传 20）。
                    盒 = size+14 = 34px，会撑高折叠头 → CSS 用 --logo-size:30px 压回 30px。
-                   详见 app.css「组件 25/26」注释块。 */ ""}
-            ${channelLogo(p.id, 20)}
+                   详见 app.css「组件 25/26」注释块。
+                   ★ 2026-11-20：第三参数传 p.icon —— 自定义渠道的用户上传图标
+                   （后端 models-service 的 modelsPayloadWithCustom 传下来，
+                   内置渠道恒为 undefined → 走原有内置图片/几何图形路径）。 */ ""}
+            ${channelLogo(p.id, 20, p.icon || null)}
             <span class="disclosure__title">${esc(meta.label)}</span>
             <span class="badge">${p.models.length} 个模型</span>
             <span class="tiny muted">${collapsedNow ? "展开" : "收起"}</span>

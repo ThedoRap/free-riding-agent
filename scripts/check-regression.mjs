@@ -378,6 +378,149 @@ async function checkPureFunctions() {
         return out;
       },
     },
+    {
+      /**
+       * accounts 页的账号列表排序（2026-11-20「同渠道连续」）。
+       *
+       * ── 为什么必须有这一档
+       *   这条需求的行为后果是**顺序**，正则断言只能检查「有没有调 sortByFamily」，
+       *   锁不住「family 是不是第一键」。所以直接调导出的纯函数做性质测试：
+       *   逐条断言用户能看见的真实后果（同渠道相邻、顺序可预测、刷新不变）。
+       */
+      id: "accounts", file: "web/js/pages-v2/accounts.js",
+      tests: (m) => {
+        const out = [];
+        if (typeof m.sortByFamily !== "function") {
+          return [["sortByFamily 已导出（否则本档无法测）", false]];
+        }
+        const A = (id, provider, family = provider, enabled = true) => ({ id, provider, family, enabled });
+
+        // ① 同渠道必须相邻（需求原文「同一个渠道的最好连续排序到一起」）
+        //   输入刻意打散：cb / loomy / cb / zcode / cb / loomy
+        const mixed = [
+          A("a1", "codebuddy-cn", "codebuddy"),
+          A("b1", "loomy", "loomy"),
+          A("a2", "codebuddy-intl", "codebuddy"),
+          A("c1", "zcode-bigmodel", "zcode"),
+          A("a3", "codebuddy-cn", "codebuddy"),
+          A("b2", "loomy", "loomy"),
+        ];
+        const sortedArr = m.sortByFamily(mixed);
+        const sorted = sortedArr.map((x) => x.family);
+        // 判据：每个 family 的首次与末次出现之间不能夹别的 family（= 无交错）
+        const spansOk = [...new Set(sorted)].every((f) => {
+          const first = sorted.indexOf(f);
+          const last = sorted.lastIndexOf(f);
+          return sorted.slice(first, last + 1).every((x) => x === f);
+        });
+        out.push(["同渠道连续（无交错）", spansOk]);
+
+        // ② 渠道顺序 = PROVIDERS 声明顺序。声明顺序是
+        //   codebuddy → zcode → loomy（见 web/js/data/channels.js 的 PROVIDERS 头部）
+        out.push(["渠道按声明顺序", sorted.indexOf("codebuddy") < sorted.indexOf("zcode")
+          && sorted.indexOf("zcode") < sorted.indexOf("loomy")]);
+
+        // ③ 同渠道内 provider 也按声明顺序（国内版 → 国际版）
+        const cb = sortedArr.filter((x) => x.family === "codebuddy").map((x) => x.provider);
+        out.push(["组内 provider 按声明顺序", cb.indexOf("codebuddy-cn") < cb.indexOf("codebuddy-intl")]);
+
+        // ④ 确定性：同一输入排两次结果一致（能抓随机/时间基比较器）
+        const again = m.sortByFamily(mixed).map((x) => x.id);
+        out.push(["排序确定（同输入同输出）", JSON.stringify(again) === JSON.stringify(m.sortByFamily(mixed).map((x) => x.id))]);
+        out.push(["组内保持原数组顺序", again.indexOf("a1") < again.indexOf("a3")]);
+
+        // ⑤ 不改输入数组（调用方 view() 的 state.accounts 必须原样）
+        const before = mixed.map((x) => x.id).join(",");
+        m.sortByFamily(mixed);
+        out.push(["不修改输入数组", mixed.map((x) => x.id).join(",") === before]);
+
+        // ⑥ 未知 family 也连续（同渠道聚在一起），且已知渠道排在它们前面
+        const weird = [
+          A("u1", "ch-abc", "ch-abc"),
+          A("a1", "codebuddy-cn", "codebuddy"),
+          A("u2", "ch-xyz", "ch-xyz"),
+          A("u3", "ch-abc", "ch-abc"),
+        ];
+        const w = m.sortByFamily(weird).map((x) => x.family);
+        out.push(["未知渠道兜底仍连续且排最后",
+          w[0] === "codebuddy"
+          && w[1] === "ch-abc" && w[2] === "ch-abc"   // 同未知渠道相邻
+          && w[3] === "ch-xyz"]);                      // 另一未知渠道在其后
+
+        // ⑦ 组内禁用沉底（2026-11-20 第二轮需求）
+        //   单 provider 渠道：启用的在前、禁用的垫底，且禁用的仍保持原顺序
+        const offMix = [
+          A("d1", "loomy", "loomy", false),
+          A("e1", "loomy", "loomy", true),
+          A("d2", "loomy", "loomy", false),
+          A("e2", "loomy", "loomy", true),
+        ];
+        const offOrder = m.sortByFamily(offMix).map((x) => x.id);
+        out.push(["组内禁用沉底（启用的在前）", offOrder.join(",") === "e1,e2,d1,d2"]);
+
+        //   多 provider 渠道：禁用的一律在该 family 组最后，不夹在 provider 之间
+        const multiOff = [
+          A("cn-off", "codebuddy-cn", "codebuddy", false),
+          A("cn-on", "codebuddy-cn", "codebuddy", true),
+          A("intl-off", "codebuddy-intl", "codebuddy", false),
+          A("intl-on", "codebuddy-intl", "codebuddy", true),
+        ];
+        const mo = m.sortByFamily(multiOff).map((x) => x.id);
+        out.push(["多 provider 渠道：禁用号在该组最末", mo.slice(-2).every((id) => id.endsWith("-off"))]);
+
+        //   渠道组位置不变（用户确认口径「组内禁用沉底，组位置不变」）。
+        //   ★ 样本必须让两种实现分叉：正确实现（沉底在 family 之后）输出
+        //     cb-on, cb-off, lo-on；若把沉底提到 family 之前（整组沉底）
+        //     会输出 cb-on, lo-on, cb-off —— codebuddy 的禁用号被挤到 loomy 之后。
+        const groupPos = [
+          A("cb-off", "codebuddy-cn", "codebuddy", false),
+          A("cb-on", "codebuddy-cn", "codebuddy", true),
+          A("lo-on", "loomy", "loomy", true),
+        ];
+        out.push(["渠道组位置不变（禁用号不跨组沉底）",
+          m.sortByFamily(groupPos).map((x) => x.id).join(",") === "cb-on,cb-off,lo-on"]);
+
+        //   缺 enabled 字段按启用处理（老数据 / API 未带该字段时不能误沉底）。
+        //   ★ 样本必须「禁用在前、缺字段在后」才能分叉：正确实现把禁用号沉底
+        //     → n1(缺字段) 在前；若误把缺字段当禁用 → 两者同为 off=1 → 保持原序
+        //     → n2(禁用) 仍在前。反过来写（缺字段在前）两种实现输出相同，抓不到。
+        const noFlag = [
+          A("n2", "loomy", "loomy", false),
+          { id: "n1", provider: "loomy", family: "loomy" },
+        ];
+        out.push(["缺 enabled 字段按启用处理", m.sortByFamily(noFlag)[0].id === "n1"]);
+
+        return out;
+      },
+    },
+    {
+      /**
+       * 自定义渠道图标校验（2026-11-20「自定义渠道能不能手动上传icon」）。
+       *
+       * ── 为什么必须测这个纯函数
+       *   图标以 base64 data URL 存进 custom-channels.json，是**用户可控字符串**
+       *   直接渲染进 `<img src>`。放行 `data:text/html` / `data:image/svg+xml`
+       *   等于把「能在 <img> 之外当文档执行」的形状写进配置；放行无限大小
+       *   会让配置文件膨胀到每次读配置都全量解析几十 MB。
+       *   这两条只能靠「真的传进去看它拒不拒」验证，静态正则锁不住。
+       */
+      id: "custom-icon", file: "store/custom-channels-store.js",
+      tests: (m) => {
+        const out = [];
+        if (typeof m.normalizeIcon !== "function") return [["normalizeIcon 已导出（否则本档无法测）", false]];
+        const png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        const rejects = (v) => { try { m.normalizeIcon(v); return false; } catch (e) { return e.code === "validation_failed"; } };
+
+        out.push(["合法 png 原样返回", m.normalizeIcon(png) === png]);
+        out.push(["空串/null 归一为 null（= 清除）", m.normalizeIcon("") === null && m.normalizeIcon(null) === null]);
+        out.push(["拒 data:text/html（可执行形状）", rejects("data:text/html;base64,PHNjcmlwdD4=")]);
+        out.push(["拒 SVG（本质是可带脚本的 XML）", rejects("data:image/svg+xml;base64,PHN2Zz4=")]);
+        out.push(["拒 javascript: 伪协议", rejects("javascript:alert(1)")]);
+        out.push(["拒超限（>256KB）", rejects("data:image/png;base64," + "A".repeat(400000))]);
+        out.push(["上限常量 = 256KB", m.ICON_MAX_BYTES === 256 * 1024]);
+        return out;
+      },
+    },
   ];
 
   for (const spec of specs) {
@@ -431,6 +574,8 @@ if (LIST_MODE) {
   console.log("  pure:logs      纯函数 logs（9 条，含速度口径对照组）");
   console.log("  pure:groups    纯函数 groups（2 条）");
   console.log("  pure:lab       纯函数 lab（8 条，含徽标三态）");
+  console.log("  pure:accounts  纯函数 accounts（11 条，含「同渠道连续」+「组内禁用沉底」）");
+  console.log("  pure:custom-icon 纯函数 custom-icon（7 条，图标 data URL 白名单/大小上限）");
   console.log("\n--browser 档（需 preview server + Chrome，不进 CI）：");
   for (const [id, name] of BROWSER_CHECKS) console.log(`  ${id.padEnd(14)} ${name}`);
   console.log("\n退出码：0 全过 · 1 有违规 · 2 无法执行");

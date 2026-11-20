@@ -1730,10 +1730,39 @@ body.nav-open { overflow: hidden; }
      没搬进 app.css —— 真实页面第一屏就缺件（坑 ㉝ 第四次复现）。
    ──────────────────────────────────────────────────────────── */
 
-/* 账号列：主名 + 副行（渠道 · token 尾号） */
-.acc-name { font-size: var(--font-sm); font-weight: var(--weight-medium); color: var(--color-ink-1); }
-.acc-sub { font-size: var(--font-xs); color: var(--color-ink-3); line-height: 1.3; }
-.acc-fam { color: var(--color-ink-2); white-space: nowrap; }
+/* 账号列：主名 + 副行（渠道 · token 尾号）
+   ★ 2026-11-20：补 ellipsis。此前只有 styles.css 的旧 `.acc-tbl` 体系带截断，
+     新页（加载 app.css）根本没有 —— 长备注名会换行把 44px 行撑高。
+     也符合本表 587 行的约定「长文本必须 nowrap + ellipsis + title」：
+     模板里两行都带 title，鼠标悬停可看全文。 */
+.acc-name {
+  font-size: var(--font-sm); font-weight: var(--weight-medium); color: var(--color-ink-1);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.acc-sub {
+  font-size: var(--font-xs); color: var(--color-ink-3); line-height: 1.3;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+/* 渠道列：fixed 布局下必须有截断兜底。
+   改 table-layout:fixed 之前它靠 auto 布局自然撑开，不需要 ellipsis；
+   改之后列宽锁死 16%，长渠道名会直接画进状态列（无裁剪）。
+   当前最长 label「Command Code」约 84px < 16%×720px=115px 暂时安全，
+   但那是数据巧合，不是规则保证 —— 补上与本表其它列一致的截断。 */
+.acc-fam {
+  color: var(--color-ink-2); white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis;
+}
+
+/* ★ 2026-11-20：账号列加渠道 logo（用户报「只看名字区分太难了」）。
+   账号名多半是自动生成的（未命名账号 / 手机尾号 / 邮箱前缀），同一屏几十行
+   文字上几乎无差别 —— 颜色和图形是最快的定位锚点。
+   布局：logo + 两行文字横向排列。`.acc-cell__text`（文字块，flex 子项）需要
+   min-width:0 —— flex 子项的自动最小尺寸默认是 max-content，不清零时上游的
+   `overflow:hidden` 失效、内容把单元格撑宽溢出到相邻列。
+   size 18 → 32px 盒，两行文字约 33px，44px 行高不会被撑开。 */
+.acc-cell { display: flex; align-items: center; gap: var(--space-2); min-width: 0; }
+.acc-cell__text { min-width: 0; }
+.acc-cell .channel-logo { flex: 0 0 auto; }
 
 /* ★ 2026-11-18：已关闭账号的行标识。
    没有它时「关掉的账号」和「正常账号」长得完全一样，只能展开详情看开关 ——
@@ -1760,6 +1789,24 @@ tr.is-disabled:hover > td { opacity: 0.8; }
 
 /* 表格本体：账号表比日志表窄，min-width 定 720 */
 .acc-dt { min-width: 720px; }
+
+/* ★ 2026-11-20：账号表改定宽布局（table-layout: fixed）。
+   ── 为什么必须改
+   上面给 .acc-name 补了 nowrap + ellipsis，但**auto 布局下 ellipsis 不会生效**：
+   auto 布局先按内容 max-content 分配列宽，长备注名会直接把表格撑到 1651px
+   （实测 1280 视口：容器 970px、首列 1394px），于是状态/额度列被挤出可视区、
+   整表出横滚条 —— 比改之前的「换行撑高行」更糟。
+   fixed 布局只认 width，截断才会真的发生。代价是内容超宽不撑开，
+   所以截断由内容侧负责（.acc-name/.acc-sub 的 ellipsis + title，见上）。
+   列宽比例参照旧页 .acc-tbl（styles.css）的经验值：主标识列吃大头 46%，
+   渠道/状态/额度三列各占够用的比例，箭头列 6%（旧页 4% 用了 32px 定值）。
+   展开详情行是 colspan=5 的独立行，fixed 布局按首个 tr 定列宽，不受影响。 */
+.acc-dt { table-layout: fixed; }
+.acc-dt thead th:nth-child(1), .acc-dt tbody td:nth-child(1) { width: 46%; }
+.acc-dt thead th:nth-child(2), .acc-dt tbody td:nth-child(2) { width: 16%; }
+.acc-dt thead th:nth-child(3), .acc-dt tbody td:nth-child(3) { width: 14%; }
+.acc-dt thead th:nth-child(4), .acc-dt tbody td:nth-child(4) { width: 18%; }
+.acc-dt thead th:nth-child(5), .acc-dt tbody td:nth-child(5) { width: 6%; }
 
 /* 分页器 */
 .bar-spacer { flex: 1 1 auto; }

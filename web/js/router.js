@@ -52,7 +52,11 @@ const STYLE_OLD = "/assets/styles.css?v=20261109-ds1";
 //       .stats-trend-row（趋势与热力图并排）；热力图去掉 14px 上限改为铺满整行
 //     · 饼图卡改三列 + 饼图与图例上下排列（图例拿到整卡宽度）
 //     · .tag-primary：额度页主口径标记
-const STYLE_NEW = "/assets/app.css?v=20261118-4";
+// ★ 本次（-20261120-1）对应「账号列表加渠道 logo」：
+//     · 新增 .acc-cell / .acc-cell__text（logo + 两行文字的横排容器）
+//     · .acc-name/.acc-sub/.acc-fam 补 ellipsis，并给 .acc-dt 改 table-layout:fixed
+//       （auto 布局下 ellipsis 不生效，长备注名会把表格撑到 1651px）
+const STYLE_NEW = "/assets/app.css?v=20261120-1";
 
 const ROUTES = {
   overview: {

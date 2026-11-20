@@ -61,6 +61,10 @@ export async function modelsPayloadWithCustom(opts = {}) {
       label: channel.name || channel.id,
       protocol: channel.protocol,
     }],
+    // 用户上传的图标（data URL）。模型页的渠道分区头用它代替内置几何图形
+    // —— 自定义渠道的 family id 是 `ch-xxxx`，内置 logo 表里必然没有，
+    // 不传这个字段就永远显示蓝色扳手兜底（用户报「自定义渠道能不能手动上传icon」）。
+    icon: channel.icon || null,
     models: channel.models.map((id) => ({
       id,
       fullId: `custom/${channel.id}/${id}`,

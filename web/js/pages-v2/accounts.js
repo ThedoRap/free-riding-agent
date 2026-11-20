@@ -38,7 +38,8 @@ import { apiGet, apiPost, apiPut, apiDelete, errorMessage } from "../core/api.js
 import { esc } from "../dom.js";
 import { icon } from "../icons.js";
 import { toast } from "../toast.js";
-import { FAMILIES, providerMeta, CUSTOM_FAMILIES, needsLoginCard } from "../data/channels.js";
+import { FAMILIES, PROVIDERS, providerMeta, CUSTOM_FAMILIES, needsLoginCard } from "../data/channels.js";
+import { channelLogo } from "../channel-logos.js";
 import { groupQuotaRows } from "../quota-group.js";
 import { quotaRemainPercent, fmtCredit } from "../ui.js";
 import { loginStateOf } from "../accounts/login-actions.js";
@@ -230,9 +231,15 @@ function loadQuotas() {
  * 新导入的账号主动翻到它那一页。
  *
  * 为什么需要：导入是 `accounts.push(record)` 追加到 accounts.json 末尾
- * （accounts-service.js:348），而列表按数组原序分页 —— 账号一多，新号就落在
- * **最后一页**。用户点「添加账号」→ 登录成功 → 回到第 1 页，什么都看不到，
- * 体感就是「没刷新」。这里在重载后对比 id 集合，有新增就把页码挪过去。
+ * （accounts-service.js:348）。改排序之前，列表按数组原序分页 → 新号必然落在
+ * **最后一页**，用户点「添加账号」→ 登录成功 → 回第 1 页什么都看不到，
+ * 体感就是「没刷新」。
+ *
+ * ★ 2026-11-20 加渠道聚拢排序后，「新号在最后一页」这个前提不再成立 ——
+ *   它会落在**所属渠道组内**的某个位置（同 family 内按导入顺序，所以组内仍是最后）。
+ *   但本函数依然必要且逻辑不变：无论排在哪一页，都要把页码挪到它真实所在的那页。
+ *   所以定位用的是**排序后**的可见列表（visibleAccounts），而不是数组下标 ——
+ *   两者排序后已不同，用数组下标会算到错的页。
  *
  * @param {Set<string>} prevIds 重载前的账号 id（首次加载时为空集，不做跳转）
  */
@@ -820,7 +827,7 @@ function customChannelsPanel(s) {
   const rows = s.customChannels.map((ch) => {
     const kindLabel = ch.kind === "image" ? "生图" : ch.kind === "search" ? "搜索" : (ch.protocol === "anthropic" ? "Anthropic 兼容" : "OpenAI 兼容");
     return `<tr>
-      <td>${esc(ch.name)}${ch.apiKeySet ? ` <span class="badge">${ch.apiKeyCount > 1 ? `${ch.apiKeyCount} 把密钥` : `••••${esc(ch.apiKeyTail)}`}</span>` : ` <span class="tag">无密钥</span>`}</td>
+      <td><div class="acc-cell">${channelLogo(ch.id, 18, ch.icon || null)}<div class="acc-cell__text">${esc(ch.name)}${ch.apiKeySet ? ` <span class="badge">${ch.apiKeyCount > 1 ? `${ch.apiKeyCount} 把密钥` : `••••${esc(ch.apiKeyTail)}`}</span>` : ` <span class="tag">无密钥</span>`}</div></div></td>
       <td>${esc(kindLabel)}</td>
       <td class="mono">${esc(ch.baseUrl)}</td>
       <td class="col-num">${(ch.models || []).length || "—"}</td>
@@ -873,6 +880,35 @@ function customChannelForm(s) {
   </header>
   <div class="card__body">
     ${fieldRow({ label: "渠道名", id: "ch-name", control: `<input class="input" id="ch-name" type="text" value="${esc(editing?.name || "")}" placeholder="my-gateway" autocomplete="off">` })}
+    ${/* ★ 2026-11-20：渠道图标上传（用户报「自定义渠道能不能手动上传icon」）。
+           图标存在渠道自身（custom-channels.json 的 icon 字段，base64 data URL），
+           随渠道一起增删改，不产生需要单独清理的文件。选中后由 readIconFile
+           在浏览器里裁剪压缩到 128×128 再提交 —— 服务端还卡 256KB 兜底。 */ ""}
+    <div class="field-row" data-icon-row>
+      <div class="field-row__label">
+        <span class="field-row__text">渠道图标</span>
+        <span class="field-row__hint">可选。PNG / JPG / WebP，建议方形；会自动缩到 128×128。</span>
+      </div>
+      <div class="field-row__control">
+        <div class="row" style="gap:var(--space-2);align-items:center;flex-wrap:wrap">
+          <span data-icon-preview>${channelLogo("custom", 18, draft?.icon || null)}</span>
+          <input type="file" accept="image/png,image/jpeg,image/webp,image/gif" id="ch-icon-file" style="display:none">
+          <button type="button" class="btn btn--sm btn--ghost" data-pick-icon>${icon("plus", 12)} 选择图片</button>
+          ${/* 可见性必须与预览/取值同口径（draft?.icon）。
+                 原来读 editing?.icon —— 新建态 editing 恒 null，于是「新建时选好图
+                 → 触发一次重绘」后预览还在、清除按钮却消失了，用户没法撤掉这张图。
+                 审查实测确认过这个不一致。 */ ""}
+          <button type="button" class="btn btn--sm btn--ghost" data-clear-icon ${draft?.icon ? "" : "hidden"}>清除</button>
+          <span class="tiny muted" data-icon-status></span>
+        </div>
+        ${/* 实际提交的 data URL。用 hidden input 而不是模块变量：
+               表单重绘（paint）会重建 DOM，模块变量反而更容易与界面不同步。 */ ""}
+        ${/* 值取 draft.icon 而不是 editing?.icon：editing 只在编辑态非 null，
+               新建态会被打回空值 —— 那样「刚选好图 → 页面重绘」就丢图。
+               见 setDraftIcon：选图/清除都同步写 state.channelDraft.icon。 */ ""}
+        <input type="hidden" id="ch-icon" value="${esc(draft?.icon || "")}">
+      </div>
+    </div>
     ${fieldRow({ label: "渠道类型", id: "ch-kind", control: `<select class="select" id="ch-kind">
       <option value="chat" ${kind === "chat" ? "selected" : ""}>对话（chat completions / messages）</option>
       <option value="image" ${kind === "image" ? "selected" : ""}>生图（images/generations）</option>
@@ -938,6 +974,8 @@ function newChannelDraft(el) {
     auth: "bearer",
     authHeader: "",
     models: [],
+    // 新建时没有图标；字段必须在场，否则 setDraftIcon 写进去不生效
+    icon: "",
   };
   paint();
 }
@@ -959,9 +997,128 @@ function editChannelDraft(id) {
     apiKeyTail: ch.apiKeyTail,
     apiKeys: Array.isArray(ch.apiKeys) ? ch.apiKeys : [],
     models: [...(ch.models || [])],
+    // 图标（data URL）：编辑时回填，让预览直接显示当前图片
+    icon: ch.icon || "",
   };
   paint();
   container?.querySelector("#ch-name")?.scrollIntoView({ behavior: "smooth", block: "center" });
+}
+
+/**
+ * 读取用户选的图标文件，在**浏览器里**裁剪压缩成 128×128 PNG data URL。
+ *
+ * ── 为什么必须在客户端压
+ *   用户从相册随手选一张常常是 1–4MB 的照片。服务端硬限 256KB，
+ *   不压就直接 422「图标过大」—— 让用户自己去缩图是不合理的。
+ *   128×128 已经远超界面上最大 32px 盒的需求（4x 屏也只到 128）。
+ *
+ * ── 为什么用 <img> + objectURL 而不是 createImageBitmap
+ *   两者对 PNG/JPG 都能解码，但 `createImageBitmap` **不支持 SVG**（传 SVG blob
+ *   会报 "The source image could not be decoded."），而本函数需要让用户传的
+ *   SVG 也能被光栅化成 PNG（见下方 SVG 说明）。用 <img> 一条路径同时覆盖
+ *   位图与矢量，不必按 MIME 分支。
+ *   ★ 曾经这里写过「createImageBitmap 对正常 PNG 也解码失败」—— 那是错的，
+ *     当时的复现用的是我自己造的损坏 PNG，不是 createImageBitmap 的兼容性问题。
+ *     审查实测 createImageBitmap 对标准 PNG 完全正常。这里按真实理由记录。
+ *
+ * ── 为什么白名单里没有 SVG
+ *   SVG 是能内嵌 <script> 的 XML 文档。虽然 <img src> 里不执行脚本，
+ *   但同一个 data URL 一旦被别处（<object>/直接打开）使用就有风险。
+ *   服务端 normalizeIcon 同样拒绝 SVG —— 前后端口径一致。
+ *   用户传 SVG 时这里能被 <img> 解码并光栅化成 PNG，仍能正常出图标。
+ *
+ * @param {File} file
+ * @returns {Promise<string>} data:image/png;base64,…（失败时抛可读错误）
+ */
+async function readIconFile(file) {
+  if (!file) throw new Error("没有选择文件");
+  const SIZE = 128;
+  const url = URL.createObjectURL(file);
+  try {
+    const img = await new Promise((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error("这张图片读不出来，请换 PNG / JPG / WebP"));
+      el.src = url;
+    });
+    const canvas = document.createElement("canvas");
+    canvas.width = SIZE;
+    canvas.height = SIZE;
+    const ctx = canvas.getContext("2d");
+    // 正方形画布 + contain 缩放：长宽比不同的图居中留白，不拉伸变形
+    const scale = Math.min(SIZE / img.naturalWidth, SIZE / img.naturalHeight);
+    const w = Math.max(1, Math.round(img.naturalWidth * scale));
+    const h = Math.max(1, Math.round(img.naturalHeight * scale));
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(img, Math.round((SIZE - w) / 2), Math.round((SIZE - h) / 2), w, h);
+    return canvas.toDataURL("image/png");
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+/** 选择图标文件（弹文件选择框） */
+function pickIconFile() {
+  container?.querySelector("#ch-icon-file")?.click();
+}
+
+/**
+ * 把图标同步进 draft（state.channelDraft.icon）。
+ *
+ * ── 为什么不能只改 DOM
+ *   表单的其余字段（名称 / URL / 模型…）同样只存在于 DOM 里，任何一次 paint()
+ *   都会用 draft 重绘、把它们冲掉 —— 这是既有模式，本次不扩大到全表单重构。
+ *   但图标有一个别人没有的麻烦：它是**用户从本地选中的二进制**，
+ *   一旦在重绘里丢掉，用户必须重新选文件，体感上是「我明明传了」。
+ *   所以图标这一项单独写回 draft，让重绘后还能还原。
+ */
+function setDraftIcon(value) {
+  if (state.channelDraft) state.channelDraft.icon = value;
+}
+
+/** 文件选定后压缩 + 更新预览与 hidden input */
+async function handleIconFileChange(input) {
+  const file = input.files?.[0];
+  if (!file) return;
+  const status = container?.querySelector("[data-icon-status]");
+  const preview = container?.querySelector("[data-icon-preview]");
+  const hidden = container?.querySelector("#ch-icon");
+  const clearBtn = container?.querySelector("[data-clear-icon]");
+  if (status) status.textContent = "正在处理图片…";
+  try {
+    const dataUrl = await readIconFile(file);
+    if (hidden) hidden.value = dataUrl;
+    setDraftIcon(dataUrl);
+    if (preview) preview.innerHTML = channelLogo("custom", 18, dataUrl);
+    if (clearBtn) clearBtn.hidden = false;
+    if (status) {
+      const kb = Math.round(dataUrl.length / 1024);
+      status.textContent = `已就绪（约 ${kb}KB）`;
+    }
+    // 成功也要清空 input：否则用户想换回**同一张**图时不会再触发 change
+    //（浏览器对同值 file input 不去重发事件）。清除按钮另有自己的 reset。
+    input.value = "";
+  } catch (err) {
+    // 失败同样要回滚 input，理由同上
+    input.value = "";
+    if (status) status.textContent = "";
+    toast.error(errorMessage(err));
+  }
+}
+
+/** 清除图标（回落内置几何图形） */
+function clearIcon() {
+  const preview = container?.querySelector("[data-icon-preview]");
+  const hidden = container?.querySelector("#ch-icon");
+  const clearBtn = container?.querySelector("[data-clear-icon]");
+  const status = container?.querySelector("[data-icon-status]");
+  if (hidden) hidden.value = "";
+  setDraftIcon("");          // 同步 draft，重绘后不会把刚清除的图又画回来
+  if (preview) preview.innerHTML = channelLogo("custom", 18, null);
+  if (clearBtn) clearBtn.hidden = true;
+  if (status) status.textContent = "";
+  const fileInput = container?.querySelector("#ch-icon-file");
+  if (fileInput) fileInput.value = "";
 }
 
 /** 追加密钥行（旧 L3602-3613） */
@@ -1100,7 +1257,10 @@ async function saveChannel(el) {
   el.disabled = true;
   try {
     const relayId = container?.querySelector("#ch-relay")?.value || "";
-    const common = { name, baseUrl, kind, endpoint, auth, authHeader, models, relayId };
+    // 图标：取 hidden input 的当前值（用户刚上传/清除后的真实状态）。
+    // 空串表示清除 —— 后端 updateCustomChannel 收到 "" 会 normalizeIcon 成 null。
+    const icon = container?.querySelector("#ch-icon")?.value ?? "";
+    const common = { name, baseUrl, kind, endpoint, auth, authHeader, models, relayId, icon };
     if (draft?.id) {
       await apiPut(`/api/custom-channels/${draft.id}`, {
         ...common, protocol: draft.protocol, apiKeys,
@@ -1227,9 +1387,23 @@ function chips(s) {
       <span class="chip__count">${s.accounts.length}</span><span>全部</span>
     </button>
     ${visible.map(([id, cfg]) => {
-      const n = cfg.custom ? 0 : s.accounts.filter((a) => familyOf(a) === id).length;
+      /**
+       * 计数口径按 chip 的含义分两种：
+       *   · 普通渠道 —— 该渠道下的**账号数**（点进去能看到几个号）
+       *   · 自定义渠道 —— **渠道数**，即已接入的几条自定义渠道
+       *
+       * ★ 2026-11-20 修（用户报「自定义渠道明明有三个 他显示是0」）。
+       *   这里原来是写死的 `cfg.custom ? 0 : ...` —— 理由是「自定义渠道没有账号」。
+       *   事实对（自定义渠道确实不落在 accounts.json），但把「没有账号」显示成 0
+       *   是答非所问：用户接入了三条自定义渠道，看到 chip 上写 0，以为没保存成功。
+       *   chip 是**筛选入口**，数字应当表示「点进去能看到几条」——自定义页签下
+       *   看到的就是那三条渠道的模型，所以这里数渠道。
+       */
+      const n = cfg.custom
+        ? s.customChannels.length
+        : s.accounts.filter((a) => familyOf(a) === id).length;
       const on = id === s.activeFamily;
-      return `<button class="chip${on ? " is-on" : ""}" type="button" aria-pressed="${on}" data-family-tab="${esc(id)}">
+      return `<button class="chip${on ? " is-on" : ""}" type="button" aria-pressed="${on}" data-family-tab="${esc(id)}" title="${cfg.custom ? `${n} 条自定义渠道` : `${n} 个账号`}">
         <span class="chip__count">${n}</span><span>${esc(cfg.label)}</span>
       </button>`;
     }).join("")}
@@ -1410,8 +1584,18 @@ function accountRow(a, s) {
   const disabled = a.enabled === false;
   const mainRow = `<tr class="is-clickable${open ? " is-active" : ""}${disabled ? " is-disabled" : ""}" data-account-row="${esc(a.id)}" data-account-toggle="${esc(a.id)}" aria-expanded="${open}">
     <td>
-      <div class="acc-name">${disabled ? '<span class="acc-off-dot" title="已关闭：不参与选号"></span>' : ""}${esc(a.label) || "未命名账号"}</div>
-      <div class="acc-sub">${esc(meta?.label || a.providerLabel || a.provider)}${a.accessTokenTail ? ` · <span class="num">${esc(a.accessTokenTail)}</span>` : ""}</div>
+      ${/* ★ 2026-11-20：账号列加渠道 logo（用户报「只看名字区分太难了」）。
+             账号名大多是自动生成的（未命名账号 / 手机尾号 /邮箱前缀），同一个人挂了
+             好几个渠道时，一屏几十行在文字上几乎无差别 —— 颜色+图形是最快的定位锚点。
+             size 18 → 32px 盒，正好塞进 44px 行高（两行文字约 33px），不撑高。
+             单色 SVG 走 mask 跟随品牌色，缺图渠道退化成品牌色几何图形，均见 channel-logos.js。 */ ""}
+      <div class="acc-cell">
+        ${channelLogo(fam, 18)}
+        <div class="acc-cell__text">
+          <div class="acc-name" title="${esc(a.label || "未命名账号")}">${disabled ? '<span class="acc-off-dot" title="已关闭：不参与选号"></span>' : ""}${esc(a.label) || "未命名账号"}</div>
+          <div class="acc-sub" title="${esc([meta?.label || a.providerLabel || a.provider, a.accessTokenTail].filter(Boolean).join(" · "))}">${esc(meta?.label || a.providerLabel || a.provider)}${a.accessTokenTail ? ` · <span class="num">${esc(a.accessTokenTail)}</span>` : ""}</div>
+        </div>
+      </div>
     </td>
     <td class="acc-fam">${esc(familyLabel(fam))}</td>
     <td>${statusBadge(a)}</td>
@@ -1491,17 +1675,92 @@ function defaultChannelOf(family, accounts = []) {
   return (withAccounts || channels[0]).provider;
 }
 
+/**
+ * family / provider 的声明顺序（= 渠道 chips 从左到右的顺序）。
+ *
+ * 排序时用「声明顺序」而不是名称或数量：名称排序会让 Codex/Claude 这些
+ * 英文渠道全部挤到最前，而用户实际是按面板上的渠道顺序建立心智的；
+ * 按账号数排序则每次增删账号都会让整页顺序跳动，同一行下一次就换位置。
+ */
+const FAMILY_ORDER = (() => {
+  const out = new Map();
+  for (const p of PROVIDERS) if (!out.has(p.family)) out.set(p.family, out.size);
+  return out;
+})();
+const PROVIDER_ORDER = new Map(PROVIDERS.map((p, i) => [p.provider, i]));
+/** 不在 PROVIDERS 里的渠道（自定义 provider / 历史遗留）统一排在最后 */
+const RANK_UNKNOWN = 1e6;
+
+/**
+ * 同渠道的账号连续排在一起（2026-11-20，用户报「同一个渠道的最好连续排序到一起」）。
+ *
+ * ── 为什么需要在渲染层排序，而不是改 accounts.json 的存储顺序
+ *   账号数组是**导入顺序**（accounts-service.js 的 push 追加）。用户几十个号、
+ *   十几个渠道随机混在一起后，同一个渠道的号散落在整张表里：想对比
+ *   「两个 CodeBuddy 号的额度差多少」得靠翻页找，而翻页时又记不住刚才看到哪。
+ *   存储顺序不能动 —— 选号/轮换/导入去重都按数组原序取「最老/最新」，
+ *   在那里排序会静默改变路由行为。排序只发生在展示层。
+ *
+ * ── 排序键（2026-11-20 第二轮加了第 ② 级）
+ *   ① family（渠道）按 FAMILIES/PROVIDERS 的声明顺序 —— 与面板上渠道 chips 同序，
+ *      可预测，且渠道增删不会让已有渠道整体挪位；
+ *   ② 同渠道内**已禁用的沉底**（用户报「被禁用的账号放在这个渠道最下面，
+ *      这样视觉效果会更好」）—— 启用的在前、禁用的一律垫在该渠道组末尾；
+ *   ③ 同启用态内按 provider 声明顺序（codebuddy 国内版 → 国际版）；
+ *   ④ 最后按**原数组下标**（稳定键）：同渠道同 provider 同启用态的账号保持导入顺序，
+ *      否则每次刷新顺序都在变，「刚才那个号」就再也找不到。
+ *   未知渠道排在最后，彼此之间按 family 名排序，仍然连续。
+ *
+ *   ── 「禁用沉底」为什么放在 provider 之前（而不是每个 provider 各自沉底）
+ *     用户说的「这个渠道」指的是列表里按 family 聚成的那一组（渠道列显示的就是
+ *     family 名，chips 也按 family 筛）。若放在 provider 之后，多 provider 渠道会变成
+ *     「国内版启用 → 国内版禁用 → 国际版启用 → 国际版禁用」——禁用号夹在两组之间，
+ *     仍不是「这个渠道最下面」。放在 provider 之前才是「整组末尾」。
+ *     代价：混合视图下同 family 内会出现「国际版启用号排在国内版禁用号之前」，
+ *     这与「先把能用的排前面」的诉求一致，不是错位。
+ *
+ *   ── 渠道组本身的位置不变（用户确认口径）
+ *     某个渠道的账号**全部**禁用时，该组仍待在它 declaration 顺序的位置，
+ *     不会整组跳到列表最后 —— 位置可预测优先于「空的/全禁用的组沉底」。
+ *
+ * ── 为什么 export
+ *   scripts/check-regression.mjs 的纯函数档直接调它做性质测试（同渠道连续、
+ *   排序确定、不改输入、禁用沉底、未知渠道兜底）。不导出就只能靠静态正则断言，
+ *   而「排序比较器里有没有 family 主键」这种语义无法用正则可靠锁住。
+ */
+export function sortByFamily(list) {
+  return list
+    .map((a, i) => ({ a, i, fam: familyOf(a), off: a?.enabled === false ? 1 : 0 }))
+    .sort((x, y) => {
+      const fx = FAMILY_ORDER.has(x.fam) ? FAMILY_ORDER.get(x.fam) : RANK_UNKNOWN;
+      const fy = FAMILY_ORDER.has(y.fam) ? FAMILY_ORDER.get(y.fam) : RANK_UNKNOWN;
+      if (fx !== fy) return fx - fy;
+      // 未知渠道：都是 RANK_UNKNOWN，再按名字聚拢（同名渠道仍然连续）
+      if (fx === RANK_UNKNOWN && x.fam !== y.fam) return x.fam.localeCompare(y.fam);
+      // ② 组内禁用沉底（见上方说明：必须在 provider 之前才是「整组末尾」）
+      if (x.off !== y.off) return x.off - y.off;
+      // ③ provider 声明顺序
+      const px = PROVIDER_ORDER.has(x.a.provider) ? PROVIDER_ORDER.get(x.a.provider) : RANK_UNKNOWN;
+      const py = PROVIDER_ORDER.has(y.a.provider) ? PROVIDER_ORDER.get(y.a.provider) : RANK_UNKNOWN;
+      if (px !== py) return px - py;
+      if (px === RANK_UNKNOWN && x.a.provider !== y.a.provider) return String(x.a.provider).localeCompare(String(y.a.provider));
+      // ④ 稳定键：原数组下标
+      return x.i - y.i;
+    })
+    .map((x) => x.a);
+}
+
 /** 当前筛选下的账号列表（view 与 revealNewAccounts 共用，避免两处口径漂移） */
 function visibleAccounts(s) {
-  if (s.activeFamily === "__all__") return s.accounts;
+  if (s.activeFamily === "__all__") return sortByFamily(s.accounts);
   const cfg = FAMILIES[s.activeFamily];
   // ★ 2026-11-18：多 provider 渠道在 activeProvider 为空时按「有账号的那个」兜底，
   //   不再把整个列表过滤空（见 defaultChannelOf 的注释）。
   const provider = s.activeProvider || defaultChannelOf(s.activeFamily, s.accounts);
-  return s.accounts.filter(
+  return sortByFamily(s.accounts.filter(
     (a) => familyOf(a) === s.activeFamily
       && (!cfg?.channels?.length || cfg.channels.length <= 1 || a.provider === provider),
-  );
+  ));
 }
 
 function view() {
@@ -1616,7 +1875,8 @@ export async function render(target) {
       const el = e.target.closest(
         "[data-family-tab], [data-channel-tab], [data-page], [data-act], [data-usage], [data-run-tasks], [data-refresh], [data-delete], [data-od-save], [data-refresh-statuses], [data-probe-accounts], " +
         "[data-relogin], [data-edit-account], " +
-        "[data-run-family-tasks], [data-new-channel], [data-edit-channel], [data-cancel-channel], [data-add-channel-key], [data-remove-key], [data-test-key], [data-fetch-models], [data-create-channel], [data-delete-channel]"
+        "[data-run-family-tasks], [data-new-channel], [data-edit-channel], [data-cancel-channel], [data-add-channel-key], [data-remove-key], [data-test-key], [data-fetch-models], [data-create-channel], [data-delete-channel], " +
+        "[data-pick-icon], [data-clear-icon]"
       );
       if (!el) return;
 
@@ -1657,6 +1917,9 @@ export async function render(target) {
       if (el.dataset.editChannel) { editChannelDraft(el.dataset.editChannel); return; }
       if (el.dataset.cancelChannel !== undefined) { state.channelDraft = null; paint(); return; }
       if (el.dataset.addChannelKey !== undefined) { addChannelKeyRow(); return; }
+      // ★ 2026-11-20：自定义渠道图标上传 / 清除
+      if (el.dataset.pickIcon !== undefined) { pickIconFile(); return; }
+      if (el.dataset.clearIcon !== undefined) { clearIcon(); return; }
       if (el.dataset.removeKey !== undefined) { removeChannelKeyRow(el); return; }
       if (el.dataset.testKey !== undefined) { await testChannelKey(el); return; }
       if (el.dataset.fetchModels !== undefined) { await fetchChannelModels(el); return; }
@@ -1668,6 +1931,8 @@ export async function render(target) {
   }, sig);
 
   target.addEventListener("change", async (e) => {
+      // ★ 2026-11-20：自定义渠道图标文件选择（压缩后写进 #ch-icon）
+      if (e.target?.id === "ch-icon-file") { await handleIconFileChange(e.target); return; }
       // ── C2b-3 任务面板（2 个）
       const taskAuto = e.target.closest("[data-task-auto]");
       if (taskAuto) { await toggleAutoTask(taskAuto); return; }

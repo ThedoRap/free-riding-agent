@@ -32,6 +32,57 @@ function normalizeAuth(raw) {
   return raw === "x-api-key" || raw === "custom" ? raw : "bearer";
 }
 
+/**
+ * 自定义渠道图标的存储上限（2026-11-20，用户报「自定义渠道能不能手动上传icon」）。
+ *
+ * ── 为什么存 data URL 而不落磁盘
+ *   落磁盘要新增上传路由 + 用户可写的静态目录 + 清理孤儿文件（删渠道时同步删图），
+ *   而现在没有任何「用户可写文件」的目录约定 —— 引入一个就得考虑路径穿越、
+ *   权限、备份，以及「accounts 与图片不同步」。data URL 直接进
+ *   custom-channels.json：随渠道一起增删改，天然同步，也不需要新静态路由
+ *   （前端 <img src="data:…"> 直接显示）。
+ *
+ * ── 上限 256KB 的来由
+ *   图标在界面上最大只渲染到 32px 盒（channelLogo 的 box = size + 14）。
+ *   即便 4x 屏也只需要 128×128。用户上传的原图常有 1–2MB，直接存会让
+ *   custom-channels.json 膨胀（几十个渠道就是几十 MB，每次读配置都要全量解析）。
+ *   所以服务端硬限 256KB —— 前端选择文件时先裁剪压缩（accounts.js 的 readIconFile），
+ *   服务端这道是**兜底防线**，防的是绕过前端直接打 API。
+ */
+export const ICON_MAX_BYTES = 256 * 1024;
+
+/**
+ * 只接受位图的 data URL。
+ * 白名单而非黑名单：`data:text/html`、`data:image/svg+xml` 里内嵌脚本都
+ * 可能在 <img> 之外的上下文中被当成文档执行，这里只放行确定安全的位图类型。
+ * SVG 一并排除 —— 它本质上是可以带 <script> 的 XML 文档。
+ */
+const ICON_DATA_URL_RE = /^data:image\/(png|jpeg|jpg|gif|webp|x-icon|vnd\.microsoft\.icon);base64,[A-Za-z0-9+/=]+$/;
+
+/**
+ * 校验并归一化渠道图标。
+ * @returns {string|null} 合法 data URL；空值返回 null（= 用内置兜底图形）
+ * @throws {Error} 形状不合法或超限。code="validation_failed"，调用方应转 400
+ *                 而不是静默丢弃 —— 用户上传了却看不到图，会以为功能没做。
+ */
+export function normalizeIcon(raw) {
+  if (raw === null || raw === undefined) return null;
+  const value = String(raw).trim();
+  if (value === "") return null;
+  if (!ICON_DATA_URL_RE.test(value)) {
+    const err = new Error("图标必须是 png / jpeg / gif / webp 的 base64 data URL");
+    err.code = "validation_failed";
+    throw err;
+  }
+  // base64 长度 ≈ 4/3 × 原始字节，再留一点余量。按字符串长度判，避免解一次 base64。
+  if (value.length > ICON_MAX_BYTES * 1.4) {
+    const err = new Error(`图标过大（上限 ${Math.round(ICON_MAX_BYTES / 1024)}KB）`);
+    err.code = "validation_failed";
+    throw err;
+  }
+  return value;
+}
+
 export function normalizeCustomChannel(raw) {
   if (!raw || typeof raw !== "object") return null;
 
@@ -71,6 +122,13 @@ export function normalizeCustomChannel(raw) {
     apiKeyTail: keys[0]?.apiKeyTail || "",
     models: Array.isArray(raw.models) ? raw.models.map(String).filter(Boolean) : [],
     enabled: raw.enabled !== false,
+    /**
+     * 用户上传的渠道图标（data URL，2026-11-20）。
+     * 读取侧**不校验**：历史值即便不合法也原样带回，否则一次格式收紧
+     * 就会让已有渠道的图标凭空消失（宁可显示不出来，也不要静默丢数据）。
+     * 校验只发生在写入路径（createCustomChannel / updateCustomChannel）。
+     */
+    icon: raw.icon ? String(raw.icon) : null,
     // 出网通道（2026-11-04）：自定义渠道的上游是任意的第三方网关，国内常被墙。
     // 与内置渠道不同，它没有「账号」这一层，因此中继绑在渠道自身。
     // null 表示直连（也遵循设置页的全局默认中继）。
@@ -135,7 +193,7 @@ function sealKeyEntries(entries, existing = []) {
   return out;
 }
 
-export async function createCustomChannel({ name, baseUrl, protocol, kind, endpoint, auth, authHeader, apiKey, apiKeys, models, relayId = null }) {
+export async function createCustomChannel({ name, baseUrl, protocol, kind, endpoint, auth, authHeader, apiKey, apiKeys, models, relayId = null, icon = null }) {
   const channels = await readCustomChannels();
   const sealed = sealKeyEntries(
     Array.isArray(apiKeys) ? apiKeys : apiKey ? [{ apiKey }] : []
@@ -154,6 +212,9 @@ export async function createCustomChannel({ name, baseUrl, protocol, kind, endpo
     apiKeyTail: sealed[0]?.apiKeyTail || "",
     models: Array.isArray(models) ? models.map(String).filter(Boolean) : [],
     enabled: true,
+    // 用户上传的图标（data URL）。normalizeIcon 在非法/超限时抛 validation_failed，
+    // 由 API 层转 400 —— 不能静默存空，用户会以为上传成功。
+    icon: normalizeIcon(icon),
     // 出网通道：渠道级绑定，null = 跟随全局默认中继 / 直连
     relayId: relayId ? String(relayId) : null,
     createdAt: new Date().toISOString(),
@@ -174,6 +235,9 @@ export async function updateCustomChannel(id, patch) {
   if (patch.endpoint !== undefined) channel.endpoint = String(patch.endpoint || "").trim();
   if (patch.auth !== undefined) channel.auth = normalizeAuth(patch.auth);
   if (patch.authHeader !== undefined) channel.authHeader = String(patch.authHeader || "").trim();
+  // 图标：undefined = 不改；null/"" = 清除（回落到内置几何图形）；
+  // 字符串 = 覆盖。非法形状在 normalizeIcon 里抛 validation_failed。
+  if (patch.icon !== undefined) channel.icon = normalizeIcon(patch.icon);
 
   const keyring = keyringKey();
   if (Array.isArray(patch.apiKeys)) {
@@ -245,6 +309,8 @@ export function customChannelForApi(channel) {
     apiKeySet: keys.length > 0,
     models: channel.models,
     enabled: channel.enabled !== false,
+    // 用户上传的图标（data URL）。前端 channelLogo 优先用它，没有则退几何图形。
+    icon: channel.icon || null,
     // 出网通道：null 表示跟随全局默认中继 / 直连
     relayId: channel.relayId || null,
     createdAt: channel.createdAt || null,

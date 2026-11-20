@@ -111,6 +111,18 @@ function validate(body, { partial = false } = {}) {
     const relayId = String(body.relayId || "").trim();
     out.relayId = relayId || null;
   }
+  /**
+   * 渠道图标（2026-11-20）：base64 data URL。
+   *
+   * 这里只判「是不是字符串」这类粗形状，真正的白名单 + 大小上限在
+   * store 的 normalizeIcon —— 让校验只有一处，不会出现「API 放行、store 拒绝」
+   * 或反过来。store 抛 validation_failed 时由 handler 转 422。
+   * undefined 表示「本次不改」，null / "" 表示清除（回落内置几何图形）。
+   */
+  if (body.icon !== undefined) {
+    if (body.icon !== null && typeof body.icon !== "string") return { error: "icon 必须是字符串（data URL）或 null" };
+    out.icon = body.icon;
+  }
   return { value: out };
 }
 
@@ -122,7 +134,15 @@ export async function listHandler() {
 export async function createHandler(body) {
   const checked = validate(body || {});
   if (checked.error) return err(422, "validation_failed", checked.error);
-  const channel = await createCustomChannel(checked.value);
+  let channel;
+  try {
+    channel = await createCustomChannel(checked.value);
+  } catch (e) {
+    // store 侧的 icon 白名单 / 大小上限抛 validation_failed —— 转成 422 让用户看见原因，
+    // 不能让它冒泡成 500「内部错误」（用户只会以为服务器坏了，不会想到是图太大）。
+    if (e?.code === "validation_failed") return err(422, "validation_failed", e.message);
+    throw e;
+  }
   const saved = (await readCustomChannels({ withSecrets: true })).find((c) => c.id === channel.id);
   return { status: 201, body: { ok: true, data: { channel: customChannelForApi(saved || channel) } } };
 }
@@ -130,7 +150,13 @@ export async function createHandler(body) {
 export async function updateHandler(params, body) {
   const checked = validate(body || {}, { partial: true });
   if (checked.error) return err(422, "validation_failed", checked.error);
-  const channel = await updateCustomChannel(params.id, checked.value);
+  let channel;
+  try {
+    channel = await updateCustomChannel(params.id, checked.value);
+  } catch (e) {
+    if (e?.code === "validation_failed") return err(422, "validation_failed", e.message);
+    throw e;
+  }
   if (!channel) return err(404, "not_found", "自定义渠道不存在");
   const saved = (await readCustomChannels({ withSecrets: true })).find((c) => c.id === params.id);
   return { ok: true, data: { channel: customChannelForApi(saved || channel) } };
