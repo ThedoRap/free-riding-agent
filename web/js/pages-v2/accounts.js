@@ -1568,7 +1568,13 @@ function usageHtml(q, s) {
   return `<div class="quota-bars">
     ${batches.map((b) => `<div class="quota-row"><span class="quota-row__k">${esc(b.label)} ×${b.count}</span><span class="num tiny">${b.used === null ? `${b.count} 项 · 已用满 ${b.fullCount} 项` : `合计 ${b.total * b.count} · 已用 ${b.used}`}</span></div>`).join("")}
     ${sortedSingles.slice(0, 6).map((x) => bar(x.name, x.q)).join("")}
-    ${sortedSingles.length > 6 ? `<details class="quota-more"><summary>另有 ${sortedSingles.length - 6} 项额度（按剩余比例降序，已用尽的排在最后）</summary></details>` : ""}
+    ${/* ★ 2026-11-21：折叠区必须装真正的内容。
+           原来这里只有 <summary>，details 里空无一物 —— 点开是一个空盒子，
+           「另有 N 项额度」成了纯装饰的假入口（审查 P2-1 指出）。
+           现在把第 7 项之后的额度行渲染进来，展开就能看到清单。 */ ""}
+    ${sortedSingles.length > 6
+      ? `<details class="quota-more"><summary>另有 ${sortedSingles.length - 6} 项额度（按剩余比例降序，已用尽的排在最后）</summary>${sortedSingles.slice(6).map((x) => bar(x.name, x.q)).join("")}</details>`
+      : ""}
   </div>`;
 }
 

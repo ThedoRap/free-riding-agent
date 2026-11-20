@@ -1368,6 +1368,12 @@ button, input, select, textarea {
 .hint-box__list { margin: 0; padding-left: var(--space-4); font-size: var(--font-xs); color: var(--color-ink-3); line-height: var(--lh-normal); }
 .hint-box__more summary { font-size: var(--font-xs); color: var(--color-ink-3); cursor: pointer; }
 .hint-box__more summary:hover { color: var(--color-ink-2); }
+/* 收起态显式隐藏（与 .stats-fold / .lab-adv / .stats-sub / .quota-more 同一口径）。
+   当前内容是 <p>（UA 的 display:none 能生效），但将来若换成 flex 容器
+   就会重演 .quota-more 的「几何占位」问题 —— 提前写死，不留踩坑面。 */
+.hint-box__more:not([open]) > *:not(summary) {
+  display: none !important;
+}
 
 /* 卡内模式切换（登录卡内部的 tab，不是弹层 B 的 provider tab） */
 .mode-strip { display: flex; gap: var(--space-2); flex-wrap: wrap; }
@@ -1861,6 +1867,20 @@ tr.is-disabled:hover > td { opacity: 0.8; }
 .quota-row__k { font-size: var(--font-xs); color: var(--color-ink-3); min-width: 96px; }
 .quota-more summary { font-size: var(--font-xs); color: var(--color-ink-3); cursor: pointer; padding: var(--space-1) 0; }
 .quota-more summary:hover { color: var(--color-ink-2); }
+/* ★★ 2026-11-21：显式隐藏折叠内容（用户报「另有 67 项额度 这个点击不了」）。
+   ── 现象与真因
+     实测收起态：details 高度 25px（看起来已经收起），但里面的 credit-bar 子元素
+     仍有 getBoundingClientRect().height = 36px、display: flex。
+     UA 规则 `details:not([open]) > *:not(summary){display:none}` 被
+     `.quota-row` / `.credit-block` 的 `display:flex` 覆盖（作者样式优先级高于 UA）
+     → 子元素「视觉上被裁掉、几何上仍占位」。
+     用户感知：summary 下面堆着一大片看不见的内容，点它像是「没反应/不加载」。
+   ── 与其它三个折叠组件的同类问题
+     .stats-fold / .lab-adv / .stats-sub 都已显式写死收起规则，
+     只有 .quota-more 漏了 —— 这里补齐，四处口径一致。 */
+.quota-more:not([open]) > *:not(summary) {
+  display: none !important;
+}
 
 /* 窄屏隐藏次级按钮（page-head 的 4 个操作里，手机只留 2 个） */
 @media (max-width: 720px) {
@@ -2504,6 +2524,13 @@ button.is-primary { background: var(--color-accent); border-color: var(--color-a
      → 视觉收起但几何占位（验收误判 + 可访问性问题）。
    同理显式隐藏。 */
 .lab-adv:not([open]) > *:not(summary) {
+  display: none !important;
+}
+/* .disclosure-panel 是 lab.js:702 的附加类（<details class="lab-adv disclosure-panel">）。
+   行为与 .lab-adv 相同，但护栏（check-regression 的 details-css）按**每个 class**
+   检查收起规则 —— 只写 .lab-adv 会把它报成缺失。这里补一条等价规则，
+   让「每个 details 类都有自己的 :not([open]) 规则」这个不变量成立。 */
+.disclosure-panel:not([open]) > *:not(summary) {
   display: none !important;
 }
 .lab-adv > summary {

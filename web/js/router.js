@@ -56,7 +56,12 @@ const STYLE_OLD = "/assets/styles.css?v=20261109-ds1";
 //     · 新增 .acc-cell / .acc-cell__text（logo + 两行文字的横排容器）
 //     · .acc-name/.acc-sub/.acc-fam 补 ellipsis，并给 .acc-dt 改 table-layout:fixed
 //       （auto 布局下 ellipsis 不生效，长备注名会把表格撑到 1651px）
-const STYLE_NEW = "/assets/app.css?v=20261120-1";
+// ★ 本次（-20261121-1）对应「另有 N 项额度点不开」：
+//     · .quota-more 补 :not([open]) 显式收起规则（子元素 display:flex
+//       覆盖了 UA 的 details 隐藏规则 → 收起时仍几何占位，看着像点不动）
+//     · .hint-box__more / .disclosure-panel 补同款规则（护栏要求每个
+//       details 类都有，顺手把剩下两处告警清零）
+const STYLE_NEW = "/assets/app.css?v=20261121-1";
 
 const ROUTES = {
   overview: {
