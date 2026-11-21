@@ -735,7 +735,15 @@ export async function render(target) {
   const sig = { signal: bindAbort.signal };
 
   target.addEventListener("click", async (e) => {
-    const el = e.target.closest("[data-act], [data-quota-collapse], [data-quota-page]");
+    /**
+     * ★ 2026-11-21：选择器补 [data-credit-reload]。
+     *
+     * 积分消耗卡的错误态有「重试」按钮（data-credit-reload），但它的分派分支
+     * 写在下面（`if (el.dataset.creditReload !== undefined)`）—— 而这里的
+     * closest 没列它，`el` 恒为 null 直接 return，那条分支**永不可达**。
+     * 用户点重试毫无反应，只能绕道点页头「刷新全部」才能恢复（审查实测）。
+     */
+    const el = e.target.closest("[data-act], [data-quota-collapse], [data-quota-page], [data-credit-reload]");
     if (!el) return;
     if (el.dataset.act === "reload") { await load(); paint(); return; }
     if (el.dataset.act === "refresh-quotas") {

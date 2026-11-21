@@ -143,6 +143,32 @@ export function closeModal() {
 }
 
 /**
+ * 关掉所有弹层（路由切换时调用，2026-11-21）。
+ *
+ * ── 修的是什么（审查实测的「僵尸弹层」）
+ *   `#modal-root` 在 index.html 里位于 `#view` **之外**，跨页存活。
+ *   而 `router.navigate()` 只 destroy 页面、不清弹层栈 → 打开弹层后按浏览器
+ *   后退/点侧边栏，页面切走了，**弹层还浮在新页面上**。
+ *   更糟的是页面 destroy 时 abort 了 bindAbort，弹层里绑在该 signal 上的
+ *   「保存/取消」监听一起失效 —— 编辑备注名的弹层就只剩 × 能关。
+ *   重登弹层还挂着未发的 /relogin/cancel。
+ *
+ * ── 为什么从栈顶往下逐个 close（而不是直接清 innerHTML）
+ *   每个 close() 都会走自己的 onClose（撤销重登标记、detach 登录接线、
+ *   解绑登录轮询…）。直接清 DOM 会跳过这些清理，把「僵尸」变成「幽灵状态」。
+ */
+export function closeAllModals() {
+  // 从栈顶往下关：close() 内部会 splice 自己的 entry，所以每轮都重取栈顶
+  let guard = 0;
+  while (stack.length > 0 && guard < 20) {
+    stack[stack.length - 1].close();
+    guard += 1;
+  }
+  const root = document.getElementById("modal-root");
+  if (root && root.childElementCount > 0) root.innerHTML = "";
+}
+
+/**
  * 确认弹层（不使用 window.confirm）。
  *
  * ★ 2026-11-21：danger 时默认焦点落在**取消**上。

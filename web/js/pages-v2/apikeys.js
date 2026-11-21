@@ -479,7 +479,17 @@ function syncPreview() {
   if (btn) btn.disabled = createState.allowAll;
 }
 
+/**
+ * 创建 API Key。
+ *
+ * ★ 2026-11-21：加 in-flight 保护。
+ *   原来没有：手快双击会 POST 两次 → 生成**两个随机 Key**、两条成功 toast、
+ *   两个明文弹窗叠着，列表里还多出一个用户完全不知道的可用 Key（审查实测）。
+ *   本页其它写操作有 setBusy 机制，这条路径漏了。
+ */
+let creatingKey = false;
 async function createApiKey() {
+  if (creatingKey) return;
   const name = container?.querySelector("#api-key-name")?.value.trim();
   const customKey = container?.querySelector("#api-key-custom")?.value.trim();
   if (!name) {
@@ -487,6 +497,9 @@ async function createApiKey() {
     return;
   }
   const models = createState.allowAll ? ["*"] : [...createState.picked];
+  creatingKey = true;
+  const submitBtn = container?.querySelector("[data-act='create-api-key']");
+  if (submitBtn) submitBtn.disabled = true;
   try {
     const data = await apiPost("/api/api-keys", { name, models, key: customKey || undefined });
     createState.picked = [];
@@ -500,6 +513,12 @@ async function createApiKey() {
     paint();
   } catch (err) {
     toast.error(errorMessage(err));
+  } finally {
+    creatingKey = false;
+    // paint() 成功后已重建 DOM（按钮是新的、本来是启用的）；
+    // 失败路径没重绘，要手动恢复，否则按钮永远点不动
+    const stillThere = container?.querySelector("[data-act='create-api-key']");
+    if (stillThere) stillThere.disabled = false;
   }
 }
 

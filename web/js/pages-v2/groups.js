@@ -331,7 +331,16 @@ function draftFromForm() {
   };
 }
 
+/**
+ * 保存分组。
+ *
+ * ★ 2026-11-21：加 in-flight 保护。
+ *   原来没有：新建分组时双击「保存分组」会 POST 两次 → 两个同名分组先后入库、
+ *   两条成功 toast，用户得手动删一个（审查实测）。POST 不是幂等创建。
+ */
+let savingGroup = false;
 async function saveGroup() {
+  if (savingGroup) return;
   const draft = draftFromForm();
   const name = draft.name.trim();
   const strategy = draft.strategy;
@@ -340,6 +349,9 @@ async function saveGroup() {
     toast.error("请填写分组名并至少添加一个成员");
     return;
   }
+  savingGroup = true;
+  const saveBtn = container?.querySelector("[data-group-save]");
+  if (saveBtn) saveBtn.disabled = true;
   try {
     if (state.groupDraft.id) {
       await apiPut(`/api/groups/${state.groupDraft.id}`, { name, strategy, members });
@@ -354,6 +366,11 @@ async function saveGroup() {
     paint();
   } catch (err) {
     toast.error(errorMessage(err));
+  } finally {
+    savingGroup = false;
+    // 失败路径没重绘，要手动恢复按钮（成功路径 paint() 已重建）
+    const stillThere = container?.querySelector("[data-group-save]");
+    if (stillThere) stillThere.disabled = false;
   }
 }
 

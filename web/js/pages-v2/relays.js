@@ -160,6 +160,7 @@ function openAddRelayModal(type) {
       <div class="form-row"><label for="add-vps-iface">网卡名（用于 IP 池）</label><input class="input" id="add-vps-iface" data-add-field="iface" type="text" placeholder="eth0" autocomplete="off"></div>
     </div>
     <p class="tiny muted" style="margin-top:var(--space-2)">需要 python3、root 或免密 sudo、SSH 密码登录；安装后需在云厂商安全组放行中继端口。</p>
+    <p class="tiny" data-vps-install-status hidden style="margin-top:var(--space-2);color:var(--color-accent)"></p>
     <div class="form-actions">
       <button type="button" class="btn btn--md btn--ghost" data-act="close">取消</button>
       <button type="button" class="btn btn--md btn--primary" data-add-vps-install data-autofocus>${icon("rocket", 14)} 安装</button>
@@ -181,6 +182,23 @@ function openAddRelayModal(type) {
         toast.error("请填写 VPS Host 与 SSH 密码");
         return;
       }
+      /**
+       * ★ 2026-11-21：加进度反馈 + 按钮锁。
+       *
+       * ── 原来会怎样（审查实测）
+       *   SSH 连接远程装 Python 是**几十秒级**的操作，但弹窗毫无变化
+       *   （无 spinner、无文案、按钮仍可点）→ 用户以为卡死，再点一次 →
+       *   两次安装并发。平台部署（Cloudflare 等）有 SSE 进度弹层，这条什么都没有。
+       *
+       * ── 现在
+       *   按钮 disable + 文案「安装中…（最长约 1 分钟）」+ 状态行提示，
+       *   让用户知道在等什么、也不要重复点。
+       */
+      const installBtn = event.target.closest("[data-add-vps-install]");
+      const statusEl = modal.overlay.querySelector("[data-vps-install-status]");
+      const originalText = installBtn?.innerHTML;
+      if (installBtn) { installBtn.disabled = true; installBtn.innerHTML = "安装中…"; }
+      if (statusEl) { statusEl.hidden = false; statusEl.textContent = "正在通过 SSH 连接并安装中继（最长约 1 分钟）…"; }
       try {
         await apiPost("/api/relays/vps/install", body);
         closeModal();
@@ -189,6 +207,9 @@ function openAddRelayModal(type) {
         paint();
       } catch (err) {
         toast.error(errorMessage(err));
+        // 失败要恢复按钮，否则用户改完参数也点不了「安装」
+        if (installBtn) { installBtn.disabled = false; installBtn.innerHTML = originalText; }
+        if (statusEl) { statusEl.hidden = true; statusEl.textContent = ""; }
       }
     }, bindAbort?.signal ? { signal: bindAbort.signal } : undefined);
     return;

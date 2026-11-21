@@ -258,7 +258,19 @@ function paint() {
 // ════════════════════════════════════════════════════════════
 // 数据
 // ════════════════════════════════════════════════════════════
-async function refresh() {
+/**
+ * 拉取总览数据。
+ *
+ * @param {object} [opts]
+ * @param {boolean} [opts.silent]
+ *   轮询触发时传 true：失败**不弹 toast**。
+ *   ── 修的是什么（审查实测）
+ *     网关不可达时，这个 8 秒轮询会每次都 `toast.error` → 右上角连弹不止。
+ *     页面上已有错误框 + 侧栏状态点，足够表达「连不上」；
+ *     重复 toast 只会刷屏，且用户无法关闭。
+ *   用户主动点「刷新」时不传（要给出即时反馈）。
+ */
+async function refresh({ silent = false } = {}) {
   try {
     const [status, relaysData, settings] = await Promise.all([
       apiGet("/api/status"),
@@ -275,7 +287,8 @@ async function refresh() {
     state.loading = false;
     state.error = errorMessage(err);
     paint();
-    toast.error(state.error);
+    // 轮询失败不弹 toast（见 refresh 的 silent 说明）
+    if (!silent) toast.error(state.error);
   }
 }
 
@@ -316,7 +329,7 @@ export async function render(target) {
   refreshHandler = () => refresh();
   document.addEventListener("app:refresh", refreshHandler, sig);
   await refresh();
-  pollTimer = setInterval(refresh, 8000);
+  pollTimer = setInterval(() => refresh({ silent: true }), 8000);
 }
 
 export function destroy() {

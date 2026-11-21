@@ -3,6 +3,7 @@ import { $ } from "./dom.js";
 // 既给这里的加载骨架用，也给各页的错误态用。放 router.js 会形成循环依赖
 // （router 已 import pages，pages 再 import router 就成环）。
 import { skeletonHtml } from "./frame.js";
+import { closeAllModals } from "./components/modal.js";
 import * as overviewNew from "./pages-v2/overview.js";
 import * as accountsNew from "./pages-v2/accounts.js";
 import * as relaysNew from "./pages-v2/relays.js";
@@ -230,6 +231,21 @@ function syncRouteCss(implName) {
 export async function navigate() {
   const name = parseHash();
   if (name === currentName) return;
+  /**
+   * ★ 2026-11-21：切页前关掉所有弹层。
+   *
+   * ── 修的是什么（审查实测的「僵尸弹层」）
+   *   #modal-root 在 #view 之外，跨页存活；而这里只 destroy 页面、不清弹层栈。
+   *   现象：打开弹层后按浏览器后退 / 点侧边栏 → 页面切走了，弹层还浮在新页面上；
+   *   更糟的是页面 destroy 时 abort 了 bindAbort，弹层里绑在该 signal 上的
+   *   「保存 / 取消」监听一起失效 —— 编辑备注名的弹层只剩 × 能关。
+   *   重登弹层还挂着未发的 /relogin/cancel（该渠道下一次登录会被误判成重登）。
+   *
+   * ── 为什么放在 destroy 之前
+   *   弹层的 onClose 可能还要碰页面级资源（撤销重登标记、detach 登录接线），
+   *   这些应该在页面还活着时完成。
+   */
+  closeAllModals();
   if (current && typeof current.destroy === "function") current.destroy();
   currentName = name;
   const route = ROUTES[name];

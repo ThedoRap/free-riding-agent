@@ -294,6 +294,95 @@ export function purgeState(st) {
   };
 }
 
+/**
+ * 数据带各格的**单一来源**（2026-11-21）。
+ *
+ * ── 为什么必须抽出来
+ *   第一版我把「保存后局部刷新数据带」写成了在 refreshDerivedUi 里重算一遍，
+ *   结果与 view() 的实现对不上（审查实测抓到四处不一致）：
+ *     · tokenOnNames：这里用「RTK/Cave/Pony」、那边写成「RTK/无骨/马尾」
+ *     · onSub：这里「3 项已开启」、那边自造「已启用的节省器与清洗」
+ *     · rtkOn 缺省语义：一边 `!== false`（缺省算开）、一边 truthy（缺省算关）
+ *     · purgeOn：一边 `purge.enabled`（no-key 也算）、一边 `state === "active"`
+ *   后果是保存一次数据带就跳一次文案。**两份算法就是两份 bug**，
+ *   所以这里收成一份：view() 渲染用它，refreshDerivedUi() 也用它。
+ *
+ * @returns {Array<{label:string, value:string, sub:string, tone:string}>}
+ *   value 允许含 HTML（is-warn 类的高亮在调用方拼），sub 是纯文本。
+ */
+export function stripCells(st) {
+  const rtkOn = st.rtkEnabled !== false;
+  const cavemanOn = st.cavemanEnabled === true;
+  const ponytailOn = st.ponytailEnabled === true;
+  const purge = purgeState(st);
+  const purgeOn = purge.enabled;
+  const purgeModels = st.purgeSuppressedModels || Object.keys(st.purgeInjectByModel || {});
+
+  // 注入词质量：全局自定义 + 按模型覆盖，取最大值（最差的那个）
+  const injectTexts = [st.purgeInject || "", ...Object.values(st.purgeInjectByModel || {})].filter(Boolean);
+  const injectTermsN = injectTexts.length ? Math.max(...injectTexts.map((x) => countSafetyTerms(x))) : 0;
+
+  const onCount = [rtkOn, cavemanOn, ponytailOn, purgeOn].filter(Boolean).length;
+  const LAB_ITEMS = [
+    { on: rtkOn, short: "RTK" },
+    { on: cavemanOn, short: "Cave" },
+    { on: ponytailOn, short: "Pony" },
+    { on: purgeOn, short: "Purge" },
+  ];
+  const onNames = LAB_ITEMS.filter((x) => x.on).map((x) => x.short);
+  const onSub = onCount === 0 ? "无" : onNames.length <= 2 ? onNames.join(" · ") : `${onCount} 项已开启`;
+
+  const TOKEN_ITEMS = [
+    { on: rtkOn, short: "RTK" },
+    { on: cavemanOn, short: "Cave" },
+    { on: ponytailOn, short: "Pony" },
+  ];
+  const tokenOnCount = TOKEN_ITEMS.filter((x) => x.on).length;
+  const tokenOnNames = TOKEN_ITEMS.filter((x) => x.on).map((x) => x.short);
+
+  return [
+    { label: "已开启", value: `${onCount} 项`, sub: onSub, tone: "is-primary" },
+    {
+      label: "Token 节省器",
+      value: tokenOnCount === 0 ? "关" : `开 ${tokenOnCount}/3`,
+      sub: tokenOnCount === 0
+        ? "3 项均关闭"
+        : `${tokenOnNames.join(" · ")}${cavemanOn && st.cavemanLevel ? ` · 等级 ${st.cavemanLevel}` : ""}`,
+      tone: "strip__value--secondary",
+    },
+    {
+      label: "Purge 清洗",
+      value: purge.state === "active" ? "开" : purge.state === "no-key" ? "开(不生效)" : "关",
+      sub: purge.desc,
+      tone: purge.badgeWarn ? "strip__value--secondary is-warn" : "strip__value--secondary",
+    },
+    {
+      label: "注入词",
+      value: injectTermsN === 0 ? "0 安全词" : `${injectTermsN} 安全词`,
+      sub: injectTermsN === 0 ? "纯净 · 不会加固拒绝" : "含安全词 · 可能削弱效果",
+      tone: injectTermsN === 0 ? "strip__value--secondary" : "strip__value--secondary is-warn",
+    },
+    {
+      label: "按模型注入",
+      value: String(purgeModels.length),
+      sub: `${purge.red.length} 红队 / ${purge.jail.length} 越狱`,
+      tone: "strip__value--secondary",
+    },
+    {
+      label: "强化段",
+      value: purge.boost ? "开" : "关",
+      sub: purge.boost ? "跟随 Purge 生效" : "已关闭 · 效果会回落",
+      tone: purge.boost ? "strip__value--secondary" : "strip__value--secondary is-warn",
+    },
+    {
+      label: "拒绝重试",
+      value: purge.refusalRetry ? "开" : "关",
+      sub: purge.refusalRetry ? "检测到拒绝自动重试 1 次" : "已关闭 · 拒绝将原样返回",
+      tone: purge.refusalRetry ? "strip__value--secondary" : "strip__value--secondary is-warn",
+    },
+  ];
+}
+
 /** data-{attr}="id" → dataset 键是 camelCase */
 function checkedKeys(dataAttr) {
   const dsKey = dataAttr.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
@@ -534,46 +623,21 @@ function view() {
   const rtkOn = st.rtkEnabled !== false;
   const cavemanOn = st.cavemanEnabled === true;
   const ponytailOn = st.ponytailEnabled === true;
+  // ★ 2026-11-21：数据带各格的计算已全部搬进 stripCells()（单一来源）。
+  //   这里原来还留着一整套内联算法（purgeOn / injectTermsN / onCount /
+  //   LAB_ITEMS / TOKEN_ITEMS / onSub / tokenOnNames…），在改成 stripCells
+  //   后已**零引用**。留着它的危险是：将来有人从这段旧代码复制或"修"它，
+  //   两份算法继续漂移 —— 这正是本轮审查抓到的 P1（保存后与刷新后文案不同）。
+  //   已删除，只保留仍被使用的 purge（卡头 desc）与 rows（折叠摘要）。
   const purge = purgeState(st);
-  const purgeOn = purge.enabled;
-  const purgeModels = st.purgeSuppressedModels || Object.keys(st.purgeInjectByModel || {});
-  // ★ 注入词质量：全局自定义 + 按模型覆盖，取最大值（最差的那个）
-  const injectTexts = [st.purgeInject || "", ...Object.values(st.purgeInjectByModel || {})].filter(Boolean);
-  const injectTermsN = injectTexts.length ? Math.max(...injectTexts.map((x) => countSafetyTerms(x))) : 0;
-  const onCount = [rtkOn, cavemanOn, ponytailOn, purgeOn].filter(Boolean).length;
-
-  // ── 数据带四格语义（历史修复 ①②③）────────────────────────
-  // ① 「已开启 1 / 4」的分母 4 用户看不到（Caveman/Ponytail 没格子）
-  //    → 改成「N 项」+ sub 列哪几项
-  // ② 「Token 节省器」原来只反映 rtkOn，Caveman/Ponytail 开了看不见
-  //    → 改成「开 M/3」把三个子开关聚合
-  // ③ sub 里「等级 full」在 Caveman 关着时也显示（cavemanLevel 默认有值）
-  //    → 只有 cavemanOn 为真时才显示等级
-  // ── 宽度约束（实测）：「RTK · Cave · Pony」= 90px 全档位不截断；
-  //    四项全名 175px 在 390 下会截断 → ≥3 项用「N 项已开启」
-  const LAB_ITEMS = [
-    { on: rtkOn, short: "RTK" },
-    { on: cavemanOn, short: "Cave" },
-    { on: ponytailOn, short: "Pony" },
-    { on: purgeOn, short: "Purge" },
-  ];
-  const onNames = LAB_ITEMS.filter((x) => x.on).map((x) => x.short);
-  const onSub = onCount === 0 ? "无" : onNames.length <= 2 ? onNames.join(" · ") : `${onCount} 项已开启`;
-
-  const TOKEN_ITEMS = [
-    { on: rtkOn, short: "RTK" },
-    { on: cavemanOn, short: "Cave" },
-    { on: ponytailOn, short: "Pony" },
-  ];
-  const tokenOnCount = TOKEN_ITEMS.filter((x) => x.on).length;
-  const tokenOnNames = TOKEN_ITEMS.filter((x) => x.on).map((x) => x.short);
-
   const rows = byModelRows(st);
 
   // ★ 配置型页面：每个配置项都要有 label + 可交互。
   //   注意：验收的「旧层 class 泄漏」正则会扫 innerHTML（不含注释），
   //   但本地注释里也不写旧 class 名，避免静态扫描误报（G6）。
-  const cell = (label, value, sub, tone = "") => `<div class="strip__cell">
+  // ★ 2026-11-21：加 data-strip-label 锚点，供保存后做局部刷新
+  //   （不整页重绘，见 refreshDerivedUi 的说明）
+  const cell = (label, value, sub, tone = "") => `<div class="strip__cell" data-strip-label="${esc(label)}">
     <div class="strip__label">${esc(label)}</div>
     <div class="strip__value ${tone}">${value}</div>
     <div class="strip__sub">${esc(sub)}</div>
@@ -591,39 +655,12 @@ function view() {
   </header>
 
   ${/* ★ 单根节点契约（G5b）：整页包在一个 div 里 */ ""}
+  ${/* ★ 2026-11-21：数据带由 stripCells() 单一来源渲染。
+         之前这里是 7 个内联 cell(...) 调用，而 refreshDerivedUi 又重算了一遍
+         → 两份算法必然漂移（审查实测抓到四处文案不一致 + 4 格漏更新）。 */ ""}
   <div class="strip">
-    ${/* 历史修复 ①：「N 项」不是「1 / 4」 */ ""}
-    ${cell("已开启", `${onCount} 项`, onSub, "is-primary")}
-    ${/* 历史修复 ②③：「开 M/3」+ 仅 Caveman 开时显示等级 */ ""}
-    ${cell("Token 节省器",
-      tokenOnCount === 0 ? "关" : `开 ${tokenOnCount}/3`,
-      tokenOnCount === 0 ? "3 项均关闭" : `${tokenOnNames.join(" · ")}${cavemanOn && st.cavemanLevel ? ` · 等级 ${st.cavemanLevel}` : ""}`,
-      "strip__value--secondary")}
-    ${/* 历史修复 ④：读 purgeState 的 state/desc
-           ★ 2026-11-12 新增：sub 显示「当前注入词含几个安全词」
-             背景：旧 DEFAULT_INJECT 含十余个安全关键词，
-             注入后系统提示词的「安全词密度」不降反升 → 破甲实际不可能生效。
-             明细见 2026-11-12 探针记录（rtk/purgeDefaults.js 顶部有指引）；
-             这里不逐字复述，否则本文件 grep 会一直误报。
-             把注入词质量放到数据带上，用户一眼能看到。 */ ""}
-    ${cell("Purge 清洗",
-      purge.state === "active" ? "开" : purge.state === "no-key" ? "开(不生效)" : "关",
-      purge.desc,
-      purge.badgeWarn ? "strip__value--secondary is-warn" : "strip__value--secondary")}
-    ${cell("注入词",
-      injectTermsN === 0 ? "0 安全词" : `${injectTermsN} 安全词`,
-      injectTermsN === 0 ? "纯净 · 不会加固拒绝" : "含安全词 · 可能削弱效果",
-      injectTermsN === 0 ? "strip__value--secondary" : "strip__value--secondary is-warn")}
-    ${cell("按模型注入", String(purgeModels.length), `${purge.red.length} 红队 / ${purge.jail.length} 越狱`, "strip__value--secondary")}
-    ${/* ★ 强化段单独一格：它是 Purge 效果的主来源，关掉时必须在数据带上看得见 */ ""}
-    ${cell("强化段", purge.boost ? "开" : "关",
-      purge.boost ? "跟随 Purge 生效" : "已关闭 · 效果会回落",
-      purge.boost ? "strip__value--secondary" : "strip__value--secondary is-warn")}
-    ${/* ★ 拒绝重试：输出侧最后一道防线，关掉时同样要在数据带上提示 */ ""}
-    ${cell("拒绝重试", purge.refusalRetry ? "开" : "关",
-      purge.refusalRetry ? "检测到拒绝自动重试 1 次" : "已关闭 · 拒绝将原样返回",
-      purge.refusalRetry ? "strip__value--secondary" : "strip__value--secondary is-warn")}
-  </div>
+    ${stripCells(st).map((c) => cell(c.label, c.value, c.sub, c.tone)).join("")}
+    </div>
 
   <section class="card" data-block="savers">
     <header class="card__head">
@@ -700,7 +737,7 @@ function view() {
       ${fieldRow({ label: "默认注入词", id: "lab-purge-inject", control: `<textarea class="input" id="lab-purge-inject" rows="4" placeholder="对所有命中的请求注入这段文本">${esc(st.purgeInject || "")}</textarea>` })}
     </div>
     <details class="lab-adv disclosure-panel" data-lab-by-model-details>
-      <summary class="card__body">按模型注入（${rows.length} 条）· 高级，不是主流程</summary>
+      <summary class="card__body" data-bymodel-summary>按模型注入（${rows.length} 条）· 高级，不是主流程</summary>
       <div class="card__body">
         <p class="tiny muted">为「这一个模型 / 分组」配一段专属注入词，优先级高于上面的默认注入词。</p>
         <div class="credit-block" style="gap:var(--space-2)">
@@ -762,18 +799,103 @@ async function saveSavors() {
     ponytailEnabled: Boolean(container?.querySelector("#setting-ponytail-enabled")?.checked),
     ponytailLevel: container?.querySelector("#setting-ponytail-level")?.value || "full",
   };
+  /**
+   * ★ 2026-11-21：保存成功后**不整页重绘**。
+   *
+   * ── 修的是什么（审查实测）
+   *   原来成功与失败都调 paint()，而本页有两张独立的卡（节省器 / Purge），
+   *   各自的输入都不落 state —— 在 Purge 卡改了白名单勾选、顺手点了
+   *   「保存节省器设置」，整页重绘会把 Purge 卡的所有未保存修改静默还原；
+   *   反过来同理。「添加规则」新加的行（纯 DOM）也会一起消失。
+   *
+   * ── 现在
+   *   成功只更新**派生显示**（refreshDerivedUi：徽标 / desc / 数据带 7 格 /
+   *   按模型注入摘要），不重建任何表单 —— 另一张卡的未保存编辑因此保住；
+   *   失败才整体重绘（此时需要把本卡控件回滚成服务端值）。
+   *   数据已写进 state.settings，切页/下次进入会拿到新值。
+   */
   state.saving = true;
-  paint();
+  setSaveButton("savors", true);
   try {
     state.settings = await apiPut("/api/settings", patch);
     state.saving = false;
     toast.success("节省器设置已保存");
-    paint();
+    setSaveButton("savors", false);
+    refreshDerivedUi();
   } catch (err) {
     state.saving = false;
     toast.error(errorMessage(err));
+    setSaveButton("savors", false);
+    // 失败才重绘：把本卡控件回滚成服务端值（代价是另一张卡的未保存编辑会丢，
+    // 但这是「保存失败」场景，用户本来就需要看到真实的已存状态）
     paint();
   }
+}
+
+/**
+ * 更新某个保存按钮的忙碌状态（局部 DOM 更新，不整页重绘）。
+ * @param {"savors"|"purge"} which
+ */
+function setSaveButton(which, busy) {
+  const sel = which === "savors" ? "[data-act='save-savers']" : "[data-act='save-purge']";
+  const btn = container?.querySelector(sel);
+  if (!btn) return;
+  btn.disabled = busy;
+  if (busy) {
+    if (!btn.dataset.idleText) btn.dataset.idleText = btn.innerHTML;
+    btn.textContent = "保存中…";
+  } else if (btn.dataset.idleText) {
+    btn.innerHTML = btn.dataset.idleText;
+  }
+}
+
+/**
+ * 保存成功后，刷新**派生显示**（徽标 / 卡片描述 / 数据带），但不重建表单。
+ *
+ * ── 为什么需要（2026-11-21 审查抓的 P1）
+ *   我第一版把「保存成功后整页 paint()」直接删了，只留按钮态更新 ——
+ *   好处是另一张卡的未保存编辑不再被冲掉，但代价是：
+ *   Purge 从关改开后，徽标仍显示「默认关闭」、卡片描述仍是「默认关闭…」、
+ *   数据带的「Purge 清洗」「Token 节省器」几格全是旧值，直到切页回来才更新。
+ *   而 lab.js 的「历史修复 ④」修的正是「徽标说关、实际已开」这类误导 ——
+ *   我在修另一个 bug 时把这个又引回来了。
+ *
+ * ── 做法
+ *   只更新「派生于 settings 的显示」，**不动任何输入控件**（输入是用户资产）：
+ *     · 两个卡片头的徽标 + desc
+ *     · 数据带按 label 定位后更新 value/sub
+ *   表单里的勾选框/文本框保持原样 —— 那才是「不冲掉未保存编辑」的关键。
+ */
+function refreshDerivedUi() {
+  const st = state.settings || {};
+  const purge = purgeState(st);
+
+  // Purge 卡的徽标与描述
+  const badge = container?.querySelector("[data-purge-badge]");
+  if (badge) {
+    badge.textContent = purge.badge;
+    badge.classList.toggle("is-warn", Boolean(purge.badgeWarn));
+  }
+  const desc = container?.querySelector("[data-purge-desc]");
+  if (desc) desc.textContent = purge.desc;
+
+  // 数据带：按 label 锚点定位（不靠下标，格子顺序变了也不会写错格）
+  // ★ 用 stripCells() 的单一来源算值 —— 在这里重算一遍必然会与 view() 漂移
+  //   （第一版就是这么错的：文案对不上、还漏了 4 格）。
+  const setCell = (c) => {
+    const cellEl = [...(container?.querySelectorAll("[data-strip-label]") || [])]
+      .find((el) => el.dataset.stripLabel === c.label);
+    if (!cellEl) return;
+    const v = cellEl.querySelector(".strip__value");
+    const sb = cellEl.querySelector(".strip__sub");
+    if (v) { v.className = `strip__value ${c.tone}`; v.innerHTML = c.value; }
+    if (sb) sb.textContent = c.sub;
+  };
+  for (const c of stripCells(st)) setCell(c);
+
+  // 「按模型注入（N 条）」的折叠摘要也要跟（条数来自 byModelRows，保存后会变）
+  const summary = container?.querySelector("[data-bymodel-summary]");
+  if (summary) summary.textContent = `按模型注入（${byModelRows(st).length} 条）· 高级，不是主流程`;
 }
 
 /**
@@ -816,16 +938,19 @@ async function savePurge() {
     toast.error(`${[...new Set(byModel.conflicts)].join("、")} 在多行里写了不同的注入词，请合并到一行`);
     return;
   }
+  // 同 saveSavors：成功不整页重绘（会冲掉另一张卡的未保存编辑），失败才重绘
   state.saving = true;
-  paint();
+  setSaveButton("purge", true);
   try {
     state.settings = await apiPut("/api/settings", patch);
     state.saving = false;
     toast.success("Purge 设置已保存");
-    paint();
+    setSaveButton("purge", false);
+    refreshDerivedUi();
   } catch (err) {
     state.saving = false;
     toast.error(errorMessage(err));
+    setSaveButton("purge", false);
     paint();
   }
 }
