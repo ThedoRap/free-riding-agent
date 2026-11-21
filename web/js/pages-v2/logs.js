@@ -946,7 +946,8 @@ function view() {
             <div class="empty__text">发起一次 /v1/chat/completions 或 /v1/messages 请求后，这里会出现耗时、状态和账号信息。</div>
           </div>
         </div>`
-      : `<div class="card__body--table">
+      : `<div class="card__body--table${state.loading ? " is-loading" : ""}">
+          ${state.loading ? `<div class="dt-loading" role="status" aria-live="polite">加载中…</div>` : ""}
           <div class="dt-wrap" style="border:0;border-radius:0">
             <table class="dt logs-tbl">
               <thead><tr>
@@ -1154,6 +1155,13 @@ export async function render(target) {
       const page = Number(el.dataset.logPage);
       if (!Number.isFinite(page) || page < 1 || page === state.page) return;
       state.page = page;
+      /**
+       * ★ 2026-11-21：翻页也要置 loading。
+       *   同函数的切渠道 / 切区间 / 清分组等分支都有 `state.loading = true`，
+       *   只有翻页漏了 —— 点「下一页」后表格内容**原地不动**（还是上一页数据），
+       *   几秒后突然整批换掉；网络慢时像没点中，容易连点。
+       */
+      state.loading = true;
       paint();
       await load();
       paint();

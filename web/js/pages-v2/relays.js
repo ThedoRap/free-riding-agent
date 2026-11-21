@@ -355,7 +355,7 @@ function view() {
   const badN = relays.filter((r) => r.lastTest && !r.lastTest.ok).length;
   const ipTotal = relays.reduce((n, r) => n + (Array.isArray(r.ips) ? r.ips.length : 0), 0);
 
-  const cell = (label, value, sub, tone = "") => `<div class="strip__cell">
+  const cell = (label, value, sub, tone = "") => `<div class="strip__cell" data-strip-label="${esc(label)}">
     <div class="strip__label">${esc(label)}</div>
     <div class="strip__value ${tone}">${value}</div>
     <div class="strip__sub">${esc(sub)}</div>
@@ -625,7 +625,14 @@ export async function render(target) {
     }
     if (el.dataset.test) {
       const id = el.dataset.test;
+      /**
+       * ★ 2026-11-21：加「测试中…」文案（与 accounts 页的 withBusyLabel 同款体验）。
+       *   原来只 disable、文案不变 —— 测试一个中继要连上游几秒，
+       *   期间用户不知道在跑还是死了。
+       */
+      const idleText = el.innerHTML;
       el.disabled = true;
+      el.textContent = "测试中…";
       try {
         const result = await apiPost(`/api/relays/${id}/test`, {});
         const label = result.status === "healthy" ? "健康" : result.status === "misconfigured" ? "配置异常" : "不可达";
@@ -635,6 +642,9 @@ export async function render(target) {
       } catch (err) {
         toast.error(errorMessage(err));
       } finally {
+        // 成功路径 paint() 已重建 DOM（旧节点脱离文档，赋值无副作用）；
+        // 失败路径要手动还原文案，否则按钮永远停在「测试中…」
+        el.innerHTML = idleText;
         el.disabled = false;
       }
       return;
@@ -676,16 +686,39 @@ export async function render(target) {
     const el = event.target.closest("[data-enabled-toggle]");
     if (!el) return;
     const id = el.dataset.enabledToggle;
+    /**
+     * ★ 2026-11-21 两处修补（与 api-keys 页同款问题）：
+     *   ① 加 disable —— 快速连拨两次会发两个相反 PUT，最终状态不确定
+     *   ② 成功后刷新数据带的「启用 / 已停用」—— 原来只回写 state，
+     *      数字纹丝不动，用户以为没生效
+     */
+    el.disabled = true;
     try {
       await apiPut(`/api/relays/${id}/enabled`, { enabled: el.checked });
       toast.success(el.checked ? "已启用" : "已停用");
       const relay = state.relays.find((r) => r.id === id);
       if (relay) relay.enabled = el.checked;
+      refreshRelayStrip();
     } catch (err) {
       toast.error(errorMessage(err));
       el.checked = !el.checked;
+    } finally {
+      el.disabled = false;
     }
   }, sig);
+
+  /** 只重算数据带的「启用 / 已停用」（不整页重绘）。 */
+  function refreshRelayStrip() {
+    const relays = state.relays || [];
+    const enabledN = relays.filter((r) => r.enabled !== false).length;
+    const cellEl = [...(container?.querySelectorAll("[data-strip-label]") || [])]
+      .find((c) => c.dataset.stripLabel === "启用");
+    if (!cellEl) return;
+    const v = cellEl.querySelector(".strip__value");
+    const s = cellEl.querySelector(".strip__sub");
+    if (v) v.textContent = String(enabledN);
+    if (s) s.textContent = `已停用 ${relays.length - enabledN}`;
+  }
 
   // 点空白处收起添加菜单（用同一 signal，destroy 时一并清）
   target.ownerDocument.addEventListener("click", (event) => {

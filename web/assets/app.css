@@ -634,6 +634,22 @@ button, input, select, textarea {
 .dt .col-num { text-align: right; }
 .dt .col-num .num { font-family: var(--font-mono); }
 
+/* ★ 2026-11-21：表格级 loading 叠层（翻页 / 换筛选时旧数据还在，不能整块清掉）。
+   覆盖在表格上方而不是替换内容 —— 用户能看到「还是那批数据，正在换」，
+   比突然空白再出现更少误解。 */
+.card__body--table.is-loading { position: relative; }
+.dt-loading {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  background: color-mix(in srgb, var(--color-bg-elev) 72%, transparent);
+  color: var(--color-ink-3);
+  font-size: var(--font-sm);
+  z-index: 2;
+  pointer-events: none;
+}
+
 /* 长文本列：默认省略 + title；只有显式 --wrap 才换行（如错误详情） */
 .dt .is-ellipsis {
   max-width: 220px;

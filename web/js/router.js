@@ -282,6 +282,20 @@ export async function navigate() {
   // 所以骨架会一直显示到数据回来，不会被提前覆盖。
   view.innerHTML = skeletonHtml(name);
   await impl.render(view);
+
+  /**
+   * ★ 2026-11-21：切页回到页首。
+   *
+   * ── 修的是什么（审查实测）
+   *   在调用记录 / 账号列表这类长页滚到底部，再点侧边栏切到短页，
+   *   视口停在底部（浏览器按新内容高度 clamp）—— 每次切页都要手动滚回顶部。
+   *   而用户的心智是「点开一个新页面＝从顶部开始看」。
+   *
+   * ── 为什么放在 render 之后
+   *   render 期间页面高度可能还是骨架屏的高度，提前滚会滚错位置。
+   *   渲染完成后再归零，此时内容已经撑开。
+   */
+  window.scrollTo({ top: 0, left: 0, behavior: "instant" });
 }
 
 export function start() {

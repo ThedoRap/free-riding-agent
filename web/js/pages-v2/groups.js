@@ -387,12 +387,22 @@ function testResultRow(result) {
   </tr>`;
 }
 
+/**
+ * 测试分组：逐渠道发一次 max_tokens=1 的请求。
+ *
+ * ★ 2026-11-21：加防重入。
+ *   原来连点会开多个测试弹层、并发发多轮请求（审查实测）。
+ *   本页其它写操作都有 in-flight 保护，这条漏了。
+ */
+let testingGroupId = null;
 async function testGroup(id) {
+  if (testingGroupId) return;   // 已有一个测试在跑，忽略重复点击
   const group = state.groups.find((item) => item.id === id);
   if (!group) {
     toast.error("分组不存在");
     return;
   }
+  testingGroupId = id;
   const modal = openModal(
     `<p class="tiny muted">正在测试 ${group.members.length} 个渠道，每个渠道发送一次 max_tokens=1 的请求…</p>`,
     { title: `测试分组 · ${group.name}`, subtitle: "逐渠道检查可达性与鉴权" }
@@ -409,6 +419,9 @@ async function testGroup(id) {
       </table></div>`;
   } catch (err) {
     body.innerHTML = `<p class="tiny" style="color:var(--color-danger)">${esc(errorMessage(err))}</p>`;
+  } finally {
+    // 无论成败都要放行下一次测试（否则一次失败后按钮永久失效）
+    testingGroupId = null;
   }
 }
 

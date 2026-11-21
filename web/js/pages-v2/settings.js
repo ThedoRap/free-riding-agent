@@ -328,9 +328,22 @@ async function load() {
 }
 
 /** 收集表单当前值 → 提交 → 成功 toast */
+/**
+ * 保存设置。
+ *
+ * ★ 2026-11-21：加可见的忙碌反馈。
+ *   原来 state.saving 有维护、也挡住了重复提交，但 view() **从不读它** ——
+ *   按钮不置灰、文案不变。快网速下像没点中，用户容易再点一次（虽然被挡）。
+ */
 async function save() {
   if (state.saving) return;
   state.saving = true;
+  const btn = container?.querySelector("[data-act='save-settings']");
+  if (btn) {
+    btn.disabled = true;
+    if (!btn.dataset.idleText) btn.dataset.idleText = btn.innerHTML;
+    btn.textContent = "保存中…";
+  }
   try {
     const q = (sel) => container?.querySelector(sel);
     const payload = {
@@ -355,6 +368,13 @@ async function save() {
     toast.error(errorMessage(err));
   } finally {
     state.saving = false;
+    // 成功路径的 load() 会重建 DOM（按钮是新的、本来就启用）；
+    // 失败路径没重建，要手动恢复，否则按钮永远停在「保存中…」
+    const stillThere = container?.querySelector("[data-act='save-settings']");
+    if (stillThere) {
+      stillThere.disabled = false;
+      if (stillThere.dataset.idleText) stillThere.innerHTML = stillThere.dataset.idleText;
+    }
   }
 }
 

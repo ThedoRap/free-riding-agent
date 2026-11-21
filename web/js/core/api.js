@@ -25,16 +25,59 @@ function authHeaders(extra = {}) {
   return h;
 }
 
+/**
+ * 把 HTTP 状态码翻成人话（2026-11-21）。
+ *
+ * ── 修的是什么（审查实测）
+ *   后端没带 error.message 时，toast 直接显示「HTTP 500」「响应不是 JSON（HTTP 502）」
+ *   —— 用户看不懂，也不知道该做什么。
+ *
+ * ── 取舍
+ *   只在**没有后端文案**时兜底。后端给了 message 就优先用它
+ *   （那通常是具体的「哪个字段不合法」这类有用信息）。
+ *   ★ 保留状态码在括号里 —— 报障时用户能把它贴出来，去掉反而更难定位。
+ */
+function humanizeStatus(status) {
+  const map = {
+    400: "请求参数有误",
+    401: "未登录或登录已过期，请重新登录",
+    403: "没有权限执行这个操作",
+    404: "请求的资源不存在（可能是版本不匹配，试试刷新页面）",
+    409: "数据冲突，请刷新后重试",
+    413: "请求内容过大",
+    422: "提交的内容未通过校验",
+    429: "请求太频繁，请稍后重试",
+    500: "服务内部错误，请稍后重试（详情见「系统日志」）",
+    502: "网关连不上上游服务，请检查出网通道",
+    503: "服务暂时不可用，可能正在重启",
+    504: "上游响应超时，请稍后重试",
+  };
+  const base = map[status] || (status >= 500 ? "服务异常，请稍后重试" : "请求失败");
+  return `${base}（HTTP ${status}）`;
+}
+
 async function parseEnvelope(res) {
   const text = await res.text();
   let json = null;
   if (text) {
     try { json = JSON.parse(text); } catch {
-      throw new Error(`响应不是 JSON（HTTP ${res.status}）`);
+      /**
+       * ★ 2026-11-21：非 JSON 响应要单独说明，不能笼统说「请求失败」。
+       *
+       * 两种真实场景诊断价值完全不同：
+       *   · 2xx + 非 JSON → 代理/网关返回了 HTML（登录页、维护页），
+       *     说明请求没到达应用（审查实测的回归：原来会显示「请求失败（HTTP 200）」，
+       *     自相矛盾且丢了「格式坏了」这个信息）。
+       *   · 5xx + 非 JSON → 上游挂出错误页，不是应用主动返回的错误。
+       */
+      const base = humanizeStatus(res.status);
+      throw new Error(res.ok
+        ? `${base}，但返回的不是 JSON（可能被代理/维护页拦截）`
+        : `${base}，且返回内容不是 JSON`);
     }
   }
   if (!res.ok) {
-    const msg = json?.error?.message || json?.message || `HTTP ${res.status}`;
+    const msg = json?.error?.message || json?.message || humanizeStatus(res.status);
     const err = new Error(msg);
     err.status = res.status;
     err.payload = json;

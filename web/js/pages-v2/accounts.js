@@ -41,7 +41,7 @@ import { toast } from "../toast.js";
 import { FAMILIES, PROVIDERS, providerMeta, CUSTOM_FAMILIES, needsLoginCard } from "../data/channels.js";
 import { channelLogo } from "../channel-logos.js";
 import { groupQuotaRows } from "../quota-group.js";
-import { quotaRemainPercent, fmtCredit } from "../ui.js";
+import { quotaRemainPercent, fmtCredit, emptyState } from "../ui.js";
 import { loginStateOf } from "../accounts/login-actions.js";
 import { setLoginRelayOptions } from "../components/login-ui.js";
 import { confirmModal, openModal } from "../components/modal.js";
@@ -54,6 +54,8 @@ const state = {
   relays: [],
   settings: null,
   quotas: [],
+  quotasError: null,      // 额度接口最后一次失败的原因（null = 正常）
+  quotasFetchedAt: null,  // 最后一次成功拉到额度的时间
   usages: {},
   customChannels: [],
   channelDraft: null,
@@ -217,9 +219,24 @@ function loadQuotas() {
     try {
       const data = await apiGet("/api/quotas");
       state.quotas = data?.quotas || [];
+      state.quotasError = null;
+      state.quotasFetchedAt = Date.now();
       paint();
-    } catch {
-      // 额度查询失败不影响账号列表可用性：静默保留旧值
+    } catch (err) {
+      /**
+       * ★ 2026-11-21：失败要留痕，不能完全静默。
+       *
+       * ── 原来
+       *   空 catch +「静默保留旧值」。额度接口一直失败时，列表照常显示，
+       *   但额度列是**很久以前的旧数据**，页面没有任何提示 ——
+       *   用户会对着过期的百分比做判断（额度页同接口失败是有错误态的）。
+       *
+       * ── 现在
+       *   记下错误与时间，在额度列头显示一个弱提示（不弹 toast：
+       *   一屏几十个号全失败会刷屏，账号列表本身仍可用）。
+       */
+      state.quotasError = errorMessage(err);
+      paint();
     } finally {
       quotasInFlight = null;
     }
@@ -771,17 +788,16 @@ async function setAutoTaskTime(el) {
 
 /** 立即执行当前渠道的任务（旧 L3546-3558） */
 async function runFamilyTasks(el) {
-  el.disabled = true;
-  try {
-    const data = await apiPost("/api/tasks/run", { providers: [state.activeProvider] });
-    const count = data?.results?.length || 0;
-    toast.success(`已执行 ${count} 个账号的任务`);
-    await load();
-  } catch (err) {
-    toast.error(errorMessage(err));
-  } finally {
-    el.disabled = false;
-  }
+  return withBusyLabel(el, "执行中…", async () => {
+    try {
+      const data = await apiPost("/api/tasks/run", { providers: [state.activeProvider] });
+      const count = data?.results?.length || 0;
+      toast.success(`已执行 ${count} 个账号的任务`);
+      await load();
+    } catch (err) {
+      toast.error(errorMessage(err));
+    }
+  });
 }
 
 // ════════════════════════════════════════════════════════════
@@ -1398,9 +1414,36 @@ async function deleteChannel(id) {
 // 页级操作
 // ════════════════════════════════════════════════════════════
 
-async function probeAccounts(el) {
+/**
+ * 长操作的「进行中文案」包装（2026-11-21）。
+ *
+ * ── 修的是什么（审查实测）
+ *   探测凭据 / 刷新状态 / 立即执行这几处只做了 `el.disabled = true`，
+ *   文案不变。探测几十个账号要几秒到几十秒，期间用户不知道是在跑还是死了，
+ *   容易再点一次（虽然被 disabled 挡住，但体感是「卡住」）。
+ *
+ * ── 做法
+ *   点下去立刻换成「XX 中…」并禁用，结束后无论如何都还原原文案
+ *   （用 finally，异常路径也不留一个卡住的按钮）。
+ */
+async function withBusyLabel(el, busyText, fn) {
+  if (!el) return fn();
+  const idle = el.innerHTML;
   el.disabled = true;
+  el.textContent = busyText;
   try {
+    return await fn();
+  } finally {
+    // 成功路径可能已经 paint 重建了 DOM（旧节点已脱离文档）——
+    // 这种情况下改 it 也没有副作用，保留判断只为可读性
+    el.innerHTML = idle;
+    el.disabled = false;
+  }
+}
+
+async function probeAccounts(el) {
+  return withBusyLabel(el, "探测中…", async () => {
+    try {
     const provider = state.activeProvider;
     const scoped = provider && provider !== "__all__" ? { provider } : {};
     const data = await apiPost("/api/accounts/probe", { ...scoped, force: true });
@@ -1420,24 +1463,22 @@ async function probeAccounts(el) {
       }
     }
     await load();
-  } catch (err) {
-    toast.error(errorMessage(err));
-  } finally {
-    el.disabled = false;
-  }
+    } catch (err) {
+      toast.error(errorMessage(err));
+    }
+  });
 }
 
 async function refreshStatuses(el) {
-  el.disabled = true;
-  try {
-    const data = await apiPost("/api/accounts/maintenance", {});
-    toast.success(`已检查 ${data.checked} 个临期账号，续期 ${data.updated} 个`);
-    await load();
-  } catch (err) {
-    toast.error(errorMessage(err));
-  } finally {
-    el.disabled = false;
-  }
+  return withBusyLabel(el, "刷新中…", async () => {
+    try {
+      const data = await apiPost("/api/accounts/maintenance", {});
+      toast.success(`已检查 ${data.checked} 个临期账号，续期 ${data.updated} 个`);
+      await load();
+    } catch (err) {
+      toast.error(errorMessage(err));
+    }
+  });
 }
 
 // ════════════════════════════════════════════════════════════
@@ -1674,6 +1715,55 @@ function usageHtml(q, s) {
       ? `<details class="quota-more"><summary>另有 ${sortedSingles.length - 6} 项额度（按剩余比例降序，已用尽的排在最后）</summary>${sortedSingles.slice(6).map((x) => bar(x.name, x.q)).join("")}</details>`
       : ""}
   </div>`;
+}
+
+/**
+ * 账号表的空态（2026-11-21）。
+ *
+ * ── 修的是什么（审查实测）
+ *   0 账号 / 筛选后为空时，表格只剩表头，tbody 一片空白：
+ *   首次部署的用户看不到「点『添加账号』开始」的指引；
+ *   多 provider 渠道下点一个计数为 0 的 provider tab 也是同样一片空白。
+ *   其它 12 个页面都有空态，只有账号页漏了。
+ *
+ * ── 两种情况必须分开说
+ *   ① 全库没有任何账号 → 引导去「添加账号」
+ *   ② 当前筛选下没有账号 → 引导切回「全部」或换个渠道
+ *   写成同一句会让第二种情况的用户以为账号丢了。
+ */
+/**
+ * 额度数据「有多旧」的描述（2026-11-21）。
+ *
+ * 只写「显示的是旧数据」不够 —— 用户要知道是 1 分钟前的还是昨天的，
+ * 才能判断能不能信。`state.quotasFetchedAt` 就是为这个而存的
+ * （审查指出它当时只写不读，是死字段）。
+ */
+function quotaStaleText() {
+  const at = state.quotasFetchedAt;
+  if (!at) return "旧数据";
+  const min = Math.floor((Date.now() - at) / 60000);
+  if (min < 1) return "刚才的数据";
+  if (min < 60) return `${min} 分钟前的数据`;
+  const hr = Math.floor(min / 60);
+  if (hr < 24) return `${hr} 小时前的数据`;
+  return `${Math.floor(hr / 24)} 天前的数据`;
+}
+
+function accountsEmptyState(s) {
+  const isAll = s.activeFamily === "__all__";
+  if (isAll && s.accounts.length === 0) {
+    return emptyState({
+      iconName: "users",
+      title: "还没有任何账号",
+      text: "点右上角「添加账号」选择渠道并登录，账号会自动入池。",
+    });
+  }
+  const fam = isAll ? "" : `「${familyLabel(s.activeFamily)}」`;
+  return emptyState({
+    iconName: "search",
+    title: `当前筛选下没有账号`,
+    text: `渠道${fam}下还没有账号。可以切换到「全部」，或直接添加一个该渠道的账号。`,
+  });
 }
 
 function accountRow(a, s) {
@@ -1917,9 +2007,15 @@ function view() {
       <div class="dt-wrap" style="border:0;border-radius:0">
         <table class="dt acc-dt">
           <thead><tr>
-            <th>账号</th><th>渠道</th><th>状态</th><th class="col-num">额度</th><th class="col-num"></th>
+            <th>账号</th><th>渠道</th><th>状态</th>
+            <th class="col-num">额度${state.quotasError
+              ? `<span class="tiny" style="color:var(--color-warning);font-weight:normal" title="${esc(state.quotasError)}">（刷新失败，显示的是${quotaStaleText()}）</span>`
+              : ""}</th>
+            <th class="col-num"></th>
           </tr></thead>
-          <tbody>${pageList.map((a) => accountRow(a, state)).join("")}</tbody>
+          <tbody>${pageList.length === 0
+            ? `<tr><td colspan="5" style="padding:var(--space-6) var(--space-3)">${accountsEmptyState(state)}</td></tr>`
+            : pageList.map((a) => accountRow(a, state)).join("")}</tbody>
         </table>
       </div>
     </div>

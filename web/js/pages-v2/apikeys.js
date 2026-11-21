@@ -112,7 +112,8 @@ function dataStrip(keys) {
   //   判定 = 有启用的 Key 或环境变量 KEY 生效。原来用 `keys.length`，
   //   会把「全部 Key 都停用」也算成已启用，与首页的「未启用」冲突。
   const authOn = enabledN > 0 || state.envKeySet;
-  const cell = (label, value, sub, tone = "") => `<div class="strip__cell">
+  // ★ 2026-11-21：加 data-strip-label 锚点，供开关切换后局部更新数字（不整页重绘）
+  const cell = (label, value, sub, tone = "") => `<div class="strip__cell" data-strip-label="${esc(label)}">
     <div class="strip__label">${esc(label)}</div>
     <div class="strip__value ${tone}">${esc(String(value))}</div>
     <div class="strip__sub">${esc(sub)}</div>
@@ -578,16 +579,46 @@ async function deleteApiKey(id) {
   }
 }
 
+/**
+ * 启用/停用单个 Key。
+ *
+ * ★ 2026-11-21 两处修补：
+ *   ① 加 in-flight 保护 + 控件 disable —— 快速连拨两次会发两个相反的 PUT，
+ *      最后落库的是后到者，界面勾选态却可能停在先到的响应上。
+ *   ② 成功后刷新数据带的「启用 / 已停用」数字 —— 原来只回写 state，
+ *      数据带的数字纹丝不动，用户以为没生效（账号页同类问题早有 refreshEnabledStrip，
+ *      这两页没跟上）。
+ */
 async function toggleApiKey(id, el) {
+  el.disabled = true;
   try {
     await apiPut(`/api/api-keys/${id}/enabled`, { enabled: el.checked });
     toast.success(el.checked ? "Key 已启用" : "Key 已停用");
     const key = state.apiKeys.find((k) => k.id === id);
     if (key) key.enabled = el.checked;
+    refreshApiKeyStrip();
   } catch (err) {
     toast.error(errorMessage(err));
     el.checked = !el.checked;
+  } finally {
+    el.disabled = false;
   }
+}
+
+/** 只重算数据带的「启用 / 已停用」两格（不整页重绘，避免表格重排）。 */
+function refreshApiKeyStrip() {
+  const keys = state.apiKeys || [];
+  const enabledN = keys.filter((k) => k.enabled !== false).length;
+  const setCell = (label, value, sub) => {
+    const c = [...(container?.querySelectorAll("[data-strip-label]") || [])]
+      .find((el) => el.dataset.stripLabel === label);
+    if (!c) return;
+    const v = c.querySelector(".strip__value");
+    const s = c.querySelector(".strip__sub");
+    if (v) v.textContent = String(value);
+    if (s) s.textContent = sub;
+  };
+  setCell("启用", enabledN, `已停用 ${keys.length - enabledN}`);
 }
 
 // ════════════════════════════════════════════════════════════
