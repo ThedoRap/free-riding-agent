@@ -2618,7 +2618,28 @@ button.is-primary { background: var(--color-accent); border-color: var(--color-a
   font-size: var(--font-lg);
   font-weight: var(--weight-semibold);
   color: var(--color-ink-1);
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
 }
+/* 标题左侧的「返回上一级」按钮（2026-11-21，添加账号弹层的目录 ⇄ 登录卡）。
+   ★ 与 .modal-close（右上角 ×）区分：这个是"退一步"，× 是"整个关掉"。
+     尺寸对齐 28px 命中区，但视觉更轻（ghost 风格）—— 它是导航不是危险动作。 */
+.modal-back {
+  display: inline-grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  flex: 0 0 auto;
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-elev);
+  color: var(--color-ink-2);
+  cursor: pointer;
+  transition: color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
+}
+.modal-back:hover { color: var(--color-ink-1); border-color: var(--color-line-strong); }
+.modal-back[hidden] { display: none; }
 .modal-sub {
   margin-top: var(--space-1);
   font-size: var(--font-sm);

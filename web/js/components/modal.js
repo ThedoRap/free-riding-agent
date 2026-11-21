@@ -21,8 +21,12 @@ const stack = [];
  *     · 「添加账号」渠道列表 20 多个渠道挤在 560px 里变成很长的一列。
  *   sm=560 / md=800 / lg=1240 / auth=按内容自适应。
  * @param {Function} [opts.onClose]
+ * @param {Function|null} [opts.onBack]
+ *   传了就渲染「返回」按钮（标题左侧 ←），点它调用本回调、**不关闭弹层**。
+ *   用途：一级 → 二级视图（渠道目录 → 该渠道登录卡）需要回到一级，
+ *   而不是只能关掉重开（用户报「选择某个渠道后不能返回」）。
  */
-export function openModal(html, { title = "", subtitle = "", onClose, size = "md" } = {}) {
+export function openModal(html, { title = "", subtitle = "", onClose, size = "md", onBack = null } = {}) {
   const root = document.getElementById("modal-root");
   const overlay = document.createElement("div");
   overlay.className = "modal-overlay";
@@ -31,8 +35,8 @@ export function openModal(html, { title = "", subtitle = "", onClose, size = "md
   overlay.innerHTML = `
     <div class="modal${sizeClass}" role="dialog" aria-modal="true" aria-label="${title || "对话框"}">
       <div class="modal-header">
-        <div>
-          <div class="modal-title">${title || ""}</div>
+        <div class="modal-header__text">
+          <div class="modal-title">${onBack ? `<button type="button" class="modal-back" data-act="back" aria-label="返回上一级">${icon("arrowLeft", 16)}</button>` : ""}${title || ""}</div>
           ${subtitle ? `<div class="modal-sub">${subtitle}</div>` : ""}
         </div>
         <button type="button" class="modal-close" data-act="close" aria-label="关闭">${icon("x", 16)}</button>
@@ -40,6 +44,30 @@ export function openModal(html, { title = "", subtitle = "", onClose, size = "md
       <div class="modal-body">${html}</div>
     </div>`;
   root.appendChild(overlay);
+
+  /**
+   * 修改标题/副标题（一级 → 二级视图时用）。
+   *
+   * ★ 为什么需要：进到某个渠道的登录卡后，标题还写着「选择一个渠道」，
+   *   用户不知道自己在配哪个渠道（这是「回不去」缺陷的一部分观感）。
+   */
+  const setHeading = (nextTitle, nextSubtitle = "") => {
+    const t = overlay.querySelector(".modal-title");
+    const s = overlay.querySelector(".modal-sub");
+    if (t) {
+      // 保留可能存在的返回按钮（它是 .modal-title 的第一个子节点）
+      const back = t.querySelector("[data-act='back']");
+      t.innerHTML = "";
+      if (back) t.appendChild(back);
+      t.appendChild(document.createTextNode(nextTitle || ""));
+    }
+    if (s) {
+      if (nextSubtitle) { s.textContent = nextSubtitle; s.hidden = false; }
+      else { s.textContent = ""; s.hidden = true; }
+    }
+    const shell = overlay.querySelector(".modal");
+    if (shell && nextTitle) shell.setAttribute("aria-label", nextTitle);
+  };
 
   let closed = false;
   const close = () => {
@@ -53,6 +81,21 @@ export function openModal(html, { title = "", subtitle = "", onClose, size = "md
   };
   const entry = { overlay, close };
   const keyHandler = (event) => {
+    /**
+     * ★ 2026-11-21：只响应栈顶弹层。
+     *
+     * ── 修的是什么
+     *   每个 openModal 都在 document 上挂自己的 keyHandler，而事件会广播给
+     *   **所有**监听器 —— 于是叠两层时按一次 Esc，两层同时 close()。
+     *   实测场景：Key 管理 → 编辑 API Key → 点「选择分组」叠开第二层
+     *   → 按 Esc 想退回编辑层 → 两层一起关，改了一半的名称/分组全丢。
+     *   closeModal() 本来就有栈顶语义，keydown 这条路径漏了。
+     *
+     * ── 为什么判 stack 末位而不是「overlay 是最上面的 DOM 节点」
+     *   stack 就是关闭顺序的唯一真相（closeModal 也用同一个），
+     *   两处口径一致才不会出现「Esc 关的层和 closeModal 关的层不是同一层」。
+     */
+    if (stack[stack.length - 1] !== entry) return;
     if (event.key === "Escape") {
       event.preventDefault();
       close();
@@ -73,6 +116,11 @@ export function openModal(html, { title = "", subtitle = "", onClose, size = "md
   };
   document.addEventListener("keydown", keyHandler);
   overlay.addEventListener("click", (event) => {
+    // 返回：只调回调，不关闭弹层（由调用方决定换回什么内容）
+    if (event.target.closest("[data-act='back']")) {
+      onBack?.();
+      return;
+    }
     if (event.target === overlay) close();
     if (event.target.closest("[data-act='close']")) close();
   });
@@ -80,7 +128,7 @@ export function openModal(html, { title = "", subtitle = "", onClose, size = "md
   stack.push(entry);
   const autoFocus = overlay.querySelector("[data-autofocus]") || overlay.querySelector(".modal-close");
   if (autoFocus) autoFocus.focus();
-  return { overlay, close };
+  return { overlay, close, setHeading };
 }
 
 /** 关闭最上层弹层；栈空时兜底清空容器。 */
@@ -94,7 +142,14 @@ export function closeModal() {
   if (root) root.innerHTML = "";
 }
 
-/** 确认弹层（不使用 window.confirm）。 */
+/**
+ * 确认弹层（不使用 window.confirm）。
+ *
+ * ★ 2026-11-21：danger 时默认焦点落在**取消**上。
+ *   原来一律 autoFocus 到确认按钮（data-autofocus 写死在 ok 上），
+ *   而删除类确认框的确认按钮就是红色「删除」——键盘用户习惯性按回车
+ *   会直接把账号/分组/Key 删掉。危险操作的默认动作必须是「不执行」。
+ */
 export function confirmModal({ title, message, confirmText = "确认", danger = false }) {
   return new Promise((resolve) => {
     let settled = false;
@@ -107,8 +162,8 @@ export function confirmModal({ title, message, confirmText = "确认", danger = 
     const modal = openModal(
       `<p class="modal-message">${message}</p>
        <div class="modal-actions">
-         <button type="button" class="btn" data-act="cancel">取消</button>
-         <button type="button" class="btn ${danger ? "btn-danger" : "btn-primary"}" data-act="ok" data-autofocus>${confirmText}</button>
+         <button type="button" class="btn" data-act="cancel"${danger ? " data-autofocus" : ""}>取消</button>
+         <button type="button" class="btn ${danger ? "btn-danger" : "btn-primary"}" data-act="ok"${danger ? "" : " data-autofocus"}>${confirmText}</button>
        </div>`,
       { title, onClose: () => finish(false) }
     );

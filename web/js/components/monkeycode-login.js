@@ -21,6 +21,27 @@ import { legacyDom } from "./dom-adapter.js";
 
 let busy = false;
 let wechatBusy = false;
+/**
+ * 微信扫码轮询的中断代号（2026-11-21）。
+ *
+ * ── 为什么需要
+ *   下面的扫码是 `while (Date.now() < deadline)` + await sleep(2000) 的循环，
+ *   最长 10 分钟。用户关掉登录弹层或切到别的 provider 后，这个循环照跑 ——
+ *   后台每 2 秒还在打 /wechat/poll（审查实测的轮询泄漏）。
+ *   循环没有外部句柄，所以用「递增代号」作废：每次 stop 让代号 +1，
+ *   循环体里发现代号变了就立刻退出。
+ *
+ * ── 为什么用代号而不是 boolean
+ *   boolean 复位时旧循环可能"复活"（停止后立刻重新扫码，旧循环看到 true 又接着跑）。
+ *   代号单调递增，每个循环记住自己启动时的值，永不混淆。
+ */
+let wechatPollGen = 0;
+
+/** 停止微信扫码轮询（弹层关闭 / 切换 provider / 返回目录时调用）。 */
+export function stopMonkeycodeWechat() {
+  wechatPollGen += 1;
+  wechatBusy = false;
+}
 
 export function renderMonkeycodeLoginCard(provider) {
   const isIntl = provider === "monkeycode-intl";
@@ -168,8 +189,12 @@ export async function startMonkeycodeWechat(onSuccess, ctx) {
     const flowId = data.flowId;
     const deadline = Date.now() + 10 * 60_000;
     let networkErrors = 0;
+    // 记住启动时的代号：stopMonkeycodeWechat() 会让它失效（见模块头的说明）
+    const gen = wechatPollGen;
     while (Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 2000));
+      // 已被停止（弹层关闭 / 切换 provider / 返回目录）→ 静默退出，不弹错误
+      if (gen !== wechatPollGen) return;
       let polled;
       try {
         polled = await apiPost("/api/accounts/monkeycode/wechat/poll", { flowId, relayId });

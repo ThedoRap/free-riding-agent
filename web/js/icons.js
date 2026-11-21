@@ -5,6 +5,7 @@
 const PATHS = {
   activity: '<path d="M3 12h4l2.5-7 5 14 2.5-7H21"/>',
   alert: '<path d="M10.3 3.9 1.9 18a2 2 0 0 0 1.7 3h16.8a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4"/><path d="M12 17h.01"/>',
+  arrowLeft: '<path d="M19 12H5"/><path d="m11 18-6-6 6-6"/>',
   arrowRight: '<path d="M5 12h14"/><path d="m13 6 6 6-6 6"/>',
   check: '<path d="m20 6-11 11-5-5"/>',
   chevronDown: '<path d="m6 9 6 6 6-6"/>',

@@ -61,7 +61,10 @@ const STYLE_OLD = "/assets/styles.css?v=20261109-ds1";
 //       覆盖了 UA 的 details 隐藏规则 → 收起时仍几何占位，看着像点不动）
 //     · .hint-box__more / .disclosure-panel 补同款规则（护栏要求每个
 //       details 类都有，顺手把剩下两处告警清零）
-const STYLE_NEW = "/assets/app.css?v=20261121-1";
+// ★ 本次（-20261121-2）对应「交互打磨第 1 批」：
+//     · 新增 .modal-back（弹层标题左侧的「返回上一级」按钮，
+//       添加账号弹层的渠道目录 ⇄ 登录卡之间双向走）
+const STYLE_NEW = "/assets/app.css?v=20261121-2";
 
 const ROUTES = {
   overview: {

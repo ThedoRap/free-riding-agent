@@ -138,6 +138,24 @@ export function loginStateOf(provider) {
   return logins.get(provider) || null;
 }
 
+/**
+ * 对外暴露的状态写入入口（2026-11-21）。
+ *
+ * ── 为什么需要
+ *   TeleAgent 的两步流程把 needAuthorize / authorizeUrl 存在**组件自己的** Map 里，
+ *   而卡片是从本模块的 logins 渲染的（auth-builders 的 buildTeleagent 读
+ *   flow.needAuthorize）—— 两边不通，于是「打开授权页」按钮**永远不渲染**
+ *   （审查实测：验证成功后弹层被关掉，重开卡片回到初始态，第二步不可达）。
+ *   组件层需要一条「写进卡片渲染数据源」的路。
+ *
+ * ── 为什么复用 setLogin 而不直接暴露 logins
+ *   setLogin 里有成功态字段清理和 onStateChange 通知；直接把 Map 交出去，
+ *   调用方会绕过这两件事（成功态残留 + 界面不重绘）。
+ */
+export function patchLoginState(provider, patch) {
+  setLogin(provider, patch);
+}
+
 function setLogin(provider, patch) {
   const current = logins.get(provider) || {};
   // 成功后立即回到可再次登录的初始卡片（旧实现逐字逻辑：清掉 authUrl/flowId/qrUrl/userCode）
@@ -154,6 +172,14 @@ function setLogin(provider, patch) {
       verificationUriComplete: null,
       qrText: null,
       phone: null,
+      /**
+       * ★ 2026-11-21：TeleAgent 两步流程的字段也必须清。
+       *   漏了它们的话，登录成功、弹层关闭后重开卡片，会渲染出**陈旧的第二步**
+       *   （「打开授权页」按钮 + 回调输入框还在，手机号却已清空）——
+       *   审查实测 R3.3b。写进共享 store 的状态必须有对应的清除路径。
+       */
+      needAuthorize: false,
+      authorizeUrl: null,
       // ★ tone / step 必须一起清（审计 P2-N2）：这两个字段是「上次结果」的残留，
       //   成功重置后若留着，下一次打开卡片会带着上一轮的成功绿 / 失败红或
       //   已推到末步的步骤条，看起来像「刚进来就已经登录成功/失败了」。
@@ -911,6 +937,10 @@ export function cancelProviderLogin(provider) {
     tone: null,
     step: null,
     reloginFor: null,
+    // 同 setLogin 的成功态清理：取消也要复位 TeleAgent 两步流程的字段，
+    // 否则取消后重开卡片仍显示陈旧的第二步
+    needAuthorize: false,
+    authorizeUrl: null,
   });
   onStateChange?.(provider, logins.get(provider));
 }

@@ -35,6 +35,10 @@ import {
 import { API_KEY_ONLY } from "../data/channels.js";
 import { COOKIE_IMPORT_PROVIDERS } from "./auth-modal.js";
 import { currentLoginRelayId, IMPORT_RELAY_SELECT_ID } from "../components/login-ui.js";
+// 组件级轮询的停止入口（stopActiveLogin 用）：
+// 静态 import 而不是靠函数内的动态 mod —— 动态 import 的 mod 只在 dispatch 内可见
+import { stopMonkeycodeWechat } from "../components/monkeycode-login.js";
+import { stopBaiduQr } from "../components/baidu-qr.js";
 
 // 7 个有真实流程的 provider 的流程函数（动态 import 避免循环依赖）
 const FLOW_MODULES = {
@@ -116,6 +120,34 @@ let authOverlay = null;
 let listRefresh = null;
 
 /** 解绑：只在「当前接线确实属于即将关闭的这个弹层」时清，避免误清别人的接线 */
+/**
+ * 停掉「当前 provider」的所有后台登录活动（2026-11-21）。
+ *
+ * ── 修的是什么（审查实测的轮询泄漏）
+ *   登录流程的停止此前只挂在「卡上的取消按钮」这一条路径上：
+ *     · 关掉弹层（X / Esc / 点遮罩）→ 轮询照跑，每 2 秒还在打接口；
+ *     · 在弹层里切到另一个 provider 的 tab → 旧渠道的扫码轮询继续；
+ *     · MonkeyCode 微信扫码用 while 循环最长 10 分钟，关弹层后仍在后台跑。
+ *
+ * ── 为什么要聚合多个 stop 而不是只调 stopProviderLogin
+ *   `stopProviderLogin` 只管 login-actions.js 自己排的定时器；
+ *   组件级的轮询（monkeycode 的 while 循环、baidu-qr 的定时器）各有各的 stop。
+ *   这里一次全叫上，调用方（关闭弹层 / 切 provider / 返回目录）不用记谁是谁。
+ */
+function stopActiveLogin() {
+  const provider = modalState.provider;
+  if (!provider) return;
+  try { stopProviderLogin(provider); } catch { /* 未接管该 provider，忽略 */ }
+  try { stopMonkeycodeWechat(); } catch { /* 组件未初始化，忽略 */ }
+  try { stopBaiduQr(provider); } catch { /* 同上 */ }
+}
+
+/**
+ * 清掉「这个弹层的登录接线」（弹层关闭时调）。
+ * ★ 与 stopActiveLogin 分开：那个是「停后台活动」，这个是「解绑回调」。
+ *   关闭时两者都要做 —— 只解绑不停轮询 = 请求泄漏；只停轮询不解绑 =
+ *   下次打开沿用旧 overlay 引用（见各调用点的注释）。
+ */
 function detachLoginState(overlay) {
   if (authOverlay !== overlay) return;
   authOverlay = null;
@@ -176,14 +208,50 @@ export function openCatalog({ onLogin = null, onListRefresh = null } = {}) {
   modalState.provider = null;
   modalState.purpose = "add";   // 从「添加账号」进 → 第二张卡是导入新账号的口径
 
+  /**
+   * ★ 2026-11-21：渠道目录 ⇄ 该渠道登录卡之间要能**双向**走。
+   *
+   * ── 修的是什么（用户报「添加账号选择某个渠道后不能返回？没有返回按钮
+   *   只能×了重新打开」）
+   *   原来点渠道后 renderAuthBody() 直接把 .modal-body 换成登录卡，
+   *   没有任何回目录的路径 —— 想换渠道只能关掉弹层重新点「添加账号」。
+   *
+   * ── 做法
+   *   · openModal 传 onBack → 标题左侧出现 ← 按钮（目录态隐藏，见 setBackVisible）
+   *   · 点 ← 回目录：重置 modalState + 换回 catalogHtml + 标题复位 + 宽度收回 md
+   *   · 顺带停掉当前 provider 的登录轮询（否则扫码在后台继续跑）
+   */
+  const backToCatalog = () => {
+    stopActiveLogin();
+    modalState.family = null;
+    modalState.provider = null;
+    const body = handle.overlay.querySelector(".modal-body");
+    if (body) body.innerHTML = catalogHtml();
+    setBackVisible(handle, false);
+    handle.setHeading?.("添加账号", "选择一个渠道");
+    // 登录卡可能是双列（auth 宽），回目录要收回 md
+    const shell = handle.overlay.querySelector(".modal");
+    if (shell) {
+      shell.classList.remove("modal--auth");
+      shell.classList.add("modal--md");
+    }
+  };
+
   // 渠道目录是大网格（20+ 渠道），560px 会挤成很长一列 → 用 md（800px）
   // ★ 先拿 handle 再接线：接线必须知道「自己的 overlay」，关闭时也要按它解绑
   const handle = openModal(catalogHtml(), {
     title: "添加账号",
     subtitle: "选择一个渠道",
     size: "md",
-    onClose: () => detachLoginState(handle.overlay),
+    // ★ 2026-11-21：关闭弹层必须同时停掉登录轮询（原来只解绑回调，
+    //   扫码/短轮询会在后台继续每 2 秒打接口，最长跑到 10 分钟）
+    onClose: () => {
+      stopActiveLogin();
+      detachLoginState(handle.overlay);
+    },
+    onBack: backToCatalog,
   });
+  setBackVisible(handle, false);   // 目录是最高一级，没有「上一级」
   wireLoginState(onLogin, handle.overlay, onListRefresh);
   handle.overlay.addEventListener("click", (e) => {
     const card = e.target.closest('[data-act="pick-family"]');
@@ -192,9 +260,24 @@ export function openCatalog({ onLogin = null, onListRefresh = null } = {}) {
     modalState.family = family;
     const provider = defaultProviderOf(family);
     modalState.provider = provider;
+    setBackVisible(handle, true);
+    // 标题换成渠道名：进二级视图后还写「选择一个渠道」会让人失去方位感
+    handle.setHeading?.(FAMILIES[family]?.label || family, "选择登录方式，或用导入卡粘贴凭据");
     renderAuthBody(handle, family, provider, onLogin);
   });
   return handle;
+}
+
+/**
+ * 显示/隐藏弹层标题左侧的「返回」按钮。
+ *
+ * 目录态必须没有返回（已经在最外层，点了没有去处）；进入渠道后才有。
+ * 按钮由 openModal 在 onBack 存在时渲染，这里只切 hidden ——
+ * 不销毁重建，避免打乱 setHeading 维护的子节点顺序。
+ */
+function setBackVisible(handle, visible) {
+  const back = handle.overlay?.querySelector("[data-act='back']");
+  if (back) back.hidden = !visible;
 }
 
 /**
@@ -222,6 +305,7 @@ export function openAuthModalFor(family, provider, { onLogin = null, onClose = n
       : "登录成功后会自动入池；也可用右侧（窄屏为下方）的导入卡直接粘贴凭据",
     size: "md",
     onClose: () => {
+      stopActiveLogin();
       detachLoginState(handle.overlay);
       onClose?.();
     },
@@ -281,6 +365,9 @@ function bindBodyHandlers(body, family, provider, onLogin) {
     if (!chip) return;
     e.preventDefault();
     const nextProvider = chip.dataset.provider;
+    // ★ 2026-11-21：切 provider 前停掉旧 provider 的后台轮询。
+    //   原来只重渲染 card，旧渠道的扫码/短轮询继续在后台每 2 秒打接口。
+    stopActiveLogin();
     modalState.provider = nextProvider;
     renderAuthBody({ overlay: body.closest(".modal-overlay") }, family, nextProvider, onLogin);
   }, { signal });
@@ -291,9 +378,25 @@ function bindBodyHandlers(body, family, provider, onLogin) {
     if (!btn) return;
     const act = btn.dataset.act;
     if (act === "pick-provider" || act === "pick-family") return;
-    if (act === "open-auth") return;
+    /**
+     * ★ 2026-11-21：删掉了这里的 `if (act === "open-auth") return;`
+     *
+     * ── 那行原来在干什么
+     *   它把 open-auth 无条件吞掉，导致下面 dispatch 里已经写好的
+     *   `if (act === "open-auth") return void mod.openTeleagentAuthorize(provider);`
+     *   成为**永不可达的死代码**。
+     *
+     * ── 后果（审查实测）
+     *   TeleAgent 登录：发验证码 → 验证通过 → 卡片出现「打开授权页」→
+     *   点了毫无反应 → 拿不到含 code= 的回调链接 → 该渠道账号永远加不进来。
+     *   auth-builders.js:607 渲染这个按钮，teleagent-login.js:63 的旧卡也
+     *   没有对应的 addEventListener —— 全线死按钮。
+     *
+     * ── 现在
+     *   把 open-auth 加进下面的白名单，交给 dispatch 的 teleagent 分支执行。
+     */
     if (act === "copy") return;
-    if (!["login-start", "sms-send", "login-complete", "sms-submit", "wechat-start", "qr-start", "cancel", "login-cancel", "copy-device-code", "import-submit", "login-mode"].includes(act)) return;
+    if (!["login-start", "sms-send", "login-complete", "sms-submit", "wechat-start", "qr-start", "cancel", "login-cancel", "copy-device-code", "import-submit", "login-mode", "open-auth"].includes(act)) return;
 
     e.preventDefault();
     await dispatch(act, btn, onLogin);
@@ -567,6 +670,36 @@ async function dispatch(act, btn, onLogin) {
   const onSuccess = (account) => {
     onLogin?.(account, provider);
     closeModal();
+  };
+
+  /**
+   * ★ 2026-11-21：「只重绘卡片、不关弹层」的回调（TeleAgent 第二步用）。
+   *
+   * ── 为什么需要（审查实测的 P0）
+   *   teleagent-login.js 的 submitTeleagent189Login 在验证成功后调 `onSuccess?.(null)`，
+   *   语义是「请重渲染卡片，露出第二步」；但 wire 的 onSuccess 无条件
+   *   `closeModal()` —— 于是验证成功弹层直接关闭，用户**根本没机会看到
+   *   「打开授权页」按钮**，重开后卡片又回到初始态（needAuthorize 没进
+   *   loginStateOf），TeleAgent 账号永远加不进来。
+   *
+   * ── 做法
+   *   直接用 loginStateOf 那条渲染通道：写进去再触发一次 authModalHtml 重绘。
+   *   写的是 login-actions 的 logins Map，与卡片渲染**同一个数据源**，
+   *   这样 needAuthorize 才不会被渲染逻辑吞掉（原来它只存在 teleagent 自己的
+   *   模块私有 Map 里，auth-builders 的 buildTeleagent 读 flow.needAuthorize
+   *   因此恒为假）。
+   */
+  const onNeedsRerender = () => {
+    const overlay = document.querySelector(".modal-overlay:last-of-type");
+    if (!overlay) return;
+    const body = overlay.querySelector(".modal-body");
+    if (!body || !modalState.family || !modalState.provider) return;
+    body.innerHTML = authModalHtml(
+      modalState.family, modalState.provider,
+      loginStateOf(modalState.provider) || {},
+      { purpose: modalState.purpose },
+    );
+    bindBodyHandlers(body, modalState.family, modalState.provider, onLogin);
   };
 
   try {

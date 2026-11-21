@@ -514,12 +514,44 @@ async function saveOpencodePlan(id, plan, el) {
   }
 }
 
+/**
+ * 保存 OpenDesign 的控制台 Cookie / workspaceId。
+ *
+ * ★ 2026-11-21：提交前要和「服务端当前值」比对，识别「被重绘冲空」的情况。
+ *
+ * ── 原来会怎样（审查实测）
+ *   这两个输入框的值只活在 DOM 里。展开账号 → 粘贴 Cookie → 中途任何一次
+ *   paint（点「查询用量」、后台 loadQuotas 返回）→ 输入框被打回 **旧值/空**
+ *   → 此时点「保存」→ 以空串 PUT → **把服务端原本存好的 Cookie 覆盖删除**。
+ *   用户没做任何"清空"动作，凭据却没了，而且界面上看是"保存成功"。
+ *
+ * ── 修法
+ *   值是空、但 state 里原本有值 → 判定为"输入被冲掉"，弹危险确认框。
+ *   用户点「仍然清空」才真的提交 —— 「确实想清空」的路径没被堵死，
+ *   但「没打算清空却被静默删掉」这条路走不通了。
+ */
 async function saveOdSession(id) {
   const sessionEl = container?.querySelector(`[data-od-session="${id}"]`);
   const wsEl = container?.querySelector(`[data-od-workspace="${id}"]`);
   const patch = {};
   if (sessionEl) patch.odSession = sessionEl.value.trim();
   if (wsEl) patch.odWorkspaceId = wsEl.value.trim();
+
+  // ① 防「重绘冲空 → 保存即删除」
+  const acc = state.accounts.find((x) => x.id === id);
+  const hadSession = acc?.odSessionSet === true;
+  const nowEmpty = patch.odSession === "" || patch.odSession === undefined;
+  if (hadSession && nowEmpty) {
+    const ok = await confirmModal({
+      title: "Cookie 将为空",
+      message: "这个账号原本已保存控制台 Cookie，但输入框现在是空的（可能是页面刷新把它冲掉了）。"
+        + "继续保存会删除服务端已存的 Cookie，额度查询会失效。确定要清空吗？",
+      confirmText: "仍然清空",
+      danger: true,
+    });
+    if (!ok) return;
+  }
+
   try {
     await apiPut(`/api/accounts/${id}`, patch);
     toast.success("已保存，正在刷新用量…");
@@ -854,6 +886,20 @@ function customChannelsPanel(s) {
 /** 新增 / 编辑表单（旧 customChannelForm L1708-1773） */
 function customChannelForm(s) {
   const draft = s.channelDraft || null;
+  /**
+   * ★ 2026-11-21：没有 draft 就不渲染表单。
+   *
+   * ── 修的是什么
+   *   原来本函数**无条件**渲染整个表单（各字段用 `draft?.kind || "chat"` 兜底），
+   *   于是「取消」只能把 state.channelDraft 置空 —— 表单照样挂在列表下方，
+   *   用户看到的是「点了取消但表单还在」。
+   *   实测：新建态点取消后 #ch-name 仍然存在，和点击前一样。
+   *
+   * ── 语义
+   *   draft 存在 = 用户正在新增或编辑 → 渲染表单
+   *   draft 为 null = 没有进行中的编辑 → 不渲染（列表页只显示渠道表）
+   */
+  if (!draft) return "";
   const isEdit = Boolean(draft?.id);
   const editing = isEdit ? draft : null;
   const kind = draft?.kind || "chat";
@@ -879,7 +925,7 @@ function customChannelForm(s) {
     </div>
   </header>
   <div class="card__body">
-    ${fieldRow({ label: "渠道名", id: "ch-name", control: `<input class="input" id="ch-name" type="text" value="${esc(editing?.name || "")}" placeholder="my-gateway" autocomplete="off">` })}
+    ${fieldRow({ label: "渠道名", id: "ch-name", control: `<input class="input" id="ch-name" type="text" data-ch-draft="name" value="${esc(draft?.name || "")}" placeholder="my-gateway" autocomplete="off">` })}
     ${/* ★ 2026-11-20：渠道图标上传（用户报「自定义渠道能不能手动上传icon」）。
            图标存在渠道自身（custom-channels.json 的 icon 字段，base64 data URL），
            随渠道一起增删改，不产生需要单独清理的文件。选中后由 readIconFile
@@ -909,20 +955,24 @@ function customChannelForm(s) {
         <input type="hidden" id="ch-icon" value="${esc(draft?.icon || "")}">
       </div>
     </div>
-    ${fieldRow({ label: "渠道类型", id: "ch-kind", control: `<select class="select" id="ch-kind">
+    ${fieldRow({ label: "渠道类型", id: "ch-kind", control: `<select class="select" id="ch-kind" data-ch-draft="kind">
       <option value="chat" ${kind === "chat" ? "selected" : ""}>对话（chat completions / messages）</option>
       <option value="image" ${kind === "image" ? "selected" : ""}>生图（images/generations）</option>
       <option value="search" ${kind === "search" ? "selected" : ""}>搜索（search）</option>
     </select>` })}
-    ${fieldRow({ label: "Base URL", id: "ch-base", control: `<input class="input" id="ch-base" type="url" value="${esc(editing?.baseUrl || "")}" placeholder="${isAnthropic ? "https://api.anthropic.com/v1" : kind === "search" ? "https://api.tavily.com" : "https://api.openai.com/v1"}" autocomplete="off">` })}
-    ${fieldRow({ label: "端点路径（可选）", hint: "留空按类型默认：对话 /chat/completions 或 /messages、生图 /images/generations、搜索 /search。", id: "ch-endpoint", control: `<input class="input" id="ch-endpoint" type="text" value="${esc(editing?.endpoint || "")}" placeholder="${esc(endpointPlaceholder)}" autocomplete="off">` })}
-    ${fieldRow({ label: "鉴权头", id: "ch-auth", control: `<select class="select" id="ch-auth">
+    ${fieldRow({ label: "Base URL", id: "ch-base", control: `<input class="input" id="ch-base" type="url" data-ch-draft="baseUrl" value="${esc(draft?.baseUrl || "")}" placeholder="${isAnthropic ? "https://api.anthropic.com/v1" : kind === "search" ? "https://api.tavily.com" : "https://api.openai.com/v1"}" autocomplete="off">` })}
+    ${fieldRow({ label: "端点路径（可选）", hint: "留空按类型默认：对话 /chat/completions 或 /messages、生图 /images/generations、搜索 /search。", id: "ch-endpoint", control: `<input class="input" id="ch-endpoint" type="text" data-ch-draft="endpoint" value="${esc(draft?.endpoint || "")}" placeholder="${esc(endpointPlaceholder)}" autocomplete="off">` })}
+    ${fieldRow({ label: "鉴权头", id: "ch-auth", control: `<select class="select" id="ch-auth" data-ch-draft="auth">
       <option value="bearer" ${auth === "bearer" ? "selected" : ""}>Authorization: Bearer</option>
       <option value="x-api-key" ${auth === "x-api-key" ? "selected" : ""}>x-api-key</option>
       <option value="custom" ${auth === "custom" ? "selected" : ""}>自定义头名</option>
     </select>` })}
-    ${fieldRow({ label: "自定义头名", hint: "auth=自定义头名时必填", id: "ch-auth-header", control: `<input class="input" id="ch-auth-header" type="text" value="${esc(editing?.authHeader || "")}" placeholder="X-Subscription-Token" autocomplete="off">` })}
-    ${fieldRow({ label: "出网通道", hint: "第三方网关在墙外时选中继；留空则跟随设置页的全局默认中继。", id: "ch-relay", control: `<select class="select" id="ch-relay">${relayOptions(editing?.relayId || null)}</select>` })}
+    ${fieldRow({ label: "自定义头名", hint: "auth=自定义头名时必填", id: "ch-auth-header", control: `<input class="input" id="ch-auth-header" type="text" data-ch-draft="authHeader" value="${esc(draft?.authHeader || "")}" placeholder="X-Subscription-Token" autocomplete="off">` })}
+    ${/* ★ 2026-11-21：渲染源改读 draft?.relayId。
+           原来只读 editing?.relayId —— 新建态 editing 恒 null，于是
+           「选中继 → 任何一次 paint」都弹回「直连」，保存时读被弹回的 DOM，
+           用户选的中继被**静默丢掉**（审查实测 R4.3/R4.5c）。 */ ""}
+    ${fieldRow({ label: "出网通道", hint: "第三方网关在墙外时选中继；留空则跟随设置页的全局默认中继。", id: "ch-relay", control: `<select class="select" id="ch-relay" data-ch-draft="relayId">${relayOptions(draft?.relayId || null)}</select>` })}
 
     <div class="field-row">
       <div class="field-row__label">
@@ -942,7 +992,7 @@ function customChannelForm(s) {
       </div>
       <div class="field-row__control">
         <div class="row" style="gap:var(--space-2);flex-wrap:nowrap">
-          <input class="input" id="ch-models" type="text" style="flex:1;min-width:0" value="${esc((editing?.models || []).join(","))}" placeholder="gpt-4o-mini,claude-sonnet-4-5" autocomplete="off">
+          <input class="input" id="ch-models" type="text" data-ch-draft="models" style="flex:1;min-width:0" value="${esc(modelsDraftText(draft?.models))}" placeholder="gpt-4o-mini,claude-sonnet-4-5" autocomplete="off">
           <button type="button" class="btn btn--sm btn--ghost" data-fetch-models ${editing ? `data-fetch-id="${esc(editing.id)}"` : ""}>${icon("refresh", 13)} 拉取模型</button>
         </div>
         <p class="tiny muted" id="ch-models-hint" style="margin-top:var(--space-1)">点「拉取模型」从上游 /models 自动读取；上游不支持时会提示你手动填写。生图 / 搜索渠道可留空。</p>
@@ -951,7 +1001,11 @@ function customChannelForm(s) {
 
     <div class="form-actions">
       <button type="button" class="btn btn--md btn--primary" data-create-channel>${icon("check", 14)} ${editing ? "保存修改" : "添加渠道"}</button>
-      ${editing ? `<button type="button" class="btn btn--md btn--ghost" data-cancel-channel>取消编辑</button>` : ""}
+      ${/* ★ 2026-11-21：新建态也要能取消。
+             原来取消按钮只在 editing（有 id）时渲染 —— 点开「添加 Anthropic 兼容」
+             后表单永久挂在列表下方，不想填了没有任何出口，只能切页签或
+             硬着头皮保存一条垃圾渠道（用户报「没有取消」的同类问题）。 */ ""}
+      <button type="button" class="btn btn--md btn--ghost" data-cancel-channel>${editing ? "取消编辑" : "取消"}</button>
     </div>
   </div>
 </section>`;
@@ -974,8 +1028,11 @@ function newChannelDraft(el) {
     auth: "bearer",
     authHeader: "",
     models: [],
-    // 新建时没有图标；字段必须在场，否则 setDraftIcon 写进去不生效
+    // 新建时没有图标；字段在场保持 draft 形状一致（渲染时 null 与 "" 等价）
     icon: "",
+    // 新建时默认「直连」（空串）。字段缺席时渲染结果相同（undefined / "" 都落到「直连」），
+    // 在场只是让 draft 的形状对所有字段一致 —— 调试时不用怀疑「这个字段到底存不存在」。
+    relayId: "",
   };
   paint();
 }
@@ -999,6 +1056,12 @@ function editChannelDraft(id) {
     models: [...(ch.models || [])],
     // 图标（data URL）：编辑时回填，让预览直接显示当前图片
     icon: ch.icon || "",
+    /**
+     * ★ 2026-11-21：必须回填 relayId。
+     *   漏了它的话，编辑一个已绑定中继的渠道时表单显示「直连」，
+     *   用户不动它直接保存 → 已存的中继被剥掉（审查实测 R4.6a）。
+     */
+    relayId: ch.relayId || "",
   };
   paint();
   container?.querySelector("#ch-name")?.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -1063,17 +1126,42 @@ function pickIconFile() {
 }
 
 /**
- * 把图标同步进 draft（state.channelDraft.icon）。
+ * 把表单字段同步进 draft（state.channelDraft）。
  *
- * ── 为什么不能只改 DOM
- *   表单的其余字段（名称 / URL / 模型…）同样只存在于 DOM 里，任何一次 paint()
- *   都会用 draft 重绘、把它们冲掉 —— 这是既有模式，本次不扩大到全表单重构。
- *   但图标有一个别人没有的麻烦：它是**用户从本地选中的二进制**，
- *   一旦在重绘里丢掉，用户必须重新选文件，体感上是「我明明传了」。
- *   所以图标这一项单独写回 draft，让重绘后还能还原。
+ * ── 为什么必须做（2026-11-21 修）
+ *   表单字段此前只存在于 DOM：`paint()` 用 draft 重绘，而 draft 里没有用户
+ *   刚打的字 → **输入被整表冲掉**。触发它的事件用户完全无法预料：
+ *     · 后台 /api/quotas 返回（实测 1.5–9 秒窗口，打字时几乎必然撞上）
+ *     · 点一下渠道筛选 chip、展开任一账号行、对任何账号做操作
+ *   实测场景：正在填「渠道名 / Base URL / 模型 id」→ 表单瞬间清空。
+ *   这是本页最严重的可用性缺陷（丢的是用户已经打进去的内容）。
+ *
+ * ── 做法
+ *   · `input` 事件委托到 document（表单是 paint 重建的，不能直接绑在元素上）
+ *   · 只同步「有 name 标记的表单字段」，用 data-ch-draft="字段名" 声明
+ *     —— 不靠 id 猜，避免新增字段时忘了映射
+ *   · 图标走 setDraftIcon（它是 hidden input + 压缩后的 data URL，逻辑不同）
  */
+function setDraftField(field, value) {
+  if (!state.channelDraft || !field) return;
+  state.channelDraft[field] = value;
+}
+
+/** 图标单独一个入口：它是压缩后的 data URL，走 hidden input 而不是文本字段。 */
 function setDraftIcon(value) {
   if (state.channelDraft) state.channelDraft.icon = value;
+}
+
+/**
+ * draft.models 有两种形态，渲染成输入框文本时要都认：
+ *   · 数组 —— newChannelDraft / editChannelDraft 初始化的形状
+ *   · 字符串 —— 用户正在输入时 input 事件写回的原始文本（保留 "a," 这种中间态）
+ * 只认数组会让「打字打到一半触发重绘」时逗号消失（split 再 join 会吃掉尾随逗号）。
+ */
+function modelsDraftText(models) {
+  if (Array.isArray(models)) return models.join(",");
+  if (typeof models === "string") return models;
+  return "";
 }
 
 /** 文件选定后压缩 + 更新预览与 hidden input */
@@ -1216,7 +1304,17 @@ async function fetchChannelModels(el) {
     });
     if (data.ok && Array.isArray(data.models)) {
       const input = container?.querySelector("#ch-models");
-      if (input) input.value = data.models.join(",");
+      const text = data.models.join(",");
+      if (input) input.value = text;
+      /**
+       * ★ 2026-11-21：程序化赋值必须同步写 draft。
+       *
+       * input.value = ... **不会触发 input 事件**，所以那套「打字写回 draft」
+       * 的委托不会覆盖到这里。不写 draft 的话，拉取成功后任何一次 paint
+       * 都会把结果冲回旧值 —— 而「拉取模型」正是这个字段的主用路径
+       * （审查实测：拉到 fetched-a,fetched-b，paint 后回退成旧的 "m1,"）。
+       */
+      setDraftField("models", text);
       if (hint) hint.textContent = `已拉取 ${data.models.length} 个模型，可按需增删后保存。`;
       toast.success(`已拉取 ${data.models.length} 个模型`);
     } else {
@@ -1936,8 +2034,37 @@ export async function render(target) {
       //   编辑 / 重登已于 2026-11-14 接上（见 detailActions 的注释）
   }, sig);
 
+  /**
+   * ★ 2026-11-21：自定义渠道表单的输入实时写回 draft。
+   *
+   * 没有这段，任何一次 paint()（后台 /api/quotas 返回、点筛选 chip、展开账号行…）
+   * 都会用 draft 重绘表单，把用户已经打进去的内容清空。
+   * 用事件委托而不是逐元素绑定 —— 表单本身是 paint 重建的，绑定会随 DOM 一起丢。
+   */
+  target.addEventListener("input", (e) => {
+    const field = e.target?.dataset?.chDraft;
+    if (!field) return;
+    // models 在 draft 里是数组（saveChannel 会再 split 一次表单值），
+    // 这里存原始字符串、渲染时按 join(",") 还原 —— 存数组会在每个按键都重建，
+    // 用户打逗号时中间态（"a,"）会被吃掉。
+    setDraftField(field, e.target.value);
+  }, sig);
+
   target.addEventListener("change", async (e) => {
-      // ★ 2026-11-20：自定义渠道图标文件选择（压缩后写进 #ch-icon）
+      /**
+       * ★ 2026-11-21：select 类字段（渠道类型 / 鉴权头 / 出网通道）写回 draft。
+       *
+       * ── 为什么 select 要单独一段（虽然它也会触发 input）
+       *   实测确认：浏览器的 `<select>` 变更**同时**触发 input 与 change，
+       *   所以上面那条 input 委托其实已能覆盖它。这里再写一遍是**冗余但无害**的
+       *   双写 —— 保留的理由是：不依赖「input 是否在所有浏览器/所有控件上
+       *   都送 select」这一行为细节（Safari 旧版曾有差异），change 是
+       *   select 的规范事件，用它兜底更稳。
+       *   ★ 上一版注释写成「select 只触发 change、不触发 input」是错的
+       *     （审查实测 PROBE 证实 input 也会触发），已改正。
+       */
+      const draftField = e.target?.dataset?.chDraft;
+      if (draftField) { setDraftField(draftField, e.target.value); return; }
       if (e.target?.id === "ch-icon-file") { await handleIconFileChange(e.target); return; }
       // ── C2b-3 任务面板（2 个）
       const taskAuto = e.target.closest("[data-task-auto]");

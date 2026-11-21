@@ -3,6 +3,8 @@ import { esc } from "../dom.js";
 import { icon } from "../icons.js";
 import { toast } from "../toast.js";
 import { loginShell, loginStatus, loginPoints, loginMethodTabs, currentLoginRelayId } from "./login-ui.js";
+// 把两步流程的状态写进卡片渲染的数据源（见 submitTeleagent189Login 的注释）
+import { patchLoginState } from "../accounts/login-actions.js";
 import { legacyDom } from "./dom-adapter.js";
 
 /**
@@ -206,10 +208,34 @@ export async function submitTeleagent189Login(provider = "teleagent", onSuccess,
     s.needAuthorize = true;
     s.authorizeUrl = data?.authorizeUrl || "";
     state.set(provider, s);
+    /**
+     * ★ 2026-11-21：把「已进入第二步」的状态同步进**卡片渲染的数据源**。
+     *
+     * ── 原缺陷（审查实测的 P0）
+     *   needAuthorize 只写进本模块的私有 Map，而弹层卡片是从
+     *   login-actions 的 logins 渲染的（auth-builders 读 flow.needAuthorize）
+     *   → 「第二步 · 授权并粘回链接」的按钮**永远不渲染**；
+     *   同时下面调了 onSuccess?.(null)，而 wire 的 onSuccess 会 closeModal()
+     *   → 验证通过的瞬间弹层就关了，用户根本没机会看到第二步。
+     *
+     * ── 现在
+     *   ① 写进 loginState（触发 onStateChange → 弹层重绘，露出第二步）
+     *   ② 不再调 onSuccess —— 它的语义是「登录完成、可以关弹层了」，
+     *      而这一步只是「天翼账号验过了，还差授权」
+     */
+    patchLoginState(provider, {
+      needAuthorize: true,
+      authorizeUrl: s.authorizeUrl,
+      phone,
+      // ★ 用契约内的 "pending" 而不是自造 "authorizing"：
+      //   状态枚举是 "" | "pending" | "success" | "failed"（auth-builders 的
+      //   STATUS_ENUM），自造值会落进「历史遗留兼容」分支 —— 现在因为 message
+      //   非空所以渲染正确，但一旦 message 为空就会把 "authorizing" 当文案显示。
+      status: "pending",
+      message: "天翼账号已验证，请继续第二步授权",
+    });
     setStatus(provider, "天翼账号验证通过，请继续第二步授权", "success", dom);
     toast.success("天翼账号验证通过");
-    // 重新渲染卡片，露出「第二步 · 授权并粘回链接」
-    onSuccess?.(null);
   } catch (err) {
     setStatus(provider, err?.message || "登录失败", "failed", dom);
     toast.error(err?.message || "登录失败");
@@ -250,6 +276,13 @@ export async function submitTeleagent189Callback(provider = "teleagent", onSucce
     setAuthStatus("登录成功，账号已入池", "success");
     toast.success("TeleAgent 账号已加入账号池");
     state.delete(provider);
+    /**
+     * ★ 2026-11-21：走 setLogin 的 success 分支复位共享状态。
+     *   不这么做的话，needAuthorize/authorizeUrl 会永远留在 logins 里，
+     *   下次打开该渠道卡片会渲染出陈旧的第二步（审查实测 R3.3b）。
+     *   onSuccess 随后关闭弹层，用户看不到中间态，但重开就干净了。
+     */
+    patchLoginState(provider, { status: "success" });
     onSuccess?.(data?.account);
   } catch (err) {
     setAuthStatus(err?.message || "换码失败", "failed");
