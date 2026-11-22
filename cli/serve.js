@@ -1,5 +1,6 @@
 import { createHttpServer } from "../server/http-server.js";
 import { loadDynamicModels } from "../models/catalog.js";
+import { ensureKeylessAccounts } from "../accounts/keyless.js";
 
 /**
  * serve 子命令（设计 §3.6）：组装 gateway/ + server/，生命周期管理。
@@ -31,6 +32,18 @@ export async function runServe(args, { stdout, stderr }) {
   }
 
   await loadDynamicModels();
+  // 免密钥渠道（Kilo 免费池 / OpenCode Zen 匿名车道）没有真实账号，
+  // 但调度层按账号轮转 —— 这里补占位账号，让它们能被模型页列出与被请求选中。
+  // 失败只记日志不阻断启动：免费渠道是额外能力，不是启动前提。
+  {
+    const keyless = await ensureKeylessAccounts().catch((err) => ({
+      added: [],
+      kept: [],
+      errors: [String(err?.message || err)],
+    }));
+    if (keyless.added.length) stdout(`免密钥渠道已就绪：${keyless.added.join(" · ")}`);
+    for (const message of keyless.errors) stderr(`免密钥渠道自举失败：${message}`);
+  }
   const instance = createHttpServer({ port, host });
 
   await new Promise((resolve, reject) => {

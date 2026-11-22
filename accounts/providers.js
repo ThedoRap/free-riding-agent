@@ -45,6 +45,11 @@ import { clineFree } from "./providers/cline-free.js";
 import { clinePass } from "./providers/cline-pass.js";
 import { opencodeZen } from "./providers/opencode-zen.js";
 import { opencodeGo } from "./providers/opencode-go.js";
+// ★ 免密钥渠道（2026-11-22）：无账号、无 Key、无登录。
+//   auth:"none" + 空 token → headersFor 的 `!token` 短路只返回 provider.headers，
+//   不会发出 `Authorization: Bearer `（上游虽不拒，但发空 Bearer 不干净）。
+import { kiloFree } from "./providers/kilo-free.js";
+import { opencodeZenFree } from "./providers/opencode-zen-free.js";
 import { opendesign } from "./providers/opendesign.js";
 import { accio } from "./providers/accio.js";
 import { accioCn } from "./providers/accio-cn.js";
@@ -91,6 +96,9 @@ export const PROVIDERS = {
   "cline-pass": clinePass,
   "opencode-zen": opencodeZen,
   "opencode-go": opencodeGo,
+  // 免密钥免费池（无账号、无 Key）
+  "kilo-free": kiloFree,
+  "opencode-zen-free": opencodeZenFree,
   opendesign,
   accio,
   "accio-cn": accioCn,
@@ -272,12 +280,34 @@ export function headersFor(provider, token, meta = null, sessionId = "") {
   return headers;
 }
 
-/** provider 的 family/channel 元数据（给聚合模型与 UI 使用）。 */
+/**
+ * provider 的 family/channel 元数据（给聚合模型与 UI 使用）。
+ *
+ * ★ 2026-11-22：新增 keyless / privacyNotice / quotaNotice 三个字段。
+ *
+ * 起因是独立审查抓到的「写了但没接」：免密钥渠道的隐私提示与额度语义
+ * 原本只写在渠道常量的注释和字段里，而 providerMeta 是这条链路**唯一**的
+ * 元数据出口 —— 不加进来，前端永远读不到，那就是死字段。
+ *
+ * 设计约束：这三个字段**只在有值时出现**（不写 undefined/null），
+ * 前端据此判断「有没有提示要显示」，避免所有渠道都渲染一个空的提示位。
+ */
 export function providerMeta(id) {
   const provider = getProvider(id);
-  return provider
-    ? { id: provider.id, label: provider.label, family: provider.family, channel: provider.channel }
-    : null;
+  if (!provider) return null;
+  return {
+    id: provider.id,
+    label: provider.label,
+    family: provider.family,
+    channel: provider.channel,
+    ...(provider.keyless === true ? { keyless: true } : {}),
+    ...(typeof provider.privacyNotice === "string" && provider.privacyNotice
+      ? { privacyNotice: provider.privacyNotice }
+      : {}),
+    ...(typeof provider.quotaNotice === "string" && provider.quotaNotice
+      ? { quotaNotice: provider.quotaNotice }
+      : {}),
+  };
 }
 
 export { ZCODE_APP_VERSION };

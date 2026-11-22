@@ -111,6 +111,13 @@ function accountForApi(a) {
     provider: a.provider,
     family: meta.family || a.provider,
     channel: meta.channel || a.provider,
+    // ★ 2026-11-22：免密钥渠道标记与提示文案。
+    //   审查抓到的「写了但没接」——这三个字段原本只在渠道常量里躺着，
+    //   没有任何出口。这里跟到账号记录上，前端账号卡/渠道卡就能读到。
+    //   只在有值时出现，普通渠道不会多出空字段。
+    ...(meta.keyless === true ? { keyless: true } : {}),
+    ...(meta.privacyNotice ? { privacyNotice: meta.privacyNotice } : {}),
+    ...(meta.quotaNotice ? { quotaNotice: meta.quotaNotice } : {}),
     // OpenCode Go 的三档套餐选择（go/go-plus/go-teams）；非 opencode 渠道恒 null。
     // 前端账号卡据此回显套餐选择，quota-service 据此区分三档标签。
     opencodePlan:

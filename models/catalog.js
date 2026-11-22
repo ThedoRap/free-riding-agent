@@ -39,6 +39,9 @@ import { autoclawCnModels } from './catalog/autoclaw-cn.js';
 import { autoclawGlobalModels } from './catalog/autoclaw-global.js';
 import { clineFreeModels } from './catalog/cline-free.js';
 import { clinePassModels } from './catalog/cline-pass.js';
+// 免密钥免费池（2026-11-22）：种子表，运行时由刷新整表替换
+import { kiloFreeModels } from './catalog/kilo-free.js';
+import { opencodeZenFreeModels } from './catalog/opencode-zen-free.js';
 import { kukuModels } from './catalog/kuku.js';
 import { monkeycodeModels } from './catalog/monkeycode.js';
 import { commandcodeModels } from './catalog/commandcode.js';
@@ -82,6 +85,9 @@ export const PROVIDER_MODELS = {
   "autoclaw-global": autoclawGlobalModels,
   "cline-free": clineFreeModels,
   "cline-pass": clinePassModels,
+  // 免密钥免费池（无账号、无 Key）：种子表，刷新时整表替换
+  "kilo-free": kiloFreeModels,
+  "opencode-zen-free": opencodeZenFreeModels,
   kuku: kukuModels,
   monkeycode: monkeycodeModels,
   "monkeycode-intl": monkeycodeModels,
@@ -200,6 +206,31 @@ export const FAMILIES = [
     label: "OpenCode",
     providers: ["opencode-zen", "opencode-go"],
     channelLabels: { "opencode-zen": "Zen", "opencode-go": "Go" },
+  },
+  {
+    // ★ 2026-11-22 新增：OpenCode Zen 的**匿名免费车道**。
+    //
+    // 为什么必须独立成家族，不能并进上面的 opencode：
+    //   实测 Zen 付费表（55 个 id）与免费表（11 个 id）里有 **2 个同名**：
+    //     mimo-v2.6-flash-free、nemotron-3.5-lightning-free
+    //   catalogForApi 在同一 family 内按 id 合并（byId），同名会合成一条、
+    //   channels 收成两个 —— 但这两个 id 在两条车道上是**不同额度池**
+    //   （付费表那条要 Key，免费表那条按 IP 计窗口）。合并展示会让用户
+    //   点付费模型的免费条目却打到付费端点，或者反过来。
+    //   独立家族后两条车道各自成段，模型页能分别显示"要有 Key"与"免密钥"。
+    id: "opencode-zen-free",
+    label: "OpenCode Zen 免费",
+    providers: ["opencode-zen-free"],
+    channelLabels: { "opencode-zen-free": "Free" },
+  },
+  {
+    // ★ 2026-11-22 新增：Kilo AI 公共网关的免费池（免密钥）。
+    //   与参考实现（dsh-our-free-model）对齐；端点用 ai-gateway.kilo.ai/api/v1
+    //   （参考实现用 api.kilo.ai/api/gateway，实测两者都通，前者是官方文档发布的新址）。
+    id: "kilo",
+    label: "Kilo",
+    providers: ["kilo-free"],
+    channelLabels: { "kilo-free": "Free" },
   },
   {
     id: "opendesign",

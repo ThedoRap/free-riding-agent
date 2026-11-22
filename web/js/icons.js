@@ -95,6 +95,11 @@ export const PROVIDER_META = {
   "autoclaw-global": { label: "AutoClaw Global", short: "AC-GL", tone: "ac" },
   "opencode-go": { label: "OpenCode Go", short: "OCG", tone: "oc" },
   "opencode-zen": { label: "OpenCode Zen", short: "OCZ", tone: "oc" },
+  // ★ 2026-11-22：免密钥渠道（独立名称与 tone，避免与付费 OpenCode 混色）。
+  //   本文件 L132 明文要求「新增 family 时务必同时补这里」，缺失会让标签
+  //   退化成裸 id（用户看到 `opencode-zen-free` 这种内部串）且共用同一 tone。
+  "opencode-zen-free": { label: "OpenCode Zen 免费", short: "OCZ-F", tone: "oczf" },
+  "kilo-free": { label: "Kilo", short: "KILO", tone: "kl" },
   opendesign: { label: "OpenDesign", short: "OD", tone: "od" },
   // 单渠道 family 同名 provider：补齐后 providerTag() 才不会退化成裸 id
   kuku: { label: "KukuAI", short: "KUKU", tone: "kk" },
@@ -150,6 +155,9 @@ export const FAMILY_META = {
   cline: { label: "Cline", short: "Cline", tone: "cl" },
   autoclaw: { label: "AutoClaw", short: "AutoClaw", tone: "ac" },
   opencode: { label: "OpenCode", short: "OpenCode", tone: "oc" },
+  // ★ 2026-11-22：两个新家族各自独立（不并入 opencode，理由见 models/catalog.js）
+  "opencode-zen-free": { label: "OpenCode Zen 免费", short: "OCZ-F", tone: "oczf" },
+  kilo: { label: "Kilo", short: "Kilo", tone: "kl" },
   opendesign: { label: "OpenDesign", short: "OpenDesign", tone: "od" },
   kuku: { label: "KukuAI", short: "KukuAI", tone: "kk" },
   monkeycode: { label: "MonkeyCode", short: "MonkeyCode", tone: "mkc" },

@@ -29,7 +29,7 @@ import {
   openLink,
   ACT_LOGIN_START,
 } from "./auth-card.js";
-import { FAMILIES, API_KEY_ONLY, CUSTOM_FAMILIES, providerMeta } from "../data/channels.js";
+import { FAMILIES, API_KEY_ONLY, CUSTOM_FAMILIES, providerMeta, needsLoginCard, KEYLESS_PROVIDERS } from "../data/channels.js";
 import { esc } from "../dom.js";
 import { channelLogo } from "../channel-logos.js";
 
@@ -938,6 +938,15 @@ const BUILDERS = {
  */
 export function loginCardFor(provider, flow = {}) {
   if (CUSTOM_FAMILIES.has(provider)) return "";
+  // ★ 2026-11-22：免密钥渠道不显示登录卡（它们不需要任何用户操作）。
+  //
+  // ⚠️ 这里刻意**不**写成 `if (!needsLoginCard(provider)) return "";` ——
+  //   needsLoginCard 对「完全未知的 provider」返回 false（因为 !providerMeta），
+  //   套上去会把「未知渠道」也判成无卡，而本函数的约定是**查不到构造器就走
+  //   buildGeneric 兜底、不返回空**（见上方注释：return "" 会把「漏实现」
+  //   伪装成「该 provider 没登录流程」）。实测这条改动直接让 4 个测试红。
+  //   所以只显式排除已知的「无需操作」类别，未知渠道继续走 generic。
+  if (KEYLESS_PROVIDERS.has(provider)) return "";
   if (API_KEY_ONLY.has(provider)) return "";   // 由 importCard 负责
   const kind = KIND_BY_PROVIDER[provider] || "generic";
   const builder = BUILDERS[kind] || buildGeneric;
@@ -981,6 +990,7 @@ function withCardLogo(html, provider) {
 /** 该 provider 是否走 generic（用于验收：generic 也应该能渲染，不是漏实现） */
 export function cardKindOf(provider) {
   if (CUSTOM_FAMILIES.has(provider)) return "custom";
+  if (KEYLESS_PROVIDERS.has(provider)) return "keyless";
   if (API_KEY_ONLY.has(provider)) return "import";
   return KIND_BY_PROVIDER[provider] || "generic";
 }
@@ -991,7 +1001,8 @@ export function allLoginProviders() {
   for (const [fam, cfg] of Object.entries(FAMILIES)) {
     if (cfg.custom) continue;
     for (const ch of cfg.channels) {
-      if (API_KEY_ONLY.has(ch.provider)) continue;
+      // ★ 走 needsLoginCard 单一判据（同 loginCardFor），免除免密钥渠道
+      if (!needsLoginCard(ch.provider)) continue;
       out.push(ch.provider);
     }
   }

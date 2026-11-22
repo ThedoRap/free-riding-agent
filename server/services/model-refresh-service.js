@@ -33,6 +33,9 @@ const SUPPORTED = new Set([
   "codebuddy-intl",
   "cline-free",
   "cline-pass",
+  // 免密钥免费池（2026-11-22）：无账号、无 Key，清单直接拉
+  "kilo-free",
+  "opencode-zen-free",
   "catpaw",
   "autoclaw-cn",
   "autoclaw-global",
@@ -364,6 +367,73 @@ async function fetchClineModels(providerId) {
   return parseClineModels(json, providerId);
 }
 
+/**
+ * Kilo 免费池的模型清单（免密钥）。
+ *
+ * ── 只取 `isFree === true`
+ *   网关共 470 个模型，其中 13 个免费（2026-11-22 实测）。其余是付费 id，
+ *   无 Key 请求会 401/402 —— 进了目录就是「点开必报错」，所以必须在这里过滤。
+ *   这条过滤是**唯一**免费判据，不要挪到调用侧。
+ *
+ * ── 上游把免费池下掉时明确报错，不返回空目录
+ *   空目录会让整个渠道从模型页消失，用户会以为是我们的 bug。
+ */
+export async function fetchKiloModels(baseUrl = "https://ai-gateway.kilo.ai/api/v1/models") {
+  const res = await directFetch(baseUrl, {
+    headers: {
+      Accept: "application/json",
+      // 上游文档写明可选；带真值而不是伪装编辑器
+      "http-referer": "https://kilo.ai/",
+      "x-title": "free-riding-agent",
+    },
+    signal: AbortSignal.timeout(30_000),
+  });
+  const json = await res.json().catch(() => null);
+  if (!res.ok) throw new Error(`Kilo HTTP ${res.status}`);
+  const list = Array.isArray(json?.data) ? json.data : [];
+  const free = list.filter((m) => m && m.isFree === true && typeof m.id === "string" && m.id);
+  if (free.length === 0) {
+    throw new Error("Kilo 未返回任何 isFree 模型（上游可能已调整免费池或字段）");
+  }
+  return free.map((m) => {
+    const ctx = Number(m?.top_provider?.context_length);
+    return {
+      id: m.id,
+      name: String(m.name || m.id),
+      ...(Number.isFinite(ctx) && ctx > 0 ? { ctx } : {}),
+    };
+  });
+}
+
+/**
+ * OpenCode Zen **匿名免费车道**的模型清单（免密钥）。
+ *
+ * ── 与已有 fetchOpenCodeModels 的区别
+ *   已有那条打 `/zen/v1/models`（付费，需 Key）；这条打 `/inference/v1/models`
+ *   （匿名）。清单是同一份模型宇宙，但免费车道只服务带 `-free` 后缀的子集 ——
+ *   不按后缀过滤会让目录里出现一堆无 Key 必 401 的付费 id。
+ *
+ * ── 为什么按后缀而不是按字段
+ *   实测这份清单没有 isFree / pricing 字段。`-free` 后缀是唯一可用判据，
+ *   且与上游命名一致（deepseek-v4.1-flash-free / mimo-v2.6-flash-free …）。
+ */
+export async function fetchOpenCodeZenFreeModels(baseUrl = "https://opencode.ai/inference/v1/models") {
+  const res = await directFetch(baseUrl, {
+    headers: {
+      Accept: "application/json",
+      "User-Agent": "opencode/1.18.35",
+      "x-opencode-client": "cli",
+    },
+    signal: AbortSignal.timeout(30_000),
+  });
+  const json = await res.json().catch(() => null);
+  if (!res.ok) throw new Error(`OpenCode 免费车道 HTTP ${res.status}`);
+  const list = Array.isArray(json?.data) ? json.data : Array.isArray(json) ? json : [];
+  const free = list.filter((m) => m && typeof m.id === "string" && /-free$/.test(m.id));
+  if (free.length === 0) throw new Error("OpenCode 免费车道未返回任何 -free 模型");
+  return free.map((m) => ({ id: m.id, name: String(m.name || m.id) }));
+}
+
 export function parseTraeModels(json) {
   const list = Array.isArray(json?.config_info_list) ? json.config_info_list : [];
   // 上游 config 列表包含子 agent、摘要、自定义模型占位等内部配置；
@@ -459,6 +529,13 @@ export async function refreshProviderModels(providerId, { forceRates = false } =
   if (providerId === "cline-free" || providerId === "cline-pass") {
     // Cline 的模型目录是公开接口，不需要账号。
     models = await fetchClineModels(providerId);
+  } else if (providerId === "kilo-free") {
+    // ★ 免密钥渠道：**不能**走 tokenForAccount —— 那条路径会因为没有账号直接抛错。
+    //   免费池的清单是公开接口，与 cline-free 同类，但判据不同（isFree 字段）。
+    models = await fetchKiloModels();
+  } else if (providerId === "opencode-zen-free") {
+    // 同上：匿名免费车道清单，按 `-free` 后缀过滤。
+    models = await fetchOpenCodeZenFreeModels();
   } else {
     const { token, account } = await tokenForAccount(providerId);
     if (providerId === "codebuddy-cn" || providerId === "codebuddy-intl") {

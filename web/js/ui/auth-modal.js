@@ -19,7 +19,7 @@
  */
 
 import { esc } from "../dom.js";
-import { FAMILIES, providersOf, API_KEY_ONLY, CUSTOM_FAMILIES, providerMeta } from "../data/channels.js";
+import { FAMILIES, providersOf, API_KEY_ONLY, CUSTOM_FAMILIES, providerMeta, KEYLESS_PROVIDERS } from "../data/channels.js";
 import { loginCardFor, cardKindOf } from "../ui/auth-builders.js";
 import { importCard } from "../ui/auth-card.js";
 import { channelLogo } from "../channel-logos.js";
@@ -147,6 +147,32 @@ export function authModalHtml(family, provider, flow = {}, options = {}) {
     <p class="card__desc">自定义渠道是「渠道管理」，不属于添加账号流程</p>
   </div></header>
   <div class="card__body"><p class="muted tiny">新增/编辑自定义渠道请到左侧「账号 → 自定义渠道」页。</p></div>
+</article>`;
+  } else if (KEYLESS_PROVIDERS.has(active)) {
+    // ★ 2026-11-22 新增：免密钥渠道（Kilo 免费池 / OpenCode Zen 匿名车道）。
+    //
+    // 这类渠道**不需要任何用户操作**：没有登录、没有 Key、没有扫码。
+    // 账号记录由 cli/serve.js 的 ensureKeylessAccounts() 在启动时自动补。
+    // 所以弹层里既不能给登录卡（会渲染出「点击登录」按钮但点了没用），
+    // 也不能给导入卡（会引导用户去翻一个不存在的 Key）。
+    // 正确处置是**一张说明卡**：告诉他这个是开箱即用的，以及代价是什么。
+    //
+    // 隐私提示取自后端渠道常量（providerMeta.privacyNotice，2026-11-22 接到
+    // providerMeta 之前它是死字段）。
+    const meta = providerMeta(active);
+    // 提示文案的前端来源是 channels.js 的 notice 字段（后端 privacyNotice
+    // 同义，供 API 消费）。两处都写是刻意的：渲染不该等一次 API 往返。
+    const notice = meta?.notice || "";
+    card = `<article class="card card--auth" data-card-kind="keyless" data-provider="${esc(active)}">
+  <header class="card__head"><div class="card__titles">
+    <h3 class="card__title">${esc(meta?.familyLabel || active)}</h3>
+    <p class="card__desc">免密钥免费渠道 —— 开箱即用，无需登录或填写 Key</p>
+  </div></header>
+  <div class="card__body">
+    <p class="status-line status-line--ok">该渠道已自动就绪，直接在「模型」页选择即可使用。</p>
+    <p class="muted tiny">免费额度由上游公共网关提供，可能与其它用户共享，也可能随时收紧。遇到限流换个时间再试即可。</p>
+    ${notice ? `<p class="status-line status-line--warn">${esc(notice)}</p>` : ""}
+  </div>
 </article>`;
   } else if (API_KEY_ONLY.has(active)) {
     const meta = providerMeta(active);

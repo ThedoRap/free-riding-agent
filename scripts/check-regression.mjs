@@ -903,6 +903,161 @@ async function checkPureFunctions() {
         return out;
       },
     },
+    {
+      /**
+       * 免密钥渠道（2026-11-22 接入：Kilo 免费池 / OpenCode Zen 匿名车道）。
+       *
+       * ── 这三个渠道最容易静默坏掉的地方
+       *   ① 空 token 却发出 `Authorization: Bearer ` —— 上游虽不一定拒，
+       *      但那是把「没有凭据」伪装成「凭据为空」，属于协议层撒谎；
+       *   ② 免费池过滤失效：把付费 id 放进目录 → 用户点开必 401/402；
+       *      反过来把免费 id 全滤掉 → 渠道从模型页消失（用户以为是我们坏了）；
+       *   ③ 占位账号不幂等：每次启动多一条，账号页越堆越多。
+       *
+       * ── 断言方式
+       *   全部走真实模块做行为断言（不 grep 源码）：
+       *   真调 headersFor / keylessProviderIds / 真实清单解析函数（离线 fixture）。
+       */
+      id: "keyless", file: "accounts/keyless.js",
+      tests: async (m) => {
+        const out = [];
+        const providersMod = await import(`file://${join(ROOT, "accounts/providers.js").replace(/\\/g, "/")}`);
+
+        // ① 渠道必须登记为 keyless，且 headersFor 在空 token 下不发 Authorization
+        out.push(["两个免密钥渠道已登记", m.keylessProviderIds().length === 2]);
+        for (const pid of ["kilo-free", "opencode-zen-free"]) {
+          const provider = providersMod.getProvider(pid);
+          out.push([`${pid} 渠道存在`, Boolean(provider)]);
+          // ★ 走真实占位账号对象，而不是手工传空串 —— 后者测不出「自举把 token
+          //   填错了」这类真实缺陷（实测：占位账号带假 token 时，
+          //   headersFor(provider, "") 照样通过，但真实请求会发出 Bearer 假值）。
+          const account = m.buildKeylessAccount(pid);
+          out.push([`${pid} 占位账号凭据为空`, account?.token === ""]);
+          const headers = providersMod.headersFor(provider, account?.token ?? "", account?.meta ?? {});
+          out.push([`${pid} 空 token 不发 Authorization`, !("Authorization" in headers)]);
+        }
+
+        // ② 判据必须认渠道常量上的 keyless 标记（单一事实来源），不认硬编码 id
+        out.push(["isKeylessProvider 认 kilo-free", m.isKeylessProvider("kilo-free") === true]);
+        out.push(["isKeylessProvider 不误认普通渠道", m.isKeylessProvider("zcode-zai") === false]);
+
+        // ②b keylessProviderIds 必须**从渠道常量派生**，不能是硬编码清单。
+        //     2026-11-22 审查 M3 变异：把函数改成 return ["kilo-free","opencode-zen-free"]
+        //     时第一版护栏全绿 —— 抓不到。原因：硬编码清单与当前常量派生的结果**恰好相同**，
+        //     单纯比对两者永远分不出真假。
+        //
+        //   ★ 真正能分清的判据：往 PROVIDERS 里临时塞一个假 keyless 渠道，
+        //     看函数是否**立刻认得它**。硬编码实现必然不认。
+        //     这是行为断言，不是源码 grep —— 改注释骗不过它。
+        const FAKE_KEYLESS_ID = "__pure_keyless_probe__";
+        const hadFake = Object.prototype.hasOwnProperty.call(providersMod.PROVIDERS, FAKE_KEYLESS_ID);
+        providersMod.PROVIDERS[FAKE_KEYLESS_ID] = {
+          id: FAKE_KEYLESS_ID, label: "探针", family: "probe", channel: "probe", keyless: true,
+        };
+        let sawFake = false;
+        try {
+          sawFake = m.keylessProviderIds().includes(FAKE_KEYLESS_ID);
+        } finally {
+          if (!hadFake) delete providersMod.PROVIDERS[FAKE_KEYLESS_ID];
+        }
+        out.push(["keylessProviderIds 能认出新增的 keyless 渠道（非硬编码）", sawFake]);
+
+        // 反证：非 keyless 的渠道不能被认成 keyless（防「一律返回 true」）
+        const viaIsKeyless = m.isKeylessProvider("zcode-zai");
+        out.push(["新增判据副作用检查：普通渠道仍非 keyless", viaIsKeyless === false]);
+
+        // ③ 占位账号 id 固定（幂等去重依赖它）
+        out.push(["占位账号 id 固定且两渠道不同",
+          typeof m.KEYLESS_ACCOUNT_IDS["kilo-free"] === "string"
+          && m.KEYLESS_ACCOUNT_IDS["kilo-free"] !== m.KEYLESS_ACCOUNT_IDS["opencode-zen-free"]]);
+
+        // ④ 模型目录种子表必须只含免费 id（付费 id 混进来 = 点开必报错）
+        const kiloCatalog = await import(`file://${join(ROOT, "models/catalog/kilo-free.js").replace(/\\/g, "/")}`);
+        out.push(["Kilo 种子表非空", kiloCatalog.kiloFreeModels.length > 0]);
+        // ④b Kilo 种子表的每个 id 都必须真的在**上游免费集合**里。
+        //     2026-11-22 审查 M2 变异：把免费 id 换成付费 id `anthropic/claude-sonnet-4.5`，
+        //     第一版护栏只断言「非空」→ 全绿抓不到。后果：用户点付费模型 → 401/402。
+        //
+        //   ★ 不能用「id 是否带 :free/-free 后缀」做判据 —— 实测上游免费集合里
+        //     有一个 `stealth/glyph-cluster`，命名完全不带 free 标记（自己第一版
+        //     这么写时就被自己的断言抓到了）。Kilo 的唯一权威判据是 listing 的
+        //     `isFree` 字段，所以这里改成「与离线快照的上游免费集合双向比对」。
+        //     快照来源：2026-11-22 GET https://ai-gateway.kilo.ai/api/v1/models
+        //     的 data[].isFree === true（13 条）。
+        const KILO_UPSTREAM_FREE_SNAPSHOT = [
+          "kilo-auto/free",
+          "inclusionai/ling-3.2-flash:free",
+          "baidu/ernie-5.5-flash-preview:free",
+          "liquid/lfm-3-1.7b:free",
+          "particle-ai/particle-1:free",
+          "recursive/flint-v1.0:free",
+          "nvidia/nemotron-3.5-super-vl:free",
+          "nvidia/nemotron-3.5-lightning:free",
+          "nvidia/nemotron-3-ultra-550b-a55b:free",
+          "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+          "openrouter/free",
+          "reflection/beam-free",
+          "stealth/glyph-cluster",
+        ];
+        const catalogIds = kiloCatalog.kiloFreeModels.map((model) => model.id);
+        const paidInCatalog = catalogIds.filter((id) => !KILO_UPSTREAM_FREE_SNAPSHOT.includes(id));
+        out.push(["Kilo 种子表不含付费 id", paidInCatalog.length === 0]);
+        // ④c 反向：快照里有的免费 id，种子表不能静默丢掉。
+        //     2026-11-22 第二轮审查 N6 变异：把种子表从 13 条删到 7 条（留下的全是
+        //     合法免费 id），护栏**全绿穿过** —— 因为当时只有「目录 ⊆ 快照」一个方向。
+        //     注释却写着「双向比对」，属虚报护栏能力。这里补上反向断言，让注释成真。
+        const missingFromCatalog = KILO_UPSTREAM_FREE_SNAPSHOT.filter((id) => !catalogIds.includes(id));
+        out.push(["Kilo 种子表未漏掉免费模型（双向比对）", missingFromCatalog.length === 0]);
+        const zenCatalog = await import(`file://${join(ROOT, "models/catalog/opencode-zen-free.js").replace(/\\/g, "/")}`);
+        out.push(["Zen 免费种子表全部带 -free 后缀",
+          zenCatalog.opencodeZenFreeModels.every((model) => /-free$/.test(model.id))]);
+
+        // ⑤ 目录已注册进 PROVIDER_MODELS（否则用户开完账号看不到模型）
+        const catalogMod = await import(`file://${join(ROOT, "models/catalog.js").replace(/\\/g, "/")}`);
+        out.push(["kilo-free 已注册模型表", Array.isArray(catalogMod.PROVIDER_MODELS["kilo-free"])]);
+        out.push(["opencode-zen-free 已注册模型表", Array.isArray(catalogMod.PROVIDER_MODELS["opencode-zen-free"])]);
+
+        // ⑥ catalogForApi 必须能看到这两个渠道（2026-11-22 审查 P0-1 的回归锁）。
+        //    这是**最致命**的一类失败：占位账号建了、请求也能打通，但 FAMILIES
+        //    没登记 → 模型页与 /api/models 永远不输出，用户在面板上根本看不到。
+        //    端到端实测过：修好前 GET /api/models 返回 providers:[] total:0。
+        const apiCatalog = catalogMod.catalogForApi({
+          activeProviders: new Set(["kilo-free", "opencode-zen-free"]),
+        });
+        const apiFamilyIds = apiCatalog.providers.map((provider) => provider.id);
+        out.push(["模型页能看到 kilo 渠道", apiFamilyIds.includes("kilo")]);
+        out.push(["模型页能看到 opencode-zen-free 渠道", apiFamilyIds.includes("opencode-zen-free")]);
+        const kiloSection = apiCatalog.providers.find((provider) => provider.id === "kilo");
+        out.push(["kilo 渠道带出模型", (kiloSection?.models?.length ?? 0) > 0]);
+
+        // ⑦ 三处 family 声明必须一致（2026-11-22 第二轮审查 P1-7 的回归锁）。
+        //    第一版 zen-free 的渠道常量写 family:"opencode"，而 catalog FAMILIES 与
+        //   前端 channels.js 都是 "opencode-zen-free" —— 实测后果是
+        //    `/api/accounts` 把它归进「OpenCode」家族，与模型页的独立分区矛盾，
+        //    同一渠道在两张页面上属于不同家族。
+        //    这里直接读三个真实来源比对，任何一处漂移都会红。
+        const channelsFront = await import(`file://${join(ROOT, "web/js/data/channels.js").replace(/\\/g, "/")}`);
+        for (const pid of ["kilo-free", "opencode-zen-free"]) {
+          const providerConst = providersMod.getProvider(pid);
+          const catalogFamily = apiCatalog.providers.find((p) => p.id === providerConst?.family);
+          const frontEntry = channelsFront.PROVIDERS.find((p) => p.provider === pid);
+          out.push([`${pid} 渠道常量的 family 在 catalog 里存在`, Boolean(catalogFamily)]);
+          out.push([`${pid} 前后端 family 一致`, frontEntry?.family === providerConst?.family]);
+        }
+
+        // ⑧ 隐私/额度提示前后端必须逐字一致（同源双份维护必然漂移，锁住它）。
+        //    实测：第一版 Zen 前端多「返回」「（不是账号失效）」字样，语义没变但
+        //    已经证明双份维护会散。这条断言让「改一处忘另一处」立刻变红。
+        for (const pid of ["kilo-free", "opencode-zen-free"]) {
+          const providerConst = providersMod.getProvider(pid);
+          const backendText = providerConst?.privacyNotice || providerConst?.quotaNotice || "";
+          const frontText = channelsFront.PROVIDERS.find((p) => p.provider === pid)?.notice || "";
+          out.push([`${pid} 提示文案前后端一致`, backendText === frontText]);
+        }
+
+        return out;
+      },
+    },
   ];
 
   for (const spec of specs) {
@@ -963,6 +1118,7 @@ if (LIST_MODE) {
   console.log("  pure:custom-icon 纯函数 custom-icon（7 条，图标 data URL 白名单/大小上限）");
   console.log("  pure:credit-stats 纯函数 credit-stats（12 条，积分/token 分组 + 多账号差分）");
   console.log("  pure:credit-gate 纯函数 credit-gate（6 条，非积分单位不得进统计）");
+  console.log("  pure:keyless   纯函数 keyless（14 条，免密钥渠道登记 / 空凭据不发 Authorization / 免费目录过滤）");
   console.log("  pure:purge     纯函数 purge（26 条，两档分层 + 9 类反拒绝辨析 / boost 段数与内容幂等 / 去重含抗漂移 / 数组不膨胀 / 注入层不被自削）");
   console.log("\n--browser 档（需 preview server + Chrome，不进 CI）：");
   for (const [id, name] of BROWSER_CHECKS) console.log(`  ${id.padEnd(14)} ${name}`);

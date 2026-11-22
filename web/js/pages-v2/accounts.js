@@ -38,7 +38,7 @@ import { apiGet, apiPost, apiPut, apiDelete, errorMessage } from "../core/api.js
 import { esc } from "../dom.js";
 import { icon } from "../icons.js";
 import { toast } from "../toast.js";
-import { FAMILIES, PROVIDERS, providerMeta, CUSTOM_FAMILIES, needsLoginCard } from "../data/channels.js";
+import { FAMILIES, PROVIDERS, providerMeta, CUSTOM_FAMILIES, needsLoginCard, KEYLESS_PROVIDERS } from "../data/channels.js";
 import { channelLogo } from "../channel-logos.js";
 import { groupQuotaRows } from "../quota-group.js";
 import { quotaRemainPercent, fmtCredit, emptyState } from "../ui.js";
@@ -384,8 +384,15 @@ async function handleRelogin(id) {
   const provider = a.provider;
   const fam = familyOf(a);
   if (!needsLoginCard(provider)) {
-    // 防御：只支持「粘贴凭据导入」的渠道没有登录卡，重登无意义 → 如实提示，不静默
-    toast.info("该渠道只支持粘贴凭据导入，没有可重走的登录流程；请用「编辑」旁的导入卡或重新添加账号");
+    // 防御：没有登录卡的渠道重登无意义 → 如实提示，不静默。
+    // ★ 2026-11-22：免密钥渠道（Kilo / Zen 免费）也走到这里，但它们的正确说法
+    //   不是「粘贴凭据导入」—— 它们**根本不需要凭据**。两句混用会让用户
+    //   去翻一个根本不存在的 Key。
+    toast.info(
+      KEYLESS_PROVIDERS.has(provider)
+        ? "该渠道是免密钥免费池，不需要登录或凭据，开箱即用"
+        : "该渠道只支持粘贴凭据导入，没有可重走的登录流程；请用「编辑」旁的导入卡或重新添加账号"
+    );
     return;
   }
 

@@ -81,6 +81,21 @@ export const PROVIDERS = [
   { family: "ollama", familyLabel: "Ollama", provider: "ollama", label: "Cloud" },
   { family: "opencode", familyLabel: "OpenCode", provider: "opencode-zen", label: "Zen" },
   { family: "opencode", familyLabel: "OpenCode", provider: "opencode-go", label: "Go" },
+  // ★ 2026-11-22 新增免密钥渠道：无账号、无 Key、无登录（无需登录卡）。
+  //   family 与后端 models/catalog.js 的 FAMILIES 保持一致：
+  //   opencode-zen-free 独立成家族（与 opencode 有 2 个同名免费 id，合并会混淆额度池），
+  //   kilo 是新家族。
+  //   notice 是**前端展示文案**（账号卡/弹层要显示），与后端渠道常量的
+  //   privacyNotice/quotaNotice 同义；后端那份供 API 消费，这份供渲染。
+  //   两处都写是刻意的：前端不该为了显示一句提示去等一次 API 往返。
+  {
+    family: "opencode-zen-free", familyLabel: "OpenCode Zen 免费", provider: "opencode-zen-free", label: "Free",
+    notice: "免费额度按出口 IP 计算，429 表示该出口的窗口已满：换中继/代理或等待窗口刷新即可恢复。",
+  },
+  {
+    family: "kilo", familyLabel: "Kilo", provider: "kilo-free", label: "Free",
+    notice: "Kilo 免费池由上游公共网关提供，prompt 可能被记录用于改进其服务。请勿发送敏感内容。",
+  },
   { family: "opendesign", familyLabel: "OpenDesign", provider: "opendesign", label: "Cloud" },
   { family: "commandcode", familyLabel: "Command Code", provider: "commandcode", label: "Command Code" },
   { family: "custom", familyLabel: "自定义渠道", provider: "custom", label: "Custom" },
@@ -107,7 +122,23 @@ export const API_KEY_ONLY = new Set([
 /** 渠道 CRUD（不是「添加账号」，是「渠道管理」）*/
 export const CUSTOM_FAMILIES = new Set(["custom"]);
 
-/** 42 provider 的 id 清单（顺序即声明顺序，用于遍历/校验） */
+/**
+ * 免密钥渠道：无账号、无 Key、无登录，**不需要任何用户操作**就能用。
+ *
+ * ★ 2026-11-22 新增（与 accounts/providers/*.js 的 `keyless: true` 对齐）。
+ *
+ * 为什么单开一个集合而不是塞进 API_KEY_ONLY：
+ *   API_KEY_ONLY 的语义是「要粘贴 API Key」（ollama / opendesign / commandcode…），
+ *   卡面文案是「填入 Key」。免密钥渠道连 Key 都不要 —— 归进去会让用户以为
+ *   要去找一个根本不存在的 Key。两者在 UI 上的正确处置都是「不显示登录卡」，
+ *   但**原因不同**，混用会让下一处改动的语义判断出错。
+ *
+ * 增删渠道时与后端 `keylessProviderIds()` 保持同步：后端靠渠道常量派生，
+ * 前端靠这份清单；pure:keyless 护栏会校验后端一侧，前端这条由渠道页验收覆盖。
+ */
+export const KEYLESS_PROVIDERS = new Set(["kilo-free", "opencode-zen-free"]);
+
+/** 44 provider 的 id 清单（顺序即声明顺序，用于遍历/校验） */
 export const PROVIDER_IDS = PROVIDERS.map((p) => p.provider);
 
 /**
@@ -151,6 +182,7 @@ export function providersOf(family) {
  */
 export function needsLoginCard(provider) {
   if (CUSTOM_FAMILIES.has(provider)) return false;
+  if (KEYLESS_PROVIDERS.has(provider)) return false; // 免密钥：无需任何操作
   if (!providerMeta(provider)) return false;
   return !API_KEY_ONLY.has(provider);
 }

@@ -40,6 +40,9 @@ const IMAGE = {
   cline: "cline.png",
   autoclaw: "autoclaw.png",
   opencode: "opencode-go.png",
+  // ★ 2026-11-22：免密钥的 Zen 车道复用 OpenCode 的 logo —— 同为 opencode.ai
+  //   的端点，伪造另一个 logo 会让用户以为那是另一家公司。
+  "opencode-zen-free": "opencode-go.png",
   // OpenDesign 官方 logo（r.open-design.ai 下载的 SVG，单色 #202020 → 走 mask 跟随品牌色）
   opendesign: "opendesign.svg",
   kuku: "kuku.png",
@@ -94,6 +97,11 @@ const BRAND = {
   dumate: "#fbbf24",
   doubao: "#1664ff",
   opencode: "#94a3b8",
+  // 免密钥 Zen：同品牌色（同一家的端点）
+  "opencode-zen-free": "#94a3b8",
+  // Kilo：官方主色是深蓝绿系，取一个与其站点接近的值（没有官方 logo 素材，
+  // 走 GLYPH 的几何图形兜底，颜色只用于着色）
+  kilo: "#0ea5a4",
   opendesign: "#7c8cf8",
   kuku: "#60a5fa",
   monkeycode: "#a3e635",
