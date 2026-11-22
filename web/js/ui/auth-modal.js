@@ -22,6 +22,9 @@ import { esc } from "../dom.js";
 import { FAMILIES, providersOf, API_KEY_ONLY, CUSTOM_FAMILIES, providerMeta, KEYLESS_PROVIDERS } from "../data/channels.js";
 import { loginCardFor, cardKindOf } from "../ui/auth-builders.js";
 import { importCard } from "../ui/auth-card.js";
+// ★ 2026-11-22：免密钥卡也要能选「出网通道」（用户报「不能加中继」，
+//   实际是这张说明卡没有入口 —— 白名单与调度层本来就支持）。
+import { relayRowHtml } from "../components/login-ui.js";
 import { channelLogo } from "../channel-logos.js";
 
 /**
@@ -163,6 +166,23 @@ export function authModalHtml(family, provider, flow = {}, options = {}) {
     // 提示文案的前端来源是 channels.js 的 notice 字段（后端 privacyNotice
     // 同义，供 API 消费）。两处都写是刻意的：渲染不该等一次 API 往返。
     const notice = meta?.notice || "";
+    /**
+     * 出网通道（中继）。
+     *
+     * ★ 2026-11-22 用户报「OpenCode Zen 免费渠道和 Kilo 不能加中继？」——
+     *   实测确认：这类渠道**本来就能走中继**（`ai-gateway.kilo.ai` 与
+     *   `opencode.ai` 都已在三份白名单里，且不在 RELAY_UNSUPPORTED_PROVIDERS），
+     *   但弹层这张说明卡**没有任何中继入口**，账号页虽有「出网通道」编辑器
+     *   却不明显 → 用户以为不能加。
+     *
+     *   这里给两层指引：
+     *   ① 卡上直接放选择器（改完立即 PUT 到占位账号，无需重新登录）；
+     *   ② 附一句「也可在账号页编辑」，因为那条路径对多账号更顺手。
+     *
+     * 为什么不复用 loginShell 的 relayRow：这张卡不是 loginShell 渲染的
+     * （它是纯说明卡，没有登录动作），直接复用 relaySelectHtml 更准确。
+     */
+    const relayControl = relayRowHtml("keyless-relay-select");
     card = `<article class="card card--auth" data-card-kind="keyless" data-provider="${esc(active)}">
   <header class="card__head"><div class="card__titles">
     <h3 class="card__title">${esc(meta?.familyLabel || active)}</h3>
@@ -172,6 +192,12 @@ export function authModalHtml(family, provider, flow = {}, options = {}) {
     <p class="status-line status-line--ok">该渠道已自动就绪，直接在「模型」页选择即可使用。</p>
     <p class="muted tiny">免费额度由上游公共网关提供，可能与其它用户共享，也可能随时收紧。遇到限流换个时间再试即可。</p>
     ${notice ? `<p class="status-line status-line--warn">${esc(notice)}</p>` : ""}
+    <div class="form-row" style="margin-top:12px">
+      <label>出网通道</label>
+      ${relayControl}
+      <p class="muted tiny" style="margin-top:6px">上游在墙外或想换出口 IP 时选中继；也可以到「账号」页点该账号的「编辑」修改。</p>
+    </div>
+    <button type="button" class="btn btn-block btn-sm" data-act="keyless-relay-save" data-provider="${esc(active)}">保存出网通道</button>
   </div>
 </article>`;
   } else if (API_KEY_ONLY.has(active)) {

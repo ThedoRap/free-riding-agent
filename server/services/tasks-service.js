@@ -374,6 +374,23 @@ async function runTasksForAccountScoped(account, { tasks = null, trigger = "manu
     if (!wanted || wanted.has("kukuCheckin")) {
       result.tasks.kukuCheckin = await runTask("kukuCheckin", () => kukuCheckinTask(token));
     }
+  } else if (family === "lobsterai") {
+    // ★ 2026-11-22 新增：LobsterAI 每日签到（三步链 slot → context → check_in）。
+    //   结果状态要如实区分：claimed / already / inactive / failed ——
+    //   「今天已领」与「真出错」不能混为一谈，否则排障时会误判。
+    if (!wanted || wanted.has("lobsteraiCheckin")) {
+      result.tasks.lobsteraiCheckin = await runTask("lobsteraiCheckin", async () => {
+        const { claimLobsteraiCheckin } = await import("../../gateway/lobsterai.js");
+        const { directFetch } = await import("../../net/direct-fetch.js");
+        const out = await claimLobsteraiCheckin(token, directFetch);
+        if (out.status === "failed") throw new Error(out.message || "签到失败");
+        return {
+          status: out.status,
+          message: out.message,
+          ...(out.credits !== undefined ? { points: out.credits } : {}),
+        };
+      });
+    }
   } else if (family === "codearts") {
     if (!wanted || wanted.has("codeartsWelfare")) {
       result.tasks.codeartsWelfare = await runTask("codeartsWelfare", () =>

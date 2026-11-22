@@ -1223,10 +1223,73 @@ async function checkPureFunctions() {
         out.push(["AutoClaw 初始化官方滑块", /initAliyunCaptcha/.test(aclCompSrc)]);
         out.push(["AutoClaw 保留手工降级路径", /startAutoclawOauthManual/.test(aclCompSrc)]);
 
+        // ⑥c7 滑块必须在**渲染后** init，不能在点击处理器里 init
+        //      （用户实测「请在弹窗中完成滑块验证…然后不弹」的根因：
+        //       SDK 的 popup 模式自己接管 button 点击；在点击处理器里才 init，
+        //       那一次点击已被消费 → 永远不弹窗）。
+        //      这里断言存在 primeAutoclawCaptcha 且它被 wire 的渲染路径调用。
+        out.push(["存在渲染后挂载滑块的函数", /export async function primeAutoclawCaptcha/.test(aclCompSrc)]);
+        // ★ 幂等必须按**元素**判（用户实测「弹出立马消失」的根因是重复 init）。
+        //   全局布尔会挡住重绘后的正常重新 init；没有幂等则会重建弹窗。
+        out.push(["滑块 init 按元素幂等（WeakSet）", /new WeakSet\(\)/.test(aclCompSrc) && /primedButtons\.has\(/.test(aclCompSrc)]);
+        // ★★ region 必须传给 SDK。缺它时 SDK 仍会建出弹窗 DOM 但把 class 停在
+        //    内建的 aliyunCaptcha-hidden（display:none）—— 用户看到「点了没反应 / 一闪而过」。
+        //    浏览器实测：缺 region → hidden；带 region:"ga" → mask-show。
+        //    这条是本轮最贵的一个 bug，必须有断言卡住。
+        out.push(["滑块 init 传了 region", /region:\s*cfg\.region/.test(aclCompSrc)]);
+        // 后端 config 必须真的返回 region（只返回 sceneId/prefix 不够）
+        const aclGwSrc = readFileSync(join(ROOT, "gateway/autoclaw.js"), "utf8");
+        out.push(["config 返回 region 字段", /region:\s*String\(data\?\.region/.test(aclGwSrc)]);
+        // ★ 点击处理器里**不许**再调 prime —— 那正是重复 init 的来源。
+        //   判据：startAutoclawOauth 函数体内不出现 primeAutoclawCaptcha( 调用。
+        const startFn = aclCompSrc.slice(
+          aclCompSrc.indexOf("export async function startAutoclawOauth("),
+          aclCompSrc.indexOf("export async function startAutoclawOauthManual("),
+        );
+        out.push(["点击处理器内不再调 prime（防重复 init）",
+          startFn.length > 0 && !/primeAutoclawCaptcha\s*\(/.test(startFn)]);
+        const wireSrc = readFileSync(join(ROOT, "web/js/ui/auth-modal-wire.js"), "utf8");
+        // ★ 首次渲染与重绘**都必须**调 prime。
+        //   实测踩过：只接重绘路径 → 弹层打开后按钮在、容器在，但 mask=0
+        //   （SDK 从未 init），点了一动不动。
+        out.push(["wire 有 primeCaptchaIfNeeded 定义", /function primeCaptchaIfNeeded/.test(wireSrc)]);
+        const renderAuthBodySrc = wireSrc.slice(
+          wireSrc.indexOf("function renderAuthBody("),
+          wireSrc.indexOf("function primeCaptchaIfNeeded("),
+        );
+        out.push(["首次渲染（renderAuthBody）也调 prime", /primeCaptchaIfNeeded\(provider\)/.test(renderAuthBodySrc)]);
+        out.push(["重绘路径也调 prime", /primeCaptchaIfNeeded\(modalState\.provider\)/.test(wireSrc)]);
+        const buildSrc = readFileSync(join(ROOT, "web/js/ui/auth-builders.js"), "utf8");
+        out.push(["卡片主按钮带 SDK 挂载 id", /id="acl-captcha-btn"/.test(buildSrc)]);
+        out.push(["卡片有滑块元素容器", /id="acl-captcha-element"/.test(buildSrc)]);
+
+        // ⑥c8 签到三步链必须存在且注册进每日任务
+        //      （每日 100 积分带 expiresAt 会过期，不签到 = 额度只出不进）
+        out.push(["签到主函数存在", typeof m.claimLobsteraiCheckin === "function"]);
+        out.push(["槽位查询存在", typeof m.fetchLobsteraiActivitySlot === "function"]);
+        out.push(["上下文查询存在", typeof m.fetchLobsteraiActivityContext === "function"]);
+        const taskDefSrc = readFileSync(join(ROOT, "server/services/task-definitions.js"), "utf8");
+        out.push(["签到已注册每日任务", /lobsteraiCheckin/.test(taskDefSrc)]);
+        const tasksSvcSrc = readFileSync(join(ROOT, "server/services/tasks-service.js"), "utf8");
+        out.push(["tasks-service 有 lobsterai 分支", /family === "lobsterai"/.test(tasksSvcSrc)]);
+
+        // ⑥c9 签到槽位必须发三个固定 query（照抄官方客户端观测值，改了就取不到活动）
+        let seenUrl = "";
+        const slotFetch = async (url) => {
+          seenUrl = String(url);
+          return { ok: true, status: 200, json: async () => ({ code: 0, message: "ok", data: { slotState: "available", activityCode: "a1", configRevision: 3 } }) };
+        };
+        await m.fetchLobsteraiActivitySlot("tok", slotFetch, "2026.11.20").catch(() => {});
+        out.push(["槽位查询带 placement", /placement=desktop_sidebar/.test(seenUrl)]);
+        out.push(["槽位查询带 platform=win32", /platform=win32/.test(seenUrl)]);
+        out.push(["槽位查询带 containerApiVersion", /containerApiVersion=2/.test(seenUrl)]);
+
         // ⑥d 中继白名单必须包含三个 youdao 域名（审查 P1-5：漏加时绑中继的部署
         //     聊天全 400 invalid target、续期永远失败）
         const policySrc = readFileSync(join(ROOT, "templates/target-policy.js"), "utf8");
-        for (const host of ["lobsterai-server.youdao.com", "lobsterai.youdao.com", "api-overmind.youdao.com"]) {
+        // ★ kilo 免费池也要在白名单里（用户报「Kilo 不能加中继」——
+        //   实际是漏加白名单，绑中继的部署聊天全 400 invalid target）
+        for (const host of ["lobsterai-server.youdao.com", "lobsterai.youdao.com", "api-overmind.youdao.com", "ai-gateway.kilo.ai", "opencode.ai"]) {
           out.push([`中继白名单含 ${host}`, policySrc.includes(host)]);
         }
         const vpsRelaySrc = readFileSync(join(ROOT, "templates/vps-relay.py"), "utf8");

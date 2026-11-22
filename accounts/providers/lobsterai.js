@@ -48,7 +48,22 @@ export const lobsterai = {
     models: "/api/models/available",
     chat: "/api/proxy/v1/chat/completions",
     profile: "/api/user/profile-summary",
+    // ★ 签到三步链（2026-11-22 补，见 gateway/lobsterai.js::claimLobsteraiCheckin）
+    activitySlot: "/api/client-activities/slot",
+    activityContext: "/api/client-activities",
   },
+  /**
+   * 签到槽位查询的三个固定 query 参数。
+   *
+   * **照抄官方客户端观测值**（参考实现 sigin.py:52-53 记录）：
+   *   · placement=desktop_sidebar —— 声明「桌面端侧边栏」这个投放位
+   *   · containerApiVersion=2 —— 容器协议版本
+   *   · platform=win32 —— **伪装客户端形态**，即使服务跑在 macOS/Linux 也照发
+   *     win32。它与运行环境无关，改了可能拿不到活动（宁可照抄）。
+   */
+  slotPlacement: "desktop_sidebar",
+  slotContainerApiVersion: "2",
+  slotPlatform: "win32",
   apiBase: "https://lobsterai-server.youdao.com",
   portalBase: "https://lobsterai.youdao.com",
   callbackPath: "/auth/callback",

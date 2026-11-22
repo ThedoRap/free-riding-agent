@@ -29,6 +29,10 @@ export const TASK_DEFINITIONS = [
   { key: "teleagentCheckin", label: "TeleAgent 每日签到", providers: ["teleagent"], family: "teleagent", familyLabel: "TeleAgent", defaultTime: "01:00" },
   { key: "autoclawCheckin", label: "AutoClaw 每日签到", providers: ["autoclaw-cn", "autoclaw-global"], family: "autoclaw", familyLabel: "AutoClaw", defaultTime: "01:05" },
   { key: "kukuCheckin", label: "KukuAI 每日积分", providers: ["kuku"], family: "kuku", familyLabel: "KukuAI", defaultTime: "01:10" },
+  // ★ 2026-11-22 新增：LobsterAI（有道）每日签到。
+  //   每日登录奖励发 100 积分且带 expiresAt **会过期** —— 不签到等于额度只出不进。
+  //   协议是三步链 slot → context → check_in（见 gateway/lobsterai.js）。
+  { key: "lobsteraiCheckin", label: "LobsterAI 每日签到", providers: ["lobsterai"], family: "lobsterai", familyLabel: "LobsterAI（有道）", defaultTime: "01:15" },
   // Loomy 没有独立签到接口：它的「每日赠送积分」由
   // `POST {integration}/api/v1/points/first-login` 刷新（客户端每次登录后都调）。
   // 接进定时任务后，长期不登录的账号也能每天续上赠送积分。

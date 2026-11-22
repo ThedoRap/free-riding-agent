@@ -2549,6 +2549,18 @@ button.is-primary { background: var(--color-accent); border-color: var(--color-a
 .disclosure-panel:not([open]) > *:not(summary) {
   display: none !important;
 }
+/* .form-details 是 auth-builders 里「验证码组件加载失败？手工填写参数」
+   那个降级折叠块（2026-11-22 AutoClaw 内嵌滑块时加的）。
+   同一条不变量：每个 details 类都必须有自己的 :not([open]) 规则 ——
+   缺了 UA 收起规则会被作者样式覆盖，表现为「视觉收起但几何仍占位」，
+   正是「details 折叠点不开」那一类事故。 */
+.form-details:not([open]) > *:not(summary) {
+  display: none !important;
+}
+.form-details > summary {
+  cursor: pointer;
+  list-style: none;
+}
 .lab-adv > summary {
   cursor: pointer;
   list-style: none;

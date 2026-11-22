@@ -43,7 +43,9 @@ export const ALLOWED_TARGET_HOSTS = [
   "api.kimi.com",                 // KimiCode（/coding/v1/messages）
   "agent-gw.kimi.com",            // KimiWork 模型网关
   "api.cline.bot",                // Cline Free / Pass
-  "opencode.ai",                  // OpenCode Zen / Go
+  "opencode.ai",                  // OpenCode Zen / Go（含免密钥的 /inference 车道）
+  // ★ 2026-11-22：Kilo 免费池（免密钥）。漏加时绑中继的部署聊天全 400 invalid target。
+  "ai-gateway.kilo.ai",           // Kilo 免费池（模型清单 + 聊天）
   "ollama.com",                   // Ollama Cloud
   "open.bigmodel.cn",             // ZCode BigModel
   "api.z.ai",                     // ZCode Z.AI

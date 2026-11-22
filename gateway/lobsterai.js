@@ -561,20 +561,127 @@ export const lobsteraiFallbackModels = [
 ];
 
 // ─────────────────────────────────────────────────────────────────────
-// TODO（2026-11-22，第二轮审查 P1-6）：签到功能尚未移植
+// 每日签到（2026-11-22 补，原 TODO 项已实现）
 //
-// 参考实现有完整的签到三步链（`lobsterai-credits.ts` 393 行 + `auto-checkin.ts`）：
-//   slot → context → check_in
-// 本仓对每个积分型渠道都有每日签到任务惯例（见 server/services/task-definitions.js：
-// codebuddy / minimax / trae / qoder / dumate / teleagent / autoclaw 都有）。
+// 三步链（对齐参考实现 lobsterai-credits.ts / sigin.py:51-67）：
+//   ① GET  /api/client-activities/slot?placement=…&clientVersion=…
+//   ② GET  /api/client-activities/{activityCode}/context?configRevision=…
+//   ③ POST /api/client-activities/{activityCode}/actions/check_in
 //
-// 为什么重要：LobsterAI 的每日登录奖励发 **100 积分**，且每笔带 `expiresAt`
-// **会过期**。不签到 = 额度只出不进，对这个「白嫖」定位的网关是实质缺口。
+// 为什么必须做：每日登录奖励发 100 积分且**带 expiresAt 会过期**，
+// 不签到等于额度只出不进。
 //
-// 为什么延后（而非漏做）：与 AutoClaw 验证码修复一起做改动量过大，且签到不
-// 在聊天/续期主链路上（不影响已有功能）。README 的签到清单本来就不含 lobsterai，
-// 承诺层面自洽。
-//
-// 做的时候要：① 在上面 endpoints 里加签到三个端点；② 在 task-definitions.js
-// 注册每日任务；③ 在 pure:lobsterai 加行为断言。
+// 判定顺序刻意把「业务正常状态」与「真失败」分开（照参考实现）：
+//   slot 失败 → failed；slotState !== "available" → inactive；
+//   context 失败 → failed；claimedToday → already-claimed；
+//   actions 不含 check_in → inactive；check_in 失败 → failed；成功 → claimed。
+// 这样 UI 才能区分「今天已经领过了」（不用管）与「出错了」（要排查）。
 // ─────────────────────────────────────────────────────────────────────
+
+/**
+ * 查签到槽位。
+ * @returns {Promise<{slotState:string, activityCode:string, configRevision:number}|null>}
+ */
+export async function fetchLobsteraiActivitySlot(token, fetchFn, clientVersion = "") {
+  const cfg = CFG();
+  const version = clientVersion || await lobsteraiClientVersion(fetchFn);
+  const query = new URLSearchParams({
+    placement: cfg.slotPlacement,
+    clientVersion: version,
+    containerApiVersion: cfg.slotContainerApiVersion,
+    platform: cfg.slotPlatform,
+  });
+  const res = await fetchFn(`${cfg.apiBase}${cfg.endpoints.activitySlot}?${query.toString()}`, {
+    method: "GET",
+    headers: { ...lobsteraiHeaders(cfg, token, version), Accept: "application/json" },
+    signal: AbortSignal.timeout(cfg.requestTimeoutMs || TIMEOUT),
+  });
+  const json = await res.json().catch(() => null);
+  const envelope = parseLobsteraiEnvelope(json);
+  if (!envelope.ok) return null;
+  const data = envelope.data;
+  return {
+    slotState: str(data, "slotState"),
+    activityCode: str(data, "activityCode"),
+    configRevision: Number(data.configRevision) || 0,
+  };
+}
+
+/**
+ * 查活动上下文（是否今天已领、有哪些可用动作）。
+ * @returns {Promise<{claimedToday:boolean, actions:string[]}|null>}
+ */
+export async function fetchLobsteraiActivityContext(token, slot, fetchFn, clientVersion = "") {
+  const cfg = CFG();
+  const version = clientVersion || await lobsteraiClientVersion(fetchFn);
+  const query = new URLSearchParams({ configRevision: String(slot.configRevision) });
+  const url = `${cfg.apiBase}${cfg.endpoints.activityContext}/${encodeURIComponent(slot.activityCode)}/context?${query.toString()}`;
+  const res = await fetchFn(url, {
+    method: "GET",
+    headers: { ...lobsteraiHeaders(cfg, token, version), Accept: "application/json" },
+    signal: AbortSignal.timeout(cfg.requestTimeoutMs || TIMEOUT),
+  });
+  const json = await res.json().catch(() => null);
+  const envelope = parseLobsteraiEnvelope(json);
+  if (!envelope.ok) return null;
+  const data = envelope.data;
+  const actions = Array.isArray(data.actions) ? data.actions.map((a) => String(a)) : [];
+  return { claimedToday: data.claimedToday === true, actions };
+}
+
+/**
+ * 领每日签到，返回结构化结果。
+ *
+ * @returns {Promise<{status:"claimed"|"already"|"inactive"|"failed", credits?:number, message:string}>}
+ *   · claimed   —— 领到了（credits 为本次发放量）
+ *   · already   —— 今天已领过
+ *   · inactive  —— 活动不在可签到状态（未开始/已结束/无资格）
+ *   · failed    —— 真出错（要排查）
+ */
+export async function claimLobsteraiCheckin(token, fetchFn) {
+  const cfg = CFG();
+  const version = await lobsteraiClientVersion(fetchFn);
+
+  const slot = await fetchLobsteraiActivitySlot(token, fetchFn, version);
+  if (!slot) return { status: "failed", message: "活动槽位查询失败" };
+  if (slot.slotState !== "available" || !slot.activityCode) {
+    return { status: "inactive", message: `无可用活动（slotState=${slot.slotState || "空"}）` };
+  }
+
+  const context = await fetchLobsteraiActivityContext(token, slot, fetchFn, version);
+  if (!context) return { status: "failed", message: "活动上下文查询失败" };
+  if (context.claimedToday) return { status: "already", message: "今天已签到" };
+  if (!context.actions.includes("check_in")) {
+    return { status: "inactive", message: "当前不可签到" };
+  }
+
+  const url = `${cfg.apiBase}${cfg.endpoints.activityContext}/${encodeURIComponent(slot.activityCode)}/actions/check_in`;
+  let res;
+  try {
+    res = await fetchFn(url, {
+      method: "POST",
+      headers: lobsteraiHeaders(cfg, token, version),
+      body: JSON.stringify({
+        configRevision: slot.configRevision,
+        // 客户端幂等键（对齐 sigin.py:63 的 uuid4）：服务端据此去重。
+        idempotencyKey: randomUUID(),
+        payload: {},
+      }),
+      signal: AbortSignal.timeout(cfg.requestTimeoutMs || TIMEOUT),
+    });
+  } catch (err) {
+    return { status: "failed", message: `签到请求失败：${err?.message || err}` };
+  }
+  const json = await res.json().catch(() => null);
+  const envelope = parseLobsteraiEnvelope(json);
+  if (!envelope.ok) return { status: "failed", message: envelope.message };
+
+  // 积分字段三级回退（对齐 sigin.py:65-66）：不同活动/版本用不同字段名
+  const result = (envelope.data.result && typeof envelope.data.result === "object") ? envelope.data.result : {};
+  const credits = Number(result.creditsGranted ?? result.rewardCredits ?? result.credits ?? envelope.data.creditsGranted);
+  return {
+    status: "claimed",
+    ...(Number.isFinite(credits) && credits > 0 ? { credits } : {}),
+    message: Number.isFinite(credits) && credits > 0 ? `签到成功 +${credits} 积分` : "签到成功",
+  };
+}

@@ -36,6 +36,8 @@ ALLOWED_HOSTS = {
     # ── 聊天与用量：OpenAI / Anthropic 协议族 ───────────────────
     "api.anthropic.com", "chatgpt.com", "api.kimi.com", "agent-gw.kimi.com",
     "api.cline.bot", "opencode.ai", "ollama.com", "open.bigmodel.cn",
+    # Kilo 免费池（与 templates/target-policy.js 严格同步）
+    "ai-gateway.kilo.ai",
     "api.z.ai", "zcode.z.ai", "agent.minimaxi.com", "account.minimax.cn",
 
     # ── 聊天与用量：各渠道自有协议 ──────────────────────────────

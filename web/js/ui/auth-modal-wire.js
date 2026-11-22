@@ -32,7 +32,7 @@ import {
   sendAutoclawSms, verifyAutoclawSms,
   sendMusewebOtp, verifyMusewebOtp,
 } from "../accounts/login-actions.js";
-import { API_KEY_ONLY } from "../data/channels.js";
+import { API_KEY_ONLY, KEYLESS_PROVIDERS } from "../data/channels.js";
 import { COOKIE_IMPORT_PROVIDERS } from "./auth-modal.js";
 import { currentLoginRelayId, IMPORT_RELAY_SELECT_ID } from "../components/login-ui.js";
 // 组件级轮询的停止入口（stopActiveLogin 用）：
@@ -190,6 +190,10 @@ function wireLoginState(onLogin, overlay, onListRefresh = null) {
       restoreInputs(body, snap);
       body.scrollTop = prevScroll;
       bindBodyHandlers(body, modalState.family, modalState.provider, onLogin);
+      // ★ 每次卡片进入 DOM 都要重新挂验证码：SDK 的监听绑在**元素实例**上，
+      //   重绘会换掉元素 → 旧监听随旧元素一起消失。
+      //   （定义在下面的 primeCaptchaIfNeeded 会被提升，此处可用。）
+      primeCaptchaIfNeeded(modalState.provider);
     },
     // 见 listRefresh 的说明：只刷新列表，不带 toast / 不带 closeModal
     onReloginRefresh: () => { listRefresh?.(); },
@@ -336,6 +340,38 @@ function renderAuthBody(handle, family, provider, onLogin) {
   }
   body.innerHTML = html;
   bindBodyHandlers(body, family, provider, onLogin);
+  // ★ 2026-11-22：首次渲染也要挂验证码滑块（不只是重绘时）。
+  //   漏这里的后果实测过：弹层打开后按钮在、容器在，但 mask 数 = 0
+  //   —— 因为 SDK 从未 init，点击自然什么都不弹。
+  primeCaptchaIfNeeded(provider);
+}
+
+/**
+ * 渲染完成后挂载验证码组件（阿里云滑块）。
+ *
+ * 必须在**卡片进入 DOM 之后**调用两次场景都覆盖：
+ *   ① 首次渲染（renderAuthBody）
+ *   ② 每次重绘（onNeedsRerender / onState）
+ * 只做前者 → 重绘后滑块失效；只做后者 → 首次打开不弹（就是这个 bug）。
+ *
+ * 幂等由组件内部的 WeakSet 保证（按按钮元素判），这里放心多调。
+ */
+function primeCaptchaIfNeeded(providerId, attempt = 0) {
+  if (providerId !== "autoclaw-global" && providerId !== "autoclaw-cn") return;
+  // 动态引入，避免所有渠道都为它付加载成本
+  import("../components/autoclaw-oauth.js")
+    .then((m) => m.primeAutoclawCaptcha?.())
+    .then((ok) => {
+      // ★ 2026-11-22：**必须重试**。`body.innerHTML = html` 之后 DOM 未必定型
+      //   （弹层有入场动画、卡片尺寸按 data-cards 调整），此时 getElementById
+      //   可能拿到 null → prime 直接返回 false → SDK 从未 init
+      //   → 用户点按钮什么都不弹（实测就是这个：mask 数 = 0）。
+      //   重试是幂等的（组件内部按元素 WeakSet 判），多试几次无害。
+      if (ok !== true && attempt < 5) {
+        setTimeout(() => primeCaptchaIfNeeded(providerId, attempt + 1), 120);
+      }
+    })
+    .catch(() => { /* 失败由点击时的降级路径兜住 */ });
 }
 
 /**
@@ -398,7 +434,7 @@ function bindBodyHandlers(body, family, provider, onLogin) {
      *   把 open-auth 加进下面的白名单，交给 dispatch 的 teleagent 分支执行。
      */
     if (act === "copy") return;
-    if (!["login-start", "sms-send", "login-complete", "sms-submit", "wechat-start", "qr-start", "cancel", "login-cancel", "copy-device-code", "import-submit", "login-mode", "open-auth", "start-manual"].includes(act)) return;
+    if (!["login-start", "sms-send", "login-complete", "sms-submit", "wechat-start", "qr-start", "cancel", "login-cancel", "copy-device-code", "import-submit", "login-mode", "open-auth", "start-manual", "keyless-relay-save"].includes(act)) return;
 
     e.preventDefault();
     await dispatch(act, btn, onLogin);
@@ -702,7 +738,9 @@ async function dispatch(act, btn, onLogin) {
       { purpose: modalState.purpose },
     );
     bindBodyHandlers(body, modalState.family, modalState.provider, onLogin);
+    primeCaptchaIfNeeded(modalState.provider);
   };
+
 
   try {
     // monkeycode
@@ -760,6 +798,28 @@ async function dispatch(act, btn, onLogin) {
     if (provider === "lobsterai") {
       if (act === "login-start") return void (await mod.startLobsteraiLogin(onNeedsRerender, ctx));
       if (act === "login-complete") return void (await mod.completeLobsteraiLogin(onSuccess, ctx));
+      return;
+    }
+    // ★ 免密钥渠道（Kilo / Zen 免费）：保存「出网通道」。
+    //   2026-11-22 用户报「不能加中继」—— 实际白名单与调度层本来就支持，
+    //   只是这张说明卡没有入口。占位账号 id 是固定的，直接 PUT 即可，
+    //   不需要重新登录（本来就无凭据）。
+    if (KEYLESS_PROVIDERS.has(provider)) {
+      if (act === "keyless-relay-save") {
+        const relay = document.querySelector("#keyless-relay-select");
+        const relayId = relay ? relay.value : "";
+        try {
+          const { apiPut } = await import("../api.js");
+          // 占位账号 id 与后端 accounts/keyless.js 的 KEYLESS_ACCOUNT_IDS 一致
+          const accountId = `${provider}-keyless`;
+          await apiPut(`/api/accounts/${accountId}`, { relayId: relayId || null });
+          toast.success(relayId ? "已绑定出网通道" : "已改为跟随全局默认中继");
+          onNeedsRerender();
+        } catch (err) {
+          toast.error(err?.message || "保存出网通道失败");
+        }
+        return;
+      }
       return;
     }
   } catch (err) {

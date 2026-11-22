@@ -626,7 +626,16 @@ function buildAutoclaw({ provider, flow = {} }) {
       id: `acl-vendor-${provider}`, anchor: "acl-vendor", provider,
       options: `<option value="zai">Zai</option><option value="google">Google</option>`,
     })}
-      ${aBtn("验证并获取授权链接", ACT_LOGIN_START, { anchor: "acl-start", provider, step: "oauth-start" })}
+      ${/* ★ 2026-11-22 修（用户实测：滑块不弹）：
+           这个按钮必须是阿里云 SDK 的挂载点。SDK 的 element/button 选项要的是
+           选择器，我们传 `#acl-captcha-btn`；按钮没有这个 id 时 initAliyunCaptcha
+           **静默失败**（不抛错、不弹窗），用户看到「请在弹窗中完成滑块验证…」
+           然后什么也没发生。
+           注意：弹层渲染的是**本文件**的 buildAutoclaw，components/autoclaw-oauth.js
+           的卡片不在弹层路径上 —— 上次只改了那个组件，所以完全没生效。 */ ""}
+      ${aBtn("验证并获取授权链接", ACT_LOGIN_START, { anchor: "acl-start", provider, step: "oauth-start", extra: 'id="acl-captcha-btn"' })}
+      <!-- 阿里云 SDK 的 slide 容器：popup 模式下 SDK 自己往这里插滑块 -->
+      <div id="acl-captcha-element"></div>
       <details class="form-details">
         <summary class="tiny muted">验证码组件加载失败？手工填写参数</summary>
         <div class="form-row" style="margin-top:8px">

@@ -40,7 +40,15 @@ import { legacyDom } from "./dom-adapter.js";
  *   （与 Accio / CodeArts / Trae 同一手法）。这一点没变。
  */
 
-const state = { flowId: "", authUrl: "", vendor: "zai", loading: false };
+const state = {
+  flowId: "", authUrl: "", vendor: "zai", loading: false,
+  // 阿里云滑块拿到的参数（primeAutoclawCaptcha 的回调写入）
+  captchaParam: "", captchaError: "",
+  // 重绘回调：SDK 从外部回调进来时拿不到调用方作用域，只能存这里
+  pendingRerender: null,
+  // 防重复提交（SDK 可能连续回调；每次提交都会新开浏览器标签）
+  submitting: false,
+};
 
 /** 阿里云验证码 SDK 的 CDN 地址（官方发布）。 */
 const ALIYUN_CAPTCHA_SDK = "https://o.alicdn.com/captcha-frontend/aliyunCaptcha/AliyunCaptcha.js";
@@ -152,42 +160,115 @@ async function autoclawCaptchaConfig() {
 }
 
 /**
- * 初始化内嵌滑块，返回一个「等用户过完滑块」的 Promise。
+ * 初始化内嵌滑块（在**卡片渲染后**调用，不是在点击时）。
  *
- * 设计要点：
- *   · 每次调用都重新 init：SDK 的实例与元素绑定，复用会让第二次点击无反应。
- *   · 用户关掉弹窗（不给 param）时不能永远挂着 —— popup 模式没有取消回调，
- *     所以这里**不设超时**而是把「拿不到参数」交给调用方的降级路径：
- *     用户关掉弹窗后可以再点一次，或展开 details 手填。
- *   · 参数一到就 resolve，后续流程与「手填」完全一致（同一个 startAutoclawOauth）。
+ * ★ 2026-11-22 三修（用户实测两症状：「弹出立马消失」+「抱歉,审核失败」）
+ *
+ *   两个症状是**同一个根因：同一张卡被 init 了两次**。
+ *     ① 卡片渲染后 prime → SDK 绑定按钮；
+ *     ② 用户点击 → SDK 弹窗（正确）；
+ *     ③ 同一次点击也进了 startAutoclawOauth → 它内部又调 prime
+ *        → 第二次 initAliyunCaptcha → SDK 销毁重建弹窗 → 「弹出立马消失」；
+ *     ④ 弹窗被销毁时滑块没真正完成 → SDK 用空/旧 param 回调
+ *        → 上游回 630014「审核失败」。
+ *
+ *   所以：渲染后 init（让 SDK 接管按钮）**且**同元素绝不重复 init。
+ *   两条都必须成立 —— 少前一条就永远不弹，少后一条就弹了立刻消失。
+ *
+ * @returns {Promise<boolean>} true = SDK 已就绪并接管了按钮
  */
-function requestCaptchaParam(cfg, button) {
-  return new Promise((resolve, reject) => {
-    try {
-      window.initAliyunCaptcha({
-        SceneId: cfg.sceneId,
-        prefix: cfg.prefix,
-        mode: "popup",
-        element: "#acl-captcha-btn",
-        button: "#acl-captcha-btn",
-        captchaVerifyCallback: (param) => {
-          // 必须返回这个对象，否则 SDK 认为业务校验失败
-          resolve(String(param || ""));
-          return { captchaResult: true, bizResult: true };
-        },
-        onBizResultCallback: () => null,
-        getInstance: (instance) => {
-          window.__aclCaptchaInstance = instance;
-          return null;
-        },
-        slideStyle: { width: 320, height: 40 },
-        language: "cn",
-      });
-      // init 成功但用户可能关掉弹窗 → 不 resolve，让下次点击重新 init
-    } catch (err) {
-      reject(new Error(`验证码组件初始化失败：${err?.message || err}`));
-    }
-  });
+/**
+ * 已 init 过的按钮元素。
+ *
+ * ★ 幂等判据必须是「**这个元素**是否 init 过」，不是全局布尔：
+ *   卡片重绘会换掉元素（监听随之失效，必须允许重新 init），
+ *   而同一元素被重复 init 会让 SDK 销毁并重建弹窗
+ *   —— 那正是用户看到的「点了一下，滑块弹出立马消失」。
+ *   WeakSet 按元素记，元素被 GC 后自动出集合，不会泄漏。
+ */
+const primedButtons = new WeakSet();
+
+export async function primeAutoclawCaptcha() {
+  const button = document.getElementById("acl-captcha-btn");
+  // 返回 false 会让调用方重试（wire 的 primeCaptchaIfNeeded 最多 5 次）。
+  // 这条路径上「元素还没进 DOM」是最常见的假失败，不要当成「SDK 坏了」。
+  if (!button) return false;
+  if (primedButtons.has(button)) return true;   // 同一元素：已 init 过，绝不再 init
+
+  const sdkOk = await loadAliyunCaptchaSdk();
+  if (!sdkOk) return false;
+  let cfg;
+  try {
+    cfg = await autoclawCaptchaConfig();
+  } catch {
+    return false;
+  }
+  // 异步期间卡片可能已重绘：重新取一次；换了元素就接着用新元素
+  const fresh = document.getElementById("acl-captcha-btn");
+  if (!fresh) return false;
+  if (primedButtons.has(fresh)) return true;
+  try {
+    window.initAliyunCaptcha({
+      SceneId: cfg.sceneId,
+      prefix: cfg.prefix,
+      // ★★ 2026-11-22 四修（用户实测「点了弹出立马消失」的**真正根因**）：
+      //   SDK 认 `region` 这个字段，后端 /oauth/config 也一直有返回（实测 "ga"），
+      //   但第一版没把它传下去。缺 region 时 SDK 仍然会把弹窗 DOM 建出来
+      //   （能查到 #aliyunCaptcha-mask、文案「请完成安全验证」都在），
+      //   却把 class 停在内建的 `aliyunCaptcha-hidden` → **display:none，永不显示**。
+      //   这不是我们控制的显隐逻辑，是 SDK 内部按 region 初始化失败后的静默降级。
+      //
+      //   浏览器实测对照（同一份代码只差这一个字段）：
+      //     缺 region      → mask class = aliyunCaptcha-hidden，display:none
+      //     带 region:"ga" → mask class = mask-show，           display:block ✓
+      region: cfg.region,
+      mode: "popup",
+      element: "#acl-captcha-element",
+      button: "#acl-captcha-btn",
+      captchaVerifyCallback: (param) => {
+        // ★ 只**存**参数，不在这里发起请求 —— 这里拿不到 vendor 等上下文。
+        //   存好后由用户的点击（同一次点击的后续）继续。
+        state.captchaParam = String(param || "");
+        state.captchaError = "";
+        // 参数到手后自动继续（用户点的是「验证并获取授权链接」，语义上
+        // 他期望一步到位，不该再让他点第二次）。
+        void continueAfterCaptcha();
+        return { captchaResult: true, bizResult: true };
+      },
+      onBizResultCallback: () => null,
+      getInstance: (instance) => {
+        window.__aclCaptchaInstance = instance;
+        return null;
+      },
+      slideStyle: { width: 320, height: 40 },
+      language: "cn",
+    });
+    primedButtons.add(fresh);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 滑块通过后的续跑：用存好的 param 申请授权链接。
+ *
+ * 用 `state.pendingRerender` 记住重绘回调 —— 因为 captchaVerifyCallback
+ * 是 SDK 从外部调进来的，拿不到调用方作用域。
+ */
+async function continueAfterCaptcha() {
+  const param = state.captchaParam;
+  if (!param) return;
+  // 防抖：SDK 可能连续回调两次（重试时），而每次提交都会让上游发一个新的
+  // 授权链接、并打开一个浏览器标签 —— 用户会莫名多出一堆窗口。
+  if (state.submitting) return;
+  state.submitting = true;
+  try {
+    const onRerender = state.pendingRerender;
+    await submitAutoclawOauth(param, state.vendor || "zai", onRerender, legacyDom());
+  } finally {
+    state.submitting = false;
+  }
 }
 
 /**
@@ -203,38 +284,33 @@ export async function startAutoclawOauth(onRerender, ctx) {
   const card = dom.get("[data-acl-oauth]");
   const vendor = dom.value(dom.get("[data-acl-vendor]", card)) || "zai";
   state.vendor = vendor;
+  // 记住重绘回调：滑块通过是 SDK 从外部回调进来的，拿不到这里的作用域
+  state.pendingRerender = onRerender;
 
-  setStatus("正在准备验证码…", "", dom);
-  // ① SDK + 配置（任一失败就回落到手填）
-  const [sdkOk, cfg] = await Promise.all([
-    loadAliyunCaptchaSdk(),
-    autoclawCaptchaConfig().catch(() => null),
-  ]);
-  if (!sdkOk || !cfg) {
-    setStatus(
-      sdkOk ? "上游未返回验证码配置，请展开下方「手工填写参数」" : "验证码组件加载失败，请展开下方「手工填写参数」",
-      "failed", dom,
-    );
-    return "fallback";
+  // ★★ 这里**不再调 primeAutoclawCaptcha**（2026-11-22 三修的关键）。
+  //
+  //   滑块由**卡片渲染后**的 prime 初始化，SDK 自己接管了按钮点击 ——
+  //   用户这一次点击会直接触发 SDK 弹窗，不需要我们做任何事。
+  //   若在这里再调 prime，会对同一元素二次 init → SDK 销毁重建弹窗
+  //   → 用户看到「弹出立马消失」，且滑块没真正完成 → 上游 630014 审核失败。
+  //
+  //   这里只负责两件与滑块无关的事：
+  //     ① 记住 vendor 与重绘回调（滑块通过后 SDK 从外部回调进来，需要它们）；
+  //     ② 若已有 param（上次过完滑块但提交失败）就直接续跑，别让他再滑一次。
+
+  if (state.captchaParam) {
+    return submitAutoclawOauth(state.captchaParam, vendor, onRerender, dom);
   }
 
-  // ② 弹滑块等参数
-  setStatus("请在弹窗中完成滑块验证…", "", dom);
-  const button = dom.get("#acl-captcha-btn", card) || document.getElementById("acl-captcha-btn");
-  let captchaParam = "";
-  try {
-    captchaParam = await requestCaptchaParam(cfg, button);
-  } catch (err) {
-    setStatus(err?.message || "验证码初始化失败", "failed", dom);
+  // 确认滑块确实挂上了（只**查询**状态，不 init）。
+  // 没挂上说明 SDK/配置加载失败 —— 引导到手工路径，而不是静默什么都不发生。
+  const button = document.getElementById("acl-captcha-btn");
+  if (!button) {
+    setStatus("卡片还没就绪，请稍后重试", "failed", dom);
     return "fallback";
   }
-  if (!captchaParam) {
-    setStatus("没有拿到验证码参数，请重试或用手工填写", "failed", dom);
-    return "fallback";
-  }
-
-  // ③ 与手填路径共用同一段提交流程
-  return submitAutoclawOauth(captchaParam, vendor, onRerender, dom);
+  setStatus("已弹出滑块验证，请完成验证…", "", dom);
+  return "ok";
 }
 
 /**
