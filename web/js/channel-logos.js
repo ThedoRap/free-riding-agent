@@ -45,6 +45,13 @@ const IMAGE = {
   "opencode-zen-free": "opencode-go.png",
   // OpenDesign 官方 logo（r.open-design.ai 下载的 SVG，单色 #202020 → 走 mask 跟随品牌色）
   opendesign: "opendesign.svg",
+  // ★ 2026-11-22：Kilo 官方 favicon（kilo.ai/favicon/favicon.svg，675 字节）。
+  //   ⚠️ 这是**彩色** SVG（黄底 #FFDD00 + 黑色图形），不能走 mask ——
+  //   mask 只用 alpha 通道，会把黄底丢掉、只剩一块单色剪影。
+  //   所以登记进 COLOR_SVG 集合，让它走 <img> 保留原色。
+  kilo: "kilo.svg",
+  // ★ 2026-11-22：LobsterAI（有道）官方图标（102×102 PNG，彩色）。
+  "lobsterai": "lobsterai.png",
   kuku: "kuku.png",
   monkeycode: "monkeycode.png",
   commandcode: "commandcode.png",
@@ -82,6 +89,20 @@ const IMAGE = {
   ollama: "ollama-local.png",
 };
 
+/**
+ * **彩色** SVG 的集合 —— 这些走 `<img>` 而不是 mask。
+ *
+ * ── 为什么需要这个清单
+ *   下面的渲染逻辑默认「所有 .svg 都是单色、fill=currentColor」，用 mask 上色。
+ *   但彩色 SVG（自带背景色/多色图形）走 mask 会丢掉所有颜色 ——
+ *   比如 Kilo 的 favicon 是黄底黑字，mask 后只剩一块单色的鱼形剪影。
+ *
+ * ── 为什么不自动判断
+ *   扫描 SVG 源码找硬编码 fill 颜色，规则脆弱（渐变、CSS 变量、内联 style 都漏）。
+ *   显式登记更可靠：新增彩色 SVG 时手动加进来，一行的事。
+ */
+const COLOR_SVG = new Set(["kilo"]);
+
 const BRAND = {
   codebuddy: "#4f8cff",
   zcode: "#a78bfa",
@@ -99,9 +120,12 @@ const BRAND = {
   opencode: "#94a3b8",
   // 免密钥 Zen：同品牌色（同一家的端点）
   "opencode-zen-free": "#94a3b8",
-  // Kilo：官方主色是深蓝绿系，取一个与其站点接近的值（没有官方 logo 素材，
-  // 走 GLYPH 的几何图形兜底，颜色只用于着色）
-  kilo: "#0ea5a4",
+  // Kilo：取自官方 favicon 的黄底（#FFDD00 是它的主色块）。
+  // ★ 2026-11-22 更新：已有官方 SVG，不再走几何兜底；此色用于
+  //   「图片加载失败」时的回退着色。
+  kilo: "#ffdd00",
+  // LobsterAI（有道）：有道品牌蓝。
+  lobsterai: "#1a6cf5",
   opendesign: "#7c8cf8",
   kuku: "#60a5fa",
   monkeycode: "#a3e635",
@@ -176,8 +200,9 @@ export function channelLogo(family, size = 22, customIcon = null) {
   }
   const file = IMAGE[family];
   if (file) {
-    // 单色 SVG 走 mask：颜色跟随品牌色（<img> 里 currentColor 会变黑，深色主题不可见）
-    if (file.endsWith(".svg")) {
+    // 单色 SVG 走 mask：颜色跟随品牌色（<img> 里 currentColor 会变黑，深色主题不可见）。
+    // ★ 彩色 SVG（COLOR_SVG 里登记的）例外 —— 它们自带颜色，走下面的 <img> 分支。
+    if (file.endsWith(".svg") && !COLOR_SVG.has(family)) {
       const color = BRAND[family] || BRAND.custom;
       const url = `${ASSET_BASE}/${file}`;
       // 单引号：这个字符串要嵌进 style="…" 双引号属性里，双引号会把属性截断

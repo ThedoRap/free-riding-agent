@@ -977,6 +977,37 @@ async function checkPureFunctions() {
        *   全部走真实模块做行为断言（不 grep 源码）：
        *   真调 headersFor / keylessProviderIds / 真实清单解析函数（离线 fixture）。
        */
+      /**
+       * 渠道 logo 渲染（2026-11-22）。
+       *
+       * ── 为什么单独一档
+       *   本轮的 Kilo 官方 favicon 是**彩色** SVG（黄底 + 黑图形）。而渲染逻辑
+       *   默认「所有 .svg 都是单色、走 mask 上色」—— mask 只用 alpha 通道，
+       *   彩色图会被压成一块单色剪影。这条规则如果不锁，以后很容易被改回去。
+       */
+      id: "logos", file: "web/js/channel-logos.js",
+      tests: (m) => {
+        const out = [];
+        // ① Kilo 与 LobsterAI 都必须渲染出 <img>（保留原色），不能走 mask
+        for (const fam of ["kilo", "lobsterai"]) {
+          const html = m.channelLogo(fam, 22);
+          out.push([`${fam} 走 <img> 保留原色`, html.includes("<img") && !html.includes("mask")]);
+          out.push([`${fam} 有 has-image 类`, html.includes("has-image")]);
+        }
+        // ② 单色 SVG 仍必须走 mask（kia/xai/meta 这些靠品牌色上色）
+        const single = m.channelLogo("grok", 22);   // 用 xai.svg（单色）
+        out.push(["单色 SVG 仍走 mask", single.includes("mask")]);
+        // ③ 彩色 SVG 清单必须含 kilo
+        out.push(["COLOR_SVG 含 kilo", /COLOR_SVG\s*=\s*new Set\(\[[^\]]*"kilo"/.test(
+          readFileSync(join(ROOT, "web/js/channel-logos.js"), "utf8"))]);
+        // ④ 图标文件真实存在（防止登记了文件名但没下载）
+        for (const f of ["kilo.svg", "lobsterai.png"]) {
+          out.push([`assets 里有 ${f}`, existsSync(join(ROOT, "web/assets/providers", f))]);
+        }
+        return out;
+      },
+    },
+    {
       id: "keyless", file: "accounts/keyless.js",
       tests: async (m) => {
         const out = [];
