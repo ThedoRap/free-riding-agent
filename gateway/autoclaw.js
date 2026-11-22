@@ -311,6 +311,17 @@ export function normalizeAutoclawPrompt(body) {
   messages.unshift({ role: "system", content: OPENCLAW_IDENTITY_PREFIX });
 }
 
+/**
+ * 从任意种子派生一个**确定性的**设备 id（32 位）。
+ *
+ * ⚠️ 注意长度：这里刻意是 32 位，与官方客户端的 64 位形态不同。
+ *   它只用于「没有 meta.deviceId 时的续期/查询兜底」——
+ *   那种场景上游不校验 device 与 state 的绑定，所以短一点无害。
+ *
+ *   **登录流程不能用它**：OAuth 的 device_id 会与返回的 state 绑定
+ *   （state 里带 `dh` = 64 位 device 的哈希），提交 32 位会让回跳换码失败，
+ *   上游只回一句「抱歉,登录失败,请重新尝试」。登录用 newDeviceId()。
+ */
 function deviceIdFor(value) {
   return createHash("sha256").update(String(value || "")).digest("hex").slice(0, 32);
 }
@@ -854,7 +865,20 @@ export async function startAutoclawOauth(providerId, vendor, captchaParam, { dev
   }
 
   sweepOauth();
-  const device = String(deviceId || "").trim() || deviceIdFor(`autoclaw-oauth:${Date.now()}`);
+  // ★★ 2026-11-22 修（用户报「抱歉,登录失败,请重新尝试」）：
+  //
+  //   device_id 的形态必须与官方客户端一致 —— **64 位十六进制**（32 字节随机）。
+  //   本文件 newDeviceId() 的注释就写着这条（照抄 login.rs::new_device_id），
+  //   但 OAuth 路径这里用的是 deviceIdFor()，它 `slice(0, 32)` 只输出 32 位。
+  //
+  //   证据：上游返回的回调 state 里带 `dh`（device hash）= 65 字符
+  //   （64 位 hex + 前缀），说明它按 64 位 device 算哈希并**与 state 绑定**；
+  //   我们提交 32 位 device → 回跳换码时 device 对不上 → code 作废
+  //   → 上游回「抱歉,登录失败,请重新尝试」。
+  //
+  //   为什么之前「原来还可以」：更早的代码路径可能用了正确长度，或上游
+  //   当时不校验 device-length 一致性。无论如何，形态必须对齐官方客户端。
+  const device = String(deviceId || "").trim() || newDeviceId();
   const port = AUTOCLAW_CALLBACK_PORTS[0];
   const navigateUri = `http://localhost:${port}/auth/callback-${vendorKey}`;
 

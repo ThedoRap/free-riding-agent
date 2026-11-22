@@ -1303,6 +1303,26 @@ async function checkPureFunctions() {
         // 后端 config 必须真的返回 region（只返回 sceneId/prefix 不够）
         const aclGwSrc = readFileSync(join(ROOT, "gateway/autoclaw.js"), "utf8");
         out.push(["config 返回 region 字段", /region:\s*String\(data\?\.region/.test(aclGwSrc)]);
+
+        // ★★ 登录路径的 device_id 必须是 64 位（用户报「抱歉,登录失败」的根因）。
+        //   OAuth 的 device 会与上游返回的 state 绑定（state 里的 dh 是 64 位
+        //   device 的哈希）；提交 32 位会让回跳换码失败，上游只回一句模糊的
+        //   「抱歉,登录失败,请重新尝试」。
+        //   判据：startAutoclawOauth 里不得使用 deviceIdFor（那是 32 位派生）。
+        const startOauthSrc = aclGwSrc.slice(
+          aclGwSrc.indexOf("export async function startAutoclawOauth("),
+          aclGwSrc.indexOf("export async function completeAutoclawOauth("),
+        );
+        // 判据只看**生效的代码行**（剥掉注释），否则注释里提到 deviceIdFor 就误红
+        const startOauthCode = startOauthSrc
+          .replace(/\/\*[\s\S]*?\*\//g, "")
+          .replace(/^[ 	]*\/\/.*$/gm, "");
+        out.push(["OAuth 登录用 64 位 device（newDeviceId）",
+          startOauthCode.length > 0
+          && /newDeviceId\(\)/.test(startOauthCode)
+          && !/deviceIdFor\(/.test(startOauthCode)]);
+        // newDeviceId 本身必须是 32 字节 → 64 位 hex
+        out.push(["newDeviceId 输出 64 位 hex", /randomBytes\(32\)\.toString\(["']hex["']\)/.test(aclGwSrc)]);
         // ★ 点击处理器里**不许**再调 prime —— 那正是重复 init 的来源。
         //   判据：startAutoclawOauth 函数体内不出现 primeAutoclawCaptcha( 调用。
         const startFn = aclCompSrc.slice(
