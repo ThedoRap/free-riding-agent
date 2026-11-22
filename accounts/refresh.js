@@ -82,6 +82,10 @@ const RELOGIN_PROVIDERS = new Set(["loomy", "monkeycode", "monkeycode-intl"]);
 const NATIVE_REFRESH_PROVIDERS = new Set([
   "minimax",
   "xiaohuanxiong",
+  // ★ 2026-11-22：LobsterAI 续期。注意它的 refresh 请求体必须带
+  //   uuid/firstKeyfrom/latestKeyfrom（见 gateway/lobsterai.js），
+  //   所以 doRefresh 分支要把 meta 传进去。
+  "lobsterai",
   "cline-free",
   "cline-pass",
   "autoclaw-cn",
@@ -287,6 +291,27 @@ async function doRefresh(providerId, refreshTokenValue, fetchFn, meta = null) {
   if (providerId === "xiaohuanxiong") {
     const { refreshXiaohuanxiong } = await import("../gateway/xiaohuanxiong.js");
     return refreshXiaohuanxiong(refreshTokenValue);
+  }
+  if (providerId === "lobsterai") {
+    // ★ 必须把 meta 传进去：refresh 请求体要带 uuid / firstKeyfrom / latestKeyfrom
+    //   （这三个是登录时客户端生成、随凭据持久化的），只凭 refreshToken 续期会失败。
+    //   注意 latestKeyfrom **不更新**（对齐 Go：它恒为登录时刻的值），
+    //   所以这里没有 metaPatch —— 第一次写进 meta 之后就不再改。
+    const { refreshLobsteraiToken } = await import("../gateway/lobsterai.js");
+    const { directFetch } = await import("../net/direct-fetch.js");
+    try {
+      const out = await refreshLobsteraiToken({ meta: meta || {}, refreshToken: refreshTokenValue }, directFetch);
+      return {
+        accessToken: out.accessToken,
+        refreshToken: out.refreshToken,
+        ...(out.expiresAt ? { expiresAt: out.expiresAt } : {}),
+      };
+    } catch (err) {
+      if (err?.invalid === true) {
+        throw Object.assign(new Error(err.message), { code: "credential_invalid" });
+      }
+      return null;
+    }
   }
   if (providerId === "cline-free" || providerId === "cline-pass") {
     const { refreshCline } = await import("../gateway/cline.js");

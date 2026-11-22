@@ -1,7 +1,7 @@
 {
   "name": "freeload-agent-gateway",
   "version": "1.0.1",
-  "description": "多 provider AI 订阅额度聚合网关：44 个渠道、OpenAI + Anthropic 双协议、中继管理与自动续期",
+  "description": "多 provider AI 订阅额度聚合网关：45 个渠道、OpenAI + Anthropic 双协议、中继管理与自动续期",
   "type": "module",
   "private": true,
   "license": "MIT",

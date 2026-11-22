@@ -5,7 +5,7 @@
 单进程 Node.js 服务，零框架依赖，同时提供管理台、`/api/*`（控制面）与 `/v1/*`（数据面）。
 
 日常启动、账号登录、模型分组、额度查询、自动任务与 API 调用见 [使用指南](./USAGE.md)。
-44 个渠道、39 张模型表、约 6.8 万行代码，全部通过**协议逆向**实现——不依赖任何官方 SDK。
+45 个渠道、46 张模型表、约 6.8 万行代码，全部通过**协议逆向**实现——不依赖任何官方 SDK。
 
 ## 技术方向
 
@@ -13,7 +13,7 @@
 
 **① 凭据获取（登录态逆向）**
 
-44 个渠道的登录方式分七类，每类都有自己的坑：
+45 个渠道的登录方式分七类，每类都有自己的坑：
 
 | 形态 | 渠道 | 关键实现 |
 |---|---|---|
@@ -92,7 +92,7 @@ flowchart TB
         N3["SOCKS / mihomo<br/>出口 IP 池"]
     end
 
-    subgraph up["上游 44 个渠道"]
+    subgraph up["上游 45 个渠道"]
         direction LR
         U1["OpenAI 兼容<br/>CodeBuddy · Loomy · OpenCode<br/>AutoClaw · Cline · DuMate …"]
         U2["Anthropic 兼容<br/>Claude · ZCode · MiniMax<br/>KimiCode · KimiWork"]
@@ -122,7 +122,7 @@ flowchart TB
 
 ## 支持的渠道
 
-44 个渠道，全部支持聊天。下面按**登录方式**分组——这是逆向工作量的分布所在。
+45 个渠道，全部支持聊天。下面按**登录方式**分组——这是逆向工作量的分布所在。
 
 ### 一、手机短信验证码
 
@@ -974,7 +974,7 @@ free-riding-agent/
 ├── bin/cli.js
 ├── cli/                  # serve / login / relay / vps / diag
 ├── accounts/             # 渠道注册表、登录流程、续期、用量、任务、选号
-│   └── providers/        # 44 个渠道的元数据（端点/鉴权/聊天格式）
+│   └── providers/        # 45 个渠道的元数据（端点/鉴权/聊天格式）
 ├── models/               # 模型目录、分组、动态刷新
 │   └── catalog/          # 37 张按 provider 拆分的模型表
 ├── protocol/             # OpenAI ↔ Anthropic 请求/响应/SSE 转换

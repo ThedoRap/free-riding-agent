@@ -59,6 +59,8 @@ import { musewebModels } from './catalog/museweb.js';
 import { devinModels } from './catalog/devin.js';
 import { kimiworkModels } from './catalog/kimiwork.js';
 import { ollamaModels } from './catalog/ollama.js';
+// ★ 2026-11-22：LobsterAI（有道）。种子表，刷新时整表替换。
+import { lobsteraiCatalogModels } from './catalog/lobsterai.js';
 
 export const PROVIDER_MODELS = {
   "codebuddy-cn": codebuddyCnModels,
@@ -107,6 +109,7 @@ export const PROVIDER_MODELS = {
   devin: devinModels,
   kimiwork: kimiworkModels,
   ollama: ollamaModels,
+  lobsterai: lobsteraiCatalogModels,
 };
 
 export const FAMILIES = [
@@ -231,6 +234,13 @@ export const FAMILIES = [
     label: "Kilo",
     providers: ["kilo-free"],
     channelLabels: { "kilo-free": "Free" },
+  },
+  {
+    // ★ 2026-11-22 新增：LobsterAI（有道龙虾）。账号渠道，portal 登录 + authCode 换 token。
+    id: "lobsterai",
+    label: "LobsterAI（有道）",
+    providers: ["lobsterai"],
+    channelLabels: { lobsterai: "有道" },
   },
   {
     id: "opendesign",

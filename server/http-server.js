@@ -206,6 +206,13 @@ export function registerApiRoutes(router) {
   router.addRoute("POST", "/api/accounts/autoclaw/oauth/complete", (p, ctx, body) =>
     remoteLoginApi.autoclawOauthCompleteHandler(p, ctx, body)
   );
+  // LobsterAI（有道龙虾）：portal 登录 + 粘贴回调链接（回调落在用户本机）
+  router.addRoute("POST", "/api/accounts/lobsterai/start", (p, ctx, body) =>
+    remoteLoginApi.lobsteraiStartHandler(p, ctx, body)
+  );
+  router.addRoute("POST", "/api/accounts/lobsterai/complete", (p, ctx, body) =>
+    remoteLoginApi.lobsteraiCompleteHandler(p, ctx, body)
+  );
   // CPA 六渠道登录（codex/claude/devin 粘贴式；grok/kimi/muse 设备码）
   router.addRoute("POST", "/api/accounts/cpa/start", (p, ctx, body) =>
     remoteLoginApi.cpaStartHandler(p, ctx, body)

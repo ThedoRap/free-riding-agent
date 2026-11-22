@@ -1769,6 +1769,26 @@ export async function queryAllQuotas() {
         result = await withTimeout(() => doubaoWorkBalance(token, account.meta || {}));
         if (result.error) throw new Error(result.error);
       }
+      else if (base.family === "lobsterai") {
+        // ★ 2026-11-22 新增（独立审查 P1-3：端点表承诺了余额查询，
+        //   但第一版没有这个分支 → 用户点「查额度」得到「暂不支持」，
+        //   端点白实现了）。
+        // 结构：data.creditItems[] + data.totalCreditsRemaining，
+        // 每笔发放带 expiresAt（会过期）—— 余额页要能看出哪些快到期的。
+        const { lobsteraiBalance } = await import("../../gateway/lobsterai.js");
+        const { directFetch } = await import("../../net/direct-fetch.js");
+        const b = await withTimeout(() => lobsteraiBalance(account, token, directFetch));
+        result = {
+          plan: "LobsterAI",
+          credits: b.balance,
+          total: b.total,
+          quotas: {},
+          // 过期提醒：只保留前 5 条最早到期的
+          ...(Array.isArray(b.expiring) && b.expiring.length
+            ? { expiry: b.expiring.map((x) => ({ remaining: x.remaining, expiresAt: x.expiresAt })) }
+            : {}),
+        };
+      }
       else if (base.family === "museweb") {
         // 额度走 POST Server Action；账号绑定的中继对这条查询同样生效。
         const { fetchMuseWebQuota } = await import("../../gateway/museweb.js");

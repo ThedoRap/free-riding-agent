@@ -635,6 +635,47 @@ function buildAutoclaw({ provider, flow = {} }) {
   });
 }
 
+/**
+ * ⑬b lobsterai（LobsterAI 有道）：portal 登录 + 粘贴回调链接。
+ *
+ * ── 两步，与 AutoClaw 同一手法
+ *   ① 点「打开登录页」→ 网关生成 uuid/firstKeyfrom + state，返回 portal 地址；
+ *   ② 用户在浏览器登录完成后，地址栏停在
+ *      `http://127.0.0.1:53682/auth/callback?authCode=...&state=...`
+ *      （**页面打不开是正常的** —— 那个端口我们没监听，也不需要监听）；
+ *      把整条链接粘回来完成登录。
+ *
+ * ── 为什么不在网关起本地回调服务器
+ *   参考实现的做法是在本机起 http.Server 收 code。但在这里没必要：
+ *   回调落在**用户自己电脑**的 127.0.0.1，而网关可能跑在远端服务器上
+ *   （我们线上就是），根本收不到。粘贴链接两条路都通，且不需要开放端口。
+ */
+function buildLobsterai({ provider, flow = {} }) {
+  const name = displayName(provider);
+  const hasUrl = Boolean(flow?.authUrl);
+  return loginCardShell({
+    title: `${name} · 授权登录`,
+    desc: "打开有道登录页完成授权，把回调链接粘回来",
+    kind: "login",
+    attrs: `data-lb-card`,
+    // ★ tone 必须是 "primary" 而不是 ""：aBtn 的判据是 `tone === "primary"`，
+    //   空串会落到 ghost 分支 → 主 CTA 长得像次要按钮，与全站其它渠道不一致
+    //   （check-modal-smoke 的「无主按钮」WARN 就是这条，第三轮审查实测 9 条全为它）。
+    body: `${aBtn(hasUrl ? "重新打开登录页" : "打开登录页", ACT_LOGIN_START, { anchor: "lb-start", provider, step: "oauth-start", tone: hasUrl ? "ghost" : "primary" })}
+      ${hasUrl ? `<div class="auth-url-row">
+          <code class="auth-url">${esc(flow.authUrl)}</code>
+          <a class="btn btn-sm" href="${esc(flow.authUrl)}" target="_blank" rel="noopener noreferrer">${icon("external", 13)} 打开</a>
+        </div>` : ""}
+      ${aInput({ id: `lb-callback-${provider}`, anchor: "lb-callback", label: "回调链接", placeholder: "粘贴地址栏整条链接（含 authCode=…）", type: "url", provider })}
+      ${aBtn("用这条链接完成登录", "login-complete", { anchor: "lb-complete", provider, tone: "ghost" })}
+      ${aStatus({ anchor: "lb-status" })}
+      ${hintBox({ lines: [
+        "回调跳到 <code>localhost:53682</code>（<strong>打不开是正常的</strong>），把地址栏整条链接粘回来",
+        "登录页可能需要有道账号；授权码一次有效，过期请重新获取",
+      ]})}`,
+  });
+}
+
 /** ⑭ officeace：补 slot 容器（旧组件 repaint 会重绘它） */
 function buildOfficeAceV2({ provider, flow = {} }) {
   const name = displayName(provider);
@@ -861,6 +902,7 @@ function aCardRoot(anchor, anchorVal) {
 // ════════════════════════════════════════════════════════════
 
 const KIND_BY_PROVIDER = {
+  lobsterai: "lobsterai",
   // ① OAuth 跳转 + 粘贴回调
   "codebuddy-cn": "oauth", "codebuddy-intl": "oauth",
   "codex": "oauth", "claude": "oauth", "devin": "oauth",
@@ -926,6 +968,7 @@ const BUILDERS = {
   "monkeycode-intl": buildMonkeycodeIntl,
   teleagent: buildTeleagent,
   autoclaw: buildAutoclaw,
+  lobsterai: buildLobsterai,
   orcaterm: buildOrcaterm,
   kimiwork: buildKimiwork,
 };

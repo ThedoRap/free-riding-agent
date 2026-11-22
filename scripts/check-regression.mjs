@@ -1058,6 +1058,182 @@ async function checkPureFunctions() {
         return out;
       },
     },
+    {
+      /**
+       * LobsterAI（有道）协议事实（2026-11-22 移植）。
+       *
+       * ── 为什么单独一条
+       *   这个渠道有三个「协议事实」，任何一个写错都不会报错、只会静默坏：
+       *   ① refresh 请求体必须带 uuid / firstKeyfrom / latestKeyfrom ——
+       *      只带 refreshToken 的续期会失败，而失败的表现是「账号突然失效、
+       *      只能重新登录」。参考实现把它标为「最容易漏掉的地方」。
+       *   ② chat 端点返回**裸 SSE**，不套 {code,msg,data} 信封 —— 其它四个端点都套。
+       *      混了就会把正常回复当失败（或反之）。
+       *   ③ `X-LobsterAI-Client-Capabilities` 必须声明两项能力 ——
+       *      不带时模型列表少 kimi-k3、`reasoning_effort:"off"` 直接 500。
+       *
+       *   三条都能用纯函数直接断言，不需要真登录。
+       */
+      id: "lobsterai", file: "gateway/lobsterai.js",
+      tests: async (m) => {
+        const out = [];
+
+        // ① 信封判据：code !== 0 即失败；缺 data 也算失败
+        //
+        // ★★ 样本必须用**上游真实字段名**。第一版样本写的是 `msg`，
+        //    而实测三次（models 无 token / exchange 假码 / profile 匿名）上游返回的
+        //    全是 **`message`**。结果：把实现改成只读 `message`（正确行为）或
+        //    只读 `msg`（错误行为），测试都全绿 —— 审查做的 MT5 变异正是这样穿透的。
+        //    「测试样本必须是真实响应形态」比「断言数量」重要。
+        const realExpired = { code: 40100, message: "登录已过期，请重新登录", data: null };
+        const realBadCode = { code: 40102, message: "无效或已过期的授权码", data: null };
+        out.push(["信封 code=0 且带 data → 成功", m.parseLobsteraiEnvelope({ code: 0, message: "ok", data: { a: 1 } }).ok === true]);
+        out.push(["真实失败响应（message 字段）的文案被读到",
+          m.parseLobsteraiEnvelope(realExpired).message === "登录已过期，请重新登录"]);
+        out.push(["真实失败响应（40102）的文案被读到",
+          m.parseLobsteraiEnvelope(realBadCode).message === "无效或已过期的授权码"]);
+        out.push(["兼容 msg 字段（旧形态）", m.parseLobsteraiEnvelope({ code: 1, msg: "旧形态", data: null }).message === "旧形态"]);
+        out.push(["信封 code!==0 且带 data → 失败（单靠 data 判据会漏）",
+          m.parseLobsteraiEnvelope({ code: 40100, message: "登录已过期", data: { stale: true } }).ok === false]);
+        out.push(["信封 code!==0 且 data=null → 失败", m.parseLobsteraiEnvelope(realExpired).ok === false]);
+        out.push(["信封缺 code → 失败", m.parseLobsteraiEnvelope({ message: "x" }).ok === false]);
+        out.push(["信封非对象 → 失败", m.parseLobsteraiEnvelope(null).ok === false]);
+        out.push(["信封缺 data → 失败", m.parseLobsteraiEnvelope({ code: 0, message: "ok" }).ok === false]);
+
+        // ② 登录 URL 必须把 redirect_uri 百分号编码（手工拼字符串漏编码会让登录页拒绝）
+        const url = m.buildLobsteraiLoginUrl(53682, "STATE_TEST");
+        out.push(["登录 URL 指向 portal 的 /portal#/login", url.startsWith("https://lobsterai.youdao.com/portal#/login?")]);
+        out.push(["redirect_uri 已百分号编码", url.includes("redirect_uri=http%3A%2F%2F127.0.0.1%3A53682%2Fauth%2Fcallback")]);
+        out.push(["带 source=electron", url.includes("source=electron")]);
+        out.push(["带 state", url.includes("state=STATE_TEST")]);
+
+        // ③ 客户端能力头必须声明两项（缺 kimi-k3-agentic-v1 → 少一个模型；
+        //    缺 thinking-level-control-v1 → reasoning_effort:"off" 500）
+        const headers = m.lobsteraiHeaders({ userAgent: "UA", clientCapabilities: "c1,c2" }, "TOKEN", "2026.11.20");
+        out.push(["带 Bearer", headers.Authorization === "Bearer TOKEN"]);
+        out.push(["带客户端能力头", headers["X-LobsterAI-Client-Capabilities"] === "c1,c2"]);
+        out.push(["带客户端版本头", headers["X-LobsterAI-Client-Version"] === "2026.11.20"]);
+
+        // ④ 登录会话的 uuid 必须是 UUID 形态（服务端会校验；随便一个串过不了）
+        const session = m.createLobsteraiLoginSession(1700000000000);
+        out.push(["会话 uuid 是 UUID 形态", /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(session.uuid)]);
+        out.push(["会话 firstKeyfrom 是毫秒时间戳串", session.firstKeyfrom === "1700000000000"]);
+
+        // ⑤ 续期必须拒绝「缺 uuid/firstKeyfrom」的凭据 —— 否则会拿着注定失败的
+        //    请求去打上游，再被判成「账号失效」（用户被迫重新登录）
+        let rejected = false;
+        try {
+          await m.refreshLobsteraiToken({ refreshToken: "a".repeat(40), meta: {} }, () => {
+            throw new Error("不该发请求");
+          });
+        } catch (err) {
+          rejected = err?.invalid === true;
+        }
+        out.push(["缺 uuid/firstKeyfrom 时拒绝续期并标 invalid", rejected]);
+
+        // ⑥ 渠道常量必须与实测一致（端点、能力串、回调路径）
+        const providersMod = await import(`file://${join(ROOT, "accounts/providers.js").replace(/\\/g, "/")}`);
+        const cfg = providersMod.getProvider("lobsterai");
+        out.push(["渠道已注册", Boolean(cfg)]);
+        out.push(["API 基址正确", cfg?.apiBase === "https://lobsterai-server.youdao.com"]);
+        out.push(["chat 端点正确", cfg?.chat?.baseUrl === "https://lobsterai-server.youdao.com/api/proxy/v1/chat/completions"]);
+        out.push(["能力串含两项", cfg?.clientCapabilities === "kimi-k3-agentic-v1,thinking-level-control-v1"]);
+        out.push(["回调路径正确", cfg?.callbackPath === "/auth/callback"]);
+
+        // ⑥b 续期终态判定必须「宁可重试，不要误杀」（审查 P1-2）。
+        //     第一版把任何信封失败都判 invalid → 上游一次 502 就批量杀号。
+        //     实测判据：5xx/429 不判死；40100/40101/40102/403xx 判死；其它不判死。
+        out.push(["5xx 不判死（上游故障可重试）", m.isTerminalRefreshFailure(502, -1) === false]);
+        out.push(["504 不判死", m.isTerminalRefreshFailure(504, -1) === false]);
+        out.push(["429 不判死（限流可重试）", m.isTerminalRefreshFailure(429, 0) === false]);
+        out.push(["40100 判死（会话已过期）", m.isTerminalRefreshFailure(200, 40100) === true]);
+        out.push(["40102 判死（令牌无效）", m.isTerminalRefreshFailure(200, 40102) === true]);
+        out.push(["403xx 判死（无权限/被封）", m.isTerminalRefreshFailure(200, 40300) === true]);
+        out.push(["未知业务码不判死（不是凭据的问题）", m.isTerminalRefreshFailure(200, 50001) === false]);
+
+        // ⑥c 余额端点已接进额度页（审查 P1-3：端点实现了但没有消费方 = 白实现）
+        const quotaSrc = readFileSync(join(ROOT, "server/services/quota-service.js"), "utf8");
+        out.push(["额度页有 lobsterai 分支", /family === "lobsterai"/.test(quotaSrc)]);
+
+        // ⑥c2 余额逐笔解析必须读真实字段 `creditsRemaining`
+        //      （第二轮审查 P1-新A：第一版读 remainingCredits → 真跑必空，
+        //       而 M5 变异把字段改对时 41 条断言全绿 = 零覆盖）。
+        //      这里用一个真实形态的响应对 lobsteraiBalance 做**行为断言**。
+        const fakeProfile = {
+          code: 0,
+          message: "ok",
+          data: {
+            totalCreditsRemaining: 300,
+            user: { uid: "u-1", nickname: "测试" },
+            creditItems: [
+              { label: "每日登录奖励", creditsRemaining: 100, expiresAt: "2099-01-01 00:00:00" },
+              { label: "每日登录奖励", creditsRemaining: 92.73, expiresAt: "2099-01-01 00:00:00" },
+              { label: "任务奖励", creditsRemaining: 50, expiresAt: "2099-01-02 00:00:00" },
+            ],
+          },
+        };
+        const fakeFetch = async () => ({ ok: true, status: 200, json: async () => fakeProfile });
+        const bal = await m.lobsteraiBalance({}, "tok", fakeFetch);
+        out.push(["余额读 totalCreditsRemaining", bal.balance === 300]);
+        out.push(["余额逐笔按 creditsRemaining 累加", Array.isArray(bal.expiring) && bal.expiring.length === 3]);
+        out.push(["余额面值按同组最大值推断（(100×2)+50=250）", bal.total === 250]);
+        out.push(["余额读到嵌套 user.uid", bal.uid === "u-1"]);
+
+        // ⑥c3 续期必须用 meta 里存的 latestKeyfrom，不得用当前时刻
+        //      （第二轮审查 P1-新B：Go 实现永不更新该字段）
+        let seenBody = null;
+        const captureFetch = async (url, init) => {
+          seenBody = JSON.parse(init.body);
+          return { ok: true, status: 200, json: async () => ({ code: 40100, message: "x", data: null }) };
+        };
+        try {
+          await m.refreshLobsteraiToken(
+            { refreshToken: "r".repeat(40), meta: { uuid: "u-1", firstKeyfrom: "1700000000000", latestKeyfrom: "1700000000123" } },
+            captureFetch,
+          );
+        } catch { /* 上游拒绝无所谓，只看请求体 */ }
+        out.push(["续期回发 meta 里的 latestKeyfrom（非当前时刻）", seenBody?.latestKeyfrom === "1700000000123"]);
+
+        // ⑥c4 quota-service 的 lobsterai 分支必须把 balance 映射到 credits
+        //      （第二轮审查 MN1 变异：把 `credits: b.balance` 改成 `credits: b.total`
+        //       时 46 条断言 + 755 测试全绿 —— 现有护栏只证明「分支存在」，
+        //       不证明「映射正确」。这里做结构断言 + 语义校验。）
+        const quotaLine = /family === "lobsterai"[\s\S]{0,900}?credits:\s*b\.balance/.test(quotaSrc);
+        out.push(["quota 分支把 balance 映射到 credits", quotaLine]);
+        out.push(["quota 分支把 total 映射到 total", /family === "lobsterai"[\s\S]{0,900}?total:\s*b\.total/.test(quotaSrc)]);
+
+        // ⑥c5 登录组件必须调 patchLoginState（否则重绘后 authUrl 丢失 → 链接行消失）
+        //      第二轮审查 MN2 变异：删掉这行调用 → 755 + 46/46 + smoke 全绿，
+        //      即 TeleAgent 踩过的坑会原样复发且无人察觉。这里锁死它。
+        const loginCompSrc = readFileSync(join(ROOT, "web/js/components/lobsterai-login.js"), "utf8");
+        out.push(["登录组件把 authUrl 写进 patchLoginState", /patchLoginState\(\s*["']lobsterai["']/.test(loginCompSrc)]);
+        out.push(["start 成功后触发重绘", /onRerender\(\)/.test(loginCompSrc)]);
+
+        // ⑥d 中继白名单必须包含三个 youdao 域名（审查 P1-5：漏加时绑中继的部署
+        //     聊天全 400 invalid target、续期永远失败）
+        const policySrc = readFileSync(join(ROOT, "templates/target-policy.js"), "utf8");
+        for (const host of ["lobsterai-server.youdao.com", "lobsterai.youdao.com", "api-overmind.youdao.com"]) {
+          out.push([`中继白名单含 ${host}`, policySrc.includes(host)]);
+        }
+        const vpsRelaySrc = readFileSync(join(ROOT, "templates/vps-relay.py"), "utf8");
+        out.push(["VPS 中继白名单含 youdao", vpsRelaySrc.includes("lobsterai-server.youdao.com")]);
+
+        // ⑦ 已注册进续期名单（漏了 = 永不续期 = 账号过期就被判失效）
+        const refreshSrc = readFileSync(join(ROOT, "accounts/refresh.js"), "utf8");
+        out.push(["在 NATIVE_REFRESH_PROVIDERS 名单里", /NATIVE_REFRESH_PROVIDERS[\s\S]{0,3000}?"lobsterai"/.test(refreshSrc)]);
+        out.push(["doRefresh 有对应分支", refreshSrc.includes('providerId === "lobsterai"')]);
+
+        // ⑧ 模型目录已注册 + 家族已登记（否则模型页看不到，这是上一轮踩过的坑）
+        const catalogMod = await import(`file://${join(ROOT, "models/catalog.js").replace(/\\/g, "/")}`);
+        out.push(["已注册模型表", Array.isArray(catalogMod.PROVIDER_MODELS.lobsterai)]);
+        const api = catalogMod.catalogForApi({ activeProviders: new Set(["lobsterai"]) });
+        const section = api.providers.find((provider) => provider.id === "lobsterai");
+        out.push(["模型页能看到 lobsterai", Boolean(section)]);
+        out.push(["模型页带出模型", (section?.models?.length ?? 0) > 0]);
+
+        return out;
+      },
+    },
   ];
 
   for (const spec of specs) {
@@ -1118,7 +1294,8 @@ if (LIST_MODE) {
   console.log("  pure:custom-icon 纯函数 custom-icon（7 条，图标 data URL 白名单/大小上限）");
   console.log("  pure:credit-stats 纯函数 credit-stats（12 条，积分/token 分组 + 多账号差分）");
   console.log("  pure:credit-gate 纯函数 credit-gate（6 条，非积分单位不得进统计）");
-  console.log("  pure:keyless   纯函数 keyless（14 条，免密钥渠道登记 / 空凭据不发 Authorization / 免费目录过滤）");
+  console.log("  pure:lobsterai 纯函数 lobsterai（46 条：信封 message 字段/URL 编码/能力头/续期三字段与终态判定/余额逐笔/白名单/名单注册）");
+  console.log("  pure:keyless   纯函数 keyless（27 条，免密钥渠道登记 / 空凭据不发 Authorization / 免费目录过滤）");
   console.log("  pure:purge     纯函数 purge（26 条，两档分层 + 9 类反拒绝辨析 / boost 段数与内容幂等 / 去重含抗漂移 / 数组不膨胀 / 注入层不被自削）");
   console.log("\n--browser 档（需 preview server + Chrome，不进 CI）：");
   for (const [id, name] of BROWSER_CHECKS) console.log(`  ${id.padEnd(14)} ${name}`);

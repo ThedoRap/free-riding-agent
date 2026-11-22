@@ -866,6 +866,125 @@ export async function autoclawOauthCompleteHandler(params, ctx, body) {
   }
 }
 
+// ── LobsterAI（有道龙虾）登录 ────────────────────────────────────────────
+//
+// 两步式（与 AutoClaw / OfficeAce 同一手法，因为回调落在**用户本机**
+// 127.0.0.1:{port}/auth/callback，网关收不到）：
+//   ① start  → 生成 uuid/firstKeyfrom + state，返回 portal 登录 URL
+//   ② complete → 用户把地址栏整条回调链接粘回来 → 取 authCode → exchange
+//
+// ★ 这里**不选端口**：portal 会校验 redirect_uri 必须是
+//   `http://127.0.0.1:{port}/auth/callback` 形态，但那个端口不需要真的监听 ——
+//   用户是在浏览器里看到回调（页面打不开是正常的，与 AutoClaw 一致）。
+//   所以固定一个官方客户端登记过的端口即可，不需要在本机起 http.Server，
+//   也就不需要开放任何本地端口（这一点比参考实现的「起本地回调服务器」更保守）。
+
+/** 未完成登录的流程：flowId → { uuid, firstKeyfrom, state, createdAt }。只在内存。 */
+const lobsteraiPending = new Map();
+const LOBSTERAI_FLOW_TTL_MS = 10 * 60_000;
+
+/**
+ * 本地回调端口。
+ *
+ * ★ 2026-11-22 更正（独立审查 P2-3 抓到我编造的依据）：
+ *   第一版注释写「官方客户端登记的端口（portal 的 redirect_uri 白名单）」，**是假的**。
+ *   审查员下载 portal 前端 chunk 实证：校验函数只要求
+ *   `protocol === "http:" && hostname === "127.0.0.1" && pathname === "/auth/callback" && 有 port`
+ *   —— **任何端口都行，没有白名单**，参考实现用的就是随机端口。
+ *
+ *   那为什么还固定一个值？为了让**提示文案**（"回调跳到 localhost:xxxx"）稳定、
+ *   用户能对上号。选 53682 只是取个高位不常用的值，无特殊含义。
+ *   反正我们**不监听**这个端口（回调落在用户本机，网关可能在远端），
+ *   端口号只要合法即可。
+ */
+const LOBSTERAI_CALLBACK_PORT = 53682;
+
+function sweepLobsteraiPending() {
+  const now = Date.now();
+  for (const [key, item] of lobsteraiPending) {
+    if (now - item.createdAt > LOBSTERAI_FLOW_TTL_MS) lobsteraiPending.delete(key);
+  }
+}
+
+/** POST /api/accounts/lobsterai/start —— 返回 portal 登录 URL */
+export async function lobsteraiStartHandler(params, ctx, body) {
+  try {
+    const { createLobsteraiLoginSession, buildLobsteraiLoginUrl } = await import("../../gateway/lobsterai.js");
+    const { randomBytes } = await import("node:crypto");
+    sweepLobsteraiPending();
+    const session = createLobsteraiLoginSession();
+    const state = randomBytes(16).toString("hex");
+    const loginUrl = buildLobsteraiLoginUrl(LOBSTERAI_CALLBACK_PORT, state);
+    const flowId = `lb-${randomBytes(6).toString("hex")}`;
+    lobsteraiPending.set(flowId, { ...session, state, createdAt: Date.now() });
+    return { ok: true, data: { flowId, loginUrl, callbackPort: LOBSTERAI_CALLBACK_PORT } };
+  } catch (e) {
+    return err(500, "lobsterai_start_failed", e.message || "无法发起 LobsterAI 登录");
+  }
+}
+
+/**
+ * POST /api/accounts/lobsterai/complete { flowId, callbackUrl }
+ *
+ * 回调链接形如 `http://127.0.0.1:53682/auth/callback?authCode=...&state=...`
+ * 也接受 `code=` 作为回退（上游字段名在不同构建里出现过两种）。
+ */
+export async function lobsteraiCompleteHandler(params, ctx, body) {
+  const flowId = String(body?.flowId || "").trim();
+  const callbackUrl = String(body?.callbackUrl || "").trim();
+  if (!flowId || !callbackUrl) return err(422, "validation_failed", "flowId 与回调链接必填");
+
+  sweepLobsteraiPending();
+  const pending = lobsteraiPending.get(flowId);
+  if (!pending) return err(400, "flow_expired", "这次登录已取消或已过期（超过 10 分钟），请重新发起");
+
+  // 从整条 URL 里取授权码。用 URL 解析而不是正则，链接里有 hash/编码也能处理。
+  let authCode = "";
+  let stateInCallback = "";
+  try {
+    const url = new URL(callbackUrl);
+    authCode = url.searchParams.get("authCode") || url.searchParams.get("code") || "";
+    stateInCallback = url.searchParams.get("state") || "";
+  } catch {
+    // 不是合法 URL：退化成「用户直接粘了 authCode」的情况
+    authCode = callbackUrl;
+  }
+  if (!authCode) return err(422, "validation_failed", "回调链接里没有 authCode，请确认粘的是完整的地址栏链接");
+  if (stateInCallback && pending.state && stateInCallback !== pending.state) {
+    return err(400, "state_mismatch", "回调的 state 与本次登录不匹配，请重新发起登录");
+  }
+
+  try {
+    const { exchangeLobsteraiAuthCode, lobsteraiClientVersion } = await import("../../gateway/lobsterai.js");
+    const { directFetch } = await import("../../net/direct-fetch.js");
+    const version = await lobsteraiClientVersion(directFetch);
+    const cred = await exchangeLobsteraiAuthCode(authCode, pending, version, directFetch);
+    lobsteraiPending.delete(flowId);
+
+    const { importAccount } = await import("../services/accounts-service.js");
+    const account = await importAccount({
+      provider: "lobsterai",
+      accessToken: cred.accessToken,
+      refreshToken: cred.refreshToken || null,
+      label: cred.nickname || cred.uid || "LobsterAI",
+      // ★ uuid / firstKeyfrom / latestKeyfrom 必须落 meta：
+      //   续期时要用，丢了就只能重新登录（见 gateway/lobsterai.js 文件头）。
+      meta: {
+        uuid: pending.uuid,
+        firstKeyfrom: pending.firstKeyfrom,
+        latestKeyfrom: cred.latestKeyfrom,
+        uid: cred.uid || "",
+        userId: cred.userId || "",
+        nickname: cred.nickname || "",
+      },
+      ...(cred.expiresAt ? { expiresAt: cred.expiresAt } : {}),
+    });
+    return { ok: true, data: { account } };
+  } catch (e) {
+    return err(400, "lobsterai_login_failed", e.message || "LobsterAI 登录失败");
+  }
+}
+
 // ── CPA 六渠道登录（Codex / Claude / Grok / Kimi / Muse / Devin） ─────────
 //
 // 三种形态（accounts/cpa-login.js）：

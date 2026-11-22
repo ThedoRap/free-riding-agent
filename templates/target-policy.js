@@ -63,6 +63,11 @@ export const ALLOWED_TARGET_HOSTS = [
   "loomyad.xunfei.cn",            // Loomy（讯飞）
   "xiaohuanxiong.com",            // 小浣熊
   "www.xiaohuanxiong.com",
+  // ★ 2026-11-22：LobsterAI（有道）。三份白名单必须同步（见文件头规则）：
+  //   漏加时 directFetch 会透明走中继作用域 → 绑了中继的部署聊天全 400 invalid target。
+  "lobsterai-server.youdao.com",  // 聊天 / 续期 / 模型 / 余额
+  "lobsterai.youdao.com",         // 登录 portal
+  "api-overmind.youdao.com",      // 客户端版本号查询
   "autoglm-acceleration-api.zhipuai.cn", // AutoClaw CN（智谱）
   "autoglm-api.autoglm.ai",       // AutoClaw Global
   "phoenix-gw.alibaba.com",       // Accio

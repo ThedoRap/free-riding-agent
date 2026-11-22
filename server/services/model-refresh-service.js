@@ -33,6 +33,8 @@ const SUPPORTED = new Set([
   "codebuddy-intl",
   "cline-free",
   "cline-pass",
+  // ★ 2026-11-22：LobsterAI（有道）。GET /api/models/available，Bearer + 客户端能力头。
+  "lobsterai",
   // 免密钥免费池（2026-11-22）：无账号、无 Key，清单直接拉
   "kilo-free",
   "opencode-zen-free",
@@ -566,6 +568,11 @@ export async function refreshProviderModels(providerId, { forceRates = false } =
       }));
     } else if (providerId === "xiaohuanxiong") {
       models = await fetchXiaohuanxiongModels(token);
+    } else if (providerId === "lobsterai") {
+      // LobsterAI：通道里已实现带客户端能力头的拉取（缺能力头会少 kimi-k3），
+      // 所以这里复用 gateway/lobsterai.js 的实现而不是重写一份请求。
+      const { lobsteraiModels } = await import("../../gateway/lobsterai.js");
+      models = await lobsteraiModels(account, token, directFetch);
     } else if (providerId === "loomy") {
       models = await fetchLoomyModels(token);
     } else if (providerId === "catpaw") {

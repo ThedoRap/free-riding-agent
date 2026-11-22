@@ -66,6 +66,8 @@ import { muse } from "./providers/muse.js";
 import { museweb } from "./providers/museweb.js";
 import { devin } from "./providers/devin.js";
 import { ollama } from "./providers/ollama.js";
+// ★ 2026-11-22：LobsterAI（有道龙虾）。账号渠道，走 portal 登录 + authCode 换 token。
+import { lobsterai } from "./providers/lobsterai.js";
 
 export const PROVIDERS = {
   "codebuddy-cn": codebuddyCn,
@@ -115,6 +117,7 @@ export const PROVIDERS = {
   museweb,
   devin,
   ollama,
+  lobsterai,
 };
 
 export function getProvider(id) {

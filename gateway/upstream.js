@@ -30,6 +30,7 @@ import { getVerifyParam, CAPTCHA_HEADER, captchaEgressProxy, invalidateCaptchaPo
 import { logError, logInfo, logWarn } from "./logbuf.js";
 import { callCatpawChat } from "./catpaw.js";
 import { callXiaohuanxiongChat } from "./xiaohuanxiong.js";
+import { callLobsteraiChat, refreshLobsteraiToken } from "./lobsterai.js";
 import { callTraeChat, wrapTraeResponse } from "./trae.js";
 import { wrapOpenDesignResponse } from "./opendesign-stream.js";
 import { callQoderChat } from "./qoder.js";
@@ -714,6 +715,13 @@ async function callSpecialProvider({ provider, token, refreshToken, account, bod
   }
   if (provider.id === "xiaohuanxiong") {
     return callXiaohuanxiongChat({ token, bodyBuffer, modelId });
+  }
+  if (provider.id === "lobsterai") {
+    // LobsterAI：/api/proxy/v1/chat/completions，OpenAI 形 SSE。
+    // 该端点返回**裸 SSE**（不套 {code,msg,data} 信封），所以这里不做信封解析，
+    // 直接把 Response 交回上游处理。详见 gateway/lobsterai.js 文件头。
+    // meta 用来带版本号（客户端身份的一部分），缺省时通道内部自己去拉。
+    return callLobsteraiChat({ token, bodyBuffer, modelId, account, fetchFn: directFetch });
   }
   if (provider.id === "trae" || provider.id === "trae-intl") {
     // 区域端点由 providerId 决定（trae → CN，trae-intl → 国际）

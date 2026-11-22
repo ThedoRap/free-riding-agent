@@ -43,6 +43,10 @@ ALLOWED_HOSTS = {
     "www.doubao.com", "accounts.doubao.com",
     "agent.teleai.com.cn", "www.teleai.com.cn", "loomyad.xunfei.cn",
     "xiaohuanxiong.com", "www.xiaohuanxiong.com",
+    # LobsterAI（有道）：与 templates/target-policy.js 严格同步
+    #（漏加时绑中继的部署聊天全 400 invalid target）
+    "lobsterai-server.youdao.com", "lobsterai.youdao.com",
+    "api-overmind.youdao.com",
     "autoglm-acceleration-api.zhipuai.cn", "autoglm-api.autoglm.ai",
     "phoenix-gw.alibaba.com", "www.accio.com", "www.accio-ai.com",
     "api.commandcode.ai", "commandcode.ai",

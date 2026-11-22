@@ -53,6 +53,11 @@ export const START_ENDPOINTS = Object.freeze({
   devin: { path: "/api/accounts/cpa/start", body: (p) => ({ provider: p }) },
   // 组 6：minimax（旧实现的 else 兜底就是它）
   minimax: { path: "/api/accounts/minimax/start", body: () => ({}) },
+  // 组 7：LobsterAI（有道）—— portal 登录 + 粘贴回调链接。
+  //   ★ 2026-11-22 补（第二轮审查 P0）：第一版只写了卡片 HTML 与后端端点，
+  //     但前端从未调用 → 用户点按钮拿到「该渠道的登录流程暂未接入弹层」，
+  //     渠道等于不存在。这条是「渲染了但没接线」的又一例。
+  lobsterai: { path: "/api/accounts/lobsterai/start", body: () => ({}) },
 });
 
 /**

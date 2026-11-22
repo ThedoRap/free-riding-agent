@@ -97,6 +97,8 @@ export const PROVIDERS = [
     notice: "Kilo 免费池由上游公共网关提供，prompt 可能被记录用于改进其服务。请勿发送敏感内容。",
   },
   { family: "opendesign", familyLabel: "OpenDesign", provider: "opendesign", label: "Cloud" },
+  // ★ 2026-11-22：LobsterAI（有道龙虾）—— 账号渠道，走 portal 登录
+  { family: "lobsterai", familyLabel: "LobsterAI（有道）", provider: "lobsterai", label: "有道" },
   { family: "commandcode", familyLabel: "Command Code", provider: "commandcode", label: "Command Code" },
   { family: "custom", familyLabel: "自定义渠道", provider: "custom", label: "Custom" },
 ];
@@ -138,7 +140,7 @@ export const CUSTOM_FAMILIES = new Set(["custom"]);
  */
 export const KEYLESS_PROVIDERS = new Set(["kilo-free", "opencode-zen-free"]);
 
-/** 44 provider 的 id 清单（顺序即声明顺序，用于遍历/校验） */
+/** 45 provider 的 id 清单（顺序即声明顺序，用于遍历/校验） */
 export const PROVIDER_IDS = PROVIDERS.map((p) => p.provider);
 
 /**

@@ -53,6 +53,8 @@ const FLOW_MODULES = {
   "accio-cn": () => import("../components/paste-oauth.js"),
   antigravity: () => import("../components/paste-oauth.js"),
   codearts: () => import("../components/paste-oauth.js"),
+  // ★ 2026-11-22：LobsterAI（有道）—— portal 登录 + 粘贴回调
+  lobsterai: () => import("../components/lobsterai-login.js"),
 };
 
 /** 弹层当前状态
@@ -742,6 +744,15 @@ async function dispatch(act, btn, onLogin) {
     if (["accio", "accio-cn", "antigravity", "codearts"].includes(provider)) {
       if (act === "login-start") return void (await mod.startPasteOAuth(provider, () => {}, ctx));
       if (act === "login-complete") return void (await mod.completePasteOAuth(provider, onSuccess, ctx));
+      return;
+    }
+    // ★ LobsterAI（有道）：portal 登录 + 粘贴回调链接。
+    //   2026-11-22 补——第一版漏了这段，卡片能渲染但按钮无落点（审查 P0）。
+    //   重绘回调用 onNeedsRerender（本文件既有的「只重绘不关弹层」通道），
+    //   拿到 authUrl 后要显示链接行，所以必须重绘。
+    if (provider === "lobsterai") {
+      if (act === "login-start") return void (await mod.startLobsteraiLogin(onNeedsRerender, ctx));
+      if (act === "login-complete") return void (await mod.completeLobsteraiLogin(onSuccess, ctx));
       return;
     }
   } catch (err) {
