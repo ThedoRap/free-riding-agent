@@ -79,14 +79,36 @@ function filters(data) {
  * 按渠道的「刷新」按钮：只刷**该渠道**，不做全量。
  * 自定义渠道（ch- 前缀）**不渲染**：没有按 provider 的上游目录可刷 ——
  * 不做「点了没反应」的假按钮。
+ *
+ * ★★ 2026-11-22 修（用户报「点刷新只有 AC-CN 一个渠道被刷新」+「选国际版也是刷 CN」）：
+ *
+ *   原实现用 `channels.find(...)` **只取第一个** provider → 一个 family 永远
+ *   只有一个刷新按钮、且恒绑第一个渠道。对 autoclaw（cn + global）、codebuddy、
+ *   opencode 这些多渠道 family，用户点「刷新」只会刷第一个，另一个**永远刷不到**。
+ *   而按钮在 section 头部（tab 之外），所以切到哪个 tab 都刷同一个渠道 ——
+ *   这就是「选国际版弹出的也是 CN」。
+ *
+ *   现在：**每个可刷的 provider 各一个按钮**，按钮文案带上渠道标签
+ *   （多渠道 family 才带，单渠道保持简洁），用户能明确知道自己在刷哪个。
+ *   单渠道 family 行为与之前完全一致（一个按钮、一个 provider）。
  */
 export function sectionRefreshButton(family, inFlight = inFlightSectionRefresh) {
   const channels = family.channels || [];
-  const provider = channels.find((c) => c.provider && !String(c.provider).startsWith("ch-"))?.provider || null;
-  if (!provider) return "";
-  return `<button class="btn btn--sm btn--ghost" type="button" data-refresh-channel-provider="${esc(provider)}" ${
-    inFlight.has(provider) ? "disabled" : ""
-  } title="只刷新该渠道的上游模型目录（按渠道 provider 调用，不做全量）">${icon("refresh", 13)} 刷新</button>`;
+  // 只保留有真实 provider 的（自定义渠道 ch- 前缀没有上游目录可刷）
+  const providers = channels
+    .map((c) => c.provider)
+    .filter((p) => p && !String(p).startsWith("ch-"));
+  if (providers.length === 0) return "";
+  const multi = providers.length > 1;
+  return providers.map((provider) => {
+    // 多渠道时把渠道标签带上，否则用户分不清点的是哪个
+    const label = multi
+      ? (channels.find((c) => c.provider === provider)?.channel || provider)
+      : "";
+    return `<button class="btn btn--sm btn--ghost" type="button" data-refresh-channel-provider="${esc(provider)}" ${
+      inFlight.has(provider) ? "disabled" : ""
+    } title="只刷新该渠道的上游模型目录（按渠道 provider 调用，不做全量）">${icon("refresh", 13)} 刷新${label ? ` ${esc(label)}` : ""}</button>`;
+  }).join(" ");
 }
 
 /**

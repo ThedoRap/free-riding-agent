@@ -143,6 +143,13 @@
 
   <div id="modal-root"></div>
   <div id="toast-root" aria-live="polite"></div>
-  <script type="module" src="/js/main.js?v=20261109-ds1"></script>
+  <!-- ★ 2026-11-22：入口戳改为按**构建时刻**生成，不再手写固定串。
+       原来写死 `?v=20261109-ds1`（2026-11-09 至今未变）→ 浏览器认为
+       main.js 没变，于是整条模块链（main → router → accounts →
+       auth-modal-wire）全用磁盘缓存里的旧实例。后果：
+       「后端改了、前端行为不变」，我为此误判了好几轮。
+       static.js 只改写**相对 import**，改不到这里的绝对路径，
+       所以入口这一处必须自己带随版本变化的戳。 -->
+  <script type="module" src="/js/main.js?v=20261122-4"></script>
 </body>
 </html>

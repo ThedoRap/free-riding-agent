@@ -684,6 +684,37 @@ async function dispatch(act, btn, onLogin) {
     return;
   }
 
+  // ★★ 2026-11-22 修（审查 P0-2）：免密钥渠道的分派必须在 loader 查找**之前**。
+  //
+  //   原位置在 `const mod = await loader()` 之后 —— 而 kilo-free / opencode-zen-free
+  //   都不在 FLOW_MODULES 里（它们没有登录组件），于是：
+  //     ① loader === undefined → 进 !loader 分支；
+  //     ② handlesProvider 假（START_ENDPOINTS 无它们）、API_KEY_ONLY 也假
+  //        → toast「该渠道的登录流程暂未接入弹层」→ return；
+  //     ③ 后面的 KEYLESS_PROVIDERS 分支**永远执行不到**。
+  //   用户点「保存出网通道」只看到一条误导性 toast，配置根本没提交。
+  //
+  //   这段只处理「不再需要登录动作」的纯操作，放在最前面最自然。
+  if (KEYLESS_PROVIDERS.has(provider)) {
+    if (act === "keyless-relay-save") {
+      const relay = document.querySelector("#keyless-relay-select");
+      const relayId = relay ? relay.value : "";
+      try {
+        const { apiPut } = await import("../api.js");
+        // 占位账号 id 与后端 accounts/keyless.js 的 KEYLESS_ACCOUNT_IDS 一致
+        const accountId = `${provider}-keyless`;
+        await apiPut(`/api/accounts/${accountId}`, { relayId: relayId || null });
+        toast.success(relayId ? "已绑定出网通道" : "已改为跟随全局默认中继");
+        onNeedsRerender?.();
+      } catch (err) {
+        toast.error(err?.message || "保存出网通道失败");
+      }
+      return;
+    }
+    // 免密钥渠道没有登录动作，其它 act 一律不处理
+    return;
+  }
+
   const loader = FLOW_MODULES[provider];
   if (!loader) {
     // ③ 通用调度（17 个 platform / qr-poll / device-code / sms）
@@ -800,28 +831,9 @@ async function dispatch(act, btn, onLogin) {
       if (act === "login-complete") return void (await mod.completeLobsteraiLogin(onSuccess, ctx));
       return;
     }
-    // ★ 免密钥渠道（Kilo / Zen 免费）：保存「出网通道」。
-    //   2026-11-22 用户报「不能加中继」—— 实际白名单与调度层本来就支持，
-    //   只是这张说明卡没有入口。占位账号 id 是固定的，直接 PUT 即可，
-    //   不需要重新登录（本来就无凭据）。
-    if (KEYLESS_PROVIDERS.has(provider)) {
-      if (act === "keyless-relay-save") {
-        const relay = document.querySelector("#keyless-relay-select");
-        const relayId = relay ? relay.value : "";
-        try {
-          const { apiPut } = await import("../api.js");
-          // 占位账号 id 与后端 accounts/keyless.js 的 KEYLESS_ACCOUNT_IDS 一致
-          const accountId = `${provider}-keyless`;
-          await apiPut(`/api/accounts/${accountId}`, { relayId: relayId || null });
-          toast.success(relayId ? "已绑定出网通道" : "已改为跟随全局默认中继");
-          onNeedsRerender();
-        } catch (err) {
-          toast.error(err?.message || "保存出网通道失败");
-        }
-        return;
-      }
-      return;
-    }
+    // ★ 免密钥渠道的 keyless-relay-save 已上移到 dispatch 最前面
+    //   （审查 P0-2：放在这里会因 loader===undefined 被 !loader 分支先 return，
+    //    永远执行不到）。这里保留空壳只为说明位置，不要在此重复实现。
   } catch (err) {
     toast.error(err?.message || "登录失败");
   }

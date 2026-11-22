@@ -266,6 +266,13 @@ async function runTasksForAccountScoped(account, { tasks = null, trigger = "manu
     "autoclaw",
     "kuku",
     "codearts",
+    // ★ 2026-11-22 修（审查 P0-1）：这里漏加 = lobsterai 的签到分支**永不可达**。
+    //   本 Set 是门卫：不在其中的 family 直接 return「该 provider 暂无任务」，
+    //   而下方的 `else if (family === "lobsterai")` 在门卫**之后**。
+    //   ★ 这是「静态断言全绿、运行时死路」的典型：护栏只 grep
+    //   `family === "lobsterai"` 这个字符串存在，分支不可达照样全绿。
+    //   新增任何任务分支时，**必须同时把这个 family 加进本 Set**。
+    "lobsterai",
   ]);
   if (!taskFamilies.has(family)) {
     result.tasks.skipped = { status: "skipped", message: "该 provider 暂无任务" };

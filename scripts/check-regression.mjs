@@ -334,6 +334,65 @@ async function checkPureFunctions() {
       },
     },
     {
+      /**
+       * 模型页「按渠道刷新」按钮 —— 可达性断言（2026-11-22）。
+       *
+       * ── 为什么单列一档
+       *   用户报「点刷新只有 AC-CN 被刷」「选国际版弹出的也是 CN」。根因是
+       *   `sectionRefreshButton` 用 `find()` **只取第一个 provider**，
+       *   于是多渠道 family（autoclaw / codebuddy / opencode …）永远只有一个
+       *   刷新按钮、且恒绑第一个渠道，另一个**永远刷不到**。
+       *
+       * ── 为什么用真实调用而不是 grep 源码
+       *   这个仓库反复踩「静态断言全绿、运行时不可达」（本轮两个 P0 都是）。
+       *   所以这里直接调真实函数，断言**渲染出的按钮个数与 provider 数一致**。
+       */
+      id: "refresh-buttons", file: "web/js/pages-v2/models.js",
+      tests: (m) => {
+        const out = [];
+        const countButtons = (html) => (html.match(/data-refresh-channel-provider=/g) || []).length;
+
+        // ① 多渠道 family：两个 provider 必须两个按钮
+        const multi = {
+          id: "autoclaw", provider: "autoclaw",
+          channels: [
+            { provider: "autoclaw-cn", channel: "CN" },
+            { provider: "autoclaw-global", channel: "Global" },
+          ],
+        };
+        const multiHtml = m.sectionRefreshButton(multi, new Set());
+        out.push(["多渠道 family 渲染两个刷新按钮", countButtons(multiHtml) === 2]);
+        out.push(["按钮覆盖 cn 渠道", multiHtml.includes('data-refresh-channel-provider="autoclaw-cn"')]);
+        out.push(["按钮覆盖 global 渠道", multiHtml.includes('data-refresh-channel-provider="autoclaw-global"')]);
+        // 多渠道时按钮带渠道标签，用户能分清点的是哪个
+        out.push(["多渠道按钮带渠道标签", multiHtml.includes("刷新 CN") && multiHtml.includes("刷新 Global")]);
+
+        // ② 单渠道 family：行为不变（一个按钮、无冗余标签）
+        const single = { id: "xe", provider: "xe", channels: [{ provider: "xiaohuanxiong", channel: "小浣熊" }] };
+        const singleHtml = m.sectionRefreshButton(single, new Set());
+        out.push(["单渠道 family 仍是一个按钮", countButtons(singleHtml) === 1]);
+        out.push(["单渠道按钮不带冗余标签", !singleHtml.includes("刷新 小浣熊")]);
+
+        // ③ 自定义渠道（ch- 前缀）不渲染假按钮
+        const custom = { id: "c", provider: "c", channels: [{ provider: "ch-abc", channel: "自定义" }] };
+        out.push(["自定义渠道不渲染刷新按钮", countButtons(m.sectionRefreshButton(custom, new Set())) === 0]);
+
+        // ④ 混入 ch- 与真实 provider：只渲染真实那个
+        const mixed = {
+          id: "m", provider: "m",
+          channels: [{ provider: "ch-x", channel: "自定义" }, { provider: "loomy", channel: "Loomy" }],
+        };
+        const mixedHtml = m.sectionRefreshButton(mixed, new Set());
+        out.push(["混合 channels 只渲染真实 provider", countButtons(mixedHtml) === 1 && mixedHtml.includes("loomy")]);
+
+        // ⑤ inFlight 时按钮 disabled（防重复点击）
+        const busyHtml = m.sectionRefreshButton(multi, new Set(["autoclaw-cn"]));
+        out.push(["刷新中的渠道按钮 disabled", /data-refresh-channel-provider="autoclaw-cn"\s+disabled/.test(busyHtml)]);
+
+        return out;
+      },
+    },
+    {
       id: "logs", file: "web/js/pages-v2/logs.js",
       tests: (m) => {
         const out = [];
@@ -1232,10 +1291,14 @@ async function checkPureFunctions() {
         // ★ 幂等必须按**元素**判（用户实测「弹出立马消失」的根因是重复 init）。
         //   全局布尔会挡住重绘后的正常重新 init；没有幂等则会重建弹窗。
         out.push(["滑块 init 按元素幂等（WeakSet）", /new WeakSet\(\)/.test(aclCompSrc) && /primedButtons\.has\(/.test(aclCompSrc)]);
-        // ★★ region 必须传给 SDK。缺它时 SDK 仍会建出弹窗 DOM 但把 class 停在
-        //    内建的 aliyunCaptcha-hidden（display:none）—— 用户看到「点了没反应 / 一闪而过」。
-        //    浏览器实测：缺 region → hidden；带 region:"ga" → mask-show。
-        //    这条是本轮最贵的一个 bug，必须有断言卡住。
+        // ★ region 必须传给 SDK。
+        //
+        //   ⚠️ 早先这里写的「缺 region → mask 停在 aliyunCaptcha-hidden」**已被实验证伪**
+        //   （独立审查三组 A/B：带/不带行为一致，都能正常弹出）。所以断言的理由
+        //   不是「否则不显示」，而是：region 参与请求签名与 endpoint 池选择
+        //   （SDK 里 `f = … + i.region`、`"ga" === region` 有显式分支、缺省 "cn"）。
+        //   我们的 config 返回 "ga"，漏传就会按 "cn" 签名 → 可能被上游判 630014。
+        //   断言仍保留：这是真实的协议要求，只是失效模式不是「不显示」。
         out.push(["滑块 init 传了 region", /region:\s*cfg\.region/.test(aclCompSrc)]);
         // 后端 config 必须真的返回 region（只返回 sceneId/prefix 不够）
         const aclGwSrc = readFileSync(join(ROOT, "gateway/autoclaw.js"), "utf8");
@@ -1259,6 +1322,20 @@ async function checkPureFunctions() {
         );
         out.push(["首次渲染（renderAuthBody）也调 prime", /primeCaptchaIfNeeded\(provider\)/.test(renderAuthBodySrc)]);
         out.push(["重绘路径也调 prime", /primeCaptchaIfNeeded\(modalState\.provider\)/.test(wireSrc)]);
+
+        // ★★ 免密钥渠道的 keyless-relay-save 分派必须**在 loader 查找之前**（审查 P0-2）。
+        //   放在后面时：loader=undefined → 进 !loader 分支 → handlesProvider/API_KEY_ONLY
+        //   都为假 → toast「暂未接入弹层」后 return，**永远执行不到**。
+        //   判据用**下标比较**（顺序断言），不是「字符串存在」—— 后者本轮已被证明抓不到死代码。
+        const keylessIdx = wireSrc.indexOf("if (KEYLESS_PROVIDERS.has(provider)) {");
+        const loaderIdx = wireSrc.indexOf("const loader = FLOW_MODULES[provider];");
+        out.push(["keyless 分派在 loader 查找之前（可达）",
+          keylessIdx > 0 && loaderIdx > 0 && keylessIdx < loaderIdx]);
+        out.push(["keyless-relay-save 有 handler", /act === "keyless-relay-save"/.test(wireSrc)]);
+        // 免密钥卡必须真的渲染出中继选择器（否则按钮点了没东西可读）
+        const authModalSrc = readFileSync(join(ROOT, "web/js/ui/auth-modal.js"), "utf8");
+        out.push(["免密钥卡含中继选择器", /keyless-relay-select/.test(authModalSrc)]);
+        out.push(["免密钥卡含保存按钮", /keyless-relay-save/.test(authModalSrc)]);
         const buildSrc = readFileSync(join(ROOT, "web/js/ui/auth-builders.js"), "utf8");
         out.push(["卡片主按钮带 SDK 挂载 id", /id="acl-captcha-btn"/.test(buildSrc)]);
         out.push(["卡片有滑块元素容器", /id="acl-captcha-element"/.test(buildSrc)]);
@@ -1272,6 +1349,21 @@ async function checkPureFunctions() {
         out.push(["签到已注册每日任务", /lobsteraiCheckin/.test(taskDefSrc)]);
         const tasksSvcSrc = readFileSync(join(ROOT, "server/services/tasks-service.js"), "utf8");
         out.push(["tasks-service 有 lobsterai 分支", /family === "lobsterai"/.test(tasksSvcSrc)]);
+        // ★★ 可达性断言（审查 P0-1）：只 grep 分支字符串**不够** ——
+        //   本轮就是这样漏的：分支写了，但 taskFamilies 门卫里没有 "lobsterai"，
+        //   账号在门卫处就 return「该 provider 暂无任务」，分支**永不可达**。
+        //   判据：taskFamilies 这个 Set 的字面量里必须包含该 family。
+        const gateMatch = tasksSvcSrc.match(/const taskFamilies = new Set\(\[([\s\S]*?)\]\)/);
+        const gateBody = gateMatch ? gateMatch[1] : "";
+        // ★ 只认「Set 字面量里的一行条目」，不认注释里提到的 —— 否则把
+        //   `"lobsterai",` 那行删掉、只要注释还在，断言照样绿（实测踩过）。
+        const gateEntries = gateBody
+          .split("\n")
+          .map((line) => line.trim())
+          .filter((line) => line.startsWith('"') && line.includes('"'));
+        out.push(["taskFamilies 门卫含 lobsterai（分支可达）",
+          gateEntries.some((line) => /^"lobsterai"/.test(line))]);
+        out.push(["门卫 Set 能被解析", gateEntries.length >= 10]);
 
         // ⑥c9 签到槽位必须发三个固定 query（照抄官方客户端观测值，改了就取不到活动）
         let seenUrl = "";
@@ -1351,7 +1443,57 @@ const STATIC_CHECKS = [
   //   顺序配对必然假阳性）→ 移到 --browser 档做行为断言
   ["G5/G7", "可疑用法扫描（仅告警）", checkSuspiciousUsage],
   ["details-css", "details 折叠 CSS 配对", checkDetailsCss],
+  // ★ 2026-11-22：index.html 的入口戳必须比所有 JS 模块新，否则整条模块链走缓存。
+  ["entry-stamp", "入口脚本戳晚于 JS 变更", checkEntryStamp],
 ];
+
+/**
+ * index.html 的 `main.js?v=<戳>` 必须是「最近一次 JS 改动之后」的日期。
+ *
+ * ── 为什么需要这条（踩过的坑）
+ *   static.js 会给**相对 import** 打 `?v=<目标文件 mtime>`，但 index.html 里的
+ *   `<script src="/js/main.js?v=...">` 是绝对路径，改写规则碰不到它。
+ *   于是入口戳一旦写死（历史上是 `20261109-ds1`，从 11-09 起没动过），
+ *   浏览器认为 main.js 未变 → 整条模块链
+ *   （main → router → pages → ui/auth-modal-wire）全走磁盘缓存旧实例。
+ *
+ *   表现是「后端改了、前端行为完全不变」，而且**所有静态检查全绿**
+ *   —— 因为源码确实是对的。这个坑让主代理误判了好几轮。
+ *
+ * ── 判据
+ *   取 index.html 里的戳（形如 20261122-3）解析出日期，要求它 >= 最近一次
+ *   web/js/** 的 git 提交日期。改了 JS 却忘记提戳 → 直接红。
+ */
+function checkEntryStamp() {
+  const indexPath = join(ROOT, "web/index.html");
+  if (!existsSync(indexPath)) { cannot("entry-stamp", "入口脚本戳晚于 JS 变更", "找不到 web/index.html"); return; }
+  const html = readFileSync(indexPath, "utf8");
+  const m = /main\.js\?v=(\d{8})/.exec(html);
+  if (!m) { fail("entry-stamp", "入口脚本戳晚于 JS 变更", "index.html 里找不到 /js/main.js?v=YYYYMMDD"); return; }
+  const stampDate = m[1];   // YYYYMMDD
+
+  // 取最近一次改动 web/js 的提交日期（无 git 时跳过，避免误报）
+  let lastJsDate = "";
+  try {
+    lastJsDate = execFileSync("git", ["log", "-1", "--format=%ad", "--date=format:%Y%m%d", "--", "web/js"], {
+      cwd: ROOT, encoding: "utf8",
+    }).trim();
+  } catch {
+    pass("entry-stamp", "入口脚本戳晚于 JS 变更", "无 git 仓库，跳过（用戳 " + stampDate + "）");
+    return;
+  }
+  if (!lastJsDate) { pass("entry-stamp", "入口脚本戳晚于 JS 变更", "web/js 无提交历史"); return; }
+
+  if (stampDate >= lastJsDate) {
+    pass("entry-stamp", "入口脚本戳晚于 JS 变更", `戳 ${stampDate} ≥ 最近 JS 改动 ${lastJsDate}`);
+  } else {
+    fail(
+      "entry-stamp", "入口脚本戳晚于 JS 变更",
+      `index.html 的戳是 ${stampDate}，但 web/js 最近在 ${lastJsDate} 改过 —— `
+      + `浏览器会继续用缓存的旧模块（改了 JS 前端却没变化）。请把 ?v= 提到 ${lastJsDate} 或更晚。`
+    );
+  }
+}
 
 const BROWSER_CHECKS = [
   ["browser:fold", "折叠子元素 height === 0", "(见 scripts/check-regression-browser.mjs)"],

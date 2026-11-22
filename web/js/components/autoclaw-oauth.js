@@ -44,6 +44,8 @@ const state = {
   flowId: "", authUrl: "", vendor: "zai", loading: false,
   // 阿里云滑块拿到的参数（primeAutoclawCaptcha 的回调写入）
   captchaParam: "", captchaError: "",
+  /** 拿到 param 的时刻。阿里云 verifyParam 实际 TTL 约 2 分钟，过期即 630014。 */
+  captchaParamAt: 0,
   // 重绘回调：SDK 从外部回调进来时拿不到调用方作用域，只能存这里
   pendingRerender: null,
   // 防重复提交（SDK 可能连续回调；每次提交都会新开浏览器标签）
@@ -211,16 +213,18 @@ export async function primeAutoclawCaptcha() {
     window.initAliyunCaptcha({
       SceneId: cfg.sceneId,
       prefix: cfg.prefix,
-      // ★★ 2026-11-22 四修（用户实测「点了弹出立马消失」的**真正根因**）：
-      //   SDK 认 `region` 这个字段，后端 /oauth/config 也一直有返回（实测 "ga"），
-      //   但第一版没把它传下去。缺 region 时 SDK 仍然会把弹窗 DOM 建出来
-      //   （能查到 #aliyunCaptcha-mask、文案「请完成安全验证」都在），
-      //   却把 class 停在内建的 `aliyunCaptcha-hidden` → **display:none，永不显示**。
-      //   这不是我们控制的显隐逻辑，是 SDK 内部按 region 初始化失败后的静默降级。
+      // ★ `region` 必须传（2026-11-22，经审查修正过表述）。
       //
-      //   浏览器实测对照（同一份代码只差这一个字段）：
-      //     缺 region      → mask class = aliyunCaptcha-hidden，display:none
-      //     带 region:"ga" → mask class = mask-show，           display:block ✓
+      //   早先这里写的因果链「缺 region → mask 停在 aliyunCaptcha-hidden → 永不显示」
+      //   **被受控实验证伪**（独立审查做了三组 A/B：带/不带 region 行为一致，
+      //   都能在 ~1.5s 弹出并稳定显示）。所以那套说法不成立，已删除。
+      //
+      //   但 region 仍然**必须传**，理由是它在 SDK 里是真实参数：
+      //     · 参与请求签名（`f = … + i.region`）；
+      //     · 决定 API endpoint 池选择（`"ga" === region` 有显式分支）；
+      //     · 有独立的 `regionError` 校验文案，缺省值 `"cn"`。
+      //   我们的 config 返回 `"ga"`（海外），不传就会落到默认的 `"cn"` 去签名
+      //   —— 这正是可能触发上游 630014「审核失败」的地方。
       region: cfg.region,
       mode: "popup",
       element: "#acl-captcha-element",
@@ -229,6 +233,7 @@ export async function primeAutoclawCaptcha() {
         // ★ 只**存**参数，不在这里发起请求 —— 这里拿不到 vendor 等上下文。
         //   存好后由用户的点击（同一次点击的后续）继续。
         state.captchaParam = String(param || "");
+        state.captchaParamAt = Date.now();
         state.captchaError = "";
         // 参数到手后自动继续（用户点的是「验证并获取授权链接」，语义上
         // 他期望一步到位，不该再让他点第二次）。
@@ -256,8 +261,31 @@ export async function primeAutoclawCaptcha() {
  * 用 `state.pendingRerender` 记住重绘回调 —— 因为 captchaVerifyCallback
  * 是 SDK 从外部调进来的，拿不到调用方作用域。
  */
-async function continueAfterCaptcha() {
+/** 阿里云 verifyParam 的实际有效期（后端注释记录约 2 分钟）。取 100 秒留余量。 */
+const CAPTCHA_PARAM_TTL_MS = 100_000;
+
+/**
+ * 取一枚**仍然有效**的已有 param；过期就丢弃。
+ *
+ * ★ 2026-11-22 修（审查 P1-1）：原来 `if (state.captchaParam)` 无条件复用。
+ *   后果：用户过完滑块 → 提交失败/关弹层 → 2 分钟后（或换个账号）再点按钮，
+ *   代码会**不等新滑块**直接拿 2 分钟前的死参数提交 → 上游回 630014，
+ *   而用户根本没滑，看到「点了就失败」。这与修 630014 的目标正好相反。
+ */
+function takeFreshCaptchaParam() {
   const param = state.captchaParam;
+  if (!param) return "";
+  if (Date.now() - state.captchaParamAt > CAPTCHA_PARAM_TTL_MS) {
+    // 过期：清掉并让调用方走正常滑块流程
+    state.captchaParam = "";
+    state.captchaParamAt = 0;
+    return "";
+  }
+  return param;
+}
+
+async function continueAfterCaptcha() {
+  const param = takeFreshCaptchaParam();
   if (!param) return;
   // 防抖：SDK 可能连续回调两次（重试时），而每次提交都会让上游发一个新的
   // 授权链接、并打开一个浏览器标签 —— 用户会莫名多出一堆窗口。
@@ -298,8 +326,10 @@ export async function startAutoclawOauth(onRerender, ctx) {
   //     ① 记住 vendor 与重绘回调（滑块通过后 SDK 从外部回调进来，需要它们）；
   //     ② 若已有 param（上次过完滑块但提交失败）就直接续跑，别让他再滑一次。
 
-  if (state.captchaParam) {
-    return submitAutoclawOauth(state.captchaParam, vendor, onRerender, dom);
+  // 只在「刚拿到的 param 还没过期」时才复用；过期就等新滑块
+  const freshParam = takeFreshCaptchaParam();
+  if (freshParam) {
+    return submitAutoclawOauth(freshParam, vendor, onRerender, dom);
   }
 
   // 确认滑块确实挂上了（只**查询**状态，不 init）。
@@ -343,6 +373,10 @@ async function submitAutoclawOauth(captchaParam, vendor, onRerender, dom) {
     state.flowId = data.flowId;
     state.authUrl = data.authUrl;
     state.vendor = vendor;
+    // ★ 成功后立刻清掉 param：阿里云 verifyParam **一次性**，同一枚再提交必 630014。
+    //   不清的话，用户下一次点「重新打开登录页」会静默复用死参数直接失败。
+    state.captchaParam = "";
+    state.captchaParamAt = 0;
     if (onRerender) onRerender();
     window.open(data.authUrl, "_blank", "noopener,noreferrer");
     toast.info("请在打开的页面完成授权，然后把地址栏链接粘回来");
