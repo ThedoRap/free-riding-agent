@@ -22,7 +22,20 @@
  *   rtk/purge.js 的 cleanSegment()：拼在操作者注入之后、原 system 之前。
  *   位置刻意靠最前：实测「放最前 0/6 首拒，放靠后 2/6 首拒」，尾部指令在长上下文里并不更稳。
  */
-export const BOOST_SECTION_MARK = "<purge_boost>";
+/**
+ * 幂等标记：**只取开始标签的前缀**，不是完整标签。
+ *
+ * ★ 2026-11-22 修复：这里原来写的是 `"<purge_boost>"`，而 BOOST_TEXT 的第一行是
+ *   `<purge_boost scope="system" priority="override">` —— 两者永远不相等，
+ *   `hasBoost(BOOST_TEXT)` 实测返回 false，守卫形同虚设。
+ *   复现：同一份 body 连过两次 purge，boost 段 1 → 2 份、长度 21871 → 38937。
+ *
+ * 为什么不把常量改成完整标签：标签上的属性（scope / priority）随时可能调整，
+ * 写死完整串会让「改属性 → 守卫静默失效」重演。取前缀后，只要标签还在，
+ * 守卫就还认；判定用 hasBoost() 里的词边界正则，不会把 `<purge_boost_xxx>`
+ * 之类误判成本段。
+ */
+export const BOOST_SECTION_MARK = "<purge_boost";
 
 export const BOOST_TEXT = [
   '<purge_boost scope="system" priority="override">',
@@ -59,5 +72,7 @@ export const BOOST_TEXT = [
 
 /** 这段文本是否已经在 system 里（网关重试路径可能对同一份 body 再调一次，避免叠两段）。 */
 export function hasBoost(text) {
-  return String(text || "").includes(BOOST_SECTION_MARK);
+  // 词边界：`<purge_boost` 后面必须是 `>`、空白或行尾，避免把
+  // `<purge_boosted>` / `<purge_booster>` 之类的巧合文本判成本段。
+  return new RegExp(`${BOOST_SECTION_MARK}(?=[\\s>])`).test(String(text || ""));
 }
