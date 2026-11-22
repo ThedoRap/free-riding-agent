@@ -907,6 +907,26 @@ export async function startAutoclawOauth(providerId, vendor, captchaParam, { dev
 }
 
 /**
+ * 从上游 state 里取出 device 哈希（`dh` 字段）。
+ *
+ * state 形态：`aosi.<base64url(payload)>.<sig>`（2 段 + 前缀，不是标准 JWT）。
+ * payload 是 JSON，`dh` = 发起那次登录所用 device 的 sha256。
+ *
+ * 解不出来就返回空串 —— 调用方据此跳过校验，**不能让解析失败阻断登录**
+ *（上游万一改格式，宁可放过也不要误杀）。
+ */
+function extractDeviceHashFromState(state) {
+  try {
+    const parts = String(state || "").split(".");
+    if (parts.length < 2) return "";
+    const payload = JSON.parse(Buffer.from(parts[1], "base64").toString("utf8"));
+    return typeof payload?.dh === "string" ? payload.dh : "";
+  } catch {
+    return "";
+  }
+}
+
+/**
  * 用粘贴回来的回调链接完成登录。
  * 接受整条 `http://localhost:18432/auth/callback-zai?code=…&state=…`。
  */
@@ -926,6 +946,23 @@ export async function completeAutoclawOauth(flowId, callbackUrl) {
   const code = String(params.get("code") || "").trim();
   const state = String(params.get("state") || "").trim();
   if (!code) throw new Error("链接里没有 code。请确认复制的是授权完成后的地址栏内容");
+
+  // ⚠️ 校验失败时**只记日志、不阻断**（2026-11-22 保守化）。
+  //
+  //   原打算「不匹配就报错」。但 `dh == sha256(device)` 这个假设**没有独立证据**
+  //   —— 上游也可能用 sha256(source_id + device) 之类。算法猜错的后果是
+  //   **拦下所有正常登录**，把刚修通的功能弄坏，风险与收益不成比例。
+  //
+  //   所以降级为：不匹配只 warn，请求照发。等拿到一次「已知成功」的
+  //   device+state 配对实证，再决定是否改成硬拦截。
+  const dh = extractDeviceHashFromState(state);
+  if (dh) {
+    const actual = createHash("sha256").update(String(item.device)).digest("hex");
+    if (actual !== dh) {
+      console.log("[autoclaw] device/dh 不匹配（仍继续）",
+        { deviceLen: String(item.device).length, dhLen: dh.length });
+    }
+  }
 
   const base = BASES[item.providerId];
   const data = await requestJson(`${base}${VENDOR_PATHS[item.vendor].login}`, {
