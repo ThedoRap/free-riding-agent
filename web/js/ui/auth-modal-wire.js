@@ -398,7 +398,7 @@ function bindBodyHandlers(body, family, provider, onLogin) {
      *   把 open-auth 加进下面的白名单，交给 dispatch 的 teleagent 分支执行。
      */
     if (act === "copy") return;
-    if (!["login-start", "sms-send", "login-complete", "sms-submit", "wechat-start", "qr-start", "cancel", "login-cancel", "copy-device-code", "import-submit", "login-mode", "open-auth"].includes(act)) return;
+    if (!["login-start", "sms-send", "login-complete", "sms-submit", "wechat-start", "qr-start", "cancel", "login-cancel", "copy-device-code", "import-submit", "login-mode", "open-auth", "start-manual"].includes(act)) return;
 
     e.preventDefault();
     await dispatch(act, btn, onLogin);
@@ -723,7 +723,14 @@ async function dispatch(act, btn, onLogin) {
     }
     // autoclaw
     if (provider === "autoclaw-global" || provider === "autoclaw-cn") {
-      if (act === "login-start") return void (await mod.startAutoclawOauth(() => {}, ctx));
+      // ★ 2026-11-22：主按钮走内嵌阿里云滑块（startAutoclawOauth 内部弹窗取参）；
+      //   降级按钮 start-manual 走手工粘贴参数。
+      if (act === "login-start") {
+        const outcome = await mod.startAutoclawOauth(onNeedsRerender, ctx);
+        if (outcome === "fallback") toast.info("请展开下方「手工填写参数」继续");
+        return;
+      }
+      if (act === "start-manual") return void (await mod.startAutoclawOauthManual(onNeedsRerender, ctx));
       if (act === "login-complete") return void (await mod.completeAutoclawOauth(onSuccess, ctx));
       return;
     }

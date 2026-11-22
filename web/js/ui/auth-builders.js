@@ -626,12 +626,18 @@ function buildAutoclaw({ provider, flow = {} }) {
       id: `acl-vendor-${provider}`, anchor: "acl-vendor", provider,
       options: `<option value="zai">Zai</option><option value="google">Google</option>`,
     })}
-      ${aInput({ id: `acl-captcha-${provider}`, anchor: "acl-captcha", label: "阿里云验证码参数", placeholder: "ali_captcha_verify_param", provider })}
-      ${aBtn("申请授权地址", ACT_LOGIN_START, { anchor: "acl-start", provider, step: "oauth-start" })}
+      ${aBtn("验证并获取授权链接", ACT_LOGIN_START, { anchor: "acl-start", provider, step: "oauth-start" })}
+      <details class="form-details">
+        <summary class="tiny muted">验证码组件加载失败？手工填写参数</summary>
+        <div class="form-row" style="margin-top:8px">
+          ${aInput({ id: `acl-captcha-${provider}`, anchor: "acl-captcha", label: "阿里云验证码参数", placeholder: "ali_captcha_verify_param", provider })}
+        </div>
+        ${aBtn("用手工参数获取授权链接", "start-manual", { anchor: "acl-start-manual", provider, tone: "ghost" })}
+      </details>
       ${aInput({ id: `acl-callback-${provider}`, anchor: "acl-callback", label: "回调链接", placeholder: "粘贴地址栏整条链接", type: "url", provider })}
       ${aBtn("用这条链接完成登录", "login-complete", { anchor: "acl-complete", provider, tone: "ghost" })}
       ${aStatus({ anchor: "acl-status" })}
-      ${hintBox({ lines: ["第 1 步要过阿里云验证码：在浏览器里过一次，把参数复制回来", "回调跳到 localhost:18432（打不开是正常的），把地址栏整条链接粘回来"] })}`,
+      ${hintBox({ lines: ["点按钮会弹出阿里云滑块，验证通过后自动继续", "回调跳到 localhost:18432（打不开是正常的），把地址栏整条链接粘回来"] })}`,
   });
 }
 

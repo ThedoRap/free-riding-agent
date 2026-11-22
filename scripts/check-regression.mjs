@@ -1209,6 +1209,20 @@ async function checkPureFunctions() {
         out.push(["登录组件把 authUrl 写进 patchLoginState", /patchLoginState\(\s*["']lobsterai["']/.test(loginCompSrc)]);
         out.push(["start 成功后触发重绘", /onRerender\(\)/.test(loginCompSrc)]);
 
+        // ⑥c6 AutoClaw 验证码：必须内嵌 SDK 自动取参，且保留手工降级
+        //      （2026-11-22 用户报「阿里云验证码参数这玩意在哪里找也没写」——
+        //       后端早就有 /oauth/config 能返回 sceneId/prefix，前端却让用户
+        //       去开发者工具里翻。这条锁住「不许退回手工爬 F12」的方向。）
+        const aclCompSrc = readFileSync(join(ROOT, "web/js/components/autoclaw-oauth.js"), "utf8");
+        // 判据必须落在「真的会去创建 script 并设 src」上，不是「常量里有个字符串」——
+        // 实测：把常量值清空时，只查 contains 的断言照样绿（假断言）。
+        out.push(["AutoClaw 动态插入 SDK script 并设 src",
+          /createElement\(\s*["']script["']\s*\)/.test(aclCompSrc) && /script\.src\s*=/.test(aclCompSrc)
+          && /o\.alicdn\.com\/captcha-frontend\/aliyunCaptcha/.test(aclCompSrc)]);
+        out.push(["AutoClaw 调 config 取 sceneId/prefix", /oauth\/config/.test(aclCompSrc) && /sceneId|scene_id/.test(aclCompSrc)]);
+        out.push(["AutoClaw 初始化官方滑块", /initAliyunCaptcha/.test(aclCompSrc)]);
+        out.push(["AutoClaw 保留手工降级路径", /startAutoclawOauthManual/.test(aclCompSrc)]);
+
         // ⑥d 中继白名单必须包含三个 youdao 域名（审查 P1-5：漏加时绑中继的部署
         //     聊天全 400 invalid target、续期永远失败）
         const policySrc = readFileSync(join(ROOT, "templates/target-policy.js"), "utf8");
