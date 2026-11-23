@@ -6,7 +6,14 @@ import { tokenTail } from "../../util/token.js";
  * 多 API Key：每个 key 可单独限制可用模型。
  *
  * 兼容旧配置：config.gatewayApiKeyHash 视为一个不限制模型的 legacy key。
- * 明文 key 只在创建时返回一次；落盘只存 sha256 哈希与尾号。
+ *
+ * ── 明文留存（★ 2026-11-23 更正）
+ *   本文件头原本写着「明文 key 只在创建时返回一次；落盘只存 sha256 哈希与尾号」，
+ *   与下方 normalizeRecord / createKey / rotateKey 的实现直接矛盾：
+ *   那三处都把 `key: plaintext` 写进配置，面板的「查看」按钮也确实能随时回显。
+ *   真实契约是：**自建网关落盘明文、可随时回看**；只有 legacy key
+ *   （gatewayApiKeyHash 那条路径）没有明文，因而无法回显。
+ *   这句旧注释会让人误判前端文案「仍可点查看回看」是造假，故更正。
  */
 
 function normalizeRecord(raw) {
@@ -15,7 +22,7 @@ function normalizeRecord(raw) {
     name: String(raw.name || "key"),
     keyHash: String(raw.keyHash || ""),
     tail: String(raw.tail || ""),
-    // 明文只在自建网关落盘（用户要求创建后可再次查看）；legacy key 没有明文
+    // 明文落盘（用户要求创建后可再次查看）；legacy key 没有明文
     key: raw.key ? String(raw.key) : "",
     // [] 是合法状态 = 该 Key 拒绝调用一切模型；缺字段才回退全部
     models: Array.isArray(raw.models) ? raw.models.map(String) : ["*"],

@@ -742,6 +742,26 @@ button, input, select, textarea {
 .field-row__text { font-size: var(--font-sm); font-weight: var(--weight-medium); color: var(--color-ink-1); }
 .field-row__hint { font-size: var(--font-xs); color: var(--color-ink-3); line-height: var(--lh-normal); }
 
+/* 必填标记：插在 label 文字内部（不是兄弟节点 —— .field-row__label 是 column flex，
+   放兄弟会另起一行并把标签行高撑开）。inline-block 才能吃到 margin-left。 */
+.field-required {
+  display: inline-block;
+  margin-left: 3px;
+  color: var(--color-danger);
+  font-weight: var(--weight-medium);
+  line-height: 1;
+}
+
+/* 校验失败：红色描边 + 同色聚焦环。
+   描边颜色与聚焦环分开写 —— 只改 border-color 时，聚焦态的高亮环仍是主题色，
+   红框配蓝环看起来像两套状态同时在生效。 */
+.input.is-invalid,
+.select.is-invalid,
+textarea.is-invalid {
+  border-color: var(--color-danger);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-danger) 18%, transparent);
+}
+
 /* 分组标题行（没有控件的纯说明）：不占两列，单列 + 限宽，读起来是一段话 */
 .group-title {
   padding: var(--space-3) 0 var(--space-2);

@@ -45,6 +45,7 @@ import { esc } from "../dom.js";
 import { toast } from "../toast.js";
 import { icon } from "../icons.js";
 import { openModal, confirmModal } from "../components/modal.js";
+import { flagField, requiredMark } from "../ui.js";
 
 const state = {
   data: null,
@@ -128,10 +129,10 @@ export function memberRows(members, options) {
   }).join("");
 }
 
-function fieldRow({ label, hint, id, control }) {
+function fieldRow({ label, hint, id, control, required = false }) {
   return `<div class="field-row" data-field="${esc(id || "")}">
     <div class="field-row__label">
-      <label class="field-row__text" for="${esc(id || "")}">${esc(label)}</label>
+      <label class="field-row__text" for="${esc(id || "")}">${esc(label)}${required ? requiredMark() : ""}</label>
       ${hint ? `<span class="field-row__hint">${esc(hint)}</span>` : ""}
     </div>
     <div class="field-row__control">${control}</div>
@@ -166,7 +167,7 @@ function groupForm() {
     <div class="card__body">
       <p class="tiny muted" style="margin-bottom:var(--space-3)">步骤：填分组名 → 选择渠道和模型 → 点「添加成员」→ 调整顺序/权重 → 保存分组。</p>
       <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(220px,1fr))">
-        ${fieldRow({ label: "分组名", id: "group-name", control: `<input class="input" id="group-name" type="text" value="${esc(state.groupDraft.name)}" placeholder="glm-5.3" autocomplete="off" aria-label="分组名">` })}
+        ${fieldRow({ label: "分组名", id: "group-name", required: true, control: `<input class="input" id="group-name" type="text" value="${esc(state.groupDraft.name)}" placeholder="glm-5.3" autocomplete="off" aria-label="分组名">` })}
         ${fieldRow({ label: "策略", id: "group-strategy", control: `<select class="select" id="group-strategy">
           <option value="sticky" ${state.groupDraft.strategy === "sticky" ? "selected" : ""}>sticky · 会话跟随，按权重选首选</option>
           <option value="round_robin" ${state.groupDraft.strategy === "round_robin" ? "selected" : ""}>round_robin · 顺序轮换，权重决定占比</option>
@@ -346,7 +347,18 @@ async function saveGroup() {
   const strategy = draft.strategy;
   const members = draft.members;
   if (!name || members.length === 0) {
-    toast.error("请填写分组名并至少添加一个成员");
+    /**
+     * ★ 2026-11-23：分两种错说清楚，并把人送到出错的地方。
+     *   原来两种情况共用一句「请填写分组名并至少添加一个成员」——
+     *   名字已填、只是没加成员时，用户会反复检查那个填好的名字框。
+     */
+    if (!name) {
+      toast.error("请填写分组名");
+      flagField("#group-name");
+    } else {
+      toast.error("请先添加至少一个成员（选好渠道和模型后点「添加成员」）");
+      flagField("#group-provider");
+    }
     return;
   }
   savingGroup = true;
@@ -402,11 +414,17 @@ async function testGroup(id) {
     toast.error("分组不存在");
     return;
   }
-  testingGroupId = id;
+  /**
+   * ★ 2026-11-23：先开弹层、再上锁。
+   *   原来 `testingGroupId = id` 写在 openModal 之前 —— 万一 openModal 抛错
+   *   （容器不存在、HTML 拼接炸掉），锁永远不释放，本页「测试分组」从此
+   *   静默失效（点了什么都不发生，连报错都没有）。现在锁只覆盖真正的请求区间。
+   */
   const modal = openModal(
     `<p class="tiny muted">正在测试 ${group.members.length} 个渠道，每个渠道发送一次 max_tokens=1 的请求…</p>`,
     { title: `测试分组 · ${group.name}`, subtitle: "逐渠道检查可达性与鉴权" }
   );
+  testingGroupId = id;
   const body = modal.overlay.querySelector(".modal-body");
   try {
     const data = await apiPost(`/api/groups/${id}/test`, {});
@@ -586,7 +604,7 @@ export async function render(target) {
       const model = container.querySelector("#group-model")?.value;
       state.groupProvider = provider || state.groupProvider;
       state.groupModel = model || state.groupModel;
-      if (!provider || !model) { toast.error("请选择渠道和模型"); return; }
+      if (!provider || !model) { toast.error("请选择渠道和模型"); flagField("#group-provider"); return; }
       const draft = draftFromForm();
       if (draft.members.some((m) => m.provider === provider && m.model === model)) {
         toast.error("该成员已在分组中");
@@ -624,6 +642,18 @@ export async function render(target) {
       return;
     }
     if (el.dataset.groupSave !== undefined) { await saveGroup(); return; }
+  }, sig);
+
+  /**
+   * 分组名回车 = 保存分组。
+   * ★ 2026-11-23：这是本页唯一的必填文本框，也是表单的「自然终点」。
+   *   用户填完名字回车（而不是挪去点「保存分组」）是标准预期。
+   */
+  target.addEventListener("keydown", async (e) => {
+    if (e.key !== "Enter") return;
+    if (e.target?.id !== "group-name") return;
+    e.preventDefault();
+    await saveGroup();
   }, sig);
 
   target.addEventListener("change", async (e) => {

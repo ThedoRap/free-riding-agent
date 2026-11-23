@@ -511,16 +511,58 @@ function pickerPanelHtml(options, selected) {
       <button class="btn btn--sm btn--ghost" type="button" data-act="picker-add-typed">手填模型名</button>
       <button class="btn btn--sm btn--primary" type="button" data-act="picker-done">完成</button>
     </div>
+    <div data-typed-host></div>
   </div>`;
 }
 
-function addTypedModel(row) {
-  const raw = window.prompt("输入模型名（多个用逗号分隔）", "");
-  if (!raw) return;
+/**
+ * 「手填模型名」的内联输入行（点「手填模型名」时挂进 [data-typed-host]）。
+ *
+ * ★ 2026-11-23：原来用 window.prompt。
+ *   · 原生对话框会阻塞渲染线程，页面在它关掉之前完全不响应；
+ *   · 部分浏览器/拦截器把程序化 prompt 当弹窗静默吞掉 ——
+ *     点「手填模型名」毫无反应，按钮看起来是死的；
+ *   · 样式也不归本仓设计语言管。
+ *   现在改成下拉里的输入行：回车确认、Esc 取消。
+ */
+function typedModelInputHtml() {
+  return `<div class="row" data-typed-row style="gap:var(--space-1);margin-top:var(--space-2)">
+    <input class="input" type="text" data-typed-input placeholder="模型名，多个用逗号分隔" aria-label="手填模型名" autocomplete="off" style="flex:1;min-width:0">
+    <button class="btn btn--sm btn--primary" type="button" data-act="typed-ok">确定</button>
+    <button class="btn btn--sm btn--ghost" type="button" data-act="typed-cancel" aria-label="取消手填">取消</button>
+  </div>`;
+}
+
+/** 打开展开手填输入行；已展开则只把焦点放进去（不重复插入）。 */
+function openTypedModel(row) {
+  const host = row?.querySelector("[data-typed-host]");
+  if (!host) return;
+  if (!host.querySelector("[data-typed-row]")) host.innerHTML = typedModelInputHtml();
+  host.querySelector("[data-typed-input]")?.focus();
+}
+
+/** 收掉手填行（取消 / 提交 / 切走都走这里）。 */
+function closeTypedModel(row) {
+  const host = row?.querySelector("[data-typed-host]");
+  if (host) host.innerHTML = "";
+}
+
+function commitTypedModel(row) {
+  const input = row?.querySelector("[data-typed-input]");
+  if (!input) return;
+  const raw = input.value.trim();
+  if (!raw) { input.focus(); return; }
   const list = rowModelList(row);
   for (const name of splitModels(raw)) if (!list.includes(name)) list.push(name);
   setRowModels(row, list);
+  // renderPickerList 会整体替换下拉内容（含手填行），所以先提交再重绘
   renderPickerList(row);
+  /**
+   * 提交后输入行随面板重建消失，焦点会掉到 body。
+   * ★ 2026-11-23（审查 P2）：把焦点交回「手填模型名」按钮 ——
+   *   键盘用户可以立刻再敲一次回车继续填，鼠标用户也不会失去视觉落点。
+   */
+  row?.querySelector("[data-act='picker-add-typed']")?.focus();
 }
 
 function byModelRow(models, text, idx, builtinText = "", builtinKeys = []) {
@@ -1022,7 +1064,15 @@ export async function render(target) {
       return;
     }
     if (act === "picker-add-typed") {
-      addTypedModel(el.closest("[data-by-model-row]"));
+      openTypedModel(el.closest("[data-by-model-row]"));
+      return;
+    }
+    if (act === "typed-ok") {
+      commitTypedModel(el.closest("[data-by-model-row]"));
+      return;
+    }
+    if (act === "typed-cancel") {
+      closeTypedModel(el.closest("[data-by-model-row]"));
       return;
     }
     if (act === "remove-chip") {
@@ -1053,6 +1103,24 @@ export async function render(target) {
   }, sig);
 
   target.addEventListener("keydown", (e) => {
+    /**
+     * 手填模型名的输入行：回车确认、Esc 取消。
+     * ★ 必须 stopPropagation 拦下 Esc —— 全局 Esc 是「关弹层」，
+     *   用户想取消一次手填时不该顺带把整个页面状态也带走。
+     */
+    if (e.target.matches?.("[data-typed-input]")) {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        commitTypedModel(e.target.closest("[data-by-model-row]"));
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        closeTypedModel(e.target.closest("[data-by-model-row]"));
+        return;
+      }
+    }
     if (e.target.classList.contains("model-picker-search") && e.key === "Enter") {
       e.preventDefault();
       const row = e.target.closest("[data-by-model-row]");

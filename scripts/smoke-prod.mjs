@@ -117,7 +117,15 @@ const PAGES = [
     verify: async (p) => p.evaluate(() => [...document.querySelectorAll("#view svg.pie")].some((el) => el.getBoundingClientRect().height > 0)),
   },
   {
-    route: "lab", name: "实验室", strip: 4,
+    /**
+     * ★ 2026-11-23：strip 从 4 改为 7。
+     *   2026-11-21「实验室两卡互冲」那一轮把数据带从 4 格扩到 7 格
+     *   （已开启 / Token 节省器 / Purge 清洗 / 注入词 / 按模型注入 /
+     *   强化段 / 拒绝重试，见 lab.js::stripCells），但这份生产冒烟清单
+     *   没跟着改 → 每次跑都报「lab 数据带 7 ≠ 4」的假失败。
+     *   冒烟脚本是生产上唯一能跑的护栏，它的期望值过期等于护栏失效。
+     */
+    route: "lab", name: "实验室", strip: 7,
     chain: "Purge 徽标渲染（三态之一）",
     action: async () => true,
     verify: async (p) => p.evaluate(() => {

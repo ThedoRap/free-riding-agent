@@ -47,10 +47,39 @@ const state = {
   logs: [],
   loading: true,
   error: null,
-  auto: false,
+  /**
+   * ★ 2026-11-23：`auto` 之前是死代码 —— 页面没有勾选框写它，
+   *   syncAutoTimer() 永远在第一行 `if (!state.auto) return;` 早退，
+   *   于是 AUTO_REFRESH_MS 与整个定时器链路从来没跑过。
+   *   本页显示的「最近自动执行」是服务端在别的进程里改的，
+   *   停在这个页面上永远看不到变化。现在补上开关（默认开，
+   *   与任务日志页的「自动刷新」同名同语义）。
+   */
+  auto: true,
   updatedAt: "",
-  saving: false,
+  /**
+   * 批量设置区的输入（起始时间 / 间隔 / 统一时间）。
+   * ★ 原来只活在 DOM 里：任何一次 paint()（保存后、自动刷新、点「立即执行」
+   *   回来）都会把用户刚调好的起始时间与间隔重置成默认值。
+   *   与 accounts / lab 两页同一个病根：表单即 DOM，paint 即重置。
+   */
+  bulk: { start: "", step: "5", same: "00:10" },
+  /**
+   * 表格每行时间输入的草稿（key → "HH:MM"）。
+   *
+   * ★ 2026-11-23（审查 P1 的另一半）：行的 `<input type="time">` 原来是纯 DOM 值，
+   *   没有任何草稿同步。用户改了 A 行时间、还没失焦就顺手关掉 B 行的开关
+   *   （change → saveAutoTasks → paint）→ A 行刚输入的时间被服务端旧值覆盖。
+   *   与批量区同一个病根，同一个修法：值先进 state，渲染只读 state。
+   */
+  rowTimes: {},
 };
+
+/** 某行时间输入的显示值：草稿优先于服务端值。 */
+function rowTimeOf(task) {
+  const draft = state.rowTimes[task.key];
+  return draft !== undefined ? draft : task.time;
+}
 
 let container = null;
 let bindAbort = null;
@@ -77,7 +106,7 @@ function scheduleRow(task) {
       ? `<span class="tiny muted">按上游到家时间自动；失败延后 10 分钟</span>`
       : /* ★ 历史口径③：不写内联 min-height ——
            原内联值 32px 优先级高于任何选择器，让移动端 44px 规则完全失效。 */
-        `<input class="input" type="time" data-schedule-time="${esc(task.key)}" value="${esc(task.time)}" aria-label="${esc(task.label)}执行时间" style="width:118px">`}</td>
+        `<input class="input" type="time" data-schedule-time="${esc(task.key)}" value="${esc(rowTimeOf(task))}" aria-label="${esc(task.label)}执行时间" style="width:118px">`}</td>
     <td class="tiny muted mono col-num">${esc(task.lastRun || "—")}</td>
     <td class="col-num">
       <button class="btn btn--sm btn--ghost" type="button" data-schedule-run="${esc(task.key)}" title="立即执行（不受计划时间限制）">${icon("sparkles", 12)} 立即执行</button>
@@ -88,6 +117,24 @@ function scheduleRow(task) {
 // ════════════════════════════════════════════════════════════
 // 视图
 // ════════════════════════════════════════════════════════════
+
+/**
+ * 批量设置区的输入值 —— **单一来源**：state.bulk，缺省回落到数据默认值。
+ *
+ * ★ 为什么不能直接写 `value="${state.schedule[0]?.time || "00:10"}"`：
+ *   那样任何一次 paint() 都会把用户刚输入的起始时间冲回默认。
+ *   这里保留「用户没碰过 → 跟随第一个任务的时间」的原有体验，
+ *   但只要用户改过一次（state.bulk.start 非空），就一直是用户的值。
+ */
+function bulkStart() {
+  return state.bulk.start || state.schedule[0]?.time || "00:10";
+}
+function bulkStep() {
+  return state.bulk.step || "5";
+}
+function bulkSame() {
+  return state.bulk.same || "00:10";
+}
 
 function view() {
   if (state.loading && state.schedule.length === 0) {
@@ -122,6 +169,9 @@ function view() {
     </div>
     <div class="page-head__actions">
       <span class="tiny muted">更新于 ${esc(String(state.updatedAt).slice(11, 19) || "—")}</span>
+      <label class="tiny muted" style="display:flex;align-items:center;gap:var(--space-1)">
+        <input type="checkbox" data-schedule-auto ${state.auto ? "checked" : ""} aria-label="自动刷新任务计划"> 自动刷新
+      </label>
       <button class="btn btn--md btn--ghost" type="button" data-act="reload">${icon("refresh", 13)} 刷新</button>
     </div>
   </header>
@@ -149,9 +199,9 @@ function view() {
           <div class="field-row__control">
             <div class="row" style="gap:var(--space-2);align-items:center;flex-wrap:wrap">
               <label class="tiny muted" for="bulk-start">起始</label>
-              <input class="input" type="time" id="bulk-start" value="${esc(state.schedule[0]?.time || "00:10")}" aria-label="按序填充的起始时间" style="width:auto">
+              <input class="input" type="time" id="bulk-start" data-bulk="start" value="${esc(bulkStart())}" aria-label="按序填充的起始时间" style="width:auto">
               <label class="tiny muted" for="bulk-step">间隔</label>
-              <input class="input" type="number" id="bulk-step" value="5" min="0" max="180" step="1" aria-label="按序填充的间隔分钟数" style="width:74px">
+              <input class="input" type="number" id="bulk-step" data-bulk="step" value="${esc(bulkStep())}" min="0" max="180" step="1" aria-label="按序填充的间隔分钟数" style="width:74px">
               <span class="tiny muted">分钟</span>
               <button class="btn btn--sm btn--primary" type="button" data-act="bulk-fill">${icon("clock", 12)} 按顺序铺开</button>
             </div>
@@ -162,7 +212,7 @@ function view() {
           <div class="field-row__control">
             <div class="row" style="gap:var(--space-2);align-items:center;flex-wrap:wrap">
               <label class="tiny muted" for="bulk-same">目标时间</label>
-              <input class="input" type="time" id="bulk-same" value="00:10" aria-label="统一设置为该时间">
+              <input class="input" type="time" id="bulk-same" data-bulk="same" value="${esc(bulkSame())}" aria-label="统一设置为该时间">
               <button class="btn btn--sm btn--ghost" type="button" data-act="bulk-same">${icon("check", 12)} 全部设为该时间</button>
             </div>
           </div>
@@ -222,6 +272,17 @@ async function load(silent = false) {
     state.autoTaskTimes = data?.autoTaskTimes || {};
     state.logs = data?.logs || [];
     state.updatedAt = data?.serverTime || new Date().toISOString();
+    /**
+     * 清掉「已与服务端一致」与「任务已不存在」的草稿。
+     * ★ 不清会出两类脏值：① 用户改的时间已提交，草稿却留着，
+     *   下次服务端被其它途径改动（例如后台任务自己调了时间），界面还显示旧草稿；
+     *   ② 任务被删/改名后 rowTimes 里留下永久不用的键，内存缓慢泄漏。
+     */
+    const serverTimes = state.autoTaskTimes || {};
+    const liveKeys = new Set((state.schedule || []).map((t) => t.key));
+    for (const key of Object.keys(state.rowTimes)) {
+      if (!liveKeys.has(key) || state.rowTimes[key] === serverTimes[key]) delete state.rowTimes[key];
+    }
     state.loading = false;
     state.error = null;
   } catch (err) {
@@ -245,8 +306,12 @@ async function saveAutoTasks(patch) {
   return next;
 }
 
-/** ★ 历史口径②：autoTaskTimes 按 key 增量合并，全表发也安全。 */
+/**
+ * 保存时间表。
+ * ★ 保存会触发 load()+paint()，所以进入前必须先收批量区输入。
+ */
 async function saveAutoTaskTimes(times) {
+  syncBulkDraft();
   const data = await apiPut("/api/settings", { autoTaskTimes: times });
   state.autoTaskTimes = data?.autoTaskTimes || times;
   await load();
@@ -258,7 +323,65 @@ function syncAutoTimer() {
   if (autoTimer) clearInterval(autoTimer);
   autoTimer = null;
   if (!state.auto) return;
-  autoTimer = setInterval(() => { load(true).then(paint); }, AUTO_REFRESH_MS);
+  autoTimer = setInterval(() => { refreshFromServer(); }, AUTO_REFRESH_MS);
+}
+
+/**
+ * 判断用户此刻是否正在本页的输入框里打字。
+ *
+ * ★ 2026-11-23（审查 P1）：整页重绘会**销毁正在编辑的输入框**。
+ *   本页有两类可编辑控件：批量设置区的三个输入（已靠 state.bulk + syncBulkDraft
+ *   保住「已提交」的值），以及表格每行的 `<input type="time">`（完全没有草稿同步）。
+ *   15 秒一到 paint() 一跑：正在改的那行时间被重置成服务端值、半输入内容丢失、
+ *   焦点还掉到 body 上。此前 `state.auto` 恒 false，这条路径从未跑过；
+ *   把开关接通之后它就成了真实回归。
+ *
+ * ── 为什么用「焦点是否在容器内」而不是「值有没有变」
+ *   用户的心智是「我在打字的时候别动我的东西」。只要焦点在我这页的控件上，
+ *   就说明有未提交的编辑意图，这一轮刷新直接跳过（下一轮再来）。
+ *   比逐字段比对代价低，也不依赖哪个字段有哪些 data 属性。
+ */
+function userIsEditing() {
+  const active = document.activeElement;
+  if (!active || !container) return false;
+  if (!container.contains(active)) return false;
+  // 只把「真的能编辑」的控件算进来；复选框/按钮被聚焦时重绘无所谓
+  const tag = active.tagName;
+  if (tag === "INPUT") {
+    const type = (active.getAttribute("type") || "text").toLowerCase();
+    return type !== "checkbox" && type !== "radio" && type !== "button" && type !== "submit";
+  }
+  return tag === "SELECT" || tag === "TEXTAREA";
+}
+
+/**
+ * 自动刷新的入口：静默取数，但**先**把 DOM 里已提交的批量输入收进 state，
+ * 且用户正在编辑时只更新数据、不动 DOM。
+ */
+async function refreshFromServer() {
+  if (userIsEditing()) {
+    // 正在编辑：只把数据取回来（state.autoTaskTimes 等），不重绘。
+    // 下一轮（用户松手之后）会正常重建表格。
+    await load(true);
+    return;
+  }
+  syncBulkDraft();
+  await load(true);
+  paint();
+}
+
+/**
+ * 把批量设置区的当前输入并回 state。
+ * ★ 与 groups.js::draftFromForm 同一个模式：任何会触发 paint() 的动作
+ *   （保存、自动刷新、切走前）都必须先把 DOM 值收进 state，否则重绘即丢失。
+ */
+function syncBulkDraft() {
+  const start = container?.querySelector("#bulk-start")?.value;
+  const step = container?.querySelector("#bulk-step")?.value;
+  const same = container?.querySelector("#bulk-same")?.value;
+  if (start) state.bulk.start = start;
+  if (step !== undefined && step !== null && step !== "") state.bulk.step = step;
+  if (same) state.bulk.same = same;
 }
 
 // ════════════════════════════════════════════════════════════
@@ -274,6 +397,19 @@ export const meta = {
 export async function render(target) {
   container = target;
   state.loading = true;
+  /**
+   * ★ 2026-11-23（复审 P2）：换行草稿随页面重置。
+   *
+   * ── 不清会怎样（复审实测的竞态）
+   *   state 是模块级的，destroy 不会清它。用户改 A 行时间（blur 已提交、
+   *   单行 PUT 还在途）后立刻点「按顺序铺开」（全表 PUT）；两个 PUT 落盘顺序
+   *   反过来时，服务端 A = 铺开值，而 rowTimes.A 仍是旧的用户值 →
+   *   `load()` 的清理条件 `草稿 === 服务端值` 不满足 → A 行**永远**显示旧草稿，
+   *   连切走再进来都一样。
+   * ── 为什么可以无条件清
+   *   导航前必然失焦，失焦的 change 已经提交过；未提交的编辑在离开页面时本就该丢。
+   */
+  state.rowTimes = {};
   paint();
 
   bindAbort?.abort();
@@ -308,8 +444,11 @@ export async function render(target) {
 
     // 按序填充
     if (act === "bulk-fill") {
-      const start = container.querySelector("#bulk-start")?.value || "00:10";
-      const step = Number(container.querySelector("#bulk-step")?.value ?? 5);
+      // ★ 先收 DOM → state，再读 state：change 事件已同步过，这里兜一层
+      //   （用户填完直接回车/点按钮、change 尚未派发的场景）
+      syncBulkDraft();
+      const start = bulkStart();
+      const step = Number(bulkStep());
       const startMinutes = toMinutes(start);
       if (startMinutes == null) { toast.error("起始时间不合法"); return; }
       if (!Number.isFinite(step) || step < 0) { toast.error("间隔必须是非负整数"); return; }
@@ -331,7 +470,8 @@ export async function render(target) {
 
     // 统一时间
     if (act === "bulk-same") {
-      const value = container.querySelector("#bulk-same")?.value;
+      syncBulkDraft();
+      const value = bulkSame();
       if (toMinutes(value) == null) { toast.error("时间不合法"); return; }
       const times = {};
       for (const t of state.schedule) if (!t.arrivalDriven) times[t.key] = value;
@@ -366,6 +506,17 @@ export async function render(target) {
   }, sig);
 
   target.addEventListener("change", async (e) => {
+    // 批量区输入：只记进 state，不触发任何重绘
+    if (e.target.dataset.bulk) {
+      state.bulk[e.target.dataset.bulk] = e.target.value;
+      return;
+    }
+    // 自动刷新开关（★ 2026-11-23：此前 state.auto 是死代码，没有入口能置 true）
+    if (e.target.dataset.scheduleAuto !== undefined) {
+      state.auto = e.target.checked;
+      syncAutoTimer();
+      return;
+    }
     // 启停开关
     if (e.target.dataset.scheduleEnable) {
       const el = e.target;
@@ -384,11 +535,14 @@ export async function render(target) {
       const el = e.target;
       const key = el.dataset.scheduleTime;
       const previous = state.autoTaskTimes?.[key];
+      // 已提交 → 草稿与服务端对齐，之后渲染不必再回落
+      state.rowTimes[key] = el.value;
       try {
         await saveAutoTaskTimes({ [key]: el.value });
         toast.success(`已设为每天 ${el.value}`);
       } catch (err) {
         if (previous) el.value = previous;
+        delete state.rowTimes[key];
         toast.error(errorMessage(err));
       }
     }

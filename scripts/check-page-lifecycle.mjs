@@ -64,17 +64,21 @@ const EXPECTED = join(BAD_DIR, "expected.json");
 const VERBOSE = process.argv.includes("--verbose") || process.argv.includes("-v");
 const SELF_ONLY = process.argv.includes("--self-test-only");
 
-/** 去注释（块注释 + 行注释），保留换行以便报行号 */
-function stripComments(src) {
-  let out = src.replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, " "));
-  out = out.split("\n").map((line) => {
-    const i = line.indexOf("//");
-    if (i < 0) return line;
-    if (/https?:$/.test(line.slice(0, i).trimEnd()) || /:\/\//.test(line.slice(i - 1, i + 2))) return line;
-    return line.slice(0, i);
-  }).join("\n");
-  return out;
-}
+/**
+ * 去注释 —— 直接复用 regression-lib 的词法感知实现。
+ *
+ * ★ 2026-11-23：本文件原来自带一份「块注释正则 + 行注释」的朴素版本。
+ *   它会被**字符串字面量里的** `/*` 骗到：apikeys.js 的
+ *   `"/v1/* 请求头"` 让剥离器从那里一路吃到下一个 `*` 加斜杠，
+ *   把后面 300 多行（含 `export async function render`）整段吞掉 →
+ *   护栏报出「apikeys.js 未找到 export function render」的**假违规**，
+ *   而我当时改的只是文案与一个 dismissable 参数。
+ *
+ *   regression-lib.mjs 的注释里写着同一个坑（G6 第一次就踩过），
+ *   只是这个脚本没跟着换。护栏自己的 bug 变成假阳性，比不检查更糟 ——
+ *   它会教人去改本来正确的代码。两份实现合一，此后只有一处需要维护。
+ */
+import { stripComments } from "./lib/regression-lib.mjs";
 
 /** 抽函数体（花括号配对） */
 function fnBody(src, name) {

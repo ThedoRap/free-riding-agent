@@ -26,7 +26,9 @@
  *      termQueue   = 待渲染队列（每帧批量 flush 一次）
  *      ★ 重绘必须用 termHistory，不能用 termQueue —— 后者 flush 后是空的，会清空白
  *   ② 一次事件循环最多刷一帧：建连补发历史时可能一次进来上千条，逐条 innerHTML 会卡主线程
- *   ③ ★ 暂停时不入缓冲，但 termTotalSeen 仍 +1 —— 用户能看到「暂停期间还在产生」
+ *   ③ ★ 暂停：新行**入 pausedQueue 但不渲染**（termTotalSeen 仍 +1），
+ *      点「继续」时才并入 termQueue 刷出来。队列有 TERM_PAUSE_MAX 上限，
+ *      攒满后丢最旧的（新日志更有价值）。按钮显示「继续 (N)」。
  *   ④ 空态文案随连接状态变化：connecting/offline → 「等待日志…」；live 且 0 行 → 「暂无系统日志」
  *   ⑤ scroll 事件不冒泡，必须 capture 才能在容器上捕获内部终端窗口的滚动
  */
@@ -38,6 +40,13 @@ import { levelMatches } from "../console-utils.js";
 
 const TERM_MAX_LINES = 4000;
 const TERM_STICK_PX = 48;
+/**
+ * 暂停期间最多攒多少行。
+ * ★ 为什么要有上限：暂停是「我先看清楚这段、别再刷」，不是「缓存无限流」。
+ *   不设上限的话，用户把页面晾一晚上（SSE 一直推），内存跟着日志量线性涨。
+ *   攒满后丢最旧的 —— 与 termHistory 的裁剪方向一致（新日志更有价值）。
+ */
+const TERM_PAUSE_MAX = 2000;
 const SSE_URL = "/api/system-logs/events?since=0";
 
 const state = {
@@ -53,6 +62,8 @@ let bindAbort = null;
 let termHistory = [];
 /** 待渲染队列（每帧批量 flush 一次） */
 let termQueue = [];
+/** 暂停期间攒下的行（恢复时并入 termQueue，有上限） */
+let pausedQueue = [];
 let termSubscription = null;
 let termFlushQueued = false;
 /** 本会话累计收到的条数（暂停也计数） */
@@ -230,16 +241,80 @@ function scheduleTermFlush() {
 }
 
 /**
- * ★ 暂停时不入缓冲，但 termTotalSeen 仍 +1 ——
- *   用户能看到「暂停期间还在产生」，恢复后新行才上屏。
+ * ★ 暂停：入队但不上屏，恢复时一次性 flush。
+ *
+ * ── 2026-11-23 修的是什么
+ *   本页头部注释与验收清单都写着「暂停 → 新行**入队但我并不上屏**（计数仍增加）
+ *   → 恢复 → 队列 flush 出来」，但实现是 `if (state.paused) return;` ——
+ *   直接丢弃。用户暂停 3 秒再恢复，中间那批日志**永远看不到了**，
+ *   而「共 N 行」的数字又把它算进去了：数字说收到了、屏幕上找不到。
+ *
+ *   现在按文档语义实现，并给队列加 TERM_PAUSE_MAX 上限（见常量注释）。
  */
 function pushTermEntry(entry) {
   termTotalSeen += 1;
   if (state.paused) {
+    pausedQueue.push(entry);
+    const overflow = pausedQueue.length - TERM_PAUSE_MAX;
+    if (overflow > 0) pausedQueue.splice(0, overflow);
+    /**
+     * 按钮上的「继续 (N)」必须跟着涨，否则用户看不出暂停期间有没有新日志。
+     * ★ 但**不能每条都改 DOM**：高频日志下这是每行一次 textContent 写入 +
+     *   一次 classList 操作。这里复用已有的「每帧最多刷一次」节流器。
+     */
+    schedulePauseBadge();
     updateTermCounters();
     return;
   }
   termQueue.push(entry);
+  scheduleTermFlush();
+}
+
+/** 与 scheduleTermFlush 同一个节流思路：一帧最多更新一次按钮。 */
+let pauseBadgeQueued = false;
+function schedulePauseBadge() {
+  if (pauseBadgeQueued) return;
+  pauseBadgeQueued = true;
+  const run = () => {
+    pauseBadgeQueued = false;
+    refreshPauseButton();
+  };
+  if (typeof requestAnimationFrame === "function") requestAnimationFrame(run);
+  else setTimeout(run, 16);
+}
+
+/**
+ * 暂停按钮的唯一实现：文案、高亮、攒下的条数都在这里。
+ *
+ * ★ 2026-11-23（审查 P1）：上一版这里是一段无操作死分支 ——
+ *   `text.textContent = paused ? "继续" : "暂停";` 之后又跟着
+ *   `if (!paused) text.textContent = "暂停";`（重复赋同一个值），
+ *   而上方注释写着「有攒下来的行时把数量写在按钮上」，
+ *   实际全页没有任何地方显示暂停期间攒了多少条。
+ *   注释描述了一个不存在的功能，比没有功能更糟。
+ *
+ * 现在的语义：暂停中显示「继续 (N)」，N = pausedQueue.length；
+ * 没有攒下任何行时只显示「继续」（不留一个突兀的「(0)」）。
+ * 每次入队/恢复/清屏都要调它 —— 单一来源，避免两处各写一套文案。
+ */
+function refreshPauseButton() {
+  const els = termEls();
+  const btn = container?.querySelector("[data-term-pause]");
+  if (btn) btn.classList.toggle("btn--primary", state.paused);
+  if (!els?.pauseText) return;
+  if (!state.paused) {
+    els.pauseText.textContent = "暂停";
+    return;
+  }
+  const n = pausedQueue.length;
+  els.pauseText.textContent = n > 0 ? `继续 (${n})` : "继续";
+}
+
+/** 恢复时把暂停期间攒下的行倒进正式队列。 */
+function flushPausedQueue() {
+  if (pausedQueue.length === 0) return;
+  termQueue.push(...pausedQueue);
+  pausedQueue = [];
   scheduleTermFlush();
 }
 
@@ -343,8 +418,17 @@ export async function render(target) {
   // 每次进入重置会话状态
   termHistory = [];
   termQueue = [];
+  pausedQueue = [];
   termTotalSeen = 0;
   termFlushQueued = false;
+  /**
+   * ★ 必须和 termFlushQueued 一起重置。
+   *   两个都是「一帧最多做一次」的 rAF 节流标志。如果页面在 rAF 回调
+   *   执行前被切走（destroy 不重置它），标志会永久停在 true ——
+   *   下次进页面时「继续 (N)」的计数再也不更新，而且没有任何报错。
+   *   这是「修 A 暴露 B」的典型：新增一个节流器就多了一个要清的状态。
+   */
+  pauseBadgeQueued = false;
   state.paused = false;
 
   bindAbort?.abort();
@@ -369,17 +453,22 @@ export async function render(target) {
   target.addEventListener("click", (e) => {
     if (e.target.closest("[data-term-pause]")) {
       state.paused = !state.paused;
-      const text = termEls()?.pauseText;
-      if (text) text.textContent = state.paused ? "继续" : "暂停";
-      e.target.closest("[data-term-pause]").classList.toggle("btn--primary", state.paused);
-      if (!state.paused) setTermStatus("live", "实时");
-      else setTermStatus("idle", "已暂停");
+      if (state.paused) {
+        setTermStatus("idle", "已暂停（新日志先攒着，点继续显示）");
+      } else {
+        setTermStatus("live", "实时");
+        flushPausedQueue();   // ★ 恢复时才把这批倒出来，见 pushTermEntry
+      }
+      // ★ 按钮文案随攒下的条数变化，统一由 refreshPauseButton 一处实现
+      refreshPauseButton();
       return;
     }
     if (e.target.closest("[data-term-clear]")) {
       termHistory = [];
       termQueue = [];
+      pausedQueue = [];
       termTotalSeen = 0;
+      refreshPauseButton();
       redrawTerminal();
     }
   }, sig);
@@ -404,13 +493,15 @@ export function destroy() {
   if (bindAbort) { bindAbort.abort(); bindAbort = null; }
   termHistory = [];
   termQueue = [];
+  pausedQueue = [];
   termTotalSeen = 0;
   termFlushQueued = false;
+  pauseBadgeQueued = false;   // 同 render：rAF 节流标志必须一起清，见那里的注释
   state.paused = false;
   container = null;
 }
 
 // 供验收脚本调用的内部状态读取
 export function __termDebug() {
-  return { history: termHistory.length, queue: termQueue.length, totalSeen: termTotalSeen, paused: state.paused, level: state.level };
+  return { history: termHistory.length, queue: termQueue.length, paused: state.paused, pausedQueue: pausedQueue.length, totalSeen: termTotalSeen, level: state.level };
 }

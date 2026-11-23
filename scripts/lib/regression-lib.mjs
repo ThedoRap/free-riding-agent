@@ -15,38 +15,66 @@
  * 这是「检查脚本自身的 bug 变成假阳性」——和 G6 要防的同一类问题，
  * 只是发生在工具层。修法：懂 JS 词法边界，只在「代码态」删注释，
  * 字符串 / 模板 / 正则字面量里的斜杠一律保留。
+ *
+ * ★ 2026-11-23 二修：**嵌套模板必须用模式栈**。
+ *   上一版把「模板里的 ${…}」写成两个固定模式（tpl ↔ tplExpr）互相切换，
+ *   于是 `${cell("x", …, `内层 ${y}`)}` 这种嵌套模板一旦在内层遇到反引号，
+ *   就直接跳回 `code` 态 —— 外层模板的剩余部分被当成代码扫描，
+ *   里面的 `//` 于是被当成行注释删掉，`if (!bound)` 这类文本就从注释里
+ *   漏出来变成假违规（自检夹具 good/accounts.js 首当其冲）。
+ *   现在改成真正的栈：进入 `${` 压栈，遇到配对的 `}` 弹栈回上一个模式。
  */
 export function stripComments(src) {
   const out = [];
   let i = 0;
   const n = src.length;
-  let mode = "code";      // code | line | block | sq | dq | tpl | tplExpr | regex
-  let tplDepth = 0;
+  /** 模式栈：栈顶是当前状态。模板表达式里可以再套模板，所以必须是栈。 */
+  const modes = ["code"];
+  const top = () => modes[modes.length - 1];
+  /** 每层 tplExpr 的花括号深度（与 modes 里该层一一对应） */
+  const braceDepth = [];
 
   while (i < n) {
     const c = src[i];
     const c2 = src[i + 1];
+    const mode = top();
 
-    if (mode === "code") {
-      if (c === "/" && c2 === "/") { mode = "line"; i += 2; continue; }
-      if (c === "/" && c2 === "*") { mode = "block"; i += 2; continue; }
-      if (c === "'") { mode = "sq"; out.push(c); i++; continue; }
-      if (c === '"') { mode = "dq"; out.push(c); i++; continue; }
-      if (c === "\u0060") { mode = "tpl"; out.push(c); i++; continue; }
+    if (mode === "code" || mode === "tplExpr") {
+      // 两种态的共同点：都在「代码」语义里（tplExpr 是模板里的代码片段）
+      if (c === "/" && c2 === "/") { modes.push("line"); i += 2; continue; }
+      if (c === "/" && c2 === "*") { modes.push("block"); i += 2; continue; }
+      if (c === "'") { modes.push("sq"); out.push(c); i++; continue; }
+      if (c === '"') { modes.push("dq"); out.push(c); i++; continue; }
+      if (c === "\u0060") { modes.push("tpl"); out.push(c); i++; continue; }
+      if (mode === "tplExpr") {
+        if (c === "{") { braceDepth[braceDepth.length - 1] += 1; out.push(c); i++; continue; }
+        if (c === "}") {
+          // 弹回外层模板
+          if (braceDepth[braceDepth.length - 1] === 0) {
+            modes.pop();
+            braceDepth.pop();
+            out.push(c);
+            i++;
+            continue;
+          }
+          braceDepth[braceDepth.length - 1] -= 1;
+          out.push(c); i++; continue;
+        }
+      }
       if (c === "/") {
         const prev = out.join("").trimEnd().slice(-1);
-        if (prev === "" || /[\n(,=:[!&|?{};]/.test(prev)) { mode = "regex"; out.push(c); i++; continue; }
+        if (prev === "" || /[\n(,=:[!&|?{};]/.test(prev)) { modes.push("regex"); out.push(c); i++; continue; }
       }
       out.push(c); i++; continue;
     }
 
     if (mode === "line") {
-      if (c === "\n") { mode = "code"; out.push(c); }
+      if (c === "\n") { modes.pop(); out.push(c); }
       i++; continue;
     }
 
     if (mode === "block") {
-      if (c === "*" && c2 === "/") { mode = "code"; i += 2; continue; }
+      if (c === "*" && c2 === "/") { modes.pop(); i += 2; continue; }
       if (c === "\n") out.push("\n");   // 保留行号
       i++; continue;
     }
@@ -54,35 +82,22 @@ export function stripComments(src) {
     if (mode === "sq" || mode === "dq") {
       out.push(c);
       if (c === "\\") { out.push(src[i + 1] ?? ""); i += 2; continue; }
-      if ((mode === "sq" && c === "'") || (mode === "dq" && c === '"')) mode = "code";
+      if ((mode === "sq" && c === "'") || (mode === "dq" && c === '"')) modes.pop();
       i++; continue;
     }
 
     if (mode === "tpl") {
       out.push(c);
       if (c === "\\") { out.push(src[i + 1] ?? ""); i += 2; continue; }
-      if (c === "\u0060") { mode = "code"; i++; continue; }
-      if (c === "$" && c2 === "{") { mode = "tplExpr"; tplDepth = 0; out.push("{"); i += 2; continue; }
-      i++; continue;
-    }
-
-    if (mode === "tplExpr") {
-      out.push(c);
-      if (c === "{") { tplDepth++; i++; continue; }
-      if (c === "}") {
-        if (tplDepth === 0) { mode = "tpl"; i++; continue; }
-        tplDepth--; i++; continue;
-      }
-      if (c === "'") { mode = "sq"; i++; continue; }
-      if (c === '"') { mode = "dq"; i++; continue; }
-      if (c === "\u0060") { mode = "tpl"; i++; continue; }
+      if (c === "\u0060") { modes.pop(); i++; continue; }
+      if (c === "$" && c2 === "{") { modes.push("tplExpr"); braceDepth.push(0); out.push("{"); i += 2; continue; }
       i++; continue;
     }
 
     if (mode === "regex") {
       out.push(c);
       if (c === "\\") { out.push(src[i + 1] ?? ""); i += 2; continue; }
-      if (c === "/") { mode = "code"; i++; continue; }
+      if (c === "/") { modes.pop(); i++; continue; }
       i++; continue;
     }
 

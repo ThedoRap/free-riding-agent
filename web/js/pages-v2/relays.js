@@ -46,7 +46,7 @@ import { icon } from "../icons.js";
 import { statusPill, mockBadge } from "../components/status-pill.js";
 import { renderDeployModal, renderDeploySteps, renderDeployOutcome } from "../components/deploy-progress.js";
 import { confirmModal, openModal, closeModal } from "../components/modal.js";
-import { platformLogo, platformMeta, platformTag, emptyState } from "../ui.js";
+import { platformLogo, platformMeta, platformTag, emptyState, flagField } from "../ui.js";
 import { clashPanelHtml, handleClashClick } from "../components/clash-panel.js";
 
 const state = {
@@ -748,23 +748,31 @@ function openEditRelayModal(id) {
      </div>`,
     { title: "编辑中继", subtitle: platformMeta(relay.type).label }
   );
-  modal.overlay.addEventListener("click", async (event) => {
-    if (event.target.closest("[data-act='cancel']")) {
-      closeModal();
-      return;
-    }
-    if (!event.target.closest("[data-act='save-relay']")) return;
+  /**
+   * 保存逻辑抽成函数，三条入口共用：点「保存」、点「取消」之外的回车、以及
+   * 下方 onSubmit 选项。
+   * ★ 2026-11-23：这正是 modal.js 新增 onSubmit 的预期用途 ——
+   *   四个单行输入框的编辑弹层，用户在哪个框里敲回车都该是「保存」。
+   *   抽成一份而不是复制两份，避免参数校验与「Token 留空不改」的语义漂移。
+   */
+  let saving = false;
+  const save = async () => {
+    if (saving) return;
     const name = modal.overlay.querySelector("#relay-edit-name")?.value.trim() || "";
     const url = modal.overlay.querySelector("#relay-edit-url")?.value.trim() || "";
     const token = modal.overlay.querySelector("#relay-edit-token")?.value.trim() || "";
     const note = modal.overlay.querySelector("#relay-edit-note")?.value.trim() || "";
     if (!name) {
       toast.error("名称不能为空");
+      flagField("#relay-edit-name");
       return;
     }
     // Token 留空表示「不改」：不发这个字段，避免把已有 Token 清掉
     const patch = { name, url, note };
     if (token) patch.token = token;
+    saving = true;
+    const btn = modal.overlay.querySelector("[data-act='save-relay']");
+    if (btn) btn.disabled = true;
     try {
       await apiPut(`/api/relays/${id}`, patch);
       closeModal();
@@ -773,7 +781,18 @@ function openEditRelayModal(id) {
       paint();
     } catch (err) {
       toast.error(errorMessage(err));
+      saving = false;
+      if (btn) btn.disabled = false;
     }
+  };
+  modal.onSubmit(save);
+  modal.overlay.addEventListener("click", async (event) => {
+    if (event.target.closest("[data-act='cancel']")) {
+      closeModal();
+      return;
+    }
+    if (!event.target.closest("[data-act='save-relay']")) return;
+    await save();
   }, bindAbort?.signal ? { signal: bindAbort.signal } : undefined);
 }
 

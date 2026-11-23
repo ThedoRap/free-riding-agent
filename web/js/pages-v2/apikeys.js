@@ -34,6 +34,7 @@ import { toast } from "../toast.js";
 import { icon } from "../icons.js";
 import { openModal, confirmModal } from "../components/modal.js";
 import { copyText } from "../dom.js";
+import { flagField, requiredMark } from "../ui.js";
 
 const state = {
   apiKeys: [],
@@ -62,11 +63,17 @@ function setBusy(id, key) {
   else delete state.busy[id];
 }
 
-/** 字段行（与 settings.js 的同名实现一致） */
-function fieldRow({ label, hint, id, control }) {
+/**
+ * 字段行（与 settings.js 的同名实现一致）。
+ *
+ * ★ 2026-11-23：`required` 选项 —— 红星必须写在 `<label>` **内部**。
+ *   `.field-row__label` 是 column flex，把红星当兄弟节点会另起一行，
+ *   把标签行高撑开（实测视觉上像「两行标签」）。
+ */
+function fieldRow({ label, hint, id, control, required = false }) {
   return `<div class="field-row" data-field="${esc(id || "")}">
     <div class="field-row__label">
-      <label class="field-row__text" for="${esc(id || "")}">${esc(label)}</label>
+      <label class="field-row__text" for="${esc(id || "")}">${esc(label)}${required ? requiredMark() : ""}</label>
       ${hint ? `<span class="field-row__hint">${esc(hint)}</span>` : ""}
     </div>
     <div class="field-row__control">${control}</div>
@@ -186,6 +193,7 @@ function createForm() {
       ${fieldRow({
         label: "名称",
         id: "api-key-name",
+        required: true,
         control: `<input class="input" id="api-key-name" type="text" placeholder="例如：claude-code" autocomplete="off">`,
       })}
       ${fieldRow({
@@ -268,19 +276,36 @@ function paint() {
 // 弹层：创建后的 Key 展示 / 模型选择 / 编辑
 // ════════════════════════════════════════════════════════════
 
+/**
+ * 创建 / 重置后展示完整 Key。
+ *
+ * ★ 2026-11-23：三处修正。
+ *   ① 文案原写「关闭后无法再次查看完整 Key」—— 与事实相反：本仓 Key 明文落盘，
+ *      列表里的眼睛按钮（revealApiKey）随时能回看。这句话逼用户手抄一遍，
+ *      也让人怀疑眼睛按钮是假功能。
+ *   ② 加 dismissable:false —— 弹层内容可回看，但「点到遮罩外侧」不该成为
+ *      销毁性手势；焦点也因此落在「复制」而不是 ×。
+ *   ③ 复制失败原来静默（copyText 返回 false 时什么也不发生），现在明说原因。
+ */
 function showCreatedKey(key) {
   const modal = openModal(
-    `<p class="tiny">请立即复制并妥善保存。关闭后无法再次查看完整 Key。</p>
+    `<p class="tiny">建议立即复制。关掉此提示后，仍可在列表里点「查看」随时回看完整 Key。</p>
      <code class="auth-url" style="display:block;word-break:break-all">${esc(key)}</code>
      <div class="form-actions">
-       <button type="button" class="btn btn--md btn--ghost" data-copy-created-key>${icon("copy", 13)} 复制</button>
+       <button type="button" class="btn btn--md btn--ghost" data-copy-created-key data-autofocus>${icon("copy", 13)} 复制</button>
        <button type="button" class="btn btn--md btn--primary" data-act="close">关闭</button>
      </div>`,
-    { title: "API Key 已创建" }
+    { title: "API Key 已创建", dismissable: false }
   );
   modal.overlay.addEventListener("click", async (event) => {
-    if (event.target.closest("[data-copy-created-key]")) {
-      if (await copyText(key)) toast.success("已复制 API Key");
+    const btn = event.target.closest("[data-copy-created-key]");
+    if (!btn) return;
+    if (await copyText(key)) {
+      toast.success("已复制 API Key");
+      btn.textContent = "已复制";
+      setTimeout(() => { btn.innerHTML = `${icon("copy", 13)} 复制`; }, 1600);
+    } else {
+      toast.error("浏览器拒绝了剪贴板写入，请手动选中上面的 Key 复制");
     }
   }, bindSig || undefined);
 }
@@ -495,6 +520,8 @@ async function createApiKey() {
   const customKey = container?.querySelector("#api-key-custom")?.value.trim();
   if (!name) {
     toast.error("请填写 Key 名称");
+    // 把用户送到那个空框（页面还滚在列表下方时尤其需要）
+    flagField("#api-key-name");
     return;
   }
   const models = createState.allowAll ? ["*"] : [...createState.picked];
@@ -554,14 +581,20 @@ function revealApiKey(id) {
   const modal = openModal(
     `<code class="auth-url" style="display:block;word-break:break-all">${esc(key.key)}</code>
      <div class="form-actions">
-       <button type="button" class="btn btn--md btn--ghost" data-copy-reveal-key>${icon("copy", 13)} 复制</button>
+       <button type="button" class="btn btn--md btn--ghost" data-copy-reveal-key data-autofocus>${icon("copy", 13)} 复制</button>
        <button type="button" class="btn btn--md btn--primary" data-act="close">关闭</button>
      </div>`,
-    { title: `API Key · ${key.name}` }
+    { title: `API Key · ${key.name}`, dismissable: false }
   );
   modal.overlay.addEventListener("click", async (event) => {
-    if (event.target.closest("[data-copy-reveal-key]")) {
-      if (await copyText(key.key)) toast.success("已复制 API Key");
+    const btn = event.target.closest("[data-copy-reveal-key]");
+    if (!btn) return;
+    if (await copyText(key.key)) {
+      toast.success("已复制 API Key");
+      btn.textContent = "已复制";
+      setTimeout(() => { btn.innerHTML = `${icon("copy", 13)} 复制`; }, 1600);
+    } else {
+      toast.error("浏览器拒绝了剪贴板写入，请手动选中上面的 Key 复制");
     }
   }, bindSig || undefined);
 }
@@ -675,6 +708,19 @@ export async function render(target) {
     }
     const toggle = e.target.closest("[data-key-toggle]");
     if (toggle) { await toggleApiKey(toggle.dataset.keyToggle, toggle); return; }
+  }, sig);
+
+  /**
+   * 创建表单回车 = 提交。
+   * ★ 2026-11-23：两个输入框（名称 / 自定义 Key）都是单行，
+   *   回车就是「填完了」，不该逼用户挪去点按钮。
+   *   排除「自定义 Key」留空回车 —— 那是合法输入（随机生成），所以照常提交。
+   */
+  target.addEventListener("keydown", async (e) => {
+    if (e.key !== "Enter") return;
+    if (e.target?.id !== "api-key-name" && e.target?.id !== "api-key-custom") return;
+    e.preventDefault();
+    await createApiKey();
   }, sig);
 
   await load();

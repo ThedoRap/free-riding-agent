@@ -12,6 +12,58 @@ export function familyMeta(id) {
   return FAMILY_META[id] || { label: id, short: id, tone: "cb" };
 }
 
+/**
+ * 校验失败时把用户送到出错的字段，而不是只弹一条 toast。
+ *
+ * ★ 2026-11-23 新增。此前各页的必填校验一律 `toast.error("请填写 X"); return;`——
+ *   表单有十来个字段、页面还滚在下方时，用户看到「请填写渠道名」却不知道该往哪看，
+ *   只能自己从头扫一遍找那个空框。这里统一成：标红 + 滚到可见 + 聚焦。
+ *
+ * 用法：`return flagField("#ch-name");`（返回 false 便于 `if (!ok) return;`）
+ *
+ * @param   {Element|string|null} target 元素或 CSS 选择器
+ * @returns {false} 恒为 false，方便写成 if (!flagField(...)) return;
+ */
+export function flagField(target) {
+  const el = typeof target === "string"
+    ? document.querySelector(target)
+    : target;
+  if (!el) return false;
+  el.classList.add("is-invalid");
+  el.setAttribute("aria-invalid", "true");
+  try {
+    el.scrollIntoView({ block: "center", behavior: "smooth" });
+  } catch {
+    el.scrollIntoView();
+  }
+  // focus 会顺带把光标放进框里 —— 用户直接接着打字，不用再点一次
+  el.focus({ preventScroll: true });
+  // 用户一开始编辑就撤掉红框，否则「已经改了还红着」比不标更误导
+  const clear = () => {
+    el.classList.remove("is-invalid");
+    el.removeAttribute("aria-invalid");
+    el.removeEventListener("input", clear);
+    el.removeEventListener("change", clear);
+  };
+  el.addEventListener("input", clear);
+  el.addEventListener("change", clear);
+  return false;
+}
+
+/**
+ * 必填标记。**唯一实现**：各页 fieldRow 的 required 分支都必须调它。
+ *
+ * ★ 2026-11-23（审查 P1）：上一版我把同一段 `<span class="field-required">*</span>`
+ *   在 apikeys / accounts / groups 三个 fieldRow 里各手写了一遍，同时又在
+ *   本文件导出了一个没人调用的 requiredMark() —— 死代码与三份复制并存。
+ *   改一处漏两处只是时间问题，这正是本仓反复踩过的「同一个显示两份算法」。
+ *   现在统一：所有页面从这里取。
+ */
+export function requiredMark() {
+  return `<span class="field-required" title="必填" aria-hidden="true">*</span>`;
+}
+
+
 export function providerMeta(id) {
   return PROVIDER_META[id] || { label: id, short: id, tone: "cn" };
 }

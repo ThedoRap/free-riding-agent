@@ -25,9 +25,28 @@ const stack = [];
  *   传了就渲染「返回」按钮（标题左侧 ←），点它调用本回调、**不关闭弹层**。
  *   用途：一级 → 二级视图（渠道目录 → 该渠道登录卡）需要回到一级，
  *   而不是只能关掉重开（用户报「选择某个渠道后不能返回」）。
+ * @param {boolean} [opts.dismissable=true]
+ *   false → 点遮罩、按 Esc **都不再关闭**（× 按钮仍可用）。
+ *   用途：一次性内容的弹层（新建/重置后的 API Key 明文）。
+ *   这些弹层关掉就再也看不到明文了，「点到遮罩外侧」这种手势不该有销毁性。
+ * @param {Function|null} [opts.onSubmit]
+ *   传了就在弹层内监听回车（焦点在 input 上时，textarea 除外）并调用它。
+ *   用途：弹层里只有一个输入框的短表单（备注名、网关 Key），
+ *   用户敲完回车是自然预期，不该逼人去挪鼠标点按钮。
  */
-export function openModal(html, { title = "", subtitle = "", onClose, size = "md", onBack = null } = {}) {
-  const root = document.getElementById("modal-root");
+export function openModal(html, {
+  title = "", subtitle = "", onClose, size = "md", onBack = null,
+  dismissable = true, onSubmit = null,
+} = {}) {
+  /**
+   * 回车提交的处理函数。
+   * ★ 存在 `submitHandler` 这个间接层（而不是直接用 opts.onSubmit）的原因：
+   *   调用方常常要**先**拿到 modal 才能写保存逻辑（保存函数里要读写
+   *   modal.overlay 的输入框），而 openModal 已经在构造时返回。
+   *   所以返回值多给一个 `onSubmit(fn)`：开层之后再挂，等价于构造时传。
+   *   两种写法都能用，内部只有一份实现。
+   */
+  let submitHandler = onSubmit;  const root = document.getElementById("modal-root");
   const overlay = document.createElement("div");
   overlay.className = "modal-overlay";
   // 尺寸档位挂在 .modal 上，靠 .modal--* 覆盖默认 width
@@ -97,8 +116,23 @@ export function openModal(html, { title = "", subtitle = "", onClose, size = "md
      */
     if (stack[stack.length - 1] !== entry) return;
     if (event.key === "Escape") {
+      // dismissable:false 时 Esc 不生效 —— 一次性内容不能被顺手关掉
+      if (!dismissable) return;
       event.preventDefault();
       close();
+      return;
+    }
+    if (event.key === "Enter" && submitHandler) {
+      /**
+       * 回车提交。
+       * 排除 textarea（用户在写多行文本，回车是换行）与 button
+       * （焦点在按钮上时回车应当触发那个按钮，由浏览器原生处理）。
+       */
+      const tag = event.target?.tagName;
+      if (tag === "TEXTAREA" || tag === "BUTTON") return;
+      event.preventDefault();
+      submitHandler(event);
+      return;
     }
     if (event.key === "Tab") {
       const focusables = overlay.querySelectorAll("button:not(:disabled), input, select, textarea, a[href]");
@@ -121,14 +155,35 @@ export function openModal(html, { title = "", subtitle = "", onClose, size = "md
       onBack?.();
       return;
     }
-    if (event.target === overlay) close();
+    if (event.target === overlay) {
+      /**
+       * 点遮罩关闭 —— dismissable:false 时禁用。
+       * ★ 只屏蔽「遮罩」这一条路径；× 与调用方的 close() 仍可用。
+       *   否则一次性明文 Key 弹层被误点时彻底丢失。
+       */
+      if (dismissable) close();
+      return;
+    }
     if (event.target.closest("[data-act='close']")) close();
   });
 
   stack.push(entry);
-  const autoFocus = overlay.querySelector("[data-autofocus]") || overlay.querySelector(".modal-close");
+  /**
+   * 初始焦点。
+   * dismissable:false 的弹层**不把焦点放 × 上** —— 用户敲回车会直接关掉
+   * 一次性明文 Key。优先 [data-autofocus]（通常是「复制」），其次首个按钮。
+   */
+  const autoFocus = overlay.querySelector("[data-autofocus]")
+    || (dismissable ? overlay.querySelector(".modal-close") : overlay.querySelector(".modal-body button, .modal-body input"));
   if (autoFocus) autoFocus.focus();
-  return { overlay, close, setHeading };
+  /**
+   * onSubmit(fn)：开层之后再挂回车提交。
+   * 见函数开头 submitHandler 的注释 —— 调用方常要先用返回的 modal 读输入框，
+   * 才能写出保存函数，所以需要一个「后挂」入口。
+   * 传 null 可解除（例如进入一个不该回车提交的二级视图）。
+   */
+  const submit = (fn) => { submitHandler = typeof fn === "function" ? fn : null; };
+  return { overlay, close, setHeading, onSubmit: submit };
 }
 
 /** 关闭最上层弹层；栈空时兜底清空容器。 */

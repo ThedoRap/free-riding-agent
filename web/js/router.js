@@ -295,7 +295,31 @@ export async function navigate() {
    *   render 期间页面高度可能还是骨架屏的高度，提前滚会滚错位置。
    *   渲染完成后再归零，此时内容已经撑开。
    */
-  window.scrollTo({ top: 0, left: 0, behavior: "instant" });
+  /**
+   * ★ 2026-11-23：`behavior:"instant"` 在 Chrome < 121 会抛 TypeError
+   *   （那时 ScrollBehavior 只有 auto / smooth，未知枚举值直接 invalid）。
+   *   抛错点在 navigate() 的尾部、没被 try 包住 → 整个切页中断在半路。
+   *
+   * ── 关于 fallback 的正确性（审查纠错）
+   *   我最初在注释里写「两参 scrollTo(0,0) 等价于 instant，且不受
+   *   CSS scroll-behavior 影响」—— 这句是**错的**。按 CSSOM View 规范，
+   *   两参形式的 behavior 默认是 "auto"，而 auto 的定义正是「跟随滚动容器
+   *   的 CSS scroll-behavior」。所以一旦将来有人给 html 加
+   *   `scroll-behavior:smooth`，这个 fallback 就会变成平滑滚动。
+   *
+   *   本仓现状没问题（app.css / styles.css / index.html 都没有该规则，
+   *   已 grep 确认），所以这里只在 fallback 里临时把内联样式压成 auto，
+   *   保证无论样式表怎么写都是瞬时归零。用完恢复，不留副作用。
+   */
+  try {
+    window.scrollTo({ top: 0, left: 0, behavior: "instant" });
+  } catch {
+    const root = document.documentElement;
+    const prev = root.style.scrollBehavior;
+    root.style.scrollBehavior = "auto";
+    window.scrollTo(0, 0);
+    root.style.scrollBehavior = prev;
+  }
 }
 
 export function start() {

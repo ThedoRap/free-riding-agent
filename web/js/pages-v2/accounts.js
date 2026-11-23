@@ -41,7 +41,7 @@ import { toast } from "../toast.js";
 import { FAMILIES, PROVIDERS, providerMeta, CUSTOM_FAMILIES, needsLoginCard, KEYLESS_PROVIDERS } from "../data/channels.js";
 import { channelLogo } from "../channel-logos.js";
 import { groupQuotaRows } from "../quota-group.js";
-import { quotaRemainPercent, fmtCredit, emptyState } from "../ui.js";
+import { quotaRemainPercent, fmtCredit, emptyState, flagField, requiredMark } from "../ui.js";
 import { loginStateOf } from "../accounts/login-actions.js";
 import { setLoginRelayOptions } from "../components/login-ui.js";
 import { confirmModal, openModal } from "../components/modal.js";
@@ -151,10 +151,10 @@ function usagePercent(a, s) {
 }
 
 /** 字段行：label（含说明）+ 控件（与 settings.js 的同名实现一致） */
-function fieldRow({ label, hint, id, control }) {
+function fieldRow({ label, hint, id, control, required = false }) {
   return `<div class="field-row" data-field="${esc(id || "")}">
     <div class="field-row__label">
-      <label class="field-row__text" for="${esc(id || "")}">${esc(label)}</label>
+      <label class="field-row__text" for="${esc(id || "")}">${esc(label)}${required ? requiredMark() : ""}</label>
       ${hint ? `<span class="field-row__hint">${esc(hint)}</span>` : ""}
     </div>
     <div class="field-row__control">${control}</div>
@@ -948,7 +948,7 @@ function customChannelForm(s) {
     </div>
   </header>
   <div class="card__body">
-    ${fieldRow({ label: "渠道名", id: "ch-name", control: `<input class="input" id="ch-name" type="text" data-ch-draft="name" value="${esc(draft?.name || "")}" placeholder="my-gateway" autocomplete="off">` })}
+    ${fieldRow({ label: "渠道名", id: "ch-name", required: true, control: `<input class="input" id="ch-name" type="text" data-ch-draft="name" value="${esc(draft?.name || "")}" placeholder="my-gateway" autocomplete="off">` })}
     ${/* ★ 2026-11-20：渠道图标上传（用户报「自定义渠道能不能手动上传icon」）。
            图标存在渠道自身（custom-channels.json 的 icon 字段，base64 data URL），
            随渠道一起增删改，不产生需要单独清理的文件。选中后由 readIconFile
@@ -1273,6 +1273,7 @@ async function testChannelKey(el) {
   }
   if (!baseUrl) {
     toast.error("请先填写 Base URL");
+    flagField("#ch-base");
     return;
   }
   const original = el.textContent;
@@ -1312,6 +1313,7 @@ async function fetchChannelModels(el) {
   const hint = container?.querySelector("#ch-models-hint");
   if (!baseUrl) {
     toast.error("请先填写 Base URL");
+    flagField("#ch-base");
     return;
   }
   el.disabled = true;
