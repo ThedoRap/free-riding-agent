@@ -22,7 +22,7 @@
 
 import { readFileSync, existsSync, readdirSync } from "node:fs";
 import { execFileSync } from "node:child_process";
-import { join, resolve, dirname } from "node:path";
+import { join, resolve, dirname, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { stripComments, topLevelNodeCount, extractTemplateLiterals, findUnbalancedTags } from "./lib/regression-lib.mjs";
 
@@ -1496,7 +1496,49 @@ const STATIC_CHECKS = [
   ["details-css", "details 折叠 CSS 配对", checkDetailsCss],
   // ★ 2026-11-22：index.html 的入口戳必须比所有 JS 模块新，否则整条模块链走缓存。
   ["entry-stamp", "入口脚本戳晚于 JS 变更", checkEntryStamp],
+  // ★ 2026-11-24：icon("name") 的 name 必须真实存在 —— 不存在时 icon() 返回空串，
+  //   图标位静默空白（本仓踩过两次：`icon("chevron")`、`icon("pie")`）。
+  ["icon-names", "icon() 名称必须存在", checkIconNames],
 ];
+
+/**
+ * icon() 名称护栏（2026-11-24）。
+ *
+ * ── 修的是什么
+ *   `icon(name)` 对未知 name 返回 `""`（不抛错）。于是 `icon("chevron")` /
+ *   `icon("pie")` 这类拼错或根本不存在的名字会让图标位**静默空白** ——
+ *   页面上就是一块空，console 一个字都不报。两次都是人工看截图才发现。
+ *
+ * ── 判据
+ *   从 icons.js 的 PATHS 里取出全部已定义的键，再扫 web/js/** 里所有
+ *   `icon("<字面量>"` 调用，字面量不在键集合里 → FAIL。
+ *   只查字面量：`icon(name, …)` 这种变量形式无法静态判定，跳过（不计失败）。
+ */
+function checkIconNames() {
+  const iconsPath = join(ROOT, "web/js/icons.js");
+  if (!existsSync(iconsPath)) { cannot("icon-names", "icon() 名称必须存在", "找不到 web/js/icons.js"); return; }
+  const src = readFileSync(iconsPath, "utf8");
+  // PATHS 对象的顶层键：`  name: '…'` 形式
+  const keys = new Set([...src.matchAll(/^\s{2}([a-zA-Z][\w]*):\s*['"`]/gm)].map((m) => m[1]));
+  const files = [];
+  const walk = (dir) => {
+    for (const e of readdirSync(dir, { withFileTypes: true })) {
+      const p = join(dir, e.name);
+      if (e.isDirectory()) walk(p);
+      else if (e.name.endsWith(".js")) files.push(p);
+    }
+  };
+  walk(join(ROOT, "web/js"));
+  const bad = [];
+  for (const f of files) {
+    const s = stripComments(readFileSync(f, "utf8"));
+    for (const m of s.matchAll(/\bicon\(\s*["']([a-zA-Z][\w-]*)["']/g)) {
+      if (!keys.has(m[1])) bad.push(`${relative(join(ROOT, "web/js"), f).replace(/\\/g, "/")}: icon("${m[1]}")`);
+    }
+  }
+  if (bad.length === 0) pass("icon-names", "icon() 名称必须存在", `${keys.size} 个图标，所有字面量调用都存在`);
+  else fail("icon-names", "icon() 名称必须存在", bad.slice(0, 8).join(" · ") + (bad.length > 8 ? ` …共 ${bad.length} 处` : ""));
+}
 
 /**
  * index.html 的 `main.js?v=<戳>` 必须是「最近一次 JS 改动之后」的日期。

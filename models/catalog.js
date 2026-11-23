@@ -61,6 +61,8 @@ import { kimiworkModels } from './catalog/kimiwork.js';
 import { ollamaModels } from './catalog/ollama.js';
 // ★ 2026-11-22：LobsterAI（有道）。种子表，刷新时整表替换。
 import { lobsteraiCatalogModels } from './catalog/lobsterai.js';
+// ★ 2026-11-24：Capy。种子表只有一条，刷新时整表替换。
+import { capyCatalogModels } from './catalog/capy.js';
 
 export const PROVIDER_MODELS = {
   "codebuddy-cn": codebuddyCnModels,
@@ -110,6 +112,7 @@ export const PROVIDER_MODELS = {
   kimiwork: kimiworkModels,
   ollama: ollamaModels,
   lobsterai: lobsteraiCatalogModels,
+  capy: capyCatalogModels,
 };
 
 export const FAMILIES = [
@@ -241,6 +244,13 @@ export const FAMILIES = [
     label: "LobsterAI（有道）",
     providers: ["lobsterai"],
     channelLabels: { lobsterai: "有道" },
+  },
+  {
+    // ★ 2026-11-24 新增：Capy（capy.ai）。广告赞助免费模型，agent 线程协议。
+    id: "capy",
+    label: "Capy",
+    providers: ["capy"],
+    channelLabels: { capy: "广告赞助" },
   },
   {
     id: "opendesign",

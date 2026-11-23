@@ -117,8 +117,10 @@
       <header class="shell-top">
         <div class="shell-heading">
           <span class="shell-eyebrow" id="page-eyebrow">WORKSPACE</span>
-          <h1 class="shell-title" id="page-title">总览</h1>
-          <p class="shell-sub" id="page-subtitle">网关运行状态与快捷入口</p>
+          <!-- ★ 2026-11-24：从 h1 降为 span —— 13 页都在页内渲染了 page-head__title（h1），
+               顶栏再放一个 h1 等于一页两个 h1。这里只表达「当前位置」。 -->
+          <span class="shell-title" id="page-title">总览</span>
+          <p class="shell-sub" id="page-subtitle" hidden>网关运行状态与快捷入口</p>
         </div>
         <div class="shell-actions">
           <button class="icon-btn mobile-nav-toggle" id="mobile-nav-toggle" type="button" aria-label="打开导航" aria-expanded="false" aria-controls="main-nav">
@@ -150,6 +152,6 @@
        「后端改了、前端行为不变」，我为此误判了好几轮。
        static.js 只改写**相对 import**，改不到这里的绝对路径，
        所以入口这一处必须自己带随版本变化的戳。 -->
-  <script type="module" src="/js/main.js?v=20261122-6"></script>
+  <script type="module" src="/js/main.js?v=20261124-5"></script>
 </body>
 </html>

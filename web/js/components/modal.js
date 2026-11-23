@@ -15,7 +15,9 @@ const stack = [];
  * @param {object} [opts]
  * @param {string} [opts.title]
  * @param {string} [opts.subtitle]
- * @param {"sm"|"md"|"lg"|"auth"} [opts.size="md"]
+ * @param {"sm"|"md"|"lg"|"auth"|"auth-1"|"auth-2"|"auth-3"|"auth-4"} [opts.size="md"]
+ *   `auth-N` = 登录卡档位带卡数（N 由 authModalHtml 的 data-cards 决定），
+ *   开层即终值宽度、不做首帧过渡；纯 "auth" 等价 "auth-1"。
  *   尺寸档位。此前所有弹层都吃 CSS 默认的 560px：
  *     · 登录弹层（渠道 tabs + 登录卡 + 导入卡双列）明显偏窄，桌面端两侧留白；
  *     · 「添加账号」渠道列表 20 多个渠道挤在 560px 里变成很长的一列。
@@ -49,10 +51,26 @@ export function openModal(html, {
   let submitHandler = onSubmit;  const root = document.getElementById("modal-root");
   const overlay = document.createElement("div");
   overlay.className = "modal-overlay";
-  // 尺寸档位挂在 .modal 上，靠 .modal--* 覆盖默认 width
-  const sizeClass = size && size !== "md" ? ` modal--${size}` : " modal--md";
+  /**
+   * 记住「打开前焦点在哪」，关闭时还回去。
+   * ★ 2026-11-24：原来弹窗直接消失，焦点掉回 <body>。键盘用户从表格某一行
+   *   打开弹窗、关掉后，得从页面顶部重新 Tab 才能回到那一行 —— 等于每次
+   *   开关一次就丢一次位置。现在把焦点还给触发它的元素（它还在文档里的话）。
+   */
+  const opener = document.activeElement;
+  /**
+   * size 支持 "auth-1" / "auth-2" / "auth-3"：登录卡档位带卡数（2026-11-24 复审 P2）。
+   * ★ 为什么要带卡数开层：`transition: width` 是「值变化」触发的。先按默认档（448）
+   *   插入、再在同一同步段改成 864 —— 浏览器首次渲染仍把它当作一次变化来过渡，
+   *   「重新登录」2 卡渠道第一帧能看到 448→864 的张开。开层时就带对档位，首帧即终值。
+   */
+  const sizeMatch = /^(auth)-([1-4])$/.exec(String(size || ""));
+  const sizeClass = sizeMatch
+    ? " modal--auth"
+    : (size && size !== "md" ? ` modal--${size}` : " modal--md");
+  const sizeAttrs = sizeMatch ? ` data-cards="${sizeMatch[2]}"` : "";
   overlay.innerHTML = `
-    <div class="modal${sizeClass}" role="dialog" aria-modal="true" aria-label="${title || "对话框"}">
+    <div class="modal${sizeClass}"${sizeAttrs} role="dialog" aria-modal="true" aria-label="${title || "对话框"}">
       <div class="modal-header">
         <div class="modal-header__text">
           <div class="modal-title">${onBack ? `<button type="button" class="modal-back" data-act="back" aria-label="返回上一级">${icon("arrowLeft", 16)}</button>` : ""}${title || ""}</div>
@@ -92,11 +110,67 @@ export function openModal(html, {
   const close = () => {
     if (closed) return;
     closed = true;
+    /**
+     * ★ 退出动效（2026-11-24）：原来是 overlay.remove() 直接消失 —— 弹窗「啪」地
+     *   没了，和进入时的淡入不对称。现在播一个 160ms 的退场（缩小 + 淡出）再移除。
+     *
+     * ── 顺序很重要：先「逻辑关闭」，再「视觉退场」
+     *   ① 立刻从栈里摘掉：否则 160ms 内新开的弹层会被旧层压在下面
+     *      （栈顶判定决定谁接 Esc/Tab）；
+     *   ② 立刻解绑键盘：退场中的弹层不该再响应 Esc（否则连按两次会关掉下一层）；
+     *   ③ 立刻 `inert` + 去掉 aria-modal：屏幕阅读器不该再把一个正在消失的层
+     *      当成模态；键盘焦点也不会再落进去；
+     *   ④ onClose 立刻调：调用方的清理（撤重登标记、abort 轮询）不该等动画；
+     *   ⑤ 动画结束后 remove。动画被打断（切页 closeAllModals）时由
+     *      animationend 兜底，另有 240ms 定时器保底 —— 两条路都调 remove，
+     *      Element.remove() 幂等，不会出错。
+     *
+     * ── 为什么用 CSS 动画而不是 Web Animations API
+     *   `prefers-reduced-motion` 的处理留在 CSS 里（那里统一把时长归零），
+     *   JS 这边不需要知道用户偏好 —— 归零后 animationend 仍会触发。
+     */
     const idx = stack.indexOf(entry);
     if (idx >= 0) stack.splice(idx, 1);
-    overlay.remove();
     document.removeEventListener("keydown", keyHandler);
+    overlay.classList.add("is-closing");
+    try {
+      overlay.setAttribute("inert", "");
+      const shell = overlay.querySelector(".modal");
+      shell?.removeAttribute("aria-modal");
+    } catch { /* 老浏览器不认 inert，无碍 */ }
     if (onClose) onClose();
+    const remove = () => {
+      overlay.remove();
+      /**
+       * 焦点还給触发元素 —— 必须在 overlay 移除**之后**（它还在时内部元素仍是候选）。
+       * ★ 三个「不还」的条件，缺一个就会把焦点塞进看不见的地方：
+       *   · opener 不是真元素（打开时焦点在 body 上，比如页面加载后自动弹出的登录框）
+       *   · opener 已不在文档里（它所在的行被重绘了）
+       *   · opener 在一个 inert 的祖先里（叠层场景：它是**父弹窗**里的按钮，
+       *     而父弹窗此刻也在关闭）—— 这时还回去等于把焦点丢进一个正在消失的层
+       */
+      const canRestore = opener && opener !== document.body && typeof opener.isConnected === "boolean"
+        && opener.isConnected && !opener.closest("[inert]");
+      if (canRestore) {
+        try { opener.focus({ preventScroll: true }); } catch { /* 不可聚焦的元素 */ }
+      }
+    };
+    const reduced = typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (reduced) { remove(); return; }
+    const timer = setTimeout(remove, 240);
+    /**
+     * 只认 overlay 自己那一帧的 animationend。
+     * ★ 不能用 `{ once: true }`：退场时 overlay 与子元素 .modal 各播一段 160ms 动画，
+     *   谁先结束不确定 —— 子元素先到的话 once 被它消耗，overlay 自己那次就没人接，
+     *   只剩 240ms 定时器兜底。改成命中后手动 removeEventListener。
+     */
+    const onEnd = (event) => {
+      if (event.target !== overlay) return;
+      overlay.removeEventListener("animationend", onEnd);
+      clearTimeout(timer);
+      remove();
+    };
+    overlay.addEventListener("animationend", onEnd);
   };
   const entry = { overlay, close };
   const keyHandler = (event) => {
@@ -169,13 +243,34 @@ export function openModal(html, {
 
   stack.push(entry);
   /**
-   * 初始焦点。
-   * dismissable:false 的弹层**不把焦点放 × 上** —— 用户敲回车会直接关掉
-   * 一次性明文 Key。优先 [data-autofocus]（通常是「复制」），其次首个按钮。
+   * 初始焦点（2026-11-24 重写落点顺序）。
+   *
+   * ── 原来的问题
+   *   兜底是 `.modal-close`（右上角 ×）。「添加账号」弹窗没有任何 data-autofocus，
+   *   于是 33 个渠道里用户想选一个，**焦点却在 × 上** —— 键盘用户按回车 = 关掉弹窗。
+   *   截图实测确认（a11y 快照：`button "关闭" focused`）。
+   *   「默认动作是关闭」对一个选择型弹窗是反的：用户打开它是为了选东西。
+   *
+   * ── 现在的顺序（从「最可能是用户意图」到「兜底」）
+   *   ① [data-autofocus]           —— 调用方显式指定，最高优先
+   *   ② 主操作按钮（.btn--primary）—— 表单的「保存/确定」、渠道目录里没有也正常
+   *   ③ 搜索框（type=search）      —— 有检索就先让用户打字
+   *   ④ 正文里第一个可交互控件     —— 渠道目录 → 第一个渠道；表单 → 第一个输入框
+   *   ⑤ × 关闭按钮                 —— 确实没别的可聚焦时才落到这里
+   *
+   * ── 为什么 ② 排在 ③ 前面
+   *   主按钮存在时说明「有一个明确的默认动作」（danger 确认框已把焦点改到取消，
+   *   见 confirmModal；普通确认框就是要回车=确定）。搜索框是「辅助手段」。
+   *
+   * ── dismissable:false 的特殊性
+   *   一次性明文 Key 的弹层不能让回车=关闭，所以它**跳过 ⑤**，只在正文里找。
    */
-  const autoFocus = overlay.querySelector("[data-autofocus]")
-    || (dismissable ? overlay.querySelector(".modal-close") : overlay.querySelector(".modal-body button, .modal-body input"));
-  if (autoFocus) autoFocus.focus();
+  const bodyScope = ".modal-body ";
+  const autoFocus = pickInitialFocus(overlay, { allowClose: dismissable });
+  if (autoFocus) {
+    // preventScroll：刚打开就把页面滚到弹窗某个控件上，会让背后的布局跳一下
+    try { autoFocus.focus({ preventScroll: true }); } catch { autoFocus.focus(); }
+  }
   /**
    * onSubmit(fn)：开层之后再挂回车提交。
    * 见函数开头 submitHandler 的注释 —— 调用方常要先用返回的 modal 读输入框，
@@ -254,4 +349,64 @@ export function confirmModal({ title, message, confirmText = "确认", danger = 
       if (act === "cancel") finish(false);
     });
   });
+}
+
+/**
+ * 在一个容器里挑「初始焦点应该落在哪」（2026-11-24）。
+ *
+ * ── 落点顺序（从「最可能是用户意图」到「兜底」）
+ *   ① [data-autofocus]            —— 调用方显式指定，最高优先
+ *   ② 主操作按钮（.btn--primary） —— 有明确默认动作时就落它
+ *      （danger 确认框已把 autofocus 放到「取消」上，由 ① 命中，不会落到红按钮）
+ *   ③ 搜索框（type=search）       —— 有检索就先让用户打字
+ *   ④ 第一个可交互控件            —— 渠道目录 → 第一个渠道；表单 → 第一个输入框
+ *   ⑤ × 关闭按钮                  —— 确实没别的可聚焦时才落到这里
+ *
+ * ── 为什么 ② 排在 ③ 前面
+ *   主按钮存在说明「有一个明确的默认动作」；搜索框是辅助手段。
+ *
+ * ── allowClose=false（dismissable:false 的弹层）
+ *   一次性明文 Key 的弹层不能让回车=关闭，所以跳过 ⑤，只在容器里找。
+ *
+ * ★ 单一来源：openModal 的初始焦点、auth-modal-wire 换视图后的焦点、
+ *   以及任何「内容整体替换后要重新落焦」的场景，都调这一个函数。
+ *   两处各写一套选择器必然漂移（本仓已经为「同一个显示两份算法」返工过多次）。
+ *
+ * ── 原来的问题（为什么要有这条顺序）
+ *   兜底曾是 `.modal-close`。「添加账号」弹窗没有任何 data-autofocus，于是
+ *   33 个渠道里用户想选一个，**焦点却在 × 上** —— 键盘用户按回车 = 关掉弹窗
+ *   （a11y 快照实测：`button "关闭" focused`）。
+ *
+ * ── 为什么每一级都要「可聚焦」判定（2026-11-24 实测）
+ *   第一版命中了标题左侧的「返回」按钮 —— 它在 DOM 里排最前、不是 .modal-close。
+ *   但目录态下它是 hidden 的：**隐藏元素不能持焦**，focus() 瞬间又被 blur
+ *   （事件日志：`focus→back@229` / `blur←back@229`），焦点最终掉回 <body>。
+ *   所以不能只「选中」，得选「选中且此刻真的能聚焦的」：非 disabled、非 hidden、
+ *   有尺寸。`.modal-back` 是导航（且在二级才有意义），直接排除在候选之外。
+ */
+export function pickInitialFocus(container, { allowClose = true } = {}) {
+  if (!container) return null;
+  /** 此刻真的能持焦：未被 disabled/hidden、渲染出来有尺寸。 */
+  const focusable = (el) => {
+    if (!el || el.disabled || el.hidden || el.closest("[hidden]")) return false;
+    if (el.classList.contains("modal-back") || el.classList.contains("modal-close")) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  const first = (sel) => [...container.querySelectorAll(sel)].find(focusable) || null;
+  const byPriority =
+    first("[data-autofocus]")
+    || first(".btn--primary")
+    || first('input[type="search"]')
+    || first('button, input, select, textarea, a[href]');
+  if (byPriority) return byPriority;
+  return allowClose ? (container.querySelector(".modal-close") || null) : null;
+}
+
+/** 聚焦到容器里的初始落点。preventScroll：别让背后的页面为焦点滚动而跳动。 */
+export function focusFirstIn(container, opts) {
+  const el = pickInitialFocus(container, opts);
+  if (!el) return null;
+  try { el.focus({ preventScroll: true }); } catch { el.focus(); }
+  return el;
 }

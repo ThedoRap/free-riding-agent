@@ -52,6 +52,11 @@ const IMAGE = {
   kilo: "kilo.svg",
   // ★ 2026-11-22：LobsterAI（有道）官方图标（102×102 PNG，彩色）。
   "lobsterai": "lobsterai.png",
+  // ★ 2026-11-24：Capy 官方 favicon（capy.ai/_marketing/favicon/favicon.svg）。
+  //   原文件内嵌 <style> + 明暗两套 <svg>（prefers-color-scheme 切换）；mask 不认
+  //   媒体查询、两套会叠影，所以只保留 light 那一套并统一成单色剪影。
+  //   单色 → 走默认 mask 上色，**不**登记进 COLOR_SVG。
+  capy: "capy.svg",
   kuku: "kuku.png",
   monkeycode: "monkeycode.png",
   commandcode: "commandcode.png",
@@ -126,6 +131,8 @@ const BRAND = {
   kilo: "#ffdd00",
   // LobsterAI（有道）：有道品牌蓝。
   lobsterai: "#1a6cf5",
+  // Capy：品牌主色（官网深色主题的强调色）。
+  capy: "#f97316",
   opendesign: "#7c8cf8",
   kuku: "#60a5fa",
   monkeycode: "#a3e635",

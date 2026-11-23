@@ -44,23 +44,51 @@ export const COOKIE_IMPORT_PROVIDERS = new Set(["doubao-work"]);
  *   光看名字也难分）。logo 来源就是 channel-logos.js 现有的 family→图片映射，
  *   缺图渠道由 channelLogo() 内部退化成「品牌色 + 几何图形」SVG，
  *   再缺就退到 GLYPH.custom —— 不会出现空白格，也不会塌布局。
+ *
+ * ── 2026-11-24 重排（截图实测 33 个渠道平铺成墙）
+ *   ① 顶部搜索框：按渠道名 / provider id 过滤，输入即筛（不用回车）
+ *   ② 「已有账号」的渠道置顶成一组：用户最常做的是「给已有渠道再加一个号」，
+ *      它们此前和从没用过的渠道混在一起按声明顺序排
+ *   ③ meta 行显示真实账号数（原来只显示「N 个通道」，和用户无关）
+ *   ④ 名称不再单行截断：卡宽允许两行，长名（LobsterAI（有道）/ OpenCode Zen 免费）能读全
+ *
+ * @param {{accountsByFamily?: Object<string, number>}} [opts] 各渠道已有账号数
  */
-export function catalogHtml() {
-  const rows = Object.entries(FAMILIES)
-    .filter(([, cfg]) => !cfg.hidden)
-    .map(([family, cfg]) => {
-      const count = providersOf(family).length;
-      const countText = count > 1 ? `${count} 个通道` : "1 个通道";
-      return `<button type="button" class="channel-card" data-act="pick-family" data-family="${esc(family)}">
-        ${channelLogo(family, 24)}
-        <span class="channel-card__text">
-          <span class="channel-card__name">${esc(cfg.label)}</span>
-          <span class="channel-card__meta">${esc(countText)}</span>
-        </span>
-      </button>`;
-    })
-    .join("");
-  return `<div class="channel-wall">${rows}</div>`;
+export function catalogHtml({ accountsByFamily = {} } = {}) {
+  const card = ([family, cfg]) => {
+    const count = accountsByFamily[family] || 0;
+    const providers = providersOf(family).length;
+    // meta 行：有账号 → 徽标数字 + 通道数（多通道才写）；无账号 → 只写通道数
+    const providerText = providers > 1 ? `${providers} 个通道` : "1 个通道";
+    // 徽标是裸数字：单通道时旁边没有「个账号」字样，加 title + aria-label 说明它是什么
+    const countTitle = `已有 ${count} 个账号`;
+    const meta = count > 0
+      ? `<span class="channel-card__count" title="${esc(countTitle)}" aria-label="${esc(countTitle)}">${count}</span>${providers > 1 ? ` · ${providerText}` : ""}`
+      : providerText;
+    return `<button type="button" class="channel-card${count > 0 ? " has-accounts" : ""}" data-act="pick-family" data-family="${esc(family)}" data-search="${esc(`${cfg.label} ${family} ${providersOf(family).join(" ")}`.toLowerCase())}">
+      ${channelLogo(family, 24)}
+      <span class="channel-card__text">
+        <span class="channel-card__name">${esc(cfg.label)}</span>
+        <span class="channel-card__meta">${meta}</span>
+      </span>
+    </button>`;
+  };
+  const all = Object.entries(FAMILIES).filter(([, cfg]) => !cfg.hidden);
+  const owned = all.filter(([family]) => (accountsByFamily[family] || 0) > 0);
+  const rest = all.filter(([family]) => !(accountsByFamily[family] > 0));
+
+  const section = (title, items, group = "") => items.length
+    ? `${title ? `<div class="channel-wall__group"${group ? ` data-group="${group}"` : ""}>${title}</div>` : ""}<div class="channel-wall">${items.map(card).join("")}</div>`
+    : "";
+
+  return `<div class="catalog" data-catalog>
+    <div class="catalog__search">
+      <input class="input" type="search" data-catalog-search placeholder="搜索渠道…" aria-label="搜索渠道" autocomplete="off">
+    </div>
+    ${section("已有账号", owned, "owned")}
+    ${section(owned.length ? "其它渠道" : "", rest, "rest")}
+    <p class="catalog__empty" data-catalog-empty hidden>没有匹配的渠道</p>
+  </div>`;
 }
 
 /**

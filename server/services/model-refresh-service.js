@@ -35,6 +35,8 @@ const SUPPORTED = new Set([
   "cline-pass",
   // ★ 2026-11-22：LobsterAI（有道）。GET /api/models/available，Bearer + 客户端能力头。
   "lobsterai",
+  // ★ 2026-11-24：Capy（capy.ai）。GET /app/models，只收免费广告模型（isFirstPartyModel）。
+  "capy",
   // 免密钥免费池（2026-11-22）：无账号、无 Key，清单直接拉
   "kilo-free",
   "opencode-zen-free",
@@ -573,6 +575,22 @@ export async function refreshProviderModels(providerId, { forceRates = false } =
       // 所以这里复用 gateway/lobsterai.js 的实现而不是重写一份请求。
       const { lobsteraiModels } = await import("../../gateway/lobsterai.js");
       models = await lobsteraiModels(account, token, directFetch);
+    } else if (providerId === "capy") {
+      // Capy：复用通道的会话/换票与 FirstParty 过滤（少一条过滤就会把付费模型暴露出去）。
+      // 上下文/输出上限来自 limits；reasoning 档位来自 efforts。
+      const { createCapySession, capyModels } = await import("../../gateway/capy.js");
+      const session = createCapySession({ cookie: token, fetchFn: directFetch });
+      const org = String(account?.meta?.orgId || "").trim();
+      if (!org) throw new Error("该 Capy 账号缺少组织信息，请重新登录");
+      const free = await capyModels(session, org, { signal: AbortSignal.timeout(30_000) });
+      models = free.map((m) => ({
+        id: String(m.id),
+        name: String(m.name || m.id),
+        ...(m.limits?.context ? { context_length: Number(m.limits.context) } : {}),
+        ...(m.limits?.output ? { max_output_tokens: Number(m.limits.output) } : {}),
+        ...(Array.isArray(m.efforts) && m.efforts.length ? { reasoning_levels: m.efforts } : {}),
+        ...(m.defaultEffort ? { reasoning_effort: m.defaultEffort } : {}),
+      }));
     } else if (providerId === "loomy") {
       models = await fetchLoomyModels(token);
     } else if (providerId === "catpaw") {

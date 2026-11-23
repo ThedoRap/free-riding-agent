@@ -88,6 +88,16 @@ function familyOf(a) {
   return a?.family || providerMeta(a?.provider)?.family || a?.provider || "";
 }
 
+/** 各渠道（family）已有账号数 —— 给「添加账号」目录做「已有账号」置顶与计数用。 */
+function countByFamily(list) {
+  const out = {};
+  for (const a of list || []) {
+    const fam = familyOf(a);
+    if (fam) out[fam] = (out[fam] || 0) + 1;
+  }
+  return out;
+}
+
 function familyLabel(fam) {
   return FAMILIES[fam]?.label || providerMeta(fam)?.familyLabel || fam;
 }
@@ -1807,7 +1817,7 @@ function accountRow(a, s) {
         ? `<span class="muted" title="该渠道上游只返回当前余额，没有总额度，无法计算占比">—</span>`
         : `<div class="meter-row" title="剩余 ${pct}%（与额度页同一口径）"><div class="meter"><div class="meter-fill${pct <= 10 ? " is-bad" : pct <= 30 ? " is-warn" : ""}" style="width:${pct}%"></div></div><span class="num">${pct}%</span></div>`}
     </td>
-    <td class="col-num muted">${open ? "▾" : "▸"}</td>
+    <td class="col-num acc-chevron" aria-hidden="true">${icon(open ? "chevronDown" : "chevronRight", 14)}</td>
   </tr>`;
 
   if (!open) return mainRow;
@@ -2105,6 +2115,8 @@ export async function render(target) {
           onLogin: async () => { await load(); },
           // 见 handleRelogin 里的同名字段：这是「多数流程只调 onRefresh」那条通道的落点
           onListRefresh: async () => { await load(); },
+          // 各渠道已有账号数 → 目录里「已有账号」置顶 + 卡上显示账号数
+          accountsByFamily: countByFamily(state.accounts),
         });
         return;
       }

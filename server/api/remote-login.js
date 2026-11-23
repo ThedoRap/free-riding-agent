@@ -13,6 +13,7 @@ import {
   handleOAuthCallback,
 } from "../../gateway/remote-login.js";
 import { logWarn } from "../../gateway/logbuf.js";
+import { randomBytes } from "node:crypto";
 export { baiduBrowserProxyHandler } from "../../gateway/baidu-browser-proxy.js";
 
 /** 网页内远程浏览器登录的 REST 端点（见 gateway/remote-login.js 模块头）。 */
@@ -982,6 +983,118 @@ export async function lobsteraiCompleteHandler(params, ctx, body) {
     return { ok: true, data: { account } };
   } catch (e) {
     return err(400, "lobsterai_login_failed", e.message || "LobsterAI 登录失败");
+  }
+}
+
+// ── Capy（capy.ai）登录 ──────────────────────────────────────────────────
+//
+// 参考实现的「浏览器登录」是在**网关所在机器**弹 Chrome 并用 CDP 读 cookie。
+// 本仓网关跑在远端服务器上，弹不出窗口给用户看 —— 所以改成：
+//   ① start    → 返回 capy.ai/sign-in，面板新开窗口让用户登录
+//   ② complete → 用户从 DevTools 复制 Clerk 的 `__client` cookie 粘回面板
+// 后面的校验、取组织、注册设备、起隧道全部自动，与参考实现一致。
+//
+// ★ 拿到 cookie 不等于登录成功：Clerk 在未登录时也会下发**匿名** `__client`。
+//   所以 complete 必须真的去换票并调 /app/me，换不出 active session 就拒绝。
+
+const capyPending = new Map();
+const CAPY_FLOW_TTL_MS = 10 * 60_000;
+
+function sweepCapyPending() {
+  const now = Date.now();
+  for (const [key, item] of capyPending) {
+    if (now - item.createdAt > CAPY_FLOW_TTL_MS) capyPending.delete(key);
+  }
+}
+
+/** POST /api/accounts/capy/start —— 返回登录页地址 */
+export async function capyStartHandler() {
+  sweepCapyPending();
+  const flowId = `cy-${randomBytes(6).toString("hex")}`;
+  capyPending.set(flowId, { createdAt: Date.now() });
+  return { ok: true, data: { flowId, loginUrl: "https://capy.ai/sign-in" } };
+}
+
+/**
+ * POST /api/accounts/capy/complete { flowId, clientCookie }
+ *
+ * 校验链：换票 → /app/me → 组织 → 注册设备 → 模型（必须有免费广告模型）→ 落库 → 起 daemon。
+ * 任一步失败都明确报错，不落「半个账号」。
+ */
+export async function capyCompleteHandler(params, ctx, body) {
+  const flowId = String(body?.flowId || "").trim();
+  let cookie = String(body?.clientCookie || "").trim();
+  if (!flowId || !cookie) return err(422, "validation_failed", "flowId 与 __client cookie 必填");
+
+  sweepCapyPending();
+  if (!capyPending.has(flowId)) return err(400, "flow_expired", "这次登录已取消或已过期（超过 10 分钟），请重新发起");
+
+  // 容错：用户可能把整段 `__client=xxx; ...` 或带其它 cookie 的串粘进来
+  if (cookie.includes("=") || cookie.includes(";")) {
+    const m = cookie.match(/(?:^|[;\s])__client=([^;\s]+)/);
+    cookie = m ? m[1] : "";
+    if (!cookie) return err(422, "validation_failed", "粘贴的内容里找不到 __client cookie");
+  }
+  cookie = decodeURIComponent(cookie);
+
+  try {
+    const { directFetch } = await import("../../net/direct-fetch.js");
+    const { createCapySession, capyMe, capyOrganizations, capyEnrollDevice, capyModels, CAPY } = await import("../../gateway/capy.js");
+    const session = createCapySession({ cookie, fetchFn: directFetch });
+    const signal = AbortSignal.timeout(45_000);
+
+    const me = await capyMe(session, signal);
+    const orgs = await capyOrganizations(session, signal);
+    if (orgs.length === 0) return err(400, "no_org", "该 Capy 账号下没有组织");
+    const org = orgs[0];
+
+    const device = await capyEnrollDevice(session, { hostname: "freeload-gateway", signal });
+    const free = await capyModels(session, org.id, { signal });
+    if (free.length === 0) {
+      return err(400, "no_free_model", "该账号没有可用的免费广告模型（Capy 可能调整了免费策略）");
+    }
+
+    const { importAccount } = await import("../services/accounts-service.js");
+    const account = await importAccount({
+      provider: "capy",
+      accessToken: cookie,
+      label: String(me?.email || me?.name || me?.id || "Capy").slice(0, 64),
+      meta: {
+        orgId: org.id,
+        orgName: org.name,
+        userId: String(me?.id || ""),
+        email: String(me?.email || ""),
+        deviceId: device.deviceId,
+        deviceToken: device.token,
+        machineId: device.machineId,
+        loginVia: "cookie",
+        freeModels: free.map((m) => m.id).slice(0, 32),
+      },
+    });
+    capyPending.delete(flowId);
+
+    // 起 daemon + 自举模板线程。失败不影响「账号已登录」这个事实 ——
+    // 面板会显示 daemonState.lastError，网关重启时 startAll 会再试。
+    // ★ 只传 id：`account` 是 importAccount 的 API 返回值（没有 oauth/meta），
+    //   startForAccount 会按 id 从库里重读完整记录（审查 P0-2）。
+    const daemon = await import("../services/capy-daemon-service.js");
+    const daemonUp = await daemon.startForAccount({ id: account.id, provider: "capy" });
+
+    // 如实回报隧道状态：起不来就说没起来，不能让前端显示「隧道已建立」
+    return {
+      ok: true,
+      data: {
+        account,
+        org: org.name,
+        freeModels: free.length,
+        signInUrl: CAPY.signInUrl,
+        daemonStarted: Boolean(daemonUp),
+      },
+    };
+  } catch (e) {
+    const msg = e?.message || "Capy 登录失败";
+    if (/活跃的 Clerk 会话/.test(msg)) return err(401, "not_signed_in", `${msg}：请确认已在浏览器里完成 Capy 登录，再重新复制 __client`);
+    return err(400, "capy_login_failed", msg);
   }
 }
 

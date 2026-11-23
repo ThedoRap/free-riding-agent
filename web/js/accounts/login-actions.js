@@ -58,6 +58,10 @@ export const START_ENDPOINTS = Object.freeze({
   //     但前端从未调用 → 用户点按钮拿到「该渠道的登录流程暂未接入弹层」，
   //     渠道等于不存在。这条是「渲染了但没接线」的又一例。
   lobsterai: { path: "/api/accounts/lobsterai/start", body: () => ({}) },
+  // 组 8：Capy（capy.ai）—— 浏览器登录 + 粘贴 Clerk __client cookie。
+  //   实际按钮走 auth-modal-wire 的专用分支（components/capy-login.js），
+  //   这里登记是为了通用 start 路径也能找到端点，不至于落到「未接入」。
+  capy: { path: "/api/accounts/capy/start", body: () => ({}) },
 });
 
 /**

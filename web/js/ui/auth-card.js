@@ -123,9 +123,37 @@ export function statusLine({ text, tone = "pending" }) {
 </p>`;
 }
 
+/**
+ * 行内片段 → 安全 HTML。
+ *
+ * ★ 为什么需要这个（2026-11-24 截图实测）
+ *   hintBox 对每行做 esc()——这是 XSS 防线，不能关。但 LobsterAI / Capy 的卡片
+ *   都往 lines 里传了 "<code>…</code>"，于是用户看到的是**原样的标签文本**
+ *   （`<code>F12</code>` 直接印在页面上）。存量缺陷，两张卡都中。
+ *
+ *   修法不是关转义，而是让调用方表达「这里是代码片段」的**语义**而不是 HTML：
+ *     ["登录后按 ", { code: "F12" }, " → 找到 ", { code: "__client" }, " 复制它的", { b: "值" }]
+ *   每个片段各自转义后再包标签 —— 既保留强调，又不可能注入。
+ *
+ * 兼容两种输入：纯字符串行（原样转义）/ 片段数组行。
+ */
+function hintLine(line) {
+  if (typeof line === "string") return esc(line);
+  if (!Array.isArray(line)) return esc(String(line ?? ""));
+  return line.map((seg) => {
+    if (typeof seg === "string") return esc(seg);
+    if (seg && typeof seg === "object") {
+      if (seg.code !== undefined) return `<code>${esc(seg.code)}</code>`;
+      if (seg.b !== undefined) return `<strong>${esc(seg.b)}</strong>`;
+      if (seg.kbd !== undefined) return `<kbd>${esc(seg.kbd)}</kbd>`;
+    }
+    return esc(String(seg ?? ""));
+  }).join("");
+}
+
 /** 长说明：两行折行 + 可选「查看详情」 */
 export function hintBox({ lines, details = "" }) {
-  const body = `<ul class="hint-box__list">${lines.map((l) => `<li>${esc(l)}</li>`).join("")}</ul>`;
+  const body = `<ul class="hint-box__list">${lines.map((l) => `<li>${hintLine(l)}</li>`).join("")}</ul>`;
   if (!details) return `<div class="hint-box">${body}</div>`;
   return `<div class="hint-box">${body}<details class="hint-box__more"><summary>查看详情</summary><p>${esc(details)}</p></details></div>`;
 }

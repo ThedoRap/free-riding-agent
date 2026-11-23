@@ -64,36 +64,49 @@ const OVERVIEW_URL = `${WEB_BASE}/alice/commerce/sale/subscription/overview/`;
 const CHECKIN_URL = `${WEB_BASE}/alice/ug/campaign/landing/checkin`;
 
 /**
- * 桌面客户端应用 id（豆包 PC 客户端的 `aid`）。
+ * 上游应用 id（`aid`）—— **497858 是豆包 Web 面**。
  *
- * ★ 同一个值要出现在两处，且**不是 bot_id**：
- *   ① 上游 query 的 `aid` / `real_aid`（见 CLIENT_QUERY）
- *   ② 请求体 `option.conversation_init_ext.agent_task_param.local_app_id`
- *   doubao2api 的 config.example.json 里两者都是 `582478`；而 README 抓包示例
- *   的 accounts[].local_app_id 也写 582478。bot_id（7338286299411103781）是
- *   **工作模式会话**的 id，只属于 client_meta.bot_id，填进 local_app_id 会让
- *   上游把任务归到错误的客户端身份下。
+ * ★ 2026-11-23 按 magpie-doubao-work-auth 对齐，改掉旧值 582478。
+ *
+ * ── 旧值 582478 是什么
+ *   豆包**电脑客户端**的身份面。错面不报「非法应用」，而是正常建会话、
+ *   正常流式回包 —— 症状是「看不出哪里错，但结果不对」。
+ *   本仓既有实测记录正好指向这一点：假 device_id 会导致
+ *   `empty_response`（见 callChat 的兜底块注释）。身份面与设备块都属于
+ *   「不报错但影响结果」的那类字段。
+ *
+ * ── 参考实现的原文断言
+ *   「aid 必须是 497858。用 1044603 会落到另一条产品线。」
+ *   我们此前的另一条实验路径（极简形态）里正好写死了 1044603 —— 两个都不是 497858。
+ *
+ * ── 为什么同时要求 device_platform=web 而不是 desktop
+ *   aid 与设备面是一套的：497858 ↔ Web 面 ↔ `doubao_device_platform=web` +
+ *   `web_platform=browser`。混搭（497858 + desktop）等于「Web 身份 + 客户端自述」，
+ *   比整组用错更容易被判为异常会话。
  */
-const LOCAL_APP_ID = "582478";
+const LOCAL_APP_ID = "497858";
 
-/** 客户端版本参数：活动/模型按版本放行，与 doubao2api 的 config.example.json 同源。
- *  ★ 上游改版后若出现「无可用模型」或 4xx，第一时间核对这里。 */
+/**
+ * 客户端版本参数。
+ *
+ * ★ 2026-11-23：整组换成参考实现的 DESKTOP_PARAMS（Web 面）。
+ *   旧组是 doubao2api 时代的客户端面（582478 / desktop / 客户端 UA 头），
+ *   与 aid 不匹配时症状是「200 但空」而不是 4xx。
+ *   新增 `tz_name`：上游用它做时区一致性判定，缺省时按 Asia/Shanghai 补齐（见 buildUpstreamUrl）。
+ */
 const CLIENT_QUERY = {
   aid: LOCAL_APP_ID,
   real_aid: LOCAL_APP_ID,
-  channel: "win",
-  client_platform: "pc_client",
   device_platform: "web",
-  doubao_device_platform: "desktop",
-  pkg_type: "release_version",
+  doubao_device_platform: "web",
+  version_code: "20800",
   language: "zh",
-  region: "CN",
-  sys_region: "CN",
-  runtime: "web",
   samantha_web: "1",
   "use-olympus-account": "1",
-  version_code: "20800",
-  web_platform: "desktop",
+  pkg_type: "release_version",
+  web_platform: "browser",
+  region: "CN",
+  sys_region: "CN",
 };
 
 /** 工作模式固定参数（豆包工作模式：agent_mode=1 / mode_id=3 / 工作任务）。 */
@@ -122,9 +135,17 @@ const CHECKIN_SCENE = "pc_incentive_task_mvp_v3";
  *    这是经验值（中文 1 token ≈ 1.7 字符），不是精确计数；调用记录里以估算口径呈现。 */
 const CHARS_PER_TOKEN = 1.7;
 
+/**
+ * 上游 UA。
+ * ★ 2026-11-23：换回 Chrome/147 —— 这是本渠道**实测过**的那串
+ *   （极简形态 A/B 时用的就是它，任务链 TASK_UA 也是 147）。原来这里的
+ *   DEFAULT_UA 是 Chrome/120，比客户端实际版本老 20 多个大版本；
+ *   在「一次只改一个变量」的原则下，不该顺手把它也换掉。
+ *   UA 与 version_code/浏览器指纹是一组，单独换会多出一个可疑维度。
+ */
 const DEFAULT_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
-  "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+  "(KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36";
 
 /** 流式心跳：静默超过 15s 下发一帧 `: ping`（doubao2api heartbeat_seconds 同值）。
  *  TICK 取 5s：比阈值小得多，保证静默一旦到点就能及时补帧。 */
@@ -221,11 +242,25 @@ function uuid() {
   return randomUUID();
 }
 
+/**
+ * n 位十进制数字串。
+ * ⚠️ 2026-11-23 起**已无调用方**（local_conversation_id 改成了 randomHex）。
+ *    留着是因为它可能被将来的 id 场景用上；若下次清理时仍无人调用，直接删。
+ */
 function randomDigits(n) {
   const bytes = randomBytes(Math.max(8, n));
   let out = "";
   for (let i = 0; i < n; i += 1) out += String(bytes[i % bytes.length] % 10);
   return out;
+}
+
+/**
+ * n 位小写 hex 串。
+ * ★ 2026-11-23 新增：`local_conversation_id` 必须是 `local_[a-f0-9]{32}`
+ *   （参考实现的校验正则），16 位十进制数字会被上游判为「不是本客户端产生的会话」。
+ */
+function randomHex(n) {
+  return randomBytes(Math.ceil(n / 2)).toString("hex").slice(0, n);
 }
 
 /** 设备/指纹 id：与 doubao2api `shortHash(cookie)` 同口径（sha256 前 6 字节 hex）。 */
@@ -299,7 +334,14 @@ export function buildDoubaoWorkBody({ messages = [], model, conversationId = "",
   }
 
   const msgId = uuid();
-  const localConv = `local_${randomDigits(16)}`;
+  /**
+   * 临时会话标识。
+   * ★ 2026-11-23：格式改为 `local_` + 32 位 **hex**（参考实现的正则
+   *   `/^local_[a-f0-9]{32}$/`）。原来是 16 位十进制数字。
+   *   上游用这个 id 在 SSE_ACK 里回执、并在 `/im/chain/recent_conv` 里认领
+   *   会话归属 —— 格式不符时认领会失败，临时会话永远清不掉。
+   */
+  const localConv = `local_${randomHex(32)}`;
   const effort = normalizeEffortLevel(reasoningEffort || model?.reasoningEffort || WORK_MODE.reasoningEffort);
 
   const block = {
@@ -311,6 +353,7 @@ export function buildDoubaoWorkBody({ messages = [], model, conversationId = "",
     block_id: uuid(),
     parent_id: "",
     meta_info: [],
+    extra_info: [],
     append_fields: [],
   };
 
@@ -320,30 +363,55 @@ export function buildDoubaoWorkBody({ messages = [], model, conversationId = "",
       conversation_id: conversationId,
       bot_id: WORK_MODE.botId,
       last_section_id: "",
-      last_message_index: null,
-      // 客户端固定上报的三个权限位（豆包工作模式会读，缺了会走「未授权」分支）
-      local_permissions: [
-        { permission_name: "ACCESS_COARSE_LOCATION", status: 1 },
-        { permission_name: "ACCESS_FINE_LOCATION", status: 1 },
-        { permission_name: "ACCESS_BACKGROUND_LOCATION", status: 1 },
-      ],
+      /**
+       * ★ 2026-11-23：改回 0。
+       *   参考实现（lib/protocol.mjs upstreamBody）、本文件下方 buildDoubaoWorkBody
+       *   自己的注释（unique_key 那行）都写 `last_message_index=0`。
+       *   我上一版写 null 是凭记忆改的，属于「偏离参考实现且无依据」——
+       *   在实验只能改一个变量的前提下不该出现。
+       */
+      last_message_index: 0,
+      /**
+       * ★ 2026-11-23：清空权限位。
+       *   原来填了三个 location 权限（客户端面上报口径）。参考实现用空数组，
+       *   而我们现在走的是 **Web 面（aid=497858）**—— Web 面不存在这三个位，
+       *   带着等于自证「我是客户端但我用 Web 身份」。
+       */
+      local_permissions: [],
     },
-    messages: [{ local_message_id: msgId, content_block: [block], message_status: 0 }],
+    messages: [{ local_message_id: msgId, message_status: 0, content_block: [block] }],
     user_context: [],
   };
 
-  // ★★ 2026-11-15 请求体改为「极简形态」（逐字段照抄
-  //   xingluoyuankong/doubao2api doubao_client.py:build_completion_request，
-  //   A/B 实测：极简形态 scan/client cookie 均 200+「OK」；同刻我们的全参形态
-  //   （general_task_param+agent_task_param+need_deep_think=10001+三处 effort/
-  //   mode_id）恒空响应/「出了点问题」——致害字段就在全参形态里，二分定位后
-  //   再补能力，先以已验证形态交付）。
-  //   与旧形态的关键差异：
-  //   - need_deep_think=0（非 10001）
-  //   - 不发 general_task_param / agent_task_param / ext 大对象
-  //     （ext 仅 use_deep_think=0 + collection_id）
-  //   - conversation_init_ext 仅 model_item_key
-  //   - conversation_mode=1、aggregate_params.mode_id/reasoning_effort 空串
+  /**
+   * ── 请求体形态：全参（2026-11-23 从极简切回，附历史权衡）
+   *
+   * ── 11-05 那次 A/B 说了什么、以及它为什么不能作为当前依据
+   *   注释原文：「极简形态 scan/client cookie 均 200+『OK』；同刻全参形态
+   *   （general_task_param+agent_task_param+need_deep_think=10001+三处 effort/
+   *   mode_id）恒空响应/『出了点问题』——致害字段就在全参形态里」。
+   *
+   *   问题在于：那次 A/B 的 URL 是**写死 aid=1044603** 的极简路径（已删除），
+   *   而 1044603 是错的身份面。错面下「全参恒空、极简 200」这个对照只能说明
+   *   「在错面上，极简比全参少踩一个坑」，不能说明「全参本身有害」。
+   *   更关键的是：极简形态的「赢」只是 200 + 一个 "OK" 文本 ——
+   *   本渠道从没在这种形态下产出过真正的回答。
+   *
+   * ── 现在为什么用全参
+   *   参考实现（magpie-doubao-work-auth）在**对的 aid** 上跑的是全参形态，
+   *   且它的字段集比我们 11-05 那版更完整（多了 conversation_init_option.
+   *   need_ack_conversation、aggregate_params.provider_id、ext.is_finish）。
+   *   在「身份面」已修正的前提下，全参才是与参考实现可比的对照组。
+   *
+   * ── 若要再回极简，先看这里
+   *   全参下的关键字段差异（相对极简）：
+   *     · need_deep_think=0 → 保持 0（不用 10001）
+   *     · conversation_mode=1 → **2**（在 callChat 的 chatBody 里覆盖）
+   *     · conversation_init_ext 仅 model_item_key → 补 mode_id/effort/agent_mode
+   *     · aggregate_params 三字段空串 → 填实值 + provider_id
+   *     · 不发 general_task_param / agent_task_param（本链路本来就不发）
+   *     · last_message_index=0、local_permissions 空
+   */
   //   - unique_key=local_conversation_id、local_permissions 空、last_message_index=0
   const option = {
     send_message_scene: "",
@@ -416,21 +484,68 @@ export function buildDoubaoWorkBody({ messages = [], model, conversationId = "",
 // 上游 URL / 请求头
 // ════════════════════════════════════════════════════════════
 
-/** 拼上游 URL：客户端版本参数 + 账号设备参数。 */
-function buildUpstreamUrl(base, { cookie, deviceId, webId }) {
+/**
+ * 拼上游 URL：身份面参数（CLIENT_QUERY）+ 设备块。
+ *
+ * ★ 2026-11-23 按参考实现 buildUrl 对齐。三处改动，每处都有依据：
+ *   ① `web_id` 真值优先（不用 dev 顶掉，见下方长注释）；
+ *   ② `fp` 改读 Cookie 里的真实 `s_v_web_id`；
+ *   ③ 补 `tz_name`（时区一致性判定，缺了容易被判异常会话）。
+ *
+ * ── 关于 ttwid：本批**没有**真正接上
+ *   函数签名收 `ttwid`，但全仓没有任何地方往 `meta.ttwid` 写值
+ *   （QR 登录只落 `meta:{loginVia:"qr"}`，手工导 Cookie 只存 deviceId/webId）。
+ *   所以这个参数生产上恒不发送。注释里不再声称「已对齐 ttwid」——
+ *   等有人把 Cookie 里的 ttwid 提取到 meta 才算接上。
+ */
+function buildUpstreamUrl(base, { cookie, deviceId, webId, ttwid = "" } = {}) {
   const u = new URL(base);
   for (const [k, v] of Object.entries(CLIENT_QUERY)) {
     if (!u.searchParams.has(k)) u.searchParams.set(k, v);
   }
-  // ★ device_id 缺失时用 cookie 哈希派生（doubao2api buildURL 同口径）：
-  //   豆包按 device 维度做风控，同一 Cookie 每次都该带同一个 device。
-  // ★ device_id 兜底链:显式 deviceId → webId(客户端面账号只有 webId)→ cookie 哈希(最后手段,会被风控拒)
+  // ★ 设备标识：显式 deviceId → webId → cookie 哈希（最后手段，会被风控拒）
   const dev = String(deviceId || "").trim() || String(webId || "").trim() || shortHash(cookie);
   u.searchParams.set("device_id", dev);
-  u.searchParams.set("fp", `verify_${dev}`);
   u.searchParams.set("tea_uuid", dev);
-  if (webId) u.searchParams.set("web_id", String(webId));
+  /**
+   * ── fp：只用**真实**指纹，拿不到就不发（2026-11-23 修正）
+   *
+   * 原来无条件发 `verify_${dev}`。参考实现（lib/session.mjs）专门删掉了这个做法，
+   * 原话大意：「之前这里拼的是 `verify_${deviceId}`，那是个假指纹……
+   *   拼一个假的反而更像脚本。fp 用 Cookie 里真实的 s_v_web_id，拿不到就不发。」
+   *
+   * 本仓的 Cookie 里其实就带着 `s_v_web_id`（豆包/抖音系的标准设备指纹），
+   * 一直没接。现在读它；读不到就**不发这个参数** —— 缺参数是「不知道」，
+   * 假参数是「撒谎」，后者在风控模型里权重更高。
+   */
+  const realFp = (String(cookie || "").match(/(?:^|;\s*)s_v_web_id=([^;]+)/) || [])[1] || "";
+  if (realFp) u.searchParams.set("fp", decodeURIComponent(realFp));
+  /**
+   * ★ 2026-11-23 修正（差点引入回归）：`web_id` **不能**用 dev 覆盖。
+   *
+   * ── 为什么
+   *   `webId` 是从 `/chat` 页 `_ROUTER_DATA...launchCore.web_id` 抓到的**真实**
+   *   网页会话 id；`deviceId` 则可能只是 cookie 哈希派生的假值。
+   *   本文件下方（callChat 的兜底块）留着一条实测结论：
+   *   「假 device_id → 上游风控直接拒（empty_response end_type=3）；
+   *     真实 web_id → 聊天即通」。
+   *
+   *   我一开始按参考实现把三个值统一成 dev —— 在参考实现里三者本来就同源，
+   *   但本仓的 webId 是独立采集的真实值，统一等于**用假值顶掉真值**，
+   *   正好会复现那条已验证的故障。
+   *
+   * ── 现在的口径
+   *   有真实 webId 就用它；没有才退回 dev。这样既满足「三个 id 一致」的
+   *   表面诉求（多数账号这两者本就相同），又不会在只有真 webId 时把它弄丢。
+   */
+  const realWebId = String(webId || "").trim();
+  u.searchParams.set("web_id", realWebId || dev);
   u.searchParams.set("web_tab_id", uuid());
+  // ③ ttwid 是站点设备 id，有就带（缺了模型目录/聊天都可能返空 data）
+  const tt = String(ttwid || "").trim();
+  if (tt) u.searchParams.set("ttwid", tt);
+  // 时区：参考实现按 Intl 取；本仓账号均为国内号，固定 Asia/Shanghai 更稳定
+  if (!u.searchParams.has("tz_name")) u.searchParams.set("tz_name", "Asia/Shanghai");
   return u.toString();
 }
 
@@ -479,6 +594,14 @@ export async function pumpDoubaoStream(stream, sink = {}) {
    *  两者携带同一段正文，重复取会把回答输出两遍。doubao2api 用 sawChunkDelta 控制，
    *  这里保持一致。 */
   let sawChunkDelta = false;
+  /**
+   * 是否收到了上游的收尾事件（SSE_REPLY_END）。
+   * ★ 2026-11-23：不再用「end_type === 3」当成功判据（理由见该分支注释）。
+   *   只区分「上游主动收尾」与「流被提前掐断」——后者才是不完整。
+   */
+  let sawReplyEnd = false;
+  /** 兼容：旧代码里 finished 用于同一目的，保留为「收到过收尾事件」。 */
+  let finished = false;
 
   const dispatch = () => {
     if (!event && dataLines.length === 0) return;
@@ -533,6 +656,34 @@ export async function pumpDoubaoStream(stream, sink = {}) {
       case "SSE_REPLY_END": {
         const endType = Number(parsed?.end_type);
         const brief = parsed?.msg_finish_attr?.brief;
+        /**
+         * ── end_type 语义（2026-11-23 重写，含一次自我纠错）
+         *
+         * ★ 我一开始照抄参考实现，写成 `finished = endType === 3`（3=成功、缺 3=失败）。
+         *   但本仓自己的历史记录与此冲突，而**互相矛盾的证据不能只挑一边信**：
+         *
+         *   · 参考实现（magpie）：3 → finished=true；没收到 3 → incomplete_stream
+         *   · 本仓既有注释（本文件 callChat 兜底块）：
+         *     「假 device_id → 上游风控直接拒（empty_response **end_type=3**）」
+         *     —— 也就是说**我们这边 end_type=3 曾伴随过 empty_response**
+         *
+         *   两种说法在「3 出现时正文是否为空」这一点上不一致，而我没有实测样本
+         *   能判定谁对。这种情况下把「3=成功」写死，等于用一个未验证的假设
+         *   决定全部请求的成败 —— 一旦判错，所有本来能出字的回答都会变成 502。
+         *
+         * ── 所以这里改用**不依赖数值**的判据
+         *   真正决定成败的是「有没有拿到正文」，不是 end_type 的数字。
+         *   end_type 只用来区分**诊断文案**，以及「流是否走完」这一个辅助状态：
+         *
+         *     · 收到任何 SSE_REPLY_END → 上游主动收尾了（sawReplyEnd=true）
+         *     · 正文/思考有任何一个字节 → 成功（由调用方判，见下方 !text 分支）
+         *     · 流读完却没有 SSE_REPLY_END → 真正的「断流」，记 incomplete
+         *
+         *   3 与 1 都只当「上游自己收尾」处理，不再有「谁是成功」的隐含假设。
+         *   等拿到真实样本（end_type 与正文长度的对照）再把具体数值的含义写死。
+         */
+        sawReplyEnd = true;
+        finished = Number.isFinite(endType);
         sink.onFinish?.(Number.isFinite(endType) ? endType : 0, typeof brief === "string" ? brief : "");
         break;
       }
@@ -574,6 +725,14 @@ export async function pumpDoubaoStream(stream, sink = {}) {
       }
     }
     dispatch();
+    /**
+     * ★ 2026-11-23：流读完但没收到 `SSE_REPLY_END` → 上游把流掐断了。
+     *
+     * 参考实现在这里抛 `incomplete_stream`。本函数被非流式聚合与流式转发
+     * 两条路径共用，直接 throw 会让已经吐出去的正文前功尽弃
+     * （流式场景下客户端已经收到半个答案），所以只回调告知，由调用方处置。
+     */
+    if (!sawReplyEnd) sink.onIncomplete?.();
   } finally {
     try { reader.releaseLock(); } catch { /* 已释放 */ }
   }
@@ -794,54 +953,114 @@ export async function callDoubaoWorkChat({ cookie, bodyBuffer, modelId, meta = {
     reasoningEffort: body.reasoning_effort || "",
   });
 
-  // 极简形态的 URL：aid=1044603 面 + pc_version 3.45.5（chat 页口径）+ 无多余参数
-  const q = new URLSearchParams({
-    aid: "1044603", real_aid: "1044603",
-    device_platform: "web", doubao_device_platform: "desktop",
-    language: "zh", region: "CN", sys_region: "CN",
-    pkg_type: "release_version", version_code: "20800",
-    web_platform: "desktop", "use-olympus-account": "1",
-    client_platform: "pc_client", channel: "win",
-    pc_version: "3.45.5", doubao_pc_version: "3.45.5",
-    runtime: "web", runtime_version: "3.45.5", samantha_web: "1",
-    device_id: meta?.deviceId || priorConversationId || "",
-    web_id: meta?.webId || meta?.deviceId || "",
-    tea_uuid: meta?.webId || meta?.deviceId || "",
-    web_tab_id: uuid(), fp: "verify_" + (meta?.deviceId || meta?.webId || ""),
+  /**
+   * ── URL：统一走 buildUpstreamUrl + CLIENT_QUERY（2026-11-23 重写）
+   *
+   * ★ 这里原来是一段写死 `aid=1044603` + `doubao_device_platform=desktop` +
+   *   `pc_version 3.45.5` 的「极简形态」实验路径，与 CLIENT_QUERY 两套身份面并存。
+   *   参考实现（magpie-doubao-work-auth）明确断言 aid 必须是 497858，
+   *   而我们主口径当时是 582478、这里又是 1044603 —— 三套面并存，
+   *   出错时根本无法判断是哪一套在生效。现在统一为 CLIENT_QUERY 一份来源，
+   *   设备块按参考实现的 buildUrl 顺序追加。
+   */
+  const chatUrl = buildUpstreamUrl(CHAT_URL, {
+    cookie,
+    deviceId: meta?.deviceId || priorConversationId || "",
+    webId: meta?.webId || "",
+    ttwid: meta?.ttwid || "",
   });
-  const chatUrl = `https://www.doubao.com/chat/completion?${q.toString()}`;
-  const chatCsrf = built.client_meta ? "" : "";
   const chatCookieCsrf = (cookie.match(/passport_csrf_token=([^;]+)/) || [])[1] || "";
   const chatHeaders = {
     Cookie: cookie,
     "Content-Type": "application/json",
     Accept: "text/event-stream",
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.7727.149 Safari/537.36",
+    "User-Agent": DEFAULT_UA,
     Origin: "https://www.doubao.com",
-    Referer: "https://www.doubao.com/chat/",
+    Referer: "https://www.doubao.com/",
     "agw-js-conv": "str",
     "last-event-id": "undefined",
     ...(chatCookieCsrf ? { "x-tt-passport-csrf-token": chatCookieCsrf } : {}),
   };
-  // 极简 body:从 built 取 messages/client_meta,option 覆盖为极简字段
+  /**
+   * ── body：全参形态（2026-11-23 按参考实现 upstreamBody 重写）
+   *
+   * ★ 为什么不再用极简形态
+   *   11-15 那次二分得出「极简 200+OK、全参恒空」，但当时 aid 是错的（582478/1044603）。
+   *   错 aid 下全参形态会把症状放大成「空响应」，极简形态降级成「200 但无正文」——
+   *   结论正确、归因错误。换成正确 aid 之后必须重新用全参形态验证。
+   *
+   * ── 全参形态的必填项（缺任一都会被判「非正常客户端请求」）
+   *   ① conversation_mode=2（极简用的 1 是另一条链路）
+   *   ② conversation_init_option.need_ack_conversation=true
+   *   ③ conversation_init_ext / model_config / aggregate_params **三处**都带
+   *      mode_id + model_item_key + reasoning_effort（极简只在 model_config 带，且 mode_id 空）
+   *   ④ ext.is_finish='1' + agent_mode + use_deep_think（极简的 ext 只有两个字段）
+   *   ⑤ aggregate_params 还要冗余 provider_id
+   */
   const chatBody = {
     client_meta: {
       ...built.client_meta,
+      // 参考实现用空数组；我们此前填三个 location 权限位（客户端面上报口径），
+      // Web 面下这三个位不存在，留着等于自证「我是客户端」。
       local_permissions: [],
-      last_message_index: 0,
+      last_message_index: null,
+      last_section_id: "",
     },
     messages: built.messages,
+    user_context: [],
     option: {
       ...built.option,
-      conversation_mode: 1,
+      // ① 会话模式 2（参考实现口径；1 是旧极简链路）
+      conversation_mode: 2,
       unique_key: built.client_meta.local_conversation_id,
+      // ② 建会话必须等回执，否则 SSE_ACK 里的 conversation_id 拿不到
+      conversation_init_option: { need_ack_conversation: true },
+      // ③ 三处一致：mode_id / model_item_key / reasoning_effort
+      conversation_init_ext: {
+        model_item_key: model.key,
+        mode_id: WORK_MODE.modeId,
+        reasoning_effort: String(built.option?.model_config?.reasoning_effort ?? WORK_MODE.reasoningEffort),
+        agent_mode: String(built.option?.agent_mode ?? 1),
+      },
+      model_config: {
+        ...(built.option?.model_config || {}),
+        model_item_key: model.key,
+        mode_id: WORK_MODE.modeId,
+        reasoning_effort: Number.parseInt(String(built.option?.model_config?.reasoning_effort ?? WORK_MODE.reasoningEffort), 10) || 0,
+      },
+      aggregate_params: {
+        conversation_mode: "2",
+        mode_id: WORK_MODE.modeId,
+        model_item_key: model.key,
+        agent_mode: String(built.option?.agent_mode ?? 1),
+        reasoning_effort: String(built.option?.model_config?.reasoning_effort ?? WORK_MODE.reasoningEffort),
+        // ⑤ 参考实现在这里冗余 provider_id，缺了上游按「未知来源」处理
+        provider_id: "",
+      },
+      // 流式：只开 chunk delta，关掉懒加载（懒加载会让首帧迟迟不到，被调用方判超时）
+      sse_recv_event_options: { support_chunk_delta: true },
+      support_lazy_fetch_stream: false,
     },
-    user_context: [],
-    ext: { use_deep_think: "0", collection_id: "" },
+    // ④ 会话结束标志必须在 ext 里，且重复 agent_mode / use_deep_think
+    ext: {
+      is_finish: "1",
+      agent_mode: String(built.option?.agent_mode ?? 1),
+      use_deep_think: "0",
+      collection_id: "",
+    },
   };
-  delete chatBody.option.general_task_param;
-  delete chatBody.option.ext;
-  delete chatBody.option.conversation_init_option;
+  /**
+   * ★ 2026-11-23：删掉这里原有的两行 `delete`。
+   *
+   *   它们来自极简形态时代（当时要删掉 general_task_param / conversation_init_ext
+   *   里的大对象）。现在：
+   *     · `built.option` 从来不含 `general_task_param`（它是 buildDoubaoWorkTaskBody
+   *       的字段，不在这条链路上）；
+   *     · `conversation_init_ext` 在上方被**整体替换**成新对象，本来就没有
+   *       `agent_task_param`。
+   *   两行都是删不存在的字段 = 死代码，而它们上方的注释还写着「必须保留这些字段」，
+   *   与实际动作方向相反，会把下一个读代码的人带偏。
+   */
 
   let res;
   const upstreamStartMs = Date.now();
@@ -888,7 +1107,7 @@ export async function callDoubaoWorkChat({ cookie, bodyBuffer, modelId, meta = {
         onConversation: (c, s) => { acc.convId = c || acc.convId; setConversation(convKey, c, s); },
         onFinish: (et, b) => { acc.endType = et; acc.brief = b; },
       });
-      if (acc.endType !== 1 && !acc.text && acc.brief) acc.text = acc.brief;
+      if (!acc.text && acc.brief) acc.text = acc.brief;
       const tc = filterToolCalls(parseToolCallsXml(acc.text, toolsArr), toolsArr);
       return tc ? acc : null; // 重试仍不调工具→保留首轮结果
     } catch {
@@ -897,7 +1116,64 @@ export async function callDoubaoWorkChat({ cookie, bodyBuffer, modelId, meta = {
   };
 
   if (!res.ok) {
-    // 状态码交给编排层分级（401/403 → 换号；429 → 冷却；5xx → 退避）
+    /**
+     * ── 错误码 → 语义分级（2026-11-23 按参考实现 errors.mjs 补齐）
+     *
+     * ★ 修的是什么
+     *   原来这里只有一句「状态码交给编排层分级（401/403 → 换号；429 → 冷却）」——
+     *   也就是说**任何 403 都会触发换号重试**。而豆包的风控验证码返回的正是 403：
+     *   「要求人工验证时，换账号或重试都不会变好，反而每次重试都在加深风控」
+     *   （参考实现原话）。本渠道「当天高频测试后全部模型不可用」很可能就是
+     *   这条循环自己撞出来的。
+     *
+     * ── 参考实现的映射表
+     *   710012000 / 710012001 → 401 sign_in（可换号，账号保留）
+     *   710022004              → 403 验证码（**不换号**，只失败一次）
+     *   710012004              → 429 限流（冷却，等待重试）
+     *   其它                    → 502
+     *
+     * ── 怎么把「不要换号」传达给编排层
+     *   本仓编排层读的是 HTTP 状态码 + `x-...` 头。这里用 429 + `Retry-After`
+     *   表达「暂时别再试这个号」，比 403 更能阻止换号（403 在编排层是「换号」语义）。
+     *   同时把上游原始 code 写进 body，便于面板与日志定位。
+     */
+    let upstreamCode = null;
+    let upstreamMsg = "";
+    try {
+      const txt = await res.clone().text();
+      const j = safeJson(txt);
+      upstreamCode = j?.error_code ?? j?.error?.code ?? j?.code ?? null;
+      upstreamMsg = String(j?.error_msg || j?.message || j?.error?.message || txt.slice(0, 200) || "");
+    } catch { /* 读不出就保持原状态码 */ }
+
+    const coded = Number(upstreamCode);
+    if (coded === 710022004) {
+      // 风控验证：禁止换号重试。429 + 长 Retry-After 让编排层冷却而不是切号。
+      logWarn("doubao-work", `风控验证（710022004），该账号已冷却 5 分钟：${upstreamMsg.slice(0, 120)}`);
+      return new Response(JSON.stringify({
+        error: {
+          type: "api_error",
+          code: "captcha_required",
+          message: `豆包要求人工验证：请到 www.doubao.com 手动发一条消息通过验证后再试（${upstreamMsg.slice(0, 160)}）`,
+        },
+      }), {
+        status: 429,
+        headers: {
+          "content-type": "application/json; charset=utf-8",
+          "retry-after": "300",
+          // 供编排层识别「别换号」——沿用本仓既有的 refused 语义
+          "x-refused": "captcha",
+        },
+      });
+    }
+    if (coded === 710012000 || coded === 710012001) {
+      // 登录失效：可以换号（账号本身保留）
+      logWarn("doubao-work", `登录凭证失效（${coded}）：${upstreamMsg.slice(0, 120)}`);
+    }
+    // 其它：原样交给编排层，但把上游 code 附在响应头便于排查
+    if (Number.isFinite(coded) && coded > 0) {
+      res.headers.set("x-doubao-code", String(coded));
+    }
     return res;
   }
 
@@ -912,28 +1188,36 @@ export async function callDoubaoWorkChat({ cookie, bodyBuffer, modelId, meta = {
     let brief = "";
     let endType = 0;
     let convId = priorConversationId;
+    let incomplete = false;
     await pumpDoubaoStream(res.body, {
       onText: (t) => { text += t; },
       onReasoning: (t) => { reasoning += t; },
       onConversation: (c, s) => { convId = c || convId; setConversation(convKey, c, s); },
       onFinish: (et, b) => { endType = et; brief = b; },
+      onIncomplete: () => { incomplete = true; },
     });
-    // ★ brief 兜底的严格条件（对齐 doubao2api handler.go 的 streamOut / wholeOut）：
-    //   `end_type != 1 && 正文为空 && brief 非空` 才用 brief。
-    //   原因：end_type=1 表示「正常结束且正文已经在流里发完了」，此时的 brief 是
-    //   **重复的完整答案**，再兜一次会把同一段输出两遍；只有 end_type != 1
-    //   （上游中途收尾、正文没推完）才需要拿 brief 补全。
-    if (endType !== 1 && !text && brief) text = brief;
+    /**
+     * ── brief 兜底（2026-11-23 重写判据）
+     *
+     * ★ 原判据 `endType !== 1 && !text && brief` 建立在「1=成功、3=失败」的错误前提上，
+     *   而参考实现里 **3 才是正常结束**。若继续按数值判断，正确的那条路径反而
+     *   拿不到 brief。
+     *
+     * 新判据只看「正文有没有出来」：
+     *   · 正文为空 + brief 非空 → 用 brief（无论 end_type 是几，这是我们能拿到的唯一内容）
+     *   · 正文已出 → 忽略 brief（此时它是同一段答案的重复，再补一遍会把输出打两遍）
+     * 这个判据与 end_type 的取值语义解耦，上游以后再改数字含义也不会误用。
+     */
+    if (!text && brief) text = brief;
     if (!text) {
       const errBody = {
         error: {
           type: "api_error",
           code: "empty_response",
-          // 走到这里说明正文与 brief 都为空：end_type=1 是「上游判成功但确实没内容」，
-          // 其余值多半是档位/风控导致中途收尾 —— 两种都按上游空响应处理。
-          message: endType === 1
-            ? "上游返回了空响应（end_type=1）"
-            : `豆包没有返回内容（end_type=${endType}）`,
+          // 只做诊断措辞，不据此判成败：成败由「正文是否为空」决定（见上方注释）。
+          message: endType
+            ? `豆包没有返回内容（end_type=${endType}${incomplete ? "，流被提前关闭" : ""}）`
+            : "豆包没有返回内容（未收到收尾事件）",
         },
       };
       return new Response(JSON.stringify(errBody), {
@@ -986,6 +1270,28 @@ export async function callDoubaoWorkChat({ cookie, bodyBuffer, modelId, meta = {
         estimated: true,
       },
     };
+    /**
+     * ── 临时会话清理：**本批不上**（审查 P0 回滚）
+     *
+     * ★ 我原本写的判据是「`!priorConversationId` 说明这是最后一轮，删掉不损失」。
+     *   这个前提是错的：网关自己的会话表（conversationKeyOf + setConversation，
+     *   1 小时 TTL）会在第 1 轮结束时把 conv1 存起来，而我在同一处把它删掉。
+     *   第 2 轮同客户端会话命中会话表 → 拿着**已删除的 conv1** 发给上游：
+     *   要么报错（失败又不更新 store → 之后每一轮都撞这个死 id 到 TTL 过期），
+     *   要么上游静默新开会话（上下文全断，「继续」语义失效）。
+     *
+     *   也就是说，这段「清理」会打断本渠道自己的多轮续聊 —— 比它想解决的
+     *   「孤儿会话累积风控分」严重得多。且原实现只挂在非流式路径上，
+     *   流式根本不删，覆盖也不一致。
+     *
+     * ── 什么时候可以重新考虑
+     *   参考实现那套 lease 之所以安全，是因为它靠 `local_conversation_id`
+     *   在 `/im/chain/recent_conv` 里**认领归属**后才删，且删的是临时会话
+     *   （conversation_type:3），与「续聊用的会话表」是两套记录。
+     *   要上得先把「哪些会话该留、哪些该删」的归属判定做出来，
+     *   而不是靠 priorConversationId 是否为空来猜。
+     *   deleteTemporaryConversation() 先留作未接线的能力，等归属判定落地再接。
+     */
     return new Response(JSON.stringify(payload), {
       status: 200,
       headers: { "content-type": "application/json; charset=utf-8" },
@@ -1050,6 +1356,13 @@ export async function callDoubaoWorkChat({ cookie, bodyBuffer, modelId, meta = {
         onReasoning: async (t) => { if (!ended && !bufferArtifact) await write(chatChunk(id, created, { reasoning_content: t }, null, modelName, convId)); },
         onConversation: (c, s) => { convId = c || convId; setConversation(convKey, c, s); },
         onFinish: (et, b) => { endType = et; brief = b; },
+        /**
+         * 没收到 `end_type===3` 就断流。
+         * ★ 流式场景下头已发出、正文已转发，不能改状态码 —— 只能记日志。
+         *   调用方看到的是「正常但有 stop」的流，与参考实现「抛 incomplete_stream
+         *   阻止把半个答案当成功」的意图一致：至少运维能在日志里定位。
+         */
+        onIncomplete: () => logWarn("doubao-work", "上游流未收到收尾事件就结束（正文可能不完整）"),
       });
       if (ended) return; // 熔断已交付，跳过重复收尾
       // ★ 产物任务拒调重试（流式）：终局解析无 tool_calls → 带纠正反馈重打一次，
@@ -1121,9 +1434,9 @@ export async function callDoubaoWorkChat({ cookie, bodyBuffer, modelId, meta = {
           return;
         }
       }
-      // brief 兜底（同非流式口径）：只有 end_type != 1 且正文一个字节都没出来时才用 brief。
-      // end_type=1 时 brief 是重复的完整答案，忽略它，走下面的「(空响应)」。
-      if (endType !== 1 && !wrote && brief) {
+      // brief 兜底（同非流式口径）：只看「正文有没有出来」，与 end_type 数值解耦。
+      // 正文已出时 brief 是同一段答案的重复，补一遍会把输出打两遍。
+      if (!wrote && brief) {
         wrote = true;
         await write(chatChunk(id, created, { content: brief }, null, modelName, convId));
       }
@@ -1444,6 +1757,149 @@ function liveModelEntry(m) {
 }
 
 /**
+ * 从 `/chat` 页 HTML 里解析 `modeSelectData` 的模型菜单（参考实现的 parseSsrModels）。
+ *
+ * ★ 2026-11-23 新增。为什么需要这条路径：
+ *   本渠道此前只走 `POST /alice/slot/action_bar_v3/brief_list` 拉模型。
+ *   但参考实现明确写着「brief_list 只返回 `entry_list` 技能条，网页里没有对应的
+ *   前端接口」，模型只能从 `/chat` 首屏 SSR 的 `modeSelectData` 里取。
+ *   两边都声称实测过 —— 差别很可能就是 aid 不同命中不同产品线。
+ *   现在两条都试、取并集：谁先给出结果都不丢，且能交叉验证谁在说谎。
+ *
+ * 解析要点（照抄参考实现的经验）：
+ *   ① `"modeSelectData"` 可能在同一页出现多次，要循环找；
+ *   ② 后面必须紧跟 `:` 再 `{`，否则是别处的同名键；
+ *   ③ 括号配对要跳过**字符串里**的花括号并处理 `\"` 转义，不能用正则草草切。
+ */
+function parseSsrModeSelect(html) {
+  const marker = '"modeSelectData"';
+  let from = 0;
+  for (;;) {
+    const idx = html.indexOf(marker, from);
+    if (idx < 0) return null;
+    from = idx + marker.length;
+    let i = from;
+    while (i < html.length && /\s/.test(html[i])) i += 1;
+    if (html[i] !== ":") continue;
+    i += 1;
+    while (i < html.length && /\s/.test(html[i])) i += 1;
+    if (html[i] !== "{") continue;
+    // ③ 括号配对（跳过字符串内的花括号与转义）
+    let depth = 0;
+    let inStr = false;
+    let esc = false;
+    const start = i;
+    for (; i < html.length; i += 1) {
+      const c = html[i];
+      if (inStr) {
+        if (esc) { esc = false; continue; }
+        if (c === "\\") { esc = true; continue; }
+        if (c === '"') inStr = false;
+        continue;
+      }
+      if (c === '"') { inStr = true; continue; }
+      if (c === "{") depth += 1;
+      else if (c === "}") {
+        depth -= 1;
+        if (depth === 0) {
+          try {
+            return JSON.parse(html.slice(start, i + 1));
+          } catch {
+            break;   // 这一段不是合法 JSON，继续找下一处 marker
+          }
+        }
+      }
+    }
+  }
+}
+
+/** `modeSelectData` → 模型条目数组（与 doubaoWorkLiveModels 同形状；无结果返回 null）。 */
+function modelsFromModeSelect(data) {
+  if (!data || typeof data !== "object") return null;
+  const conf = data.menuConfV2 ?? data.menuConf ?? data.menu_conf_v2 ?? data.menu_conf;
+  const modes = conf?.mode_list?.item_list;
+  if (!Array.isArray(modes)) return null;
+  const out = [];
+  const seen = new Set();
+  for (const mode of modes) {
+    // 只要 office 模式（工作模式）；其它模式是拍照/写作等，模型不通用
+    const isOffice = mode?.default_conversation_mode === "office"
+      || (Array.isArray(mode?.conversation_mode_list) && mode.conversation_mode_list.includes("office"));
+    if (!isOffice) continue;
+    const items = mode?.model_list?.item_list;
+    if (!Array.isArray(items)) continue;
+    for (const node of items) {
+      const key = String(node?.model_item_key ?? node?.key ?? "");
+      if (!key || seen.has(key) || typeof node?.name !== "string" || !node.name) continue;
+      // 需要升级的档位不对外暴露（调了也是 4xx）
+      if (node?.subscribe_config?.need_upgrade === true || node?.needUpgrade === true) continue;
+      seen.add(key);
+      const extra = node?.model_extra_params && typeof node.model_extra_params === "object" ? node.model_extra_params : {};
+      const tags = Array.isArray(node?.tag_list) ? node.tag_list.map((t) => (t && typeof t === "object" ? t.text : t)).filter(Boolean) : [];
+      const effortCfg = node?.reasoning_effort_config && typeof node.reasoning_effort_config === "object" ? node.reasoning_effort_config : {};
+      const levels = Array.isArray(effortCfg.option_list)
+        ? effortCfg.option_list.map((o) => Number(o?.level ?? o?.value)).filter((n) => Number.isFinite(n))
+        : [];
+      const windowSize = Number.parseInt(String(extra.total_window_size ?? node?.window ?? ""), 10) || 0;
+      out.push({
+        id: key,
+        key,
+        name: String(node.name).slice(0, 80),
+        itemId: String(node.item_id ?? key),
+        memory: String(extra.memory_profile ?? "") || null,
+        window: windowSize || null,
+        ratio: tags.join(" / ") || null,
+        rateMultiplier: parseRatioNumber(tags),
+        reasoningEffort: normalizeEffortLevel(effortCfg.default_level ?? effortCfg.defaultLevel),
+        reasoningLevels: levels.length ? levels : null,
+      });
+    }
+  }
+  return out.length ? out : null;
+}
+
+/** 抓 `/chat` 页并解析 SSR 模型菜单；失败返回 null（绝不 throw —— 这是兜底路径）。 */
+async function doubaoSsrModels(cookie, meta = {}) {
+  try {
+    const url = buildUpstreamUrl(`${WEB_BASE}/chat`, {
+      cookie,
+      deviceId: meta?.deviceId || "",
+      webId: meta?.webId || "",
+      ttwid: meta?.ttwid || "",
+    });
+    const res = await directFetch(url, {
+      headers: {
+        Cookie: String(cookie || ""),
+        "User-Agent": DEFAULT_UA,
+        Accept: "text/html",
+        Referer: `${WEB_BASE}/`,
+      },
+      signal: AbortSignal.timeout(20_000),
+    });
+    if (!res.ok) return null;
+    const html = await res.text();
+    return modelsFromModeSelect(parseSsrModeSelect(html));
+  } catch (err) {
+    logWarn("doubao-work", `SSR 模型菜单解析失败：${err?.message || err}`);
+    return null;
+  }
+}
+
+/** 两份目录取并集，前者优先、只增不减（参考实现 mergeCatalogs 口径）。 */
+function mergeModelCatalogs(primary, secondary) {
+  const out = [];
+  const seen = new Set();
+  for (const list of [primary, secondary]) {
+    for (const m of list || []) {
+      if (!m?.key || seen.has(m.key)) continue;
+      seen.add(m.key);
+      out.push(m);
+    }
+  }
+  return out;
+}
+
+/**
  * 模型清单：**实时接口优先**（用户要求：目录数据不写死），失败回落静态表。
  *
  * 进程内缓存 10 分钟；面板显式刷新传 { force: true } 绕过。
@@ -1455,10 +1911,27 @@ export async function doubaoWorkModels(cookie = "", meta = {}, { force = false }
       return liveModelsCache.models;
     }
     try {
-      const live = await doubaoWorkLiveModels(cookie, meta);
-      const entries = live.map(liveModelEntry);
+      /**
+       * ★ 2026-11-23：两条来源都试、取并集（参考实现口径）。
+       *   brief_list 与 /chat SSR 谁给得多不一定，且两边都可能只拿一半：
+       *   · 飞书登录账号只有「自动」和 2.1 Lite，只看一边会把模型表打薄；
+       *   · 只增不减才能保证「换了个来源不会突然少几个模型」。
+       */
+      let live = null;
+      let liveErr = null;
+      try {
+        live = await doubaoWorkLiveModels(cookie, meta);
+      } catch (err) {
+        liveErr = err;
+      }
+      const ssr = await doubaoSsrModels(cookie, meta);
+      const merged = mergeModelCatalogs(live, ssr);
+      if (merged.length === 0) {
+        throw liveErr || new Error("brief_list 与 /chat SSR 都没有给出模型");
+      }
+      const entries = merged.map(liveModelEntry);
       liveModelsCache = { at: Date.now(), models: entries, error: "" };
-      logInfo("doubao-work", `实时模型目录刷新成功：${entries.length} 个模型（force=${force ? "1" : "0"}）`);
+      logInfo("doubao-work", `实时模型目录刷新成功：${entries.length} 个模型（brief_list ${live?.length ?? 0} · SSR ${ssr?.length ?? 0}，force=${force ? "1" : "0"}）`);
       return entries;
     } catch (err) {
       liveModelsCache = { at: liveModelsCache.at, models: liveModelsCache.models, error: err?.message || String(err) };
@@ -1709,7 +2182,13 @@ function buildDoubaoWorkTaskBody({ prompt, skillId = 0, modelKey = "" }) {
   };
   return {
     client_meta: {
-      local_conversation_id: `local_${Math.random().toString(16).slice(2, 18)}`,
+      /**
+       * ★ 2026-11-23：同步改成 `local_[a-f0-9]{32}`。
+       *   这里是工作模式**任务链**（agent_mode=4 的技能任务）的 body，
+       *   原来用 `Math.random().toString(16).slice(2,18)` —— 长度不定、且可能更短，
+       *   与聊天链路的格式对不上。同一个字段两种格式 = 上游按两套客户端处理。
+       */
+      local_conversation_id: `local_${randomHex(32)}`,
       conversation_id: "", bot_id: WORK_MODE.botId, last_section_id: "", last_message_index: null,
     },
     messages: [{
@@ -2179,6 +2658,65 @@ async function toolChannelPost(cookie, meta, path, data) {
   return safeJson(await res.text());
 }
 
+/**
+ * 删除临时会话（`/im/conversation/batch_del_user_conv`）。
+ *
+ * ★ 2026-11-23 新增。参考实现（magpie-doubao-work-auth lease.mjs）的核心设计：
+ *   每个请求建一个**临时会话**，结束即删并落盘补做，保证进程被杀后不留孤儿。
+ *   我们此前从不清理 —— 每次对话都在账号下留一个空会话。这不直接导致
+ *   `end_type` 异常，但会持续累积风控分（异常会话数量是典型的风控输入）。
+ *
+ * ── 为什么先只做「按已知 conversation_id 直删」，不抄那套 lease 文件机制
+ *   lease 那套的价值在于「进程被杀后下次启动补删」，需要落盘 + pid 存活性判定，
+ *   在无真实账号可验证的现阶段引入它，等于把一个未验证的子系统塞进主链路。
+ *   这里先做确定性的部分：拿到 conversation_id 就在请求结束时删掉它。
+ *   若之后确认孤儿会话确实是风控输入，再上 lease。
+ *
+ * ── conversation_type: 3
+ *   3 = 临时会话。不带这个字段会按普通会话处理，可能删到用户自己在网页上建的。
+ *   另外必须校验上游确实返回了 `result[id] === true`，否则等于「以为删了其实没删」。
+ */
+async function deleteTemporaryConversation(cookie, meta, conversationId) {
+  const id = String(conversationId || "").trim();
+  // conversation_id 必须是正整数串（参考实现同款校验），否则宁可不删
+  if (!/^[1-9]\d*$/.test(id)) return false;
+  try {
+    const payload = await toolChannelPost(cookie, meta, "/im/conversation/batch_del_user_conv", {
+      cmd: 4171,
+      sequence_id: uuid(),
+      channel: 2,
+      version: "1",
+      uplink_body: {
+        batch_delete_user_conversation_uplink_body: {
+          conversation_id: [id],
+          delete_all: false,
+          conversation_type: 3,
+        },
+      },
+    });
+    /**
+     * 结果路径（审查 P1 修正）：response 的形状是
+     *   { status_code, downlink_body: { batch_delete_user_conversation_downlink_body: { result: { "<id>": true } } } }
+     * ★ 我原来直接读 `downlink_body.result` —— 少了一层
+     *   `batch_delete_user_conversation_downlink_body`，result 恒 undefined，
+     *   deleted 恒 false，于是每次请求结束都打一条「清理未确认」的假告警
+     *   （而删除其实可能已经成功）。`result?.deleted?.[id]` 更是参考实现里
+     *   不存在的编造分支，一并删掉。
+     */
+    const body = payload?.downlink_body || {};
+    const down = body.batch_delete_user_conversation_downlink_body || body;
+    const okCode = Number(payload?.status_code) === 0;
+    const deleted = okCode && down?.result?.[id] === true;
+    if (!deleted) {
+      logWarn("doubao-work", `临时会话清理未确认（${id}）：${JSON.stringify(payload).slice(0, 160)}`);
+    }
+    return deleted;
+  } catch (err) {
+    logWarn("doubao-work", `临时会话清理失败（${id}）：${err?.message || err}`);
+    return false;
+  }
+}
+
 /** 工具结果回传：upload_tool_call_result_v2（失败回退 v1）+ msg/complete。 */
 async function agentUploadResult(cookie, meta, session, msgId, payload) {
   const upBody = { sandbox_id: session.sandboxId || "sandbox-passthrough", tool_result: payload, device_id: meta?.deviceId || "" };
@@ -2554,8 +3092,11 @@ export function doubaoWorkFingerprint(cookie) {
  *   用的是 497858；1044603（豆包工作电脑版）在无签名时代被怀疑过，但带签名后
  *   的全链路验证只覆盖了 497858。按「成功样本优先」原则切默认，1044603 保留
  *   为 DOUBAO_QR_AID 可选面（想用工作客户端身份面时再开）。
- * ★ 与聊天面 LOCAL_APP_ID（582478）**不是一套**：面不匹配只会让扫码确认时的授权
- *   文案/风险策略错位（出码本身多个面都能出）。
+ * ★ 与聊天面 LOCAL_APP_ID（**同为 497858**）是同一套。
+ *   2026-11-23 更正：聊天面此前用 582478（电脑客户端面），与登录面不一致；
+ *   参考实现（magpie-doubao-work-auth）明确断言聊天面 aid 也必须是 497858，
+ *   两处现已统一。面不匹配只会让上游把请求归到另一条产品线（症状是
+ *   正常回包但 end_type 异常），不报「非法应用」。
  *   出码失败自动回落 QR_LOGIN_AID_FALLBACK。
  */
 const QR_LOGIN_AID = String(process.env.DOUBAO_QR_AID || "497858").trim();
@@ -2704,7 +3245,7 @@ function qrHeaders(csrf = "", aidSign = "") {
 /**
  * 拼端点 URL。
  * ★ next 必须带（urlencoded 回跳地址，否则服务端按非法调用处置）；
- *   aid 用**会话自己的登录面**（默认 1044603，见 QR_LOGIN_AID）；
+ *   aid 用**会话自己的登录面**（默认 497858，见 QR_LOGIN_AID）；
  *   check_qrconnect 再多一个 token。实测实现的最小参数集就是这三个，别再加历史参数。
  */
 function buildQrUrl(base, extra = {}, aid = QR_LOGIN_AID) {
@@ -2892,8 +3433,9 @@ function fakeQrSvWebId() {
  *   `{"status_code":1001,"message":"parse params fail"}` 且**不下发 ttwid**；
  *   同一份 JSON 体配 application/json 头也能成功（两种都验过），这里保留浏览器的
  *   原始形态（form 头 + JSON 体），少一个与真实页面不一致的地方。
- * ★ aid 用**站点 aid 497858**：ttwid 是 www.doubao.com 这个站点的设备 id，
- *   与扫码登录面 1044603 是两个概念，别串。
+ * ★ aid 用**站点 aid 497858**：ttwid 是 www.doubao.com 这个站点的设备 id。
+ *   2026-11-23：登录面默认值已改为 497858，两处现在是同一个面 ——
+ *   此前「登录面 1044603 vs 站点 497858」的注释已过期。
  */
 async function ensureQrTtwid(sess) {
   if (sess.cookies.get("ttwid")) return sess.cookies.get("ttwid");

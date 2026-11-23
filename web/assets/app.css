@@ -157,7 +157,9 @@
   /* ── 布局 */
   --width-content: 2160px; /* 内容最大宽（2924 下居中，task-12 实测值） */
   --width-side: 244px;
-  --height-topbar: 64px;
+  /* 64 → 48（2026-11-24）：顶栏不再承载 h1 + 副标题（见 .shell-title 注释），
+     只剩 eyebrow + 13px 当前位置 + 右侧动作，64px 会上下各留 ~20px 空白。 */
+  --height-topbar: 48px;
 
   /* ── 动效（统一时长，减少随手写的 0.15s / 0.2s / 0.3s 混用） */
   --dur-fast: 120ms;
@@ -818,7 +820,13 @@ textarea.is-invalid {
     更小的做法（min140）会让「Token 节省器」这类 7 字 label 被 ellipsis 截断。 */
 .strip {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  /* ★ 2026-11-24：下限 160 → 150。
+     账号页 7 格、内容区 1121px：160 时 1121/161=6.96 差一点到 7 列 → 排成 6 列、
+     第 7 格「待确认」独占第二行并拉满 1121px，右侧一大块死灰（截图实测）。
+     150 时 1121/151=7.4 → 7 列一格不多。可用宽 150−32=118px，仍容得下
+     「Token 节省器」这类 7 字 label（注释上方实测 66px）+ 4 位数值。
+     下方 200/160 两档的实测对照仍然成立，这里只是把下限再让 10px。 */
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
   gap: 1px;                                      /* = 分隔线宽度 */
   border: 1px solid var(--color-line);
   border-radius: var(--radius-lg);
@@ -865,8 +873,13 @@ textarea.is-invalid {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-/* 次要值：同一条带里形成层次，不喧宾夺主 */
-.strip__value--secondary { font-size: var(--font-2xl); font-weight: var(--weight-semibold); color: var(--color-ink-2); }
+/* 次要值：同一条带里形成层次，不喧宾主。
+   ★ 2026-11-24：字号从 --font-2xl(28) 降到 --font-xl(22)。
+   文件头设计原则写着「关键 1-2 个用 28px、其余用 17px 形成层次」，但代码里两者
+   **都是 28px**，只差颜色/字重 —— 这就是「每个数字一样大 = 没有重点」的直接来源
+   （截图实测：账号页「14」和「0」一样大；总览页「端口 8797」抢了最大字号）。
+   22px 仍明显大于 label(11)，但一眼能分出主次。 */
+.strip__value--secondary { font-size: var(--font-xl); font-weight: var(--weight-semibold); color: var(--color-ink-2); }
 .strip__value--text { font-size: var(--font-lg); font-weight: var(--weight-semibold); font-family: var(--font-sans); }
 .strip__value.is-warn { color: var(--color-warning); }
 .strip__value.is-bad { color: var(--color-danger); }
@@ -1382,6 +1395,47 @@ textarea.is-invalid {
 .step-list__item.is-current .step-list__idx { background: var(--color-accent); color: var(--color-accent-ink); }
 .step-list__item.is-done .step-list__idx { background: var(--color-success-soft); color: var(--color-success); }
 
+/* ── 登录卡里的「一步一行」（2026-11-24）
+   步骤 2 的两个控件（输入框 + 完成按钮）并排成一行，而不是各占一整行。
+   原来三个控件纵向堆叠、每个都全宽：看不出「输入 → 点按钮」是一个动作。
+   .is-pending = 上一步还没做（没开登录页）：整行降不透明度并把按钮禁掉，
+   让视线落在当前步的主按钮上；开了页后解除。 */
+.auth-step-row { display: flex; gap: var(--space-2); align-items: flex-end; }
+/* 里面的 aInput 产出的是 .input-row（label 在上、input 在下的块），不是裸 <input>。
+   第一版直接 `:first-child { flex: 1 1 auto }` + 按钮 `0 0 auto`：按钮被
+   `.card--auth .auth-action { width:100% }` 撑满，把 input-row 压成一条 ——
+   输入框几乎看不见。这里显式给 input-row `flex: 1 1 0`（可缩到 0）并让按钮
+   **取消** width:100%，按钮只占自身内容宽。 */
+.auth-step-row > .input-row { flex: 1 1 0; min-width: 0; }
+/* ★ 选择器必须压过 `.card--auth .card__body .auth-action { width:100% }`（0,3,0）。
+   第一版写 `.auth-step-row > .btn`（0,2,0）输了：按钮仍被撑满 366px、
+   输入框只剩 26px。这里带上 .card--auth 前缀凑到 0,4,0，并用 !important 之外
+   的方式赢 —— 优先级要靠算，不要靠试。 */
+.card--auth .auth-step-row > .btn,
+.card--auth .auth-step-row > .auth-action { flex: 0 0 auto; width: auto; min-width: 0; }
+.auth-step-row.is-pending { opacity: 0.55; }
+.auth-step-row.is-pending > .btn { pointer-events: none; }
+@media (max-width: 720px) {
+  /* 窄屏放不下并排：退回上下堆叠（按钮恢复全宽） */
+  .auth-step-row { flex-direction: column; align-items: stretch; }
+  .card--auth .auth-step-row > .btn,
+  .card--auth .auth-step-row > .auth-action { width: 100%; }
+}
+
+/* ── 弹层内的登录卡：去框中框（2026-11-24）
+   .card 自带 border + shadow，而登录卡已经在带边框的弹层里 —— 框里套框。
+   作用域限定 `.modal`：页面上其它 .card（表格卡、报表卡）不受影响。
+   去掉外框后用底色差 + 标题下的细分隔线维持分区。 */
+.modal .card--auth {
+  border-color: transparent;
+  box-shadow: none;
+  background: var(--color-bg-soft);
+}
+.modal .card--auth .card__head { border-bottom-color: var(--color-line); }
+/* 暗色：bg-soft(#1a212a) 与弹层底 elev(#161c24) 只差 5.6%，卡片几乎融进去。
+   换成现成阶梯里的 elev2(#1e2530)，与 elev 有可辨的亮度差，分区靠底色就够。 */
+[data-theme="dark"] .modal .card--auth { background: var(--color-bg-elev2); }
+
 /* ── primitive 5/6：状态行 */
 .status-line {
   display: flex; align-items: center; gap: var(--space-2);
@@ -1622,10 +1676,29 @@ textarea.is-invalid {
   border-bottom: 1px solid var(--color-line);
   background: var(--color-bg);
 }
-.shell-heading { min-width: 0; display: flex; align-items: baseline; gap: var(--space-3); flex-wrap: wrap; }
+.shell-heading { min-width: 0; display: flex; align-items: baseline; gap: var(--space-2); flex-wrap: wrap; }
 .shell-eyebrow { font-size: var(--font-xs); font-weight: var(--weight-medium); letter-spacing: 0.1em; text-transform: uppercase; color: var(--color-ink-3); }
-.shell-title { font-size: var(--font-xl); font-weight: var(--weight-bold); color: var(--color-ink-1); line-height: var(--lh-tight); margin: 0; }
-.shell-sub { font-size: var(--font-xs); color: var(--color-ink-3); overflow-wrap: break-word; line-height: var(--lh-normal); margin: 0; }
+/**
+ * 顶栏标题降级为「当前位置」（2026-11-24）。
+ *
+ * ── 修的是什么
+ *   13 页**全部**在页内渲染了 `page-head__title`（h1 22px + desc），而顶栏又用
+ *   `<h1 class="shell-title">` 22px 粗体 + 副标题把**同一句话再说一遍** ——
+ *   截图里「WORKSPACE 总览 网关运行状态与快捷入口」和「总览 / 在线·14个账号」
+ *   上下叠着，占掉 130px，且一个页面出现两个 h1。
+ *
+ * ── 现在
+ *   顶栏只承担「我在哪」（eyebrow + 小号标题）+ 全局动作（状态/主题/刷新），
+ *   标题与说明的主视觉让给页内。sticky 后滚动时顶栏仍能告诉你当前页 ——
+ *   这正是它该干的，而不是和内容区比谁大。
+ *   副标题直接不显示：页内 desc 已经说了同一句话。
+ */
+.shell-title { font-size: var(--font-md); font-weight: var(--weight-semibold); color: var(--color-ink-2); line-height: var(--lh-tight); margin: 0; }
+/* 斜杠两侧对称：左边由父级 .shell-heading 的 flex gap 给 8px；右边伪元素与
+   标题文字在同一个内联盒里、没有 gap，所以要自己给 margin-right: 8px。
+   （审查曾判「右 16 = gap + margin」，但文本节点不是 flex item，不吃 gap。） */
+.shell-title::before { content: "/"; margin-right: var(--space-2); color: var(--color-ink-4); font-weight: var(--weight-regular); }
+.shell-sub { display: none; }
 .shell-actions { display: flex; align-items: center; gap: var(--space-2); flex: 0 0 auto; }
 
 .shell-status {
@@ -1785,6 +1858,37 @@ body.nav-open { overflow: hidden; }
   font-size: var(--font-xs); color: var(--color-ink-3); line-height: 1.3;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
+/* 行尾展开指示（2026-11-24）：原来是裸文本字符 ▸/▾ —— 几乎看不见、和字体不一致、
+   也不随行 hover 变化。改成 icon 系统的 chevron，行悬停时变深，暗示「这行可以点开」。 */
+.acc-chevron { color: var(--color-ink-4); transition: color var(--dur-fast) var(--ease); }
+.acc-chevron .icon { display: block; margin-left: auto; }
+tr:hover > .acc-chevron { color: var(--color-ink-2); }
+
+/* 额度页渠道分组头（2026-11-24）
+   原来：ghost 大按钮里塞「▸ 渠道名 N个账号 展开」—— 箭头是裸字符、按钮套着边框、
+   「展开/收起」四个字和箭头说的是同一件事。14 个渠道每个都是一张全宽卡，
+   头部却像一排排按钮。
+   现在：logo + 标题 + 计数是一行无框的可点区域，chevron 在最右，和账号表行尾同一语言。 */
+.quota-group__head { gap: var(--space-3); cursor: pointer; }
+.quota-group__toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.quota-group__toggle:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 4px; border-radius: var(--radius-sm); }
+.quota-group__chevron { color: var(--color-ink-4); display: inline-grid; place-items: center; transition: color var(--dur-fast) var(--ease); }
+.quota-group__head:hover .quota-group__chevron { color: var(--color-ink-2); }
+/* 收起态：卡头就是整张卡，去掉底部多余留白 */
+.quota-group.is-collapsed .card__head { border-bottom: 0; }
 /* 渠道列：fixed 布局下必须有截断兜底。
    改 table-layout:fixed 之前它靠 auto 布局自然撑开，不需要 ellipsis；
    改之后列宽锁死 16%，长渠道名会直接画进状态列（无裁剪）。
@@ -1949,19 +2053,58 @@ tr.is-disabled:hover > td { opacity: 0.8; }
   background: var(--color-bg-elev);
   cursor: pointer;
   text-align: left;
+  transition: border-color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease);
 }
 .channel-card:hover { border-color: var(--color-line-strong); background: var(--color-bg-hover); }
-/* 文字块：name 在上、meta 在下，占满剩余宽度并允许收缩（长渠道名用省略号） */
+/* 键盘焦点：卡片是 button，目录里靠 Tab/方向键走动，焦点环必须看得见
+   （2026-11-24：打开弹层后焦点落在第一张卡上，没有可见环用户不知道自己在哪） */
+.channel-card:focus-visible { outline: 2px solid var(--color-accent); outline-offset: -2px; border-color: var(--color-accent); }
+/* 文字块：name 在上、meta 在下，占满剩余宽度并允许收缩 */
 .channel-card__text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .channel-card__name {
   font-size: var(--font-md);
   font-weight: var(--weight-medium);
   color: var(--color-ink-1);
+  /* ★ 2026-11-24：允许两行（原来 nowrap+ellipsis）。
+     截图实测 `OpenCode Zen ...` / `LobsterAI（有道…` 被裁掉的恰好是**区分信息**；
+     卡宽 auto-fill minmax(180px) 下 13 个汉字能放下，两行足够覆盖全部渠道名。 */
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  line-height: var(--lh-tight);
 }
 .channel-card__meta { font-size: var(--font-xs); color: var(--color-ink-3); }
+
+/* ── 目录：搜索 + 分组（2026-11-24）── */
+.catalog { display: flex; flex-direction: column; gap: var(--space-3); }
+.catalog__search .input { width: 100%; }
+.channel-wall__group {
+  font-size: var(--font-xs);
+  font-weight: var(--weight-semibold);
+  color: var(--color-ink-3);
+  /* 分组标题贴着它下面那面墙（gap 由 .catalog 给，这里把标题与墙拉近） */
+  margin-bottom: calc(-1 * var(--space-2));
+  letter-spacing: 0.02em;
+}
+.channel-card__count {
+  display: inline-grid;
+  place-items: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  margin-right: 4px;
+  border-radius: var(--radius-pill);
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+  font-size: var(--font-xs);
+  font-weight: var(--weight-semibold);
+  vertical-align: 1px;
+}
+/* 已有账号的卡：左侧一道强调色细条，一眼看出「这个渠道我已经在用」 */
+.channel-card.has-accounts { box-shadow: inset 3px 0 0 var(--color-accent); }
+.catalog__empty { font-size: var(--font-sm); color: var(--color-ink-3); text-align: center; padding: var(--space-6) 0; margin: 0; }
 
 /* 登录卡 / 导入卡的头部带渠道 logo（loginCardShell 传 logo 时加这个修饰类）。
    ★ 用后代选择器而不是改 .card__head 本体：不带 logo 的卡片（分组卡、报表卡…）
@@ -2625,12 +2768,62 @@ button.is-primary { background: var(--color-accent); border-color: var(--color-a
   from { opacity: 0; }
   to { opacity: 1; }
 }
+/**
+ * 弹层进出场（2026-11-24）
+ *
+ * ── 修的是什么
+ *   原来只有遮罩淡入：弹层本体不动，「啪」地出现；关闭更是 overlay.remove()
+ *   直接消失。进出不对称，也没有「这是一个浮在上面的层」的空间感。
+ *
+ * ── 现在的三段
+ *   进入：遮罩淡入（120ms）+ 弹层从 98% 缩放、下移 6px 处浮起（180ms）
+ *   退出：遮罩淡出 + 弹层缩回 98%（160ms）—— 由 modal.js 加 .is-closing 触发
+ *   尺寸切换（目录 800px ⇄ 登录卡 440px）：width 过渡，避免「跳一下」
+ *
+ * ── 为什么位移只有 6px、缩放只有 2%
+ *   弹层是从「当前操作」上浮出来的，不是从远处飞来。大幅位移会让用户
+ *   追着看、丢失刚刚点击的位置；小幅上浮只交代「它出现了」。
+ *
+ * ── prefers-reduced-motion
+ *   文件末尾的全局 reduce 规则会把 animation/transition 时长归零，
+ *   这里不需要重复声明；modal.js 也按该偏好跳过了等待。
+ */
+@keyframes modal-rise-in {
+  from { opacity: 0; transform: translateY(6px) scale(0.98); }
+  to   { opacity: 1; transform: none; }
+}
+.modal-overlay.is-closing {
+  pointer-events: none;             /* 退场中不再拦截点击，底下的页面可立即操作 */
+  animation: modal-fade-out 160ms var(--ease) forwards;
+  /* 退场动画的结束由 modal.js 监听 animationend（只认 overlay 自己这一帧） */
+}
+@keyframes modal-fade-out {
+  from { opacity: 1; }
+  to   { opacity: 0; }
+}
+.modal-overlay.is-closing .modal {
+  animation: modal-sink-out 160ms var(--ease) forwards;
+}
+@keyframes modal-sink-out {
+  from { opacity: 1; transform: none; }
+  to   { opacity: 0; transform: translateY(4px) scale(0.98); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .modal-overlay,
+  .modal-overlay.is-closing,
+  .modal-overlay.is-closing .modal { animation: none; }
+}
 
 .modal {
   display: flex;
   flex-direction: column;
   width: min(560px, 100%);
   max-height: calc(100vh - 2 * var(--space-4));
+  animation: modal-rise-in var(--dur-base) var(--ease);
+  /* 目录(800px) ⇄ 登录卡 的尺寸切换走过渡，不要瞬间跳变。
+     ★ 过渡要成立，width 两端必须是**可插值长度**。`fit-content` 不是 ——
+       所以 .modal--auth 不再用 fit-content，改成按卡数给确定宽度（见下方）。 */
+  transition: width var(--dur-base) var(--ease);
   border: 1px solid var(--color-line);
   border-radius: var(--radius-lg);
   background: var(--color-bg-elev);
@@ -2640,18 +2833,29 @@ button.is-primary { background: var(--color-accent); border-color: var(--color-a
 .modal--sm { width: min(560px, 100%); }
 .modal--md { width: min(800px, 100%); }
 .modal--lg { width: min(1240px, 100%); }
-/* 登录/导入弹层：宽度随内容走（不固定档位）
-   ── 为什么需要 auth 档
-   单 provider 渠道只有「1 张登录卡 + 1 张导入兜底卡」，
-   固定 1240 会让两张 400px 的卡之间出现 440px 空隙；
-   而固定 800 又会让 2 卡挤在一起、按钮文字换行。
-   fit-content + auth-grid 的 auto-fit(minmax(320px,400px)) 让宽度自然收紧：
-     1 张卡  → 约 440px
-     2 张卡  → 约 840px
-     3 张以上 → 换行，上限 1240
-   ── 为什么 max-width 用 92vw
-   留出 overlay 的 padding，避免在窄屏贴边。 */
-.modal--auth { width: fit-content; max-width: min(1240px, 92vw); }
+/* 登录/导入弹层：宽度按卡数给确定档位（2026-11-24 改）
+   ── 为什么要确定宽度而不是 fit-content
+     `transition: width` 对 fit-content 不生效（它不是可插值长度）—— 目录 ⇄ 登录卡
+     每次切换都会硬跳。第一版注释写着「走过渡」，实际是 discrete。
+   ── 为什么按卡数而不是一个固定值
+     单 provider 渠道只有「1 张登录卡 + 1 张导入兜底卡」，固定 1240 会让两张卡之间
+     出现 440px 空隙；固定 800 又会让 2 卡挤在一起、按钮文字换行。
+     authModalHtml 把卡数写在 .auth-grid[data-cards] 上 —— 这里按它给三档：
+       1 卡 → 448px   （卡 400 + body padding 24×2）
+       2 卡 → 864px   （400×2 + gap 16 + 48）
+       3 卡及以上 → 1240px（换行，上限）
+     三档之间全是 px，目录(800) ⇄ 任意一档都可插值。
+   ── JS 怎么配合
+     auth-modal-wire.js::renderAuthBody 读完 data-cards 后给 .modal 加
+     `data-cards` 属性（与 .auth-grid 同值），这里的选择器按它匹配。 */
+/* 无 data-cards 时的默认档 = 1 卡宽：openAuthModalFor（「重新登录」）用 size:"auth" 开层、
+   renderAuthBody 紧接着才设 data-cards —— 中间那一帧不能回落到 .modal 基础的 560px
+   再跳到 448，否则又是「首帧塌缩」。 */
+.modal--auth { width: min(448px, 92vw); max-width: min(1240px, 92vw); }
+.modal--auth[data-cards="1"] { width: min(448px, 92vw); }
+.modal--auth[data-cards="2"] { width: min(864px, 92vw); }
+.modal--auth[data-cards="3"],
+.modal--auth[data-cards="4"] { width: min(1240px, 92vw); }
 .modal--auth .modal-body { width: 100%; }
 
 .modal-header {
@@ -2736,7 +2940,10 @@ button.is-primary { background: var(--color-accent); border-color: var(--color-a
   .modal--sm,
   .modal--md,
   .modal--lg,
-  .modal--auth {
+  .modal--auth,
+  /* ★ 必须把带 data-cards 的档位选择器一起列上：它们是 0,2,0，比这里的
+     `.modal--auth`（0,1,0）高 —— 不列的话窄屏登录卡会被锁在 448/864px 而不是铺满。 */
+  .modal--auth[data-cards] {
     width: 100%;
     max-width: 100%;
     max-height: calc(100dvh - var(--space-4));
@@ -2950,6 +3157,22 @@ html[data-theme="light"] .device-code-box { background: rgba(37, 99, 235, 0.05);
 
 /* ── 授权链接行（paste-oauth / autoclaw-oauth / apikeys 在用） */
 .auth-url-row { display: flex; flex-wrap: wrap; gap: 7px; align-items: center; }
+/* 行内变体（2026-11-24，LobsterAI / Capy 的步骤卡）：
+   链接与「打开」并排一行，链接占满、按钮只占自身宽。
+   基础 .auth-url 是 flex:1 1 100%（独占一行），在 450px 的登录卡里会把
+   「打开」挤到下一行单独漂着 —— 所以这里显式改成可收缩的 1 1 0。
+   gap 顺手从 7px（网格野值）归到 --space-2。 */
+.auth-url-row--inline { flex-wrap: nowrap; gap: var(--space-2); }
+.auth-url-row--inline .auth-url {
+  flex: 1 1 0;
+  min-width: 0;
+  padding: var(--space-2) var(--space-3);
+  font-size: var(--font-xs);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.auth-url-row--inline .btn { flex: 0 0 auto; }
 .auth-url {
   flex: 1 1 100%;
   display: block;

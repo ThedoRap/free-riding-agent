@@ -450,7 +450,7 @@ function creditStatsCard(s) {
   const head = `<header class="card__head">
     <div class="card__titles">
       <div class="card__title">积分消耗（${esc(rangeLabel)}）</div>
-      <div class="card__desc">按渠道统计消耗。有余额口径的渠道用「当天首次 − 最新」余额差算积分；只报 token 的渠道单列在下方（单位是 token，不是积分）。</div>
+      <div class="card__desc">各渠道用了多少积分；只按 token 计费的渠道单独列出，单位是 token。</div>
     </div>
     <div class="card__actions">${rangeSelect}</div>
   </header>`;
@@ -498,10 +498,11 @@ function creditStatsCard(s) {
     }
     if (!stats.hasData) {
       return `<div class="card__body">
-        <div class="tiny muted">${esc(rangeLabel)}没有积分消耗记录。
-          统计从本功能上线那天起采集：打开额度页或点「刷新全部」后，
-          当天各渠道的余额快照才会建立，之后才能算出消耗。
-          ${stats.lastDay ? `（当前有数据最近一天：${esc(stats.lastDay)}）` : ""}</div>
+        <div class="empty">
+          <div class="empty__icon" aria-hidden="true">${icon("activity", 22)}</div>
+          <div class="empty__title">${esc(rangeLabel)}还没有消耗记录</div>
+          <div class="empty__text">消耗靠余额快照的差值算出来，所以要先有两次快照：点「刷新全部」或过一会儿再回来看，数据就会出现。${stats.lastDay ? `最近有数据的一天：${esc(stats.lastDay)}。` : ""}</div>
+        </div>
       </div>`;
     }
 
@@ -651,14 +652,14 @@ function view() {
         const isCollapsed = state.collapsed === null || state.collapsed === undefined
           ? family !== firstFamily
           : Boolean(state.collapsed?.[family]);
-        return `<section class="card" data-quota-group="${esc(family)}">
-          <header class="card__head">
-            <button type="button" class="btn btn--md btn--ghost" data-quota-collapse="${esc(family)}" aria-expanded="${isCollapsed ? "false" : "true"}" style="gap:var(--space-2)">
-              <span aria-hidden="true">${isCollapsed ? "▸" : "▾"}</span>
+        return `<section class="card quota-group${isCollapsed ? " is-collapsed" : ""}" data-quota-group="${esc(family)}">
+          <header class="card__head quota-group__head" data-quota-collapse="${esc(family)}">
+            ${channelLogo(family, 20)}
+            <button type="button" class="quota-group__toggle" aria-expanded="${isCollapsed ? "false" : "true"}">
               <span class="card__title">${esc(meta.label)}</span>
               <span class="badge">${items.length} 个账号</span>
-              <span class="tiny muted">${isCollapsed ? "展开" : "收起"}</span>
             </button>
+            <span class="quota-group__chevron" aria-hidden="true">${icon(isCollapsed ? "chevronRight" : "chevronDown", 16)}</span>
           </header>
           <div class="card__body" ${isCollapsed ? "hidden" : ""}>
             ${familyCard(family, items, state)}

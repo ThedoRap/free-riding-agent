@@ -517,6 +517,75 @@ if (/\.card__titles\s*>\s*h3\s*,\s*\n?\.card__titles\s*>\s*p\s*\{[^}]*margin:\s*
 }
 
 // ════════════════════════════════════════════════════════════
+// ⑩ 提示行不许出现「被原样打印的 HTML 标签」
+//    背景（2026-11-24 截图实测）：hintBox 对每行做 esc()（XSS 防线，不能关），
+//    但 LobsterAI / Capy 的卡往 lines 里传了 "<code>…</code>" → 用户看到的是
+//    原样的标签文本。两张卡都中，属于「代码读起来对、渲染出来错」的那类。
+//    正确写法是片段语义 {code:"F12"} / {b:"…"}（见 auth-card.js::hintLine）。
+//    这条断言在**渲染产物**上找 `&lt;code&gt;` 这类实体 —— 有就说明有人又传了 HTML。
+// ════════════════════════════════════════════════════════════
+{
+  const TAG_ENTITY = /&lt;(code|strong|b|em|kbd|a|br)\b[^&]*&gt;/g;
+  const offenders = new Map();
+  // 复用 ③ 已算好的 providers（支持 --provider= 过滤）；护栏不缓存渲染产物，
+  // 每条规则各调一次 loginCardFor（与 ④⑦⑧ 同款做法）。
+  // 覆盖「初始态 + 已拿到链接态」—— 后者才会出现含链接/代码的提示行。
+  for (const provider of providers) {
+    for (const flow of [{}, { authUrl: "https://example.test/cb", mode: "qr", needAuthorize: true, authorizeUrl: "https://example.test/a" }]) {
+      let html;
+      try { html = loginCardFor(provider, flow); } catch { continue; }
+      for (const m of html.matchAll(/class="hint-box__list">([\s\S]*?)<\/ul>/g)) {
+        const bad = m[1].match(TAG_ENTITY) || [];
+        if (bad.length) offenders.set(provider, [...new Set([...(offenders.get(provider) || []), ...bad])]);
+      }
+    }
+  }
+  if (offenders.size === 0) {
+    console.log("⑩ 提示行标签：所有登录卡的 hint-box 里没有被原样打印的 HTML 标签");
+  } else {
+    for (const [provider, tags] of offenders) {
+      fail(provider, "⑩ 提示行标签", `hint-box 里原样打印了 ${tags.join(" ")} —— 改用片段语义 {code:"…"} / {b:"…"}，不要传 HTML 字符串`);
+    }
+  }
+}
+
+// ════════════════════════════════════════════════════════════
+// ⑪ 目录产物：结构属性必须真的存在
+//    背景（2026-11-24 实测）：catalogHtml 把 ` data-group="owned"` 当 extra
+//    拼进了 class 值，产物形如：
+//        <div class="channel-wall__group data-group=" owned"">
+//    浏览器解析后 data-group 不再是独立属性，bindCatalogSearch 的
+//    `[data-group]` 查不到 → 搜索时组标题永远不隐藏。
+//    而 `html.includes("data-group")` 这类字符串断言照样能过。
+//
+//    ★ 为什么不是「检测引号错位」（第一版的错路，注释留着免得再走）
+//    词法上 `class="a data-group="` 是一个**合法**的属性（值到下一个引号），
+//    坏样本切出来的属性名全是合法的 —— 「引号错位」在词法层不可判定。
+//    能判定的是**后果**：期望作为独立属性存在的东西，解析后必须真的在。
+//    所以这里断言「组标题是独立元素且带 data-group」，而不是去猜引号。
+// ════════════════════════════════════════════════════════════
+try {
+  const { catalogHtml } = await import("../web/js/ui/auth-modal.js");
+  const cat = catalogHtml({ accountsByFamily: { codebuddy: 2, capy: 1 } });
+  // 独立属性形态：class 值闭合后，data-group 作为**下一个**属性出现（中间只有空白）
+  const groups = [...cat.matchAll(/<div class="channel-wall__group"\s+data-group="([^"]+)">/g)].map((m) => m[1]);
+  const want = ["owned", "rest"];
+  const missing = want.filter((g) => !groups.includes(g));
+  if (missing.length === 0) {
+    console.log(`⑪ 目录属性：组标题带独立的 data-group（${groups.join(", ")}）`);
+  } else {
+    fail("(catalog)", "⑪ 目录属性", `组标题缺少独立属性 data-group=${JSON.stringify(missing)}；实际匹配到 ${JSON.stringify(groups)}。多半是把属性拼进了 class 值（引号错位）`);
+  }
+  // 搜索框 / 空态 / 根容器：各有 data-* 锚点，被同样手法拼坏就选不到
+  for (const sel of ["data-catalog-search", "data-catalog-empty", "data-catalog"]) {
+    const ok = new RegExp(`<\\w+[^<>]*\\s${sel}(?=\\s|=|>)`).test(cat);
+    if (!ok) fail("(catalog)", "⑪ 目录属性", `缺少独立属性 ${sel}`);
+  }
+} catch (err) {
+  warn("(catalog)", "⑪ 目录属性", `catalogHtml 渲染失败：${err?.message || err}`);
+}
+
+// ════════════════════════════════════════════════════════════
 // 5. login-actions 读的输入框 id 必须真实存在
 // ════════════════════════════════════════════════════════════
 const actionIds = [...new Set(

@@ -16,7 +16,7 @@
  *     （选择器翻译已不需要 —— 卡直接带字面旧 data-*）
  *   · window.open 被拦截时给出可点链接（旧 paste-oauth 的既有行为，保持）
  */
-import { openModal, closeModal } from "../components/modal.js";
+import { openModal, closeModal, focusFirstIn } from "../components/modal.js";
 import { catalogHtml, authModalHtml, defaultProviderOf } from "../ui/auth-modal.js";
 import { providerMeta, FAMILIES } from "../data/channels.js";
 import { adapterDom } from "../data/dom-compat.js";
@@ -55,6 +55,8 @@ const FLOW_MODULES = {
   codearts: () => import("../components/paste-oauth.js"),
   // ★ 2026-11-22：LobsterAI（有道）—— portal 登录 + 粘贴回调
   lobsterai: () => import("../components/lobsterai-login.js"),
+  // ★ 2026-11-24：Capy（capy.ai）—— 浏览器登录 + 粘贴 Clerk __client cookie
+  capy: () => import("../components/capy-login.js"),
 };
 
 /** 弹层当前状态
@@ -170,6 +172,41 @@ function detachLoginState(overlay) {
  * @param {HTMLElement} overlay 这个入口**自己**的弹层根（必须传，见 authOverlay 的说明）
  * @param {Function|null} [onListRefresh] 只负责重新拉账号列表（见 listRefresh 的说明）
  */
+/**
+ * 给「当前聚焦元素」算一个能跨重绘存活定位键（见 wireLoginState 的焦点快照）。
+ * @returns {{kind:"id"|"name"|"data", value:string}|null} 焦点不在 scope 内或无法标识 → null
+ */
+function focusKeyOf(active, scope) {
+  if (!active || !scope || !scope.contains(active)) return null;
+  if (active.id) return { kind: "id", value: active.id };
+  if (active.getAttribute("name")) return { kind: "name", value: active.getAttribute("name") };
+  for (const attr of active.attributes) {
+    if (attr.name.startsWith("data-") && attr.value && attr.name !== "data-act") {
+      return { kind: "data", value: `${attr.name}=${attr.value}` };
+    }
+  }
+  // data-act 单独兜底：按钮通常只有它（如 login-start）；同 act 多个时取第一个
+  if (active.dataset.act) return { kind: "data", value: `data-act=${active.dataset.act}` };
+  return null;
+}
+
+/** 按定位键把焦点还给重绘后的同一个字段。找不到就不动（比还原到错的元素安全）。 */
+function restoreFocus(scope, key) {
+  if (!key || !scope) return;
+  let el = null;
+  try {
+    if (key.kind === "id") el = scope.querySelector(`#${CSS.escape(key.value)}`);
+    else if (key.kind === "name") el = scope.querySelector(`[name="${CSS.escape(key.value)}"]`);
+    else {
+      const [name, ...rest] = key.value.split("=");
+      el = scope.querySelector(`[${CSS.escape(name)}="${CSS.escape(rest.join("="))}"]`);
+    }
+  } catch { /* CSS.escape 不可用或选择器非法：放弃还原 */ }
+  if (el && !el.disabled) {
+    try { el.focus({ preventScroll: true }); } catch { el.focus(); }
+  }
+}
+
 function wireLoginState(onLogin, overlay, onListRefresh = null) {
   authOverlay = overlay;
   listRefresh = onListRefresh;
@@ -186,6 +223,21 @@ function wireLoginState(onLogin, overlay, onListRefresh = null) {
       if (!body || !modalState.family || !modalState.provider) return;
       const prevScroll = body.scrollTop;
       const snap = snapshotInputs(body);
+      /**
+       * ★ 焦点快照（2026-11-24）：这次重绘是**用户正在操作时**发生的
+       *   （扫码轮询每 2 秒触发一次 onState）。它已经保了 scrollTop 与输入值，
+       *   但漏了焦点 —— innerHTML 一换，正在打字的输入框被销毁，焦点掉回 <body>。
+       *
+       * ── 为什么这里不能像换视图那样 focusFirstIn
+       *   那是「换了一个视图」；这里是「同一个视图刷新」。若每次都把焦点扔到主按钮，
+       *   用户打到一半的验证码会被抢走 —— 比丢焦点更糟。正确做法：记住焦点在哪个
+       *   字段（按 id / name / data 属性定位），重绘后**还给同一个字段**。
+       *
+       * ── 定位键的优先级：id > name > data-* 里第一个稳定值
+       *   都没有（比如焦点在一个没有标识的按钮上）就不还原，让焦点自然落空 ——
+       *   这比还原到错的元素安全。
+       */
+      const focusKey = focusKeyOf(body.ownerDocument.activeElement, body);
       body.innerHTML = authModalHtml(modalState.family, modalState.provider, loginStateOf(modalState.provider) || {}, { purpose: modalState.purpose });
       restoreInputs(body, snap);
       body.scrollTop = prevScroll;
@@ -194,6 +246,7 @@ function wireLoginState(onLogin, overlay, onListRefresh = null) {
       //   重绘会换掉元素 → 旧监听随旧元素一起消失。
       //   （定义在下面的 primeCaptchaIfNeeded 会被提升，此处可用。）
       primeCaptchaIfNeeded(modalState.provider);
+      restoreFocus(body, focusKey);
     },
     // 见 listRefresh 的说明：只刷新列表，不带 toast / 不带 closeModal
     onReloginRefresh: () => { listRefresh?.(); },
@@ -209,10 +262,12 @@ function wireLoginState(onLogin, overlay, onListRefresh = null) {
  *   更是看不到凭据已更新）。而且 `onPick` 全程没被调用过（目录点击由内部处理）。
  *   现在统一为对象参数，调用点写法不用改就生效。
  */
-export function openCatalog({ onLogin = null, onListRefresh = null } = {}) {
+export function openCatalog({ onLogin = null, onListRefresh = null, accountsByFamily = {} } = {}) {
   modalState.family = null;
   modalState.provider = null;
   modalState.purpose = "add";   // 从「添加账号」进 → 第二张卡是导入新账号的口径
+  // 目录在两个视图间来回切，账号数用同一份（打开那一刻的快照；登录成功后弹层会关）
+  const catalogOpts = { accountsByFamily };
 
   /**
    * ★ 2026-11-21：渠道目录 ⇄ 该渠道登录卡之间要能**双向**走。
@@ -232,7 +287,7 @@ export function openCatalog({ onLogin = null, onListRefresh = null } = {}) {
     modalState.family = null;
     modalState.provider = null;
     const body = handle.overlay.querySelector(".modal-body");
-    if (body) body.innerHTML = catalogHtml();
+    if (body) { body.innerHTML = catalogHtml(catalogOpts); bindCatalogSearch(handle.overlay); }
     setBackVisible(handle, false);
     handle.setHeading?.("添加账号", "选择一个渠道");
     // 登录卡可能是双列（auth 宽），回目录要收回 md
@@ -240,12 +295,15 @@ export function openCatalog({ onLogin = null, onListRefresh = null } = {}) {
     if (shell) {
       shell.classList.remove("modal--auth");
       shell.classList.add("modal--md");
+      delete shell.dataset.cards;   // 卡数档位只属于 auth 态，回目录要清掉
     }
+    // 同 renderAuthBody：body 整体替换后焦点要交给新内容（否则掉回 <body>）
+    focusFirstIn(body);
   };
 
   // 渠道目录是大网格（20+ 渠道），560px 会挤成很长一列 → 用 md（800px）
   // ★ 先拿 handle 再接线：接线必须知道「自己的 overlay」，关闭时也要按它解绑
-  const handle = openModal(catalogHtml(), {
+  const handle = openModal(catalogHtml(catalogOpts), {
     title: "添加账号",
     subtitle: "选择一个渠道",
     size: "md",
@@ -258,6 +316,7 @@ export function openCatalog({ onLogin = null, onListRefresh = null } = {}) {
     onBack: backToCatalog,
   });
   setBackVisible(handle, false);   // 目录是最高一级，没有「上一级」
+  bindCatalogSearch(handle.overlay);
   wireLoginState(onLogin, handle.overlay, onListRefresh);
   handle.overlay.addEventListener("click", (e) => {
     const card = e.target.closest('[data-act="pick-family"]');
@@ -272,6 +331,52 @@ export function openCatalog({ onLogin = null, onListRefresh = null } = {}) {
     renderAuthBody(handle, family, provider, onLogin);
   });
   return handle;
+}
+
+/**
+ * 目录搜索框的过滤（2026-11-24）。
+ *
+ * ── 为什么是「切 hidden」而不是重绘
+ *   重绘 .modal-body 会销毁正在打字的搜索框本身（焦点掉回 <body>）——
+ *   这正是本文件其它几处 innerHTML 替换要专门保焦点的原因。搜索框每次输入
+ *   都触发，走重绘等于每敲一个字丢一次焦点。所以只改各卡片的 hidden。
+ *
+ * ── 匹配什么
+ *   每张卡的 data-search 是「渠道名 + family id + 各 provider id」拼的小写串
+ *   （见 auth-modal.js::catalogHtml）。所以输 "cb" 不行，但输 "codebuddy" /
+ *   "豆包" / "kimi" / "zen" 都能命中。不做模糊/拼音 —— 那需要引入依赖，
+ *   33 个渠道用前缀子串足够。
+ *
+ * ── 空结果
+ *   两组都可能被筛空：隐藏对应的组标题，全部筛空时显示「没有匹配的渠道」。
+ *   空态必须显式告诉用户「是没搜到」而不是留一片白。
+ *
+ * @param {HTMLElement} overlay 弹层根（监听挂在它上面，随弹层关闭一起销毁）
+ */
+function bindCatalogSearch(overlay) {
+  const root = overlay?.querySelector("[data-catalog]");
+  const input = root?.querySelector("[data-catalog-search]");
+  if (!root || !input) return;
+  const apply = () => {
+    const q = input.value.trim().toLowerCase();
+    let visible = 0;
+    for (const card of root.querySelectorAll(".channel-card")) {
+      const hit = !q || String(card.dataset.search || "").includes(q);
+      card.hidden = !hit;
+      if (hit) visible += 1;
+    }
+    // 组标题：该组一张都没剩就隐藏（否则出现一个标题下面空空的）
+    for (const group of root.querySelectorAll("[data-group]")) {
+      const wall = group.nextElementSibling;
+      const any = wall && [...wall.querySelectorAll(".channel-card")].some((c) => !c.hidden);
+      group.hidden = !any;
+    }
+    const empty = root.querySelector("[data-catalog-empty]");
+    if (empty) empty.hidden = visible !== 0;
+  };
+  input.addEventListener("input", apply);
+  // 目录被「返回」重建过：搜索框是新元素，但监听挂在 input 上随旧元素销毁，不会重复绑
+  apply();
 }
 
 /**
@@ -303,13 +408,22 @@ export function openAuthModalFor(family, provider, { onLogin = null, onClose = n
   // 默认按「重新登录」口径（本函数目前的唯一用途）；若将来用于别的入口可显式传 purpose
   modalState.purpose = purpose;
   const label = FAMILIES[family]?.label || provider;
-  // ★ 先拿 handle 再接线（原因同 openCatalog）；onClose 里解绑自己的接线 + 再交给调用方
+  /**
+   * ★ 直接用 auth-N 档开层（2026-11-24 复审 P2）。
+   *   原来先 `size:"md"`（800px）开层、再由 renderAuthBody 立刻换 auth 档 →
+   *   入场动画从 800px 的宽壳开始、往 448/864 收，第一帧能看到一次塌缩。
+   *   这个入口本来就只显示登录卡（没有目录态），没有理由经过 md。
+   *   卡数从 authModalHtml 的产物里取（与 renderAuthBody 同一判据，不另写一套）；
+   *   先渲染一次只为读 data-cards，renderAuthBody 随后会用同一函数再渲染，结果一致。
+   */
+  const cardsMatch = /data-cards="(\d+)"/.exec(authModalHtml(family, provider, loginStateOf(provider) || {}, { purpose }));
+  const cardTier = cardsMatch && Number(cardsMatch[1]) >= 3 ? "3" : (cardsMatch?.[1] === "2" ? "2" : "1");
   const handle = openModal("", {
     title: `${title} · ${label}`,
     subtitle: purpose === "relogin"
       ? "登录成功后凭据会写回该账号（同一渠道不会新建重复账号）"
       : "登录成功后会自动入池；也可用右侧（窄屏为下方）的导入卡直接粘贴凭据",
-    size: "md",
+    size: `auth-${cardTier}`,
     onClose: () => {
       stopActiveLogin();
       detachLoginState(handle.overlay);
@@ -326,23 +440,45 @@ function renderAuthBody(handle, family, provider, onLogin) {
   const body = handle.overlay.querySelector(".modal-body");
   if (!body) return;
   const html = authModalHtml(family, provider, loginStateOf(provider) || {}, { purpose: modalState.purpose });
-  // ★ 尺寸自适应：auth-grid 有 2 卡（登录卡 + 导入卡）时需要更宽。
-  //   560px 下两列各剩 ~250px，按钮文字会换行；800px 才放得下。
-  //   data-cards 由 authModalHtml 写在 .auth-grid 上，这里直接读它。
-  // ★ 用互斥赋值而不是 toggle 两次：两条 width 规则同优先级，
-  //   同时命中时谁生效取决于 CSS 顺序 —— 那是隐式依赖，改一次样式就错位。
+  /**
+   * ★ 尺寸：登录卡一律 `auth` 档，不再按卡数在 auth/md 之间切（2026-11-24）。
+   *
+   * 原逻辑：2 卡 → auth，1 卡 → md(800px)。问题在 1 卡那条：
+   * `.auth-grid[data-cards="1"]` 把单卡限死 400px，塞进 800px 的壳 →
+   * 两侧各 ~170px 死白（截图实测 Capy 登录卡）。当时只想到「两卡需要更宽」，
+   * 没想到「单卡放进宽壳太窄」。
+   *
+   * `auth` 档按卡数给确定宽度：1 卡 448px、2 卡 864px（见 app.css 的 .modal--auth）。
+   * 两种卡数都该走它。`md` 只留给渠道目录。
+   *
+   * ★ data-cards 要同步到 .modal 上：CSS 的 `.modal--auth[data-cards="N"]` 按它选档位。
+   *   用确定宽度而不是 fit-content，是为了让 `transition: width` 在目录⇄登录卡之间
+   *   真的能插值（fit-content 不可插值，第一版注释说「走过渡」实际是硬跳）。
+   */
   const shell = handle.overlay.querySelector(".modal");
   if (shell) {
-    const cards = /data-cards="(\d+)"/.exec(html)?.[1];
-    const wantAuth = cards === "2";
     shell.classList.remove("modal--auth", "modal--md");
-    shell.classList.add(wantAuth ? "modal--auth" : "modal--md");
+    shell.classList.add("modal--auth");
+    const cards = /data-cards="(\d+)"/.exec(html)?.[1];
+    // 只认 CSS 里定义了的档位；超出的归到最大档
+    const tier = cards && Number(cards) >= 3 ? "3" : (cards === "2" ? "2" : "1");
+    shell.dataset.cards = tier;
   }
   body.innerHTML = html;
   bindBodyHandlers(body, family, provider, onLogin);
-  // ★ 2026-11-22：首次渲染也要挂验证码滑块（不只是重绘时）。
-  //   漏这里的后果实测过：弹层打开后按钮在、容器在，但 mask 数 = 0
-  //   —— 因为 SDK 从未 init，点击自然什么都不弹。
+  /**
+   * ★ 换视图后把焦点交给新内容（2026-11-24 截图实测）。
+   *
+   * 这一步 body.innerHTML 整体替换，刚才聚焦的**渠道卡被销毁了** → 焦点掉回 <body>
+   * （a11y 快照：`focused: <body>`）。键盘用户点了渠道想接着操作登录卡，
+   * 按 Tab 却从页面顶部重新开始 —— 等于每进一级就丢一次位置。
+   *
+   * 落点顺序与 openModal 的初始焦点同口径：显式 autofocus → 主按钮 → 搜索框 →
+   * 第一个可交互控件。复用同一个函数，别在这里再写一套选择器（两处必然漂移）。
+   *
+   * 为什么不用 rAF：innerHTML 赋值是同步的，元素已在 DOM 里，可以直接 focus。
+   */
+  focusFirstIn(body);
   primeCaptchaIfNeeded(provider);
 }
 
@@ -443,6 +579,48 @@ function bindBodyHandlers(body, family, provider, onLogin) {
 
 /** 按 act + provider 分发到旧组件的流程函数 */
 async function dispatch(act, btn, onLogin) {
+  // ★ 2026-11-24：onNeedsRerender 的定义挪到函数顶部 —— 原来在 ~120 行之后，而免密钥
+  //   渠道的 keyless-relay-save 分支（本函数前段）会同步调用它 → TDZ ReferenceError：
+  //   PUT 已成功、toast 也弹了，卡片却不重绘（审查实测）。const 在同一作用域，
+  //   optional chaining 也救不了，只能把定义提前。
+  /**
+   * ★ 2026-11-21：「只重绘卡片、不关弹层」的回调（TeleAgent 第二步用）。
+   *
+   * ── 为什么需要（审查实测的 P0）
+   *   teleagent-login.js 的 submitTeleagent189Login 在验证成功后调 `onSuccess?.(null)`，
+   *   语义是「请重渲染卡片，露出第二步」；但 wire 的 onSuccess 无条件
+   *   `closeModal()` —— 于是验证成功弹层直接关闭，用户**根本没机会看到
+   *   「打开授权页」按钮**，重开后卡片又回到初始态（needAuthorize 没进
+   *   loginStateOf），TeleAgent 账号永远加不进来。
+   *
+   * ── 做法
+   *   直接用 loginStateOf 那条渲染通道：写进去再触发一次 authModalHtml 重绘。
+   *   写的是 login-actions 的 logins Map，与卡片渲染**同一个数据源**，
+   *   这样 needAuthorize 才不会被渲染逻辑吞掉（原来它只存在 teleagent 自己的
+   *   模块私有 Map 里，auth-builders 的 buildTeleagent 读 flow.needAuthorize
+   *   因此恒为假）。
+   */
+  const onNeedsRerender = () => {
+    const overlay = document.querySelector(".modal-overlay:last-of-type");
+    if (!overlay) return;
+    const body = overlay.querySelector(".modal-body");
+    if (!body || !modalState.family || !modalState.provider) return;
+    // 同 wireLoginState：同视图刷新，保住输入值/滚动/焦点三样（见那里的焦点快照注释）
+    const prevScroll = body.scrollTop;
+    const snap = snapshotInputs(body);
+    const focusKey = focusKeyOf(body.ownerDocument.activeElement, body);
+    body.innerHTML = authModalHtml(
+      modalState.family, modalState.provider,
+      loginStateOf(modalState.provider) || {},
+      { purpose: modalState.purpose },
+    );
+    restoreInputs(body, snap);
+    body.scrollTop = prevScroll;
+    bindBodyHandlers(body, modalState.family, modalState.provider, onLogin);
+    primeCaptchaIfNeeded(modalState.provider);
+    restoreFocus(body, focusKey);
+  };
+
   const provider = btn.dataset.provider || modalState.provider;
   if (!provider) return;
 
@@ -741,37 +919,6 @@ async function dispatch(act, btn, onLogin) {
     closeModal();
   };
 
-  /**
-   * ★ 2026-11-21：「只重绘卡片、不关弹层」的回调（TeleAgent 第二步用）。
-   *
-   * ── 为什么需要（审查实测的 P0）
-   *   teleagent-login.js 的 submitTeleagent189Login 在验证成功后调 `onSuccess?.(null)`，
-   *   语义是「请重渲染卡片，露出第二步」；但 wire 的 onSuccess 无条件
-   *   `closeModal()` —— 于是验证成功弹层直接关闭，用户**根本没机会看到
-   *   「打开授权页」按钮**，重开后卡片又回到初始态（needAuthorize 没进
-   *   loginStateOf），TeleAgent 账号永远加不进来。
-   *
-   * ── 做法
-   *   直接用 loginStateOf 那条渲染通道：写进去再触发一次 authModalHtml 重绘。
-   *   写的是 login-actions 的 logins Map，与卡片渲染**同一个数据源**，
-   *   这样 needAuthorize 才不会被渲染逻辑吞掉（原来它只存在 teleagent 自己的
-   *   模块私有 Map 里，auth-builders 的 buildTeleagent 读 flow.needAuthorize
-   *   因此恒为假）。
-   */
-  const onNeedsRerender = () => {
-    const overlay = document.querySelector(".modal-overlay:last-of-type");
-    if (!overlay) return;
-    const body = overlay.querySelector(".modal-body");
-    if (!body || !modalState.family || !modalState.provider) return;
-    body.innerHTML = authModalHtml(
-      modalState.family, modalState.provider,
-      loginStateOf(modalState.provider) || {},
-      { purpose: modalState.purpose },
-    );
-    bindBodyHandlers(body, modalState.family, modalState.provider, onLogin);
-    primeCaptchaIfNeeded(modalState.provider);
-  };
-
 
   try {
     // monkeycode
@@ -829,6 +976,13 @@ async function dispatch(act, btn, onLogin) {
     if (provider === "lobsterai") {
       if (act === "login-start") return void (await mod.startLobsteraiLogin(onNeedsRerender, ctx));
       if (act === "login-complete") return void (await mod.completeLobsteraiLogin(onSuccess, ctx));
+      return;
+    }
+    // ★ Capy（capy.ai）：浏览器登录 + 粘贴 __client cookie。与 LobsterAI 同构：
+    //   拿到 authUrl 后要显示链接行，所以 login-start 也走 onNeedsRerender。
+    if (provider === "capy") {
+      if (act === "login-start") return void (await mod.startCapyLogin(onNeedsRerender, ctx));
+      if (act === "login-complete") return void (await mod.completeCapyLogin(onSuccess, ctx));
       return;
     }
     // ★ 免密钥渠道的 keyless-relay-save 已上移到 dispatch 最前面

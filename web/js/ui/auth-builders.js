@@ -32,6 +32,16 @@ import {
 import { FAMILIES, API_KEY_ONLY, CUSTOM_FAMILIES, providerMeta, needsLoginCard, KEYLESS_PROVIDERS } from "../data/channels.js";
 import { esc } from "../dom.js";
 import { channelLogo } from "../channel-logos.js";
+import { FLOW_STEPS } from "../flows/state.js";
+
+/** 「浏览器登录 + 粘贴」三步（LobsterAI 粘回调链接 / Capy 粘 cookie 共用）。
+ *  ★ 从 FLOW_STEPS 取而不是在这里再写一份字面量：步骤文案是状态机的一部分，
+ *    卡片与 reduceFlow 必须看到同一组，否则「当前步」会对不上。 */
+const BROWSER_PASTE_STEPS = FLOW_STEPS["browser-paste"].steps;
+// ★ 2026-11-24 补：buildLobsterai 的链接行用了 icon("external") 但本文件从未 import
+//   —— 它只在 flow.authUrl 非空时才执行，所以首次渲染不报错，**点完「打开登录页」
+//   重绘时必抛 ReferenceError**，整张卡崩掉。存量缺陷，接入 Capy 时照抄才暴露。
+import { icon } from "../icons.js";
 
 /** 按 provider 取「显示名」：渠道名 · provider label（多 provider 渠道才加 label） */
 function displayName(provider) {
@@ -668,6 +678,7 @@ function buildAutoclaw({ provider, flow = {} }) {
 function buildLobsterai({ provider, flow = {} }) {
   const name = displayName(provider);
   const hasUrl = Boolean(flow?.authUrl);
+  const step = Number(flow?.step) || (hasUrl ? 1 : 0);
   return loginCardShell({
     title: `${name} · 授权登录`,
     desc: "打开有道登录页完成授权，把回调链接粘回来",
@@ -676,17 +687,68 @@ function buildLobsterai({ provider, flow = {} }) {
     // ★ tone 必须是 "primary" 而不是 ""：aBtn 的判据是 `tone === "primary"`，
     //   空串会落到 ghost 分支 → 主 CTA 长得像次要按钮，与全站其它渠道不一致
     //   （check-modal-smoke 的「无主按钮」WARN 就是这条，第三轮审查实测 9 条全为它）。
-    body: `${aBtn(hasUrl ? "重新打开登录页" : "打开登录页", ACT_LOGIN_START, { anchor: "lb-start", provider, step: "oauth-start", tone: hasUrl ? "ghost" : "primary" })}
-      ${hasUrl ? `<div class="auth-url-row">
-          <code class="auth-url">${esc(flow.authUrl)}</code>
-          <a class="btn btn-sm" href="${esc(flow.authUrl)}" target="_blank" rel="noopener noreferrer">${icon("external", 13)} 打开</a>
-        </div>` : ""}
-      ${aInput({ id: `lb-callback-${provider}`, anchor: "lb-callback", label: "回调链接", placeholder: "粘贴地址栏整条链接（含 authCode=…）", type: "url", provider })}
-      ${aBtn("用这条链接完成登录", "login-complete", { anchor: "lb-complete", provider, tone: "ghost" })}
+    // ★ 2026-11-24：步骤驱动 —— 第 1 步「打开登录页」是主按钮；开页后它降为 ghost、
+    //   「完成登录」升为 primary。原来两个按钮权重固定，与流程顺序矛盾。
+    body: `${stepList(BROWSER_PASTE_STEPS, step)}
+      ${hasUrl
+        ? `<div class="auth-step-row auth-url-row auth-url-row--inline">
+            <code class="auth-url" title="${esc(flow.authUrl)}">${esc(flow.authUrl)}</code>
+            ${aBtn("重新打开", ACT_LOGIN_START, { anchor: "lb-start", provider, step: "oauth-start", tone: "ghost" })}
+          </div>`
+        : aBtn("打开登录页", ACT_LOGIN_START, { anchor: "lb-start", provider, step: "oauth-start", tone: "primary" })}
+      <div class="auth-step-row${hasUrl ? "" : " is-pending"}">
+        ${aInput({ id: `lb-callback-${provider}`, anchor: "lb-callback", label: "回调链接", placeholder: "粘贴地址栏整条链接（含 authCode=…）", type: "url", provider })}
+        ${aBtn("完成登录", "login-complete", { anchor: "lb-complete", provider, tone: hasUrl ? "primary" : "ghost", extra: hasUrl ? "" : "disabled aria-disabled=\"true\"" })}
+      </div>
       ${aStatus({ anchor: "lb-status" })}
       ${hintBox({ lines: [
-        "回调跳到 <code>localhost:53682</code>（<strong>打不开是正常的</strong>），把地址栏整条链接粘回来",
+        ["回调跳到 ", { code: "localhost:53682" }, "（", { b: "打不开是正常的" }, "），把地址栏整条链接粘回来"],
         "登录页可能需要有道账号；授权码一次有效，过期请重新获取",
+      ]})}`,
+  });
+}
+
+/**
+ * ⑬c capy（Capy）：浏览器登录 + 粘贴 Clerk `__client` cookie。
+ *
+ * ── 两步
+ *   ① 点「打开登录页」→ 面板新开 capy.ai/sign-in，用户用 Google/邮箱登录；
+ *   ② 登录后从 DevTools（Application → Cookies → capy.ai）复制 `__client` 的值粘回来。
+ *
+ * ── 为什么不是参考实现的「自动抓 cookie」
+ *   参考实现在**网关所在机器**弹 Chrome 并用 CDP 读 cookie；本仓网关跑在远端
+ *   服务器上，弹不出窗口给用户看。粘贴 cookie 是同一件事的手动版。
+ *
+ * ── 粘回来之后网关自动完成（用户不需要装桌面端）
+ *   校验 Clerk 会话 → 取组织 → 注册设备 → 起设备隧道 → 自举一条模板线程。
+ *   这一步可能要十几秒（注册设备 + 建隧道），按钮文案要如实说明。
+ */
+function buildCapy({ provider, flow = {} }) {
+  const name = displayName(provider);
+  const hasUrl = Boolean(flow?.authUrl);
+  const step = Number(flow?.step) || (hasUrl ? 1 : 0);
+  return loginCardShell({
+    title: `${name} · 登录`,
+    desc: "在浏览器登录 Capy，把 Clerk 的 __client cookie 粘回来",
+    kind: "login",
+    attrs: `data-cy-card`,
+    body: `${stepList(BROWSER_PASTE_STEPS, step)}
+      ${hasUrl
+        ? `<div class="auth-step-row auth-url-row auth-url-row--inline">
+            <code class="auth-url" title="${esc(flow.authUrl)}">${esc(flow.authUrl)}</code>
+            ${aBtn("重新打开", ACT_LOGIN_START, { anchor: "cy-start", provider, step: "cookie-start", tone: "ghost" })}
+          </div>`
+        : aBtn("打开登录页", ACT_LOGIN_START, { anchor: "cy-start", provider, step: "cookie-start", tone: "primary" })}
+      <div class="auth-step-row${hasUrl ? "" : " is-pending"}">
+        ${aInput({ id: `cy-cookie-${provider}`, anchor: "cy-cookie", label: "__client cookie", placeholder: "粘贴 __client 的值", type: "text", provider })}
+        ${aBtn("完成登录", "login-complete", { anchor: "cy-complete", provider, tone: hasUrl ? "primary" : "ghost", extra: hasUrl ? "" : "disabled aria-disabled=\"true\"" })}
+      </div>
+      ${aStatus({ anchor: "cy-status" })}
+      ${hintBox({ lines: [
+        ["登录后按 ", { kbd: "F12" }, " → Application → Cookies → ", { code: "https://capy.ai" }, "，找到 ", { code: "__client" }, "，复制它的", { b: "值" }],
+
+        ["只复制 ", { code: "__client" }, " 这一个就够；整段 Cookie 头粘进来也会自动识别"],
+        ["完成后网关会自动注册设备并建立隧道（约十几秒），", { b: "不需要安装 Capy 桌面端" }],
       ]})}`,
   });
 }
@@ -918,6 +980,7 @@ function aCardRoot(anchor, anchorVal) {
 
 const KIND_BY_PROVIDER = {
   lobsterai: "lobsterai",
+  capy: "capy",
   // ① OAuth 跳转 + 粘贴回调
   "codebuddy-cn": "oauth", "codebuddy-intl": "oauth",
   "codex": "oauth", "claude": "oauth", "devin": "oauth",
@@ -984,6 +1047,7 @@ const BUILDERS = {
   teleagent: buildTeleagent,
   autoclaw: buildAutoclaw,
   lobsterai: buildLobsterai,
+  capy: buildCapy,
   orcaterm: buildOrcaterm,
   kimiwork: buildKimiwork,
 };

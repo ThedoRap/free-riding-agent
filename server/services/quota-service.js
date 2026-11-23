@@ -337,8 +337,10 @@ const DAILY_QUOTA_FAMILIES = new Map([
  *   因为漏记只是少一行，而把 USD / 词元错记成积分会让整张饼图失去意义。
  *
  * ── 维护约定：新增渠道若 result.quotaUnit 不是积分，必须加到这里。
+ *   · "广告赞助"（2026-11-24）：Capy 免费模型由广告赞助，pricing 三项全 0，
+ *     上游**没有**额度接口。它没有任何「余额」可算，绝不能以积分名义进饼图。
  */
-const NON_CREDIT_UNITS = new Set(["USD", "usd", "词元", "tokens", "token", "%"]);
+const NON_CREDIT_UNITS = new Set(["USD", "usd", "词元", "tokens", "token", "%", "广告赞助"]);
 
 /**
  * 把某渠道的 quotas 归成一个统一口径的「剩余积分」，供前后端共用。
@@ -1835,6 +1837,32 @@ export async function queryAllQuotas() {
            * 传到 summary，被 NON_CREDIT_UNITS 挡下。
            */
           quotaUnit: "词元",
+        };
+      }
+      else if (base.family === "capy") {
+        /**
+         * Capy（2026-11-24）：免费模型由**广告赞助**，上游没有额度接口。
+         *
+         * ★ 不打上游、不编数字：pricing 三项全 0 正是「免费」的判据（见
+         *   gateway/capy.js::isFirstPartyModel），任何余额/百分比都是编的。
+         *   这里只回答两件用户真正关心的事：这个号现在能不能用、为什么不要额度。
+         *   · 设备隧道离线 → thread 模式派生不了子线程，请求会 503，必须显式提示
+         *   · 有多少个免费模型可用 → freeModels 在登录时落到 meta
+         */
+        const { daemonStatusOf } = await import("./capy-daemon-service.js");
+        const daemon = daemonStatusOf(account.id);
+        const online = Boolean(daemon?.online);
+        const daemonState = account.meta?.daemonState || {};
+        const freeCount = Array.isArray(account.meta?.freeModels) ? account.meta.freeModels.length : null;
+        result = {
+          plan: "Capy · 广告赞助",
+          // credits 留空：没有余额概念。summarizeQuota 见 credits 为空不会算出「余额 0」
+          credits: null,
+          quotas: {},
+          quotaUnit: "广告赞助",
+          note: online
+            ? `免费广告模型${freeCount != null ? ` ${freeCount} 个` : ""} · 不消耗额度 · 设备隧道在线`
+            : `设备隧道未连接${daemonState.lastError ? `（${daemonState.lastError}）` : ""} —— 发起对话前会自动重连；持续离线请重新登录`,
         };
       }
       else if (base.family === "opencode") {

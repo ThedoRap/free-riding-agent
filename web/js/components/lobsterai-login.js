@@ -65,7 +65,8 @@ export async function startLobsteraiLogin(onRerender, ctx) {
     state.callbackPort = Number(data?.callbackPort) || 53682;
     if (!state.flowId || !state.authUrl) throw new Error("网关没有返回登录地址");
     // 写进卡片渲染数据源，重绘后链接行才不会消失
-    patchLoginState("lobsterai", { authUrl: state.authUrl, flowId: state.flowId, status: "", message: "" });
+    // step:1 同 Capy：已开页 → 步骤条第 2 格高亮、主按钮切到「完成登录」
+    patchLoginState("lobsterai", { authUrl: state.authUrl, flowId: state.flowId, step: 1, status: "", message: "" });
     if (onRerender) onRerender();
     window.open(state.authUrl, "_blank", "noopener,noreferrer");
     toast.info("请在打开的页面完成授权，然后把地址栏链接粘回来");

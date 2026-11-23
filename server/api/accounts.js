@@ -130,6 +130,12 @@ export async function createHandler(body) {
 export async function updateHandler(params, body) {
   try {
     const record = await updateAccount(params.id, body || {});
+    // Capy：启停开关要同步到设备隧道（禁用 → 关隧道；启用 → 重连）
+    if (record?.provider === "capy" && (body?.enabled !== undefined)) {
+      void import("../services/capy-daemon-service.js")
+        .then((m) => m.syncAfterChange(params.id, { enabled: record.enabled }))
+        .catch(() => {});
+    }
     return { ok: true, data: record };
   } catch (error) {
     if (error.code === "not_found") return err(404, "not_found", "账号不存在");
@@ -141,6 +147,10 @@ export async function updateHandler(params, body) {
 export async function removeHandler(params) {
   const ok = await deleteAccount(params.id);
   if (!ok) return err(404, "not_found", "账号不存在");
+  // Capy：删账号必须关隧道，否则云端会一直看到一台「已不存在的设备」在线
+  void import("../services/capy-daemon-service.js")
+    .then((m) => m.stopForAccount(params.id))
+    .catch(() => {});
   return { status: 204, body: null };
 }
 

@@ -59,6 +59,17 @@ export const FLOW_STEPS = {
     success: "授权码已提交",
     danger: "授权码无效",
   },
+  /**
+   * 浏览器登录 + 粘贴（LobsterAI 粘回调链接 / Capy 粘 __client cookie）。
+   * ★ 2026-11-24：这两张卡此前没有步骤指示 —— 用户看到「打开登录页」大蓝条和
+   *   「完成登录」并排，不知道先后。三步：开页 → 在浏览器登录并复制 → 粘回来提交。
+   */
+  "browser-paste": {
+    steps: ["打开登录页", "在浏览器登录并复制", "粘贴并完成"],
+    pending: "等待你粘贴",
+    success: "已提交，正在校验",
+    danger: "登录失败",
+  },
   officeace: {
     steps: ["打开授权页", "获取授权 URL / 卡密", "提交完成登录"],
     pending: "等待授权 URL 或卡密",

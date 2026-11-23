@@ -213,6 +213,13 @@ export function registerApiRoutes(router) {
   router.addRoute("POST", "/api/accounts/lobsterai/complete", (p, ctx, body) =>
     remoteLoginApi.lobsteraiCompleteHandler(p, ctx, body)
   );
+  // Capy（capy.ai）：浏览器登录后粘贴 Clerk __client cookie；网关自动注册设备并起隧道
+  router.addRoute("POST", "/api/accounts/capy/start", (p, ctx, body) =>
+    remoteLoginApi.capyStartHandler(p, ctx, body)
+  );
+  router.addRoute("POST", "/api/accounts/capy/complete", (p, ctx, body) =>
+    remoteLoginApi.capyCompleteHandler(p, ctx, body)
+  );
   // CPA 六渠道登录（codex/claude/devin 粘贴式；grok/kimi/muse 设备码）
   router.addRoute("POST", "/api/accounts/cpa/start", (p, ctx, body) =>
     remoteLoginApi.cpaStartHandler(p, ctx, body)
@@ -730,6 +737,11 @@ export function createHttpServer({ port, host }) {
   startTaskScheduler();
   startAccountMaintenance();
   restoreManagedMihomo();
+  // Capy 设备守护进程：对已启用的 capy 账号拉起隧道（后台跑，不阻塞启动；
+  // 某个账号失败只记到它的 meta.daemonState，不影响其它账号与整个网关）。
+  void import("./services/capy-daemon-service.js").then((m) => m.startAll()).catch((err) => {
+    logWarn("capy", `启动时拉起 Capy 设备守护进程失败：${err?.message || err}`);
+  });
   // 把历史的单文件调用日志拆成按天分片（幂等，只在旧文件存在时动一次）。
   // 不迁移也能查（读侧兼容旧文件），但保留期清理对旧文件必须「整文件重写」，
   // 拆分后才是「删几个小文件」。后台跑，不阻塞启动。

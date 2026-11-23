@@ -68,6 +68,8 @@ import { devin } from "./providers/devin.js";
 import { ollama } from "./providers/ollama.js";
 // ★ 2026-11-22：LobsterAI（有道龙虾）。账号渠道，走 portal 登录 + authCode 换 token。
 import { lobsterai } from "./providers/lobsterai.js";
+// ★ 2026-11-24：Capy（capy.ai）。账号渠道，粘贴 Clerk __client cookie；agent 线程协议。
+import { capy } from "./providers/capy.js";
 
 export const PROVIDERS = {
   "codebuddy-cn": codebuddyCn,
@@ -118,6 +120,7 @@ export const PROVIDERS = {
   devin,
   ollama,
   lobsterai,
+  capy,
 };
 
 export function getProvider(id) {

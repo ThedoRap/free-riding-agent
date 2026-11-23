@@ -177,8 +177,11 @@ const reloginMarks = new Map(); // provider → { accountId, at }
  * 这些渠道的 accessToken 是一整条 Cookie 串（含 sessionid / BDUSS 等），
  * 长度上限必须远高于普通 Bearer token 的 4096 —— 百度与豆包的 Cookie
  * 带上埋点字段动辄数 KB，卡 4096 会让合法账号被拒收。
+ *
+ * ★ capy 存的不是 Cookie 串而是 Clerk 的 `__client` JWT（单个值）—— 但它是
+ *   三段式 JWT，含会话元数据时同样会超过 4096，所以一并放宽。
  */
-const cookieChannelProviders = new Set(["dumate", "kuku", "doubao-work"]);
+const cookieChannelProviders = new Set(["dumate", "kuku", "doubao-work", "capy"]);
 
 export function setReloginMark(provider, accountId) {
   reloginMarks.set(String(provider), { accountId: String(accountId), at: Date.now() });

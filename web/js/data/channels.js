@@ -99,6 +99,8 @@ export const PROVIDERS = [
   { family: "opendesign", familyLabel: "OpenDesign", provider: "opendesign", label: "Cloud" },
   // ★ 2026-11-22：LobsterAI（有道龙虾）—— 账号渠道，走 portal 登录
   { family: "lobsterai", familyLabel: "LobsterAI（有道）", provider: "lobsterai", label: "有道" },
+  // ★ 2026-11-24：Capy（capy.ai）—— 账号渠道，粘贴 Clerk __client cookie；广告赞助免费模型。
+  { family: "capy", familyLabel: "Capy", provider: "capy", label: "广告赞助" },
   { family: "commandcode", familyLabel: "Command Code", provider: "commandcode", label: "Command Code" },
   { family: "custom", familyLabel: "自定义渠道", provider: "custom", label: "Custom" },
 ];

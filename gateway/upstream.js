@@ -31,6 +31,7 @@ import { logError, logInfo, logWarn } from "./logbuf.js";
 import { callCatpawChat } from "./catpaw.js";
 import { callXiaohuanxiongChat } from "./xiaohuanxiong.js";
 import { callLobsteraiChat, refreshLobsteraiToken } from "./lobsterai.js";
+import { callCapyChat } from "./capy-chat.js";
 import { callTraeChat, wrapTraeResponse } from "./trae.js";
 import { wrapOpenDesignResponse } from "./opendesign-stream.js";
 import { callQoderChat } from "./qoder.js";
@@ -723,6 +724,13 @@ async function callSpecialProvider({ provider, token, refreshToken, account, bod
     // meta 用来带版本号（客户端身份的一部分），缺省时通道内部自己去拉。
     return callLobsteraiChat({ token, bodyBuffer, modelId, account, fetchFn: directFetch });
   }
+  if (provider.id === "capy") {
+    // Capy（capy.ai）：不是 chat 接口，是 agent 线程协议 —— 一条请求 = 派生子线程 +
+    // 轮询事件 + 删线程，通道内部已翻成 OpenAI 响应（流式/非流式都处理）。
+    // token 是 Clerk 的 __client cookie；meta 带 orgId（路由必需）。
+    // 出网走 directFetch：自动吃登录/上游两个中继作用域（capy.ai 是境外站）。
+    return callCapyChat({ cookie: token, bodyBuffer, modelId, meta: account.meta || {}, fetchFn: directFetch });
+  }
   if (provider.id === "trae" || provider.id === "trae-intl") {
     // 区域端点由 providerId 决定（trae → CN，trae-intl → 国际）
     const res = await callTraeChat({ token, meta: account.meta || {}, bodyBuffer, modelId, providerId: provider.id });
@@ -1210,6 +1218,34 @@ export async function callChatUpstream(opts) {
       // 软提示：旧版中继没有 x-relay-error 头，只能靠文案猜。仅记日志，不影响分流。
       if (specialRelay && isLikelyOldRelayRejection(specialRelay, special.status, message)) {
         logWarn("relay", `响应疑似来自旧版中继（无 x-relay-error 头）：${specialRelay.id || specialRelay.url}，如报 invalid target 请重新部署该中继`);
+      }
+      /**
+       * ★ 2026-11-23：渠道声明「要求人工验证，换号也没用」时直接抛出，不再换号。
+       *
+       * ── 为什么必须单独立一条分支
+       *   下面 429 分支只做 `setCooldown(account.id, …)` 再 `continue` ——
+       *   也就是**冷却这一个号，接着换下一个号重试**（MAX_ATTEMPTS=4）。
+       *   而豆包的风控验证码是**出口级**限制：换号 → 同一出口 IP 再撞一次 →
+       *   风控加深。参考实现对此的原话是「要求人工验证时，换账号或重试都不会变好，
+       *   反而每次重试都在加深风控」，它用 `X-Magpie-Refused` 头让宿主直接失败。
+       *
+       *   本仓没有那套宿主语义，改由**渠道自己**用 `x-refused` 表态，
+       *   这里识别到就抛 UpstreamError —— 与上面「中继拒绝目标」同一种处置：
+       *   重试没有意义的事，就只失败一次。
+       *
+       * ── 为什么渠道侧不用 403
+       *   403 在本仓是「换号」语义（见下方分支），用 403 表达「别换号」会正好
+       *   触发要避免的行为。渠道侧发 429 + retry-after 负责单号冷却，
+       *   请求级终止由这条负责。
+       */
+      const refused = special.headers.get?.("x-refused");
+      if (refused) {
+        logWarn("gateway", `渠道声明拒绝重试（${refused}），停止换号：${message.slice(0, 140)}`);
+        throw new UpstreamError(
+          special.status === 429 ? 429 : 403,
+          "upstream_refused",
+          message || "上游要求人工验证，重试与换号均无效",
+        );
       }
       if (special.status === 401) {
         lastError = await handleUnrecoverable401(account, hasCredential, opts, {
