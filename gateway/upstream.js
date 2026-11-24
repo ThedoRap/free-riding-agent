@@ -210,6 +210,58 @@ function accountPersistCooling(account) {
 }
 
 /**
+ * 「无号可跳」账本：accountId → 该账号失败后**是否还有别的号能接**。
+ *
+ * ── 为什么需要（2026-11-24 用户反馈）──────────────────────
+ * 用户原话：「只有一个号的时候重试也总这个号啊 而不是跳过」。
+ * 冷却（cooldown）的唯一收益是**把请求让给同渠道的另一个账号**。
+ * 一个渠道只有一个可用账号时，把它冷却 60 秒等于让这个模型整体停摆：
+ * 期间所有请求秒返 503「暂无可用账号」，而实际上那个号可能早就恢复了。
+ *
+ * ★ 口径是「**此刻**还有没有别的可用号」，不是「账号总数」（2026-11-24 审查 P2）：
+ *   渠道有 3 个号、2 个已在冷却或额度死 → 仅剩 1 个能接。此时冷却这最后一个，
+ *   模型照样停摆 —— 与用户投诉同构。所以计数要剔除：
+ *   · 冷却中的号（isCooling / 落盘 cooldownUntil）
+ *   · 额度已明确耗尽的号（isAccountQuotaExhausted）
+ *   · 停用 / 凭据失效
+ *   只剩它自己一个「此刻能接」的号 → 不设短冷却。
+ *
+ * 所以冷却的**设置**处分流（见 setCooldown），而不是在候选过滤处逐个打补丁 —
+ * 过滤点有直连/分组/自定义/专用通道多套，漏一处就复发。
+ */
+let noAlternateAccountIds = null;
+
+function refreshSoloChannelAccounts(accounts) {
+  if (!Array.isArray(accounts)) return;
+  const available = (a) =>
+    a &&
+    a.id &&
+    a.enabled !== false &&
+    a.status !== "credential_invalid" &&
+    !isCooling(a.id) &&
+    !accountPersistCooling(a) &&
+    !isAccountQuotaExhausted(a);
+  const counts = new Map();
+  for (const account of accounts) {
+    if (!available(account)) continue;
+    counts.set(account.provider, (counts.get(account.provider) || 0) + 1);
+  }
+  const next = new Set();
+  for (const account of accounts) {
+    if (!account?.id || account.enabled === false || account.status === "credential_invalid") continue;
+    // 「此刻能接的号」里只剩它自己（或在更差的情况下一个都没有）→ 没有别的号可跳。
+    // 已冷却/额度死的号本身也算「无号可跳」：它若再次失败，仍然没得换。
+    const nowAvailable = available(account);
+    if (!nowAvailable || counts.get(account.provider) === 1) next.add(account.id);
+  }
+  noAlternateAccountIds = next;
+}
+
+function isSoloChannelAccount(accountId) {
+  return Boolean(noAlternateAccountIds?.has(accountId));
+}
+
+/**
  * 候选池过滤：把**额度已明确耗尽**的账号剔出本轮可用池（严格剔除，无回退）。
  *
  * ── 为什么必须有（2026-11-14 线上）────────────────────────────
@@ -265,12 +317,60 @@ function persistCooldown(accountId, untilMs) {
   }
 }
 
-function setCooldown(accountId, ms) {
-  if (ms > 0) {
-    const until = Date.now() + ms;
-    cooldowns.set(accountId, until);
-    if (ms >= PERSIST_COOLDOWN_MIN_MS) persistCooldown(accountId, until);
+/**
+ * 单号渠道的**连败退避**（2026-11-24 审查 P1）。
+ *
+ * ── 为什么不能完全取消冷却 ────────────────────────────────
+ * 单号渠道不设短冷却后，上游持续 529/挂死时每个请求都会真打一次上游：
+ * 若上游是快速 529，只是白打一次；若上游**挂死**，每个请求都会阻塞到
+ * FIRST_BYTE_TIMEOUT（120s）才失败 —— 客户端从「秒返 503」退化成
+ * 「等满超时」。这比停摆更糟，且对上游是持续加压。
+ *
+ * ── 折中 ────────────────────────────────────────────────
+ * 第一次失败仍然不冷却（用户要的语义：唯一账号立刻可重试）；
+ * **同一账号连续失败达到阈值**才短冷却一次做退避，成功即清零。
+ * 这样「偶发 529 一次就好」不再停摆，而「上游真的挂了」也不会被
+ * 每请求重打一遍。
+ *
+ * 阈值取 3：一次失败可能是抖动，连续 3 次说明上游确实不可用。
+ * 退避时长复用调用方给的 ms（通常 60s；带 retry-after 时用上游信号）。
+ */
+const SOLO_FAILURE_BACKOFF_THRESHOLD = 3;
+const soloFailureStreak = new Map();
+
+/** 成功响应后清零连败计数（与 cooldowns.delete 同位置调用）。 */
+function clearSoloFailureStreak(accountId) {
+  soloFailureStreak.delete(accountId);
+}
+
+/** 单号账号失败一次：返回 true 表示已达阈值、应当真的冷却退避。 */
+function noteSoloFailure(accountId) {
+  const next = (soloFailureStreak.get(accountId) || 0) + 1;
+  if (next < SOLO_FAILURE_BACKOFF_THRESHOLD) {
+    soloFailureStreak.set(accountId, next);
+    return false;
   }
+  soloFailureStreak.delete(accountId);
+  return true;
+}
+
+function setCooldown(accountId, ms) {
+  if (ms <= 0) return;
+  // ── 单号渠道不冷却（2026-11-24 用户反馈）──────────────────
+  // 「只有一个号的时候重试也总这个号啊 而不是跳过」—— 冷却的唯一收益是
+  // 把请求让给同渠道的另一个账号。渠道只有一个可用账号时没有「另一个号」，
+  // 冷却只会让该模型整体停摆（glm-5.4 实测：529 一次 → 60s 内所有请求秒返
+  // 503）。所以在**设置**处拦截，覆盖直连/分组/自定义/专用通道全部路径。
+  // 额度级长冷却（402/日额度）例外：那是「明确耗尽」，重启后仍需靠落盘
+  // meta.cooldownUntil 拦住死号重撞，故仍照常记录。
+  // 连败退避：连续失败达阈值的仍需冷却一次，防止上游挂死时每请求阻塞到超时。
+  if (ms < PERSIST_COOLDOWN_MIN_MS && isSoloChannelAccount(accountId) && !noteSoloFailure(accountId)) {
+    logInfo("gateway", `单号渠道不冷却：${String(accountId).slice(0, 12)}（该渠道无别的号可跳，冷却只会让模型停摆）`);
+    return;
+  }
+  const until = Date.now() + ms;
+  cooldowns.set(accountId, until);
+  if (ms >= PERSIST_COOLDOWN_MIN_MS) persistCooldown(accountId, until);
 }
 
 /** 成功响应后清掉残留的落盘冷却（额度提前恢复/人工处理后，不必等时间戳自然过期）。 */
@@ -846,6 +946,10 @@ export async function callChatUpstream(opts) {
       : null
   );
 
+  // 单号渠道账本：供 setCooldown 判断「冷却这个号有没有别的号可跳」。
+  // 三路入口都从这里过，刷新一次覆盖全部。
+  refreshSoloChannelAccounts(accounts);
+
   const group = await findGroup(inboundModel);
   if (group) return callGroupUpstream(opts, group);
 
@@ -884,6 +988,9 @@ export async function callChatUpstream(opts) {
   // 400 确定性失败（同 body 同账号必现）：不进全局冷却，仅本请求内跳过已试账号，
   // 避免单个坏请求把整渠道打入冷却、放大成其他会话 503。
   const tried400 = new Set();
+  // 「本请求已试过的账号」：单号渠道不再设冷却（见 setCooldown），若不记这个，
+  // for 循环每轮都会重新把同一个号算进 available，对同一个 529 反复重试 MAX_ATTEMPTS 次。
+  const triedThisRequest = new Set();
   // 「参数修复重试已用过」：max_tokens 超限 / reasoning_effort 非法这类确定性 400，
   // 按上游给的界改写参数后同账号原地重发一次；每请求最多一次，防重试风暴。
   let paramFixTried = false;
@@ -900,10 +1007,12 @@ export async function callChatUpstream(opts) {
         modelInfo.providerIds.includes(a.provider) &&
         !isCooling(a.id) &&
         !accountPersistCooling(a) &&
-        !tried400.has(a.id)
+        !tried400.has(a.id) &&
+        !triedThisRequest.has(a.id)
     ));
     if (available.length === 0) {
       if (tried400.size > 0 && lastError) throw lastError; // 全部账号 400：透传真实报文
+      if (triedThisRequest.size > 0 && lastError) throw lastError; // 已试过的号全失败：透传真实错误
       // 额度耗尽的账号已被 excludeQuotaDead 剔出池子，所以走到这里意味着
       // 「剩下的全在冷却」或「活号本来就没有」—— 消息把两种原因都说全。
       throw new UpstreamError(503, "no_available_account", "该模型暂无可用账号（额度耗尽或冷却中）");
@@ -978,6 +1087,8 @@ export async function callChatUpstream(opts) {
       throw new UpstreamError(503, "no_available_account", "该模型暂无可用账号");
     }
     const { account, accessToken, refreshToken: rt, needsRefresh } = picked;
+    // 记「本请求已试」：单号渠道不设冷却时，防止 for 循环对同一个号反复重试
+    triedThisRequest.add(account.id);
 
     /**
      * 记录一次失败，并把「是哪个账号/渠道」写进错误对象（2026-11-05）。
@@ -1103,6 +1214,7 @@ export async function callChatUpstream(opts) {
           }),
           { relayId: catpawRelay?.id || null, provider: "catpaw" },
         );
+        clearSoloFailureStreak(account.id);
         return { upstreamResponse, account, modelInfo, provider, relay: catpawRelay };
       } catch (err) {
         if (catpawAbort.signal.aborted) {
@@ -1197,6 +1309,7 @@ export async function callChatUpstream(opts) {
         const upstreamResponse = provider.id === "kimiwork"
           ? normalizeAnthropicUpstream(special, modelInfo.modelId)
           : special;
+        clearSoloFailureStreak(account.id);
         return { upstreamResponse, account, modelInfo, provider, relay: specialRelay };
       }
       // 上游任何报错都换号/换渠道：先读错误文案，已知账号级失败按冷却语义处理，
@@ -1573,6 +1686,7 @@ export async function callChatUpstream(opts) {
     }
 
     cooldowns.delete(account.id);
+    clearSoloFailureStreak(account.id);
     await clearPersistedCooldown(account, opts);
     logInfo("gateway", "上游调用完成", {
       provider: account.provider,
@@ -1787,11 +1901,19 @@ async function callGroupUpstream(opts, group) {
   const queue = ordered
     .filter((candidate) => !isCooling(candidate.account.id) && !accountPersistCooling(candidate.account))
     .slice(0, MAX_ATTEMPTS);
+  // 「本请求已试过的账号」（2026-11-24 审查 P2）：同一账号可能重复入队——
+  // 两个 member 同 provider 但不同 model（去重键 id::model）、或 expiryPriority
+  // 关闭时同 provider+model 的两个 member。单号渠道不再设冷却后，mid-loop 的
+  // isCooling 跳过对它们失效，最坏被真打 MAX_ATTEMPTS 次（4 次）。
+  // 自定义渠道用伪造 id（custom:ch-xxx），同样适用。
+  const triedAccounts = new Set();
   let attempts = 0;
   for (const candidate of queue) {
     if (isCooling(candidate.account.id) || accountPersistCooling(candidate.account)) continue;
+    if (triedAccounts.has(candidate.account.id)) continue;
     if (attempts >= MAX_ATTEMPTS) break;
     attempts += 1;
+    triedAccounts.add(candidate.account.id);
     const { account, accessToken, refreshToken: rt, needsRefresh, member, index, customChannel } = candidate;
 
     /**
@@ -2419,6 +2541,7 @@ async function callGroupUpstream(opts, group) {
     }
 
     cooldowns.delete(account.id);
+    clearSoloFailureStreak(account.id);
     if (bindKey) {
       sessions.set(bindKey, { accountId: account.id, memberIndex: index, untilMs: Date.now() + SESSION_TTL_MS });
     }
