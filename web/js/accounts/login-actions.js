@@ -638,21 +638,55 @@ export async function startDoubaoWorkQr() {
   }
 }
 
+/**
+ * 「发送验证码」in-flight 守卫（2026-11-24）。
+ * 人机校验要等用户拖滑块（最长 3 分钟），期间「重新发送验证码」按钮仍可点 ——
+ * 连点会起第二个 verify()：桥内部只有一个 waiter，后者会顶掉前者，
+ * 第一次的 Promise 永远不 resolve（挂到超时），而发码请求可能发两次。
+ */
+let kimiworkSending = false;
+
 export async function sendKimiworkSms(ctx) {
+  if (kimiworkSending) return { ok: false };
   const dom = ctx.dom;
   const card = dom.get("[data-provider=\"kimiwork\"]");
   const phone = dom.value(dom.get("#kimiwork-phone", card)).trim();
   if (!phone) { toast.error("请输入手机号"); return { ok: false }; }
+  kimiworkSending = true;
   try {
-    await apiPost("/api/accounts/kimiwork/sms/send", { phone, relayId: currentLoginRelayId() });
+    /**
+     * ★ 2026-11-24：接回易盾校验（原样自 940ade4 的旧实现）。
+     *   C3 迁移删旧 accounts.js 时把桥弄丢了 —— 这里只剩 { phone } 一个字段，
+     *   validate 永远为空，上游恒回 20101 REASON_ACCOUNT_CAPTCHA_VERIFY_FAILED。
+     *   流程：先过人机校验（无感直过；被风控时滑块就地弹出），拿到 validate 再发码。
+     *   校验失败/超时 → 直接返回，不发请求（发了也只会被上游拒，还白耗一次发码额度）。
+     */
+    setLogin("kimiwork", { mode: "sms", status: "pending", message: "正在通过人机校验（被风控时会弹滑块）…", flowId: null });
+    const { ensureKimiworkCaptcha, KIMIWORK_CAPTCHA_ID } = await import("../components/kimiwork-captcha.js");
+    const captcha = await ensureKimiworkCaptcha();
+    const v = await captcha.verify((msg) => {
+      setLogin("kimiwork", { mode: "sms", status: "pending", message: msg, flowId: null });
+    });
+    if (!v.ok) {
+      setLogin("kimiwork", { mode: "sms", status: "failed", message: v.message });
+      toast.error(v.message || "人机校验未通过");
+      return { ok: false };
+    }
+    await apiPost("/api/accounts/kimiwork/sms/send", {
+      phone,
+      captcha: { captcha_id: KIMIWORK_CAPTCHA_ID, validate: v.validate, gen_time: v.genTime },
+      relayId: currentLoginRelayId(),
+    });
     // sent: true → buildKimiwork 把「验证并登录」升为主按钮、「重新发送」降为次（同 loomy）
-    setLogin("kimiwork", { mode: "sms", status: "pending", message: "验证码已发送", phone, sent: true });
+    setLogin("kimiwork", { mode: "sms", status: "pending", message: "验证码已发送，请填写后登录", phone, sent: true });
     toast.success("验证码已发送");
     return { ok: true };
   } catch (err) {
     setLogin("kimiwork", { mode: "sms", status: "failed", message: errorMessage(err) });
     toast.error(errorMessage(err));
     return { ok: false };
+  } finally {
+    kimiworkSending = false;
   }
 }
 

@@ -27,9 +27,10 @@
  *     （卡内 ghost 认不出是按钮 / 卡头被 space-between 顶到两端 / 标题描述被默认 margin 撑开）。
  */
 
-import { readFileSync } from "node:fs";
+import { readFileSync, existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
+import { stripComments } from "./lib/regression-lib.mjs";
 
 import { loginCardFor, allLoginProviders, cardKindOf } from "../web/js/ui/auth-builders.js";
 import { providerMeta, API_KEY_ONLY, CUSTOM_FAMILIES } from "../web/js/data/channels.js";
@@ -583,6 +584,61 @@ try {
   }
 } catch (err) {
   warn("(catalog)", "⑪ 目录属性", `catalogHtml 渲染失败：${err?.message || err}`);
+}
+
+// ════════════════════════════════════════════════════════════
+// ⑫ KimiWork 发码必须带易盾 validate（渠道契约）
+//    背景（2026-11-24 用户实测 REASON_ACCOUNT_CAPTCHA_VERIFY_FAILED）：
+//    SendVerifyCode 必带 captcha.validate，validate 只能由面板内嵌的易盾 SDK 产出。
+//    C3 迁移删旧 accounts.js 时把「桥」（shim + ensureKimiworkCaptcha + verify）
+//    一起删了 —— 后端 kimiworkSendSms(phone, cc, captcha)、透明代理、loader、
+//    路由全都在，唯独 sendKimiworkSms 只发 { phone }。短信登录从此 100% 失败，
+//    而所有护栏全绿（每一段代码各自都对，只是没连起来）。
+//    判据：login-actions 的 sendKimiworkSms 函数体里必须同时出现
+//      ① 对 kimiwork-captcha 组件的 import（桥的来源）
+//      ② verify( 调用（显式触发，bind 模式自动触发不生效）
+//      ③ 发码请求体里带 captcha 字段
+//    且桥文件必须存在并导出 ensureKimiworkCaptcha。
+// ════════════════════════════════════════════════════════════
+{
+  const fnBody = (src, name) => {
+    const re = new RegExp(`export\\s+async\\s+function\\s+${name}\\s*\\(`);
+    const m = re.exec(src);
+    if (!m) return "";
+    const start = src.indexOf("{", m.index);
+    let depth = 0;
+    for (let i = start; i < src.length; i += 1) {
+      if (src[i] === "{") depth += 1;
+      else if (src[i] === "}" && (depth -= 1) === 0) return src.slice(start, i + 1);
+    }
+    return "";
+  };
+  // 只在代码态匹配（注释里也提到了 verify / captcha，不剥会假通过）
+  const send = stripComments(fnBody(ACTIONS_SRC, "sendKimiworkSms"));
+  const bridgePath = join(ROOT, "web/js/components/kimiwork-captcha.js");
+  // ★ 桥文件也必须剥注释：它的 JSDoc 里恰好提到了 `mode:"bind"`、
+  //   `XMLHttpRequest.prototype.open`、`window.fetch` 等关键词 —— 不剥的话
+  //   把实现全删、只留注释也能假通过（与 ⑩ 同一类坑）。
+  const bridgeSrc = existsSync(bridgePath) ? stripComments(readFileSync(bridgePath, "utf8")) : "";
+  const checks = [
+    ["桥文件存在", existsSync(bridgePath)],
+    ["桥导出 ensureKimiworkCaptcha", /export\s+function\s+ensureKimiworkCaptcha\b/.test(bridgeSrc)],
+    ["桥带网络 shim（script.src / XHR.open / fetch）", /HTMLScriptElement\.prototype,\s*"src"/.test(bridgeSrc) && /XMLHttpRequest\.prototype\.open/.test(bridgeSrc) && /window\.fetch\s*=/.test(bridgeSrc)],
+    ["桥用 mode:bind（verify() 只在 bind 下可调）", /mode:\s*"bind"/.test(bridgeSrc)],
+    ["sendKimiworkSms 引入桥", /kimiwork-captcha\.js/.test(send)],
+    ["sendKimiworkSms 显式调 verify()", /\.verify\(/.test(send)],
+    ["发码请求体带 captcha", /captcha:\s*\{/.test(send)],
+    // 关弹层清理（2026-11-24 审查 B6）：校验到一半关弹层，滑块挂在 body 上不跟着消失、
+    // 挂起的 verify() 不返回 → 重开弹层再点发码静默无响应。这条接线也要钉住。
+    ["桥导出 abortKimiworkCaptcha", /export\s+function\s+abortKimiworkCaptcha\b/.test(bridgeSrc)],
+    ["stopActiveLogin 调 abortKimiworkCaptcha", /abortKimiworkCaptcha\(\)/.test(stripComments(WIRE_SRC))],
+  ];
+  const bad = checks.filter(([, ok]) => !ok).map(([n]) => n);
+  if (bad.length === 0) {
+    console.log(`⑫ KimiWork 易盾契约：${checks.length} 项全部成立（桥在、verify 显式触发、请求带 validate）`);
+  } else {
+    fail("kimiwork", "⑫ 易盾契约", `缺 ${bad.length} 项：${bad.join(" · ")} —— 短信登录会恒回 20101 REASON_ACCOUNT_CAPTCHA_VERIFY_FAILED`);
+  }
 }
 
 // ════════════════════════════════════════════════════════════

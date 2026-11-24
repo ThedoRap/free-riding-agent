@@ -39,6 +39,9 @@ import { currentLoginRelayId, IMPORT_RELAY_SELECT_ID } from "../components/login
 // 静态 import 而不是靠函数内的动态 mod —— 动态 import 的 mod 只在 dispatch 内可见
 import { stopMonkeycodeWechat } from "../components/monkeycode-login.js";
 import { stopBaiduQr } from "../components/baidu-qr.js";
+// 静态 import 与上面两家同款：桥模块求值零副作用（shim / DOM 都在 ensureKimiworkCaptcha()
+// 调用后才创建），其它渠道不付任何代价。abortKimiworkCaptcha 在桥未初始化时是 no-op。
+import { abortKimiworkCaptcha } from "../components/kimiwork-captcha.js";
 
 // 7 个有真实流程的 provider 的流程函数（动态 import 避免循环依赖）
 const FLOW_MODULES = {
@@ -139,7 +142,16 @@ let listRefresh = null;
  *   这里一次全叫上，调用方（关闭弹层 / 切 provider / 返回目录）不用记谁是谁。
  */
 function stopActiveLogin() {
+  // ★ KimiWork 易盾（2026-11-24 审查 B6）：校验到一半关弹层，滑块挂在 body 上
+  //   不会跟着消失，挂起的 verify() 也要了结（否则重开弹层再点发码静默无响应）。
+  //   放在 provider 早退**之前**：滑块在 document.body 上，与当前 provider 无关。
+  //   桥没加载过时是 no-op。
+  try { abortKimiworkCaptcha(); } catch { /* 未加载，无需清理 */ }
   const provider = modalState.provider;
+  // ★ 这行早退必须保留（2026-11-24 复审抓到）：我上一版把它删了，
+  //   于是 provider 为空时 stopBaiduQr(undefined) 从 no-op 变成「停掉全部 baidu flow」
+  //   （baidu-qr.js:33 的 `provider ? [provider] : [...flows.keys()]`）——
+  //   一个未申报的语义反转。三个 stop 都以 provider 为键，没键就不该跑。
   if (!provider) return;
   try { stopProviderLogin(provider); } catch { /* 未接管该 provider，忽略 */ }
   try { stopMonkeycodeWechat(); } catch { /* 组件未初始化，忽略 */ }
