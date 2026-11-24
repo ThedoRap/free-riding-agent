@@ -1688,7 +1688,38 @@ async function callGroupUpstream(opts, group) {
     }
   }
   if (candidates.length === 0) {
-    throw new UpstreamError(503, "no_available_account", `分组 ${group.name} 暂无可用账号（可能正在冷却）`);
+    // 单渠道分组（成员全部来自同一个 provider）直接点名渠道，报错口径与直连一致：
+    // 「只有一个渠道的分组」本质就是给直连模型起别名，此时用户该看到
+    // 「是哪个渠道、为什么不可用」，而不是一句笼统的「分组暂无可用账号」。
+    const memberProviders = [...new Set(group.members.map((m) => m.provider))];
+    const diagnose = (message) => withUpstreamContext(
+      new UpstreamError(503, "no_available_account", message),
+      {
+        groupName: group.name,
+        provider: memberProviders.length === 1 ? memberProviders[0] : null,
+        model: group.members[0]?.model || null,
+      },
+    );
+    if (memberProviders.length === 1) {
+      const solo = memberProviders[0];
+      if (String(solo).startsWith("ch-")) {
+        // 自定义渠道成员没有账号记录（见上方候选循环）：候选为空的真实原因
+        // 只能是「渠道不存在 / 已停用 / 模型不在渠道列表」，不能套账号口径。
+        const channel = customChannels.find((c) => c.id === solo);
+        if (!channel) throw diagnose(`自定义渠道 ${solo} 不存在（可能已删除）`);
+        if (channel.enabled === false) throw diagnose(`自定义渠道 ${channel.name || solo} 已停用`);
+        throw diagnose(`自定义渠道 ${channel.name || solo} 不含模型 ${group.members[0]?.model || ""}`);
+      }
+      const providerAccounts = accounts.filter((a) => a.provider === solo && a.enabled !== false);
+      if (providerAccounts.length === 0) {
+        // 启用账号一个都没有：只能是「账号不存在或被手动停用」——
+        // 额度耗尽/冷却的账号 enabled !== false，仍计入 providerAccounts 落到下面分支。
+        throw diagnose(`渠道 ${solo} 暂无启用账号（账号不存在或已停用）`);
+      }
+      // 有启用账号但全被剔出候选池：冷却 / 凭据失效 / 额度耗尽（excludeQuotaDead）。
+      throw diagnose(`渠道 ${solo} 暂无可用账号（冷却/凭据失效/额度耗尽）`);
+    }
+    throw diagnose(`分组 ${group.name} 暂无可用账号（可能正在冷却）`);
   }
 
   // 「该账号已因 401 强制续期重试过」：每个账号每请求最多续期重试一次，
@@ -2417,7 +2448,26 @@ async function callGroupUpstream(opts, group) {
     };
   }
 
-  throw lastError || new UpstreamError(503, "no_available_account", `分组 ${group.name} 暂无可用成员`);
+  // 兜底（循环零次或全部成员失败后 lastError 仍为空）：落盘冷却的账号会进
+  // 候选构建（1690 分支只过滤内存冷却），到循环里才被 accountPersistCooling
+  // 跳过 —— 全跳完时 lastError 为 null 落到这里，此前是裸 throw「暂无可用成员」，
+  // 单渠道分组同样该点名渠道（2026-11-24 线上受控实验实测该路径 2ms 出旧文案）。
+  if (!lastError) {
+    const memberProviders = [...new Set(group.members.map((m) => m.provider))];
+    if (memberProviders.length === 1) {
+      const solo = memberProviders[0];
+      lastError = withUpstreamContext(
+        new UpstreamError(503, "no_available_account", `渠道 ${solo} 暂无可用账号（冷却/凭据失效/额度耗尽）`),
+        { groupName: group.name, provider: solo, model: group.members[0]?.model || null },
+      );
+    } else {
+      lastError = withUpstreamContext(
+        new UpstreamError(503, "no_available_account", `分组 ${group.name} 暂无可用成员`),
+        { groupName: group.name, model: group.members[0]?.model || null },
+      );
+    }
+  }
+  throw lastError;
 }
 
 /** 自定义接口渠道：任意 OpenAI / Anthropic 兼容第三方网关。
