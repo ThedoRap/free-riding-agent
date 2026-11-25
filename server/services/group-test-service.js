@@ -3,6 +3,7 @@ import { callChatUpstream } from "../../gateway/upstream.js";
 import { readConfig } from "../../config/settings-store.js";
 import { readCustomChannels } from "../../store/custom-channels-store.js";
 import { resolveRelay } from "../../relays/registry.js";
+import { resolveModel } from "../../models/catalog.js";
 
 /**
  * 分组连通性测试：对每个成员渠道发一次最小请求（max_tokens=1），
@@ -132,7 +133,7 @@ async function directFetchForTest(url, init) {
   return directFetch(url, { ...init, signal: AbortSignal.timeout(MEMBER_TIMEOUT_MS) });
 }
 
-async function testMember(member, index, accounts, relay, customChannels) {
+async function testMember(member, index, group, accounts, relay, customChannels) {
   const startedAt = Date.now();
   const base = {
     order: index,
@@ -155,18 +156,45 @@ async function testMember(member, index, accounts, relay, customChannels) {
       error: "该渠道没有账号",
     };
   }
+  /**
+   * ── 成员模型不在目录里时，必须走**分组路径**（2026-11-25 修）
+   *
+   * 直连路径用 resolveModel(`${provider}/${model}`) 查**当前生效的目录**（静态目录
+   * + 面板「获取模型」后的动态替换：model-refresh-service 拉上游列表后由
+   * models/catalog.js::applyDynamicProviderModels **整表替换**该渠道的内置模型表）。
+   * 所以「内置表里能解析」不代表线上能解析 —— 上游列表里没有的 id 刷新后就查不到。
+   * 真实分组请求根本不查目录（callGroupUpstream 直接用 member.provider + member.model）。
+   * 于是「模型 id 不在（生效）目录、但上游实际可用」的成员（线上实测 LongCat-2.0 /
+   * hy3）点连通性测试会误报「模型不存在或同名模型分布在多个渠道」，
+   * 而用分组名发真实请求是通的 —— 测试与真实链路用两套判据，结论必然分叉。
+   *
+   * 修法：目录解析不了就给一个临时分组对象（id 固定，避免和真实分组混淆），
+   * 走与真实分组完全相同的候选与出站路径；能解析的成员保持直连路径不变。
+   */
+  const modelInCatalog = Boolean(resolveModel(`${member.provider}/${member.model}`));
+  const bodyBuffer = Buffer.from(
+    JSON.stringify({
+      model: member.model,
+      messages: [{ role: "user", content: "ping" }],
+      max_tokens: 1,
+      stream: false,
+    })
+  );
+  const groupOverride = modelInCatalog
+    ? undefined
+    : {
+        id: "__connectivity_test__",
+        name: member.model,
+        members: [{ provider: member.provider, model: member.model, weight: member.weight ?? 1 }],
+        strategy: group?.strategy || "sticky",
+        expiryPriority: group?.expiryPriority !== false,
+      };
   try {
     const result = await withTimeout(
       callChatUpstream({
-        bodyBuffer: Buffer.from(
-          JSON.stringify({
-            model: member.model,
-            messages: [{ role: "user", content: "ping" }],
-            max_tokens: 1,
-            stream: false,
-          })
-        ),
-        inboundModel: `${member.provider}/${member.model}`,
+        bodyBuffer,
+        inboundModel: modelInCatalog ? `${member.provider}/${member.model}` : member.model,
+        groupOverride,
         accounts: providerAccounts,
         keyringKey,
         relay,
@@ -215,7 +243,7 @@ export async function testGroupMembers(group) {
   for (let start = 0; start < group.members.length; start += 4) {
     const chunk = group.members
       .slice(start, start + 4)
-      .map((member, offset) => testMember(member, start + offset, accounts, relay, customChannels));
+      .map((member, offset) => testMember(member, start + offset, group, accounts, relay, customChannels));
     results.push(...(await Promise.all(chunk)));
   }
   return {

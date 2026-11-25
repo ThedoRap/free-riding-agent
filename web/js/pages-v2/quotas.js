@@ -139,6 +139,12 @@ export function accountLine(item) {
   }
   const t = creditTotals(item);
   const tag = item.plan ? ` <span class="tiny muted">${esc(item.plan)}</span>` : "";
+  // 说明型账号（免密钥渠道）：只有 note，没有额度数字。
+  // 必须先于「仅余额」分支 —— 否则 creditTotals 的兜底 remaining=0 会把它
+  // 渲染成「余额 0」，那是在撒谎（真实事实是「上游不提供额度接口」）。
+  if (item.noteOnly) {
+    return `<div class="usage-top"><span class="field-row__text">${esc(name)}${tag}</span><span class="tiny muted">${esc(item.note || "上游未提供余额接口")}</span></div>`;
+  }
   if (item.creditSummary?.displayKind === "museweb") {
     return `<div class="usage-top"><span class="field-row__text">${esc(name)}${tag}</span><span>${museWebCreditBlock(item.creditSummary)}</span></div>`;
   }
@@ -241,10 +247,14 @@ function familyCard(family, items, s) {
     </div>`;
   }
   const rows = items.map((item) => ({ item, t: creditTotals(item) }));
-  const daily = rows.filter((r) => !r.item.error && r.t.dailyQuota);
-  const numeric = rows.filter((r) => !r.item.error && r.t.hasTotal && r.t.hasTrueTotal !== false && !r.t.percentMode && !r.t.dailyQuota);
-  const balanceOnly = rows.filter((r) => !r.item.error && !r.t.percentMode && !r.t.dailyQuota && r.t.hasTrueTotal === false);
-  const percent = rows.filter((r) => !r.item.error && r.t.percentMode);
+  // 免密钥渠道（kilo-free / opencode-zen-free）返回的是**说明型**结果：
+  // credits/quotas 都为空，只有 note。它不属于「仅余额」口径 —— 归进去会让
+  // 卡片头算出「0 剩余（余额口径）」，把「上游没有额度接口」显示成「余额 0」。
+  const noteOnly = rows.filter((r) => !r.item.error && r.item.noteOnly);
+  const daily = rows.filter((r) => !r.item.error && !r.item.noteOnly && r.t.dailyQuota);
+  const numeric = rows.filter((r) => !r.item.error && !r.item.noteOnly && r.t.hasTotal && r.t.hasTrueTotal !== false && !r.t.percentMode && !r.t.dailyQuota);
+  const balanceOnly = rows.filter((r) => !r.item.error && !r.item.noteOnly && !r.t.percentMode && !r.t.dailyQuota && r.t.hasTrueTotal === false);
+  const percent = rows.filter((r) => !r.item.error && !r.item.noteOnly && r.t.percentMode);
   const errors = rows.filter((r) => r.item.error).length;
 
   let sumRemain = 0;
@@ -326,7 +336,11 @@ function familyCard(family, items, s) {
           }).join(" · ")}</div>` : ""}`,
     );
   }
-  if (numeric.length === 0 && daily.length === 0 && balanceOnly.length === 0 && percent.length === 0 && errors === 0) {
+  if (noteOnly.length > 0) {
+    // 说明型账号：没有余额也没有分母，只把「为什么没有额度」说清楚（不打数字）
+    parts.push(`<div class="credit-foot">${esc(noteOnly[0].item.note || "上游未提供余额接口")}</div>`);
+  }
+  if (numeric.length === 0 && daily.length === 0 && balanceOnly.length === 0 && percent.length === 0 && errors === 0 && noteOnly.length === 0) {
     parts.push(`<div class="tiny muted">暂无额度数据</div>`);
   }
   if (errors > 0) {
@@ -358,6 +372,12 @@ export function aggregateQuotaItems(items) {
       return acc;
     }
     const t = creditTotals(item);
+    // 说明型账号（免密钥渠道）：没有额度数字，不计入任何额度口径，
+    // 否则会被当成「仅余额」把 aggregate 的余额汇总加上一个 0。
+    if (item.noteOnly) {
+      acc.noteAccounts += 1;
+      return acc;
+    }
     if (t.displayKind === "museweb") {
       acc.tokenOnly += Number(t.museweb?.extraTokens?.displayValue ?? t.museweb?.extraTokens?.remaining) || 0;
       const pct = Number(t.museweb?.weekly?.remaining);
@@ -397,6 +417,7 @@ export function aggregateQuotaItems(items) {
     dailyAccounts: 0,
     tokenOnly: 0,
     tokenAccounts: 0,
+    noteAccounts: 0,
     errors: 0,
   });
 }
@@ -619,10 +640,10 @@ function view() {
         ? `<span class="tiny muted">不可用</span>`
         : `<span style="color:${pctColor};font-size:var(--font-lg)">${esc(remainLabel)}</span>`,
       remainEmpty
-        ? (allFailed ? "全部查询失败" : "无额度数据")
+        ? (allFailed ? "全部查询失败" : agg.noteAccounts ? "免密钥渠道无额度接口" : "无额度数据")
         : `${families.length} 个渠道${overallPct !== null ? ` · ${overallPct.toFixed(0)}%` : ""}`,
       "strip__value--text")}
-    ${cell("渠道", String(families.length), agg.percentAccounts ? `${agg.percentAccounts} 个按最紧窗口` : agg.balanceAccounts ? `${agg.balanceAccounts} 个仅余额` : "积分类", "strip__value--secondary")}
+    ${cell("渠道", String(families.length), agg.percentAccounts ? `${agg.percentAccounts} 个按最紧窗口` : agg.balanceAccounts ? `${agg.balanceAccounts} 个仅余额` : agg.noteAccounts ? `${agg.noteAccounts} 个免密钥（无额度接口）` : "积分类", "strip__value--secondary")}
     ${cell("查询失败", String(agg.errors), agg.errors ? (allFailed ? "请检查上游凭据" : "需重试") : "全部成功", agg.errors ? "strip__value--secondary is-bad" : "strip__value--secondary")}
     ${cell("可用账号", String(filtered.length - agg.errors), agg.errors ? `${agg.errors} 个不可查询` : "全部可查询", "strip__value--secondary")}
   </div>

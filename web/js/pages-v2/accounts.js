@@ -1686,6 +1686,9 @@ function detailActions(a, s) {
 function usageHtml(q, s) {
   if (!q) return `<div class="tiny muted">尚未查询用量</div>`;
   if (q.error) return `<div class="tiny" style="color:var(--color-danger)">用量读取失败：${esc(q.error)}</div>`;
+  // 说明型账号（免密钥渠道）：上游没有额度接口，只有一句说明。
+  // 不能落到下面的「quotas 为空 → 尚未查询用量」——那会让人以为还没查过。
+  if (q.noteOnly) return `<div class="tiny muted">${esc(q.note || "上游未提供余额接口")}</div>`;
   const quotas = q.quotas || {};
   if (Object.keys(quotas).length === 0) return `<div class="tiny muted">尚未查询用量</div>`;
 
@@ -1814,7 +1817,9 @@ function accountRow(a, s) {
     <td>${statusBadge(a)}</td>
     <td class="col-num">
       ${pct === null
-        ? `<span class="muted" title="该渠道上游只返回当前余额，没有总额度，无法计算占比">—</span>`
+        ? `<span class="muted" title="${q?.noteOnly
+          ? "免密钥渠道：上游不提供额度接口，可用性以实际调用为准"
+          : "该渠道上游只返回当前余额，没有总额度，无法计算占比"}">—</span>`
         : `<div class="meter-row" title="剩余 ${pct}%（与额度页同一口径）"><div class="meter"><div class="meter-fill${pct <= 10 ? " is-bad" : pct <= 30 ? " is-warn" : ""}" style="width:${pct}%"></div></div><span class="num">${pct}%</span></div>`}
     </td>
     <td class="col-num acc-chevron" aria-hidden="true">${icon(open ? "chevronDown" : "chevronRight", 14)}</td>
