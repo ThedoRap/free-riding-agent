@@ -703,13 +703,17 @@ function buildLobsterai({ provider, flow = {} }) {
             ${aBtn("重新打开", ACT_LOGIN_START, { anchor: "lb-start", provider, step: "oauth-start", tone: "ghost" })}
           </div>`
         : aBtn("打开登录页", ACT_LOGIN_START, { anchor: "lb-start", provider, step: "oauth-start", tone: "primary" })}
-      <div class="auth-step-row${hasUrl ? "" : " is-pending"}">
-        ${aInput({ id: `lb-callback-${provider}`, anchor: "lb-callback", label: "回调链接", placeholder: "粘贴地址栏整条链接（含 authCode=…）", type: "url", provider })}
-        ${aBtn("完成登录", "login-complete", { anchor: "lb-complete", provider, tone: hasUrl ? "primary" : "ghost", extra: hasUrl ? "" : "disabled aria-disabled=\"true\"" })}
+      <div class="auth-step-row">
+        ${aInput({ id: `lb-callback-${provider}`, anchor: "lb-callback", label: "回调链接", placeholder: "粘贴地址栏整条链接（含 code=…）", type: "url", provider })}
+        ${aBtn("完成登录", "login-complete", { anchor: "lb-complete", provider, tone: hasUrl ? "primary" : "ghost" })}
       </div>
       ${aStatus({ anchor: "lb-status" })}
       ${hintBox({ lines: [
         ["回调跳到 ", { code: "localhost:53682" }, "（", { b: "打不开是正常的" }, "），把地址栏整条链接粘回来"],
+        // ★ 2026-11-25（线上缺陷 F6）：按钮不再由页面内存里的 flowId 门控 ——
+        //   刷新页面后组件内存没了，但服务端会按回调链接里的 state 找回登录流程。
+        //   这句提示就是为了让用户敢在这种情况下直接粘链接点按钮。
+        "刷新过页面也能完成：直接粘回调链接点『完成登录』（30 分钟内有效）",
         "登录页可能需要有道账号；授权码一次有效，过期请重新获取",
       ]})}`,
   });
@@ -746,9 +750,9 @@ function buildCapy({ provider, flow = {} }) {
             ${aBtn("重新打开", ACT_LOGIN_START, { anchor: "cy-start", provider, step: "cookie-start", tone: "ghost" })}
           </div>`
         : aBtn("打开登录页", ACT_LOGIN_START, { anchor: "cy-start", provider, step: "cookie-start", tone: "primary" })}
-      <div class="auth-step-row${hasUrl ? "" : " is-pending"}">
+      <div class="auth-step-row">
         ${aInput({ id: `cy-cookie-${provider}`, anchor: "cy-cookie", label: "__client cookie", placeholder: "粘贴 __client 的值", type: "text", provider })}
-        ${aBtn("完成登录", "login-complete", { anchor: "cy-complete", provider, tone: hasUrl ? "primary" : "ghost", extra: hasUrl ? "" : "disabled aria-disabled=\"true\"" })}
+        ${aBtn("完成登录", "login-complete", { anchor: "cy-complete", provider, tone: hasUrl ? "primary" : "ghost" })}
       </div>
       ${aStatus({ anchor: "cy-status" })}
       ${hintBox({ lines: [

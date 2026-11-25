@@ -1473,6 +1473,105 @@ async function checkPureFunctions() {
     },
     {
       /**
+       * 粘贴回调类登录不再依赖页面内存（2026-11-25，线上缺陷 F6）。
+       *
+       * ── 修的线上缺陷
+       *   LobsterAI（有道）登录卡的「完成登录」在页面刷新 / 换标签页后点不了。
+       *   拦住它的是三层叠在一起：按钮上的 `disabled aria-disabled`、输入行的
+       *   `.is-pending`（CSS 里 `pointer-events: none`）、以及组件里
+       *   `if (!state.flowId) return`。用户手里那条回调链接其实是完全有效的。
+       *
+       * ── 为什么按「函数体」断言而不是整文件
+       *   整文件 grep 抓不到「这一处改了、另一处没改」——buildLobsterai 与
+       *   buildCapy 结构相同，只修一个时全文件仍能匹配到 ``is-pending``
+       *   之类的字符串（另一张卡上）。所以先按函数签名切片，再逐张卡检查。
+       *
+       * ── 判据
+       *   ① buildLobsterai / buildCapy 的「完成登录」aBtn 调用不含 disabled；
+       *   ② 两个函数体里不含 is-pending（该类的 CSS 会禁掉按钮点击）；
+       *   ③ completeLobsteraiLogin 里没有以 state.flowId 为条件的 return；
+       *   ④ 同一个函数仍然从 loginStateOf("lobsterai") 补 flowId（刷新后的兜底值），
+       *      且 login-actions 真的提供了持久化三函数与模块初始化恢复。
+       */
+      id: "paste-login", file: "web/js/ui/auth-builders.js",
+      tests: () => {
+        const out = [];
+        const buildersSrc = stripComments(readFileSync(join(ROOT, "web/js/ui/auth-builders.js"), "utf8"));
+        const lobsterSrc = stripComments(readFileSync(join(ROOT, "web/js/components/lobsterai-login.js"), "utf8"));
+        const actionsSrc = stripComments(readFileSync(join(ROOT, "web/js/accounts/login-actions.js"), "utf8"));
+
+        /** 按函数签名切出 body（到下一个函数签名或文件尾）。 */
+        const sliceFn = (src, sig, nextSigs) => {
+          const start = src.indexOf(sig);
+          if (start < 0) return "";
+          let end = src.length;
+          for (const next of nextSigs) {
+            const i = src.indexOf(next, start + sig.length);
+            if (i > 0 && i < end) end = i;
+          }
+          return src.slice(start, end);
+        };
+
+        /** 取某函数体里「完成登录」那一行 aBtn 调用（调用本身写在一行内）。 */
+        const completeBtnLine = (body) => {
+          const idx = body.indexOf('aBtn("完成登录"');
+          if (idx < 0) return "";
+          const lineEnd = body.indexOf("\n", idx);
+          return body.slice(idx, lineEnd > idx ? lineEnd : body.length);
+        };
+
+        const lbBody = sliceFn(buildersSrc, "function buildLobsterai(", ["function buildCapy("]);
+        const cyBody = sliceFn(buildersSrc, "function buildCapy(", ["function buildAmazonquick("]);
+        for (const [label, body] of [["buildLobsterai", lbBody], ["buildCapy", cyBody]]) {
+          out.push([`${label} 函数体可定位`, body.length > 0]);
+          const btnLine = completeBtnLine(body);
+          out.push([`${label} 有「完成登录」按钮`, btnLine.length > 0]);
+          out.push([`${label} 完成登录不带 disabled`, btnLine.length > 0 && !/disabled/i.test(btnLine)]);
+          out.push([`${label} 输入行不加 is-pending`, body.length > 0 && !/is-pending/.test(body)]);
+        }
+
+        const completeBody = sliceFn(lobsterSrc, "export async function completeLobsteraiLogin(", ["\nexport function", "\nexport async function"]);
+        out.push(["completeLobsteraiLogin 函数体可定位", completeBody.length > 0]);
+        // 扫描所有 if(...) 条件：条件提到 state.flowId 且分支里有 return → 就是被删掉的拦截
+        const guardedReturn = (() => {
+          let i = 0;
+          while ((i = completeBody.indexOf("if ", i)) !== -1) {
+            const open = completeBody.indexOf("(", i);
+            if (open < 0) break;
+            // 配平括号拿到条件
+            let depth = 0, close = -1;
+            for (let k = open; k < completeBody.length; k++) {
+              if (completeBody[k] === "(") depth++;
+              else if (completeBody[k] === ")") { depth--; if (depth === 0) { close = k; break; } }
+            }
+            if (close < 0) break;
+            const cond = completeBody.slice(open + 1, close);
+            if (cond.includes("state.flowId")) {
+              const after = completeBody.slice(close + 1, close + 120);
+              if (/\breturn\b/.test(after)) return true;
+            }
+            i = close + 1;
+          }
+          return false;
+        })();
+        out.push(["completeLobsteraiLogin 没有以 state.flowId 为条件的 return", completeBody.length > 0 && !guardedReturn]);
+        // 刷新后 flowId 的兜底来源：必须从 login-actions 的恢复状态里读
+        out.push(["completeLobsteraiLogin 从 loginStateOf 补 flowId",
+          /loginStateOf\(\s*"lobsterai"\s*\)/.test(completeBody)]);
+
+        out.push(["login-actions 导出 persistLoginFlow", /export function persistLoginFlow\(/.test(actionsSrc)]);
+        out.push(["login-actions 导出 readPersistedLoginFlow", /export function readPersistedLoginFlow\(/.test(actionsSrc)]);
+        out.push(["login-actions 导出 clearPersistedLoginFlow", /export function clearPersistedLoginFlow\(/.test(actionsSrc)]);
+        out.push(["持久化用 sessionStorage", /sessionStorage/.test(actionsSrc)]);
+        out.push(["恢复函数在模块顶层被调用", /^\s*restorePersistedLobsteraiFlow\(\);$/m.test(actionsSrc)]);
+        const restoreBody = sliceFn(actionsSrc, "function restorePersistedLobsteraiFlow(", ["\nrestorePersistedLobsteraiFlow();"]);
+        out.push(["恢复写入 step:1（卡片回到「已开页」）", restoreBody.length > 0 && /step:\s*1/.test(restoreBody)]);
+
+        return out;
+      },
+    },
+    {
+      /**
        * 多模式登录卡的底部主动作（2026-11-25）。
        *
        * ── 修的线上缺陷
@@ -1695,6 +1794,7 @@ if (LIST_MODE) {
   console.log("  pure:logos     纯函数 logos（8 条，品牌色/几何兜底/彩色 SVG 分支）");
   console.log("  pure:purge     纯函数 purge（26 条，两档分层 + 9 类反拒绝辨析 / boost 段数与内容幂等 / 去重含抗漂移 / 数组不膨胀 / 注入层不被自削）");
   console.log("  pure:mode-footer 纯函数 mode-footer（19 条，多模式卡每个 mode 的底部主动作唯一可见 + wire 调 syncModeDom）");
+  console.log("  pure:paste-login 纯函数 paste-login（17 条，LobsterAI/Capy 完成按钮不再被页面内存锁死 + sessionStorage 恢复）");
   console.log("");
   console.log("Amazon Quick 的登录/续期/额度断言在 tests/amazonquick-login.test.js（52 条），");
   console.log("WS 传输层加固在 tests/amazonquick-ws-hardening.test.js（23 条），均由 npm test 覆盖。");
