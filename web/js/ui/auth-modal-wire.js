@@ -34,6 +34,7 @@ import {
 } from "../accounts/login-actions.js";
 import { API_KEY_ONLY, KEYLESS_PROVIDERS } from "../data/channels.js";
 import { COOKIE_IMPORT_PROVIDERS } from "./auth-modal.js";
+import { syncModeDom } from "./auth-mode-dom.js";
 import { currentLoginRelayId, IMPORT_RELAY_SELECT_ID } from "../components/login-ui.js";
 // 组件级轮询的停止入口（stopActiveLogin 用）：
 // 静态 import 而不是靠函数内的动态 mod —— 动态 import 的 mod 只在 dispatch 内可见
@@ -728,14 +729,17 @@ async function dispatch(act, btn, onLogin) {
     // 直接改 hidden（比整卡重渲染更轻，且不丢已填值）
     const dom = adapterDom();
     const card = dom.get(`[data-mc-provider="${provider}"]`) || dom.get("[data-orca-card]");
+    /**
+     * ★ 2026-11-25：tab 高亮 / pane / **footer 主动作** 三样一起切。
+     *   原来这里只有前两样，footer 的按钮按 flow.mode 只渲染当前模式那一个 →
+     *   点「微信扫码」后底部仍是邮箱模式的「登录」，「获取微信二维码」按钮
+     *   永远不出现（OrcaTerm 二维码、MonkeyCode 短信/扫码全部不可用）。
+     *   现在构造器渲染全部模式的按钮（非当前模式带 hidden），本函数按
+     *   data-mc-foot / data-orca-foot 同步 hidden —— 每个 mode 恰好一个可见主按钮。
+     *   抽成 ui/auth-mode-dom.js::syncModeDom 是为了让测试能用假 DOM 验证切换行为。
+     */
     if (card) {
-      for (const tab of card.querySelectorAll("[data-mc-tab], [data-orca-tab]")) {
-        const on = (dom.data(tab, "mcTab") || dom.data(tab, "orcaTab")) === mode;
-        dom.toggleClass(tab, "is-on", on);
-        dom.setAttr(tab, "aria-selected", on ? "true" : "false");
-      }
-      for (const pane of card.querySelectorAll("[data-mc-pane]")) dom.show(pane, dom.data(pane, "mcPane") === mode);
-      for (const pane of card.querySelectorAll("[data-orca-pane]")) dom.show(pane, dom.data(pane, "orcaPane") === mode);
+      syncModeDom(card, mode, dom);
     }
     return;
   }

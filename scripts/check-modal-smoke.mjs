@@ -456,6 +456,46 @@ for (const provider of providers) {
         if (!resolvableByWire) {
           fail(provider, "④ tab 卡外壳", "有 login-mode tab 且是 pane 型卡，但卡根既无 data-mc-provider 也无 data-orca-card，wire 的 login-mode 分支无法定位它（点了会静默无反应）");
         }
+
+        /**
+         * ④c 底部主动作必须**每个模式都在、且恰好一个可见**（2026-11-25）
+         *
+         * ── 修的线上缺陷
+         *   OrcaTerm 点「微信扫码」后 pane 切过去了，底部却仍是邮箱模式的「登录」——
+         *   构造器按 flow.mode 只渲染当前模式的按钮，而 wire 的 login-mode 是轻量切换
+         *   （不重渲染），于是「获取微信二维码」永远不出现，扫码/短信登录全不可用。
+         *
+         * ── 判据（对真实渲染产物，逐 mode）
+         *   ① 每个 tab mode 在 footer 里都有恰好一个带模式标记的按钮
+         *      （data-mc-foot / data-orca-foot）；
+         *   ② 当前 mode 的那个不带 hidden，其余都带；
+         *   ③ 剥掉 hidden 块后可见 .btn--primary 恰好 1 个。
+         *   同时断言 wire 真的调了 syncModeDom（构造器渲染对了、切换没接上照样是死按钮）。
+         */
+        const footKey = /data-(orca|mc)-foot="/.exec(html)?.[1];
+        if (footKey) {
+          const footAttr = `data-${footKey}-foot`;
+          if (!new RegExp(`syncModeDom\\(`).test(WIRE_SRC)) {
+            fail(provider, "④c 模式按钮切换", "卡上有模式底部按钮，但 wire 里没有 syncModeDom( 调用 —— 点 tab 后底部按钮不会跟着切换");
+          }
+          for (const mode of tabModes) {
+            const oneMode = loginCardFor(provider, { mode });
+            const footMarked = [...oneMode.matchAll(new RegExp(`<button[^>]*${footAttr}="([^"]+)"[^>]*>`, "g"))]
+              .map((m) => ({ mode: m[1], hidden: /\bhidden\b/.test(m[0]) }));
+            const missing = tabModes.filter((m) => !footMarked.some((b) => b.mode === m));
+            if (missing.length) {
+              fail(provider, "④c 模式按钮切换", `mode=${mode} 的 footer 缺模式按钮：${missing.join(", ")}（点该 tab 后底部没有可点的主动作）`);
+            }
+            const visibleFoot = footMarked.filter((b) => !b.hidden).map((b) => b.mode);
+            if (visibleFoot.length !== 1 || visibleFoot[0] !== mode) {
+              fail(provider, "④c 模式按钮切换", `mode=${mode} 的 footer 可见模式按钮=${JSON.stringify(visibleFoot)}（应恰好 1 个且等于 ${mode}）`);
+            }
+            const visiblePrimaryN = (stripHiddenBlocks(oneMode).match(/btn--primary/g) || []).length;
+            if (visiblePrimaryN !== 1) {
+              fail(provider, "④c 模式按钮切换", `mode=${mode} 可见区主按钮=${visiblePrimaryN}（应恰好 1）`);
+            }
+          }
+        }
       }
     }
   }

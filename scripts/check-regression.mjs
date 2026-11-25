@@ -1471,6 +1471,72 @@ async function checkPureFunctions() {
         return out;
       },
     },
+    {
+      /**
+       * 多模式登录卡的底部主动作（2026-11-25）。
+       *
+       * ── 修的线上缺陷
+       *   OrcaTerm 点「微信扫码」后 pane 切过去了，底部却仍是邮箱模式的「登录」——
+       *   构造器按 flow.mode 只渲染当前模式的按钮，而 wire 的 login-mode 是轻量切换
+       *   （不重渲染），于是「获取微信二维码」永远不出现，扫码功能完全不可用。
+       *
+       * ── 判据（对真实渲染产物，逐 mode）
+       *   ① 每个 tab mode 在 footer 里都有带模式标记的按钮（data-mc-foot / data-orca-foot）；
+       *   ② 当前 mode 的可见、其余带 hidden；
+       *   ③ 剥掉 hidden 块后可见 .btn--primary 恰好 1 个；
+       *   ④ wire 的 login-mode 分支真的调了 syncModeDom（渲染对了、切换没接上照样是死按钮）。
+       */
+      id: "mode-footer", file: "web/js/ui/auth-builders.js",
+      tests: (m) => {
+        const out = [];
+        const stripHidden = (html) => {
+          let s = html;
+          for (;;) {
+            const hit = /<([a-z][a-z0-9]*)\b[^>]*\shidden(?=[\s=>])[^>]*>/i.exec(s);
+            if (!hit) return s;
+            const tag = hit[1].toLowerCase();
+            const re = new RegExp(`<${tag}\\b|</${tag}>`, "gi");
+            re.lastIndex = hit.index;
+            let depth = 0, end = -1, mm;
+            while ((mm = re.exec(s))) {
+              if (mm[0].startsWith("</")) {
+                depth -= 1;
+                if (depth === 0) { end = mm.index + mm[0].length; break; }
+              } else depth += 1;
+            }
+            if (end < 0) return s;
+            s = s.slice(0, hit.index) + s.slice(end);
+          }
+        };
+        // 「当前 mode 原文 / 其它 mode」两个方向的样本都要测，不只测默认 mode
+        const CASES = [
+          ["orcaterm", ["email", "wechat", "wework"], "data-orca-foot"],
+          ["monkeycode", ["password", "sms", "wechat"], "data-mc-foot"],
+        ];
+        for (const [provider, modes, footAttr] of CASES) {
+          for (const mode of modes) {
+            const html = m.loginCardFor(provider, { mode });
+            const marked = [...html.matchAll(new RegExp(`${footAttr}="([^"]+)"`, "g"))].map((x) => x[1]);
+            out.push([`${provider}/${mode} 每个模式都有底部按钮`,
+              modes.every((x) => marked.includes(x)) && marked.length === modes.length]);
+            // 逐个按钮看 hidden：只取 footer 区（body 里的 pane 也有 hidden，不能整体匹配）
+            const footer = (/<footer class="card__foot[^"]*">([\s\S]*?)<\/footer>/.exec(html) || [])[1] || "";
+            const btns = [...footer.matchAll(new RegExp(`(<button[^>]*${footAttr}="([^"]+)"[^>]*>)`, "g"))]
+              .map((x) => ({ mode: x[2], hidden: /\bhidden\b/.test(x[1]) }));
+            out.push([`${provider}/${mode} 恰好一个可见底部按钮`,
+              btns.filter((b) => !b.hidden).length === 1 && btns.find((b) => !b.hidden)?.mode === mode]);
+            out.push([`${provider}/${mode} 可见区主按钮恰好 1 个`,
+              (stripHidden(html).match(/btn--primary/g) || []).length === 1]);
+          }
+        }
+        const wireSrc = readFileSync(join(ROOT, "web/js/ui/auth-modal-wire.js"), "utf8");
+        const start = wireSrc.indexOf('if (act === "login-mode")');
+        const end = wireSrc.indexOf('if (act === "import-submit")', start);
+        const block = wireSrc.slice(start, end > start ? end : start + 4000);
+        out.push(["wire login-mode 分支调用 syncModeDom", /syncModeDom\(card, mode, dom\)/.test(block)]);
+        return out;
+      },
+    },
   ];
 
   for (const spec of specs) {
@@ -1628,6 +1694,7 @@ if (LIST_MODE) {
   console.log("  pure:keyless   纯函数 keyless（35 条，免密钥渠道登记 / 空凭据不发 Authorization / 免费目录过滤）");
   console.log("  pure:logos     纯函数 logos（8 条，品牌色/几何兜底/彩色 SVG 分支）");
   console.log("  pure:purge     纯函数 purge（26 条，两档分层 + 9 类反拒绝辨析 / boost 段数与内容幂等 / 去重含抗漂移 / 数组不膨胀 / 注入层不被自削）");
+  console.log("  pure:mode-footer 纯函数 mode-footer（19 条，多模式卡每个 mode 的底部主动作唯一可见 + wire 调 syncModeDom）");
   console.log("");
   console.log("Amazon Quick 的登录/续期/额度断言在 tests/amazonquick-login.test.js（52 条），");
   console.log("WS 传输层加固在 tests/amazonquick-ws-hardening.test.js（23 条），均由 npm test 覆盖。");

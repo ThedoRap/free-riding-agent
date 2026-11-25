@@ -55,12 +55,25 @@ export function renderOrcatermLoginCard() {
   });
 }
 
-function statusOf(card, selector, text, tone = "", dom = legacyDom()) {
+/**
+ * 写状态行文本 + 语气 + 显隐。
+ *
+ * ★ 2026-11-25：class 改成新设计语言的 `status-line status-line--*`。
+ *   旧写法 `login-status is-xxx` 会把卡上 aStatus() 渲染出的
+ *   `status-line status-line--pending` 整个替换掉 —— 新卡的配色规则
+ *   （app.css 的 .status-line--success / --danger）就再也不生效，
+ *   状态行永远是一行无色文字。
+ *   tone: "" → pending（等待中）｜"failed" → danger｜"success" → success。
+ *   显示/隐藏仍走 hidden（`dom.show`）。adapterDom 的 CLASS_MAP 只映射旧名，
+ *   这里已经是新名，原样透传。
+ */
+export function statusOf(card, selector, text, tone = "", dom = legacyDom()) {
   const el = dom.get(selector, card);
   if (!el) return;
   dom.show(el, !!text);
   dom.setText(el, text || "");
-  dom.setClassName(el, `login-status${tone ? ` is-${tone}` : ""}`);
+  const toneCls = tone === "failed" ? "danger" : tone === "success" ? "success" : "pending";
+  dom.setClassName(el, `status-line status-line--${toneCls}`);
 }
 
 function runToastError(err) {
