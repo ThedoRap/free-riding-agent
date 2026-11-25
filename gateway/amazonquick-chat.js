@@ -35,8 +35,11 @@
  *   · 已支持：tools / tool_choice / functions / function_call（工具清单写进
  *     custom_prompt，模型输出 <quick_tool_call> 文本块，在流里解析成 tool_calls）；
  *     response_format（json_object / json_schema 转成输出格式指令）；
- *     stop（流式与聚合两条路径都按命中位置截断并取消上游）。
- *   · 仍不支持：图片等内容块（附件投递后续批次），仍返回 400 + 稳定 error code。
+ *     stop（流式与聚合两条路径都按命中位置截断并取消上游）；
+ *     图片输入（Q5）：image_url / input_image / image 三类块经官方三步附件投递
+ *     （上传 → 等 DLP 扫描 → 投递进会话）后，以附件元数据挂在对话帧第 0 段。
+ *     文本仍走 convertMessages；图片在它之外单独收集（gateway/amazonquick-attachments.js）。
+ *   · 仍不支持：视频 / 文档等非图片附件。
  *   · 超大请求的分段上下文（staging）在 gateway/amazonquick-staging.js 规划、
  *     gateway/amazonquick.js::executeQuickTurn 执行（Q4）。
  */
@@ -44,6 +47,8 @@
 import { randomUUID } from "node:crypto";
 import { logInfo, logWarn } from "./logbuf.js";
 import { executeQuickTurn, DEFAULT_SURFACE_TYPE, WsTransportError } from "./amazonquick.js";
+import { collectQuickImages, uploadQuickImages } from "./amazonquick-attachments.js";
+import { loginFetchByRelayId } from "../net/login-scope.js";
 import {
   resolveAmazonQuickModel,
   quickReasoningEffort,
@@ -59,7 +64,6 @@ import {
 
 /** 稳定错误码（客户端/日志据此识别，不随文案变化）。 */
 export const AMQ_ERROR_CODES = Object.freeze({
-  image: "amazonquick_image_unsupported",
   invalidJson: "invalid_request",
   accountIncomplete: "account_incomplete",
   noModel: "model_not_found",
@@ -79,10 +83,11 @@ const NO_TOOL_COMPACT_DIRECTIVE =
  * ══════════════════════════════════════════════════════════════ */
 
 /**
- * 抽取一条消息的文本与图片（参考 convert.go:64-110）。
+ * 抽取一条消息的文本（参考 convert.go:64-110；文本块用 `\n` 连接）。
  *
- * image_url / input_image / image 三类块都会被识别出来 —— 本批不支持附件，
- * 调用方据此返回 400（而不是静默丢弃，那会让模型「看不见图」却照常作答）。
+ * `images` 只是三类图片块的计数，保留给协议单测；
+ * 真正抽图与命名在 gateway/amazonquick-attachments.js::collectQuickImages
+ * （convertMessages 不改文本拼接口径，图片单独收集）。
  *
  * @returns {{text:string, images:number}} images = 图片块个数
  */
@@ -459,7 +464,7 @@ export function parseResponseFormatDirective(responseFormat) {
  *            toolInlineCustomPrompt:string, stageableSystemBody:string,
  *            stageableCustomBody:string, text:string, toolMode:boolean,
  *            allowedTools:Set<string>}}
- * @throws {Error & {code:string}} 结构不合法（没有 messages / 图片块）
+ * @throws {Error & {code:string}} 结构不合法（没有 messages）
  */
 export function convertMessages(messages, {
   tools = [], toolChoice = null, forcedName = "", functionCall = null, responseFormat = null,
@@ -489,14 +494,8 @@ export function convertMessages(messages, {
   }
   const rest = repackMessagesForTranscript(messages.slice(idx));
 
-  // 图片块：本批不支持，明确报错（见文件头）
-  for (const msg of messages) {
-    if (extractMessageContent(msg?.content).images > 0) {
-      const err = new Error("Amazon Quick 渠道本批暂不支持图片内容（image_url / image 块）；请改用纯文本请求");
-      err.code = AMQ_ERROR_CODES.image;
-      throw err;
-    }
-  }
+  // 图片不再在这里报错：调用方（callAmazonQuickChat）用 collectQuickImages
+  // 单独收集并在开回合前完成三步附件投递（见文件头）。
 
   // ② custom_prompt 与分段上下文用的四份变体（convert.go:198-254）
   const mode = choice.mode;
@@ -876,9 +875,12 @@ function linkAbortSignal(external, controller) {
  *   入站的 thinking.budget_tokens 只在这里（x_anthropic_thinking），
  *   剥离后被抹成 `{type:"enabled"}`。只用于 effort 解析。
  * @param {(args:object)=>Promise<object>} [p.openSocket] 单测注入的 WS 拨号实现
+ * @param {Function} [p.attachmentFetch] 单测注入的附件 HTTP 通道（上传 / 扫描 / 投递）
+ * @param {Function} [p.imageFetch] 单测注入的远程图片通道（默认 safeFetch）
  */
 export async function callAmazonQuickChat({
   token, bodyBuffer, modelId, meta = {}, account = null, signal, openSocket = null, rawBodyBuffer = null,
+  attachmentFetch = null, imageFetch = null,
 }) {
   let body;
   try {
@@ -921,12 +923,64 @@ export async function callAmazonQuickChat({
       responseFormat: body.response_format,
     });
   } catch (err) {
-    if (err?.code === AMQ_ERROR_CODES.image) return jsonError(400, AMQ_ERROR_CODES.image, err.message);
     return jsonError(400, err?.code || AMQ_ERROR_CODES.invalidJson, err?.message || "请求体不合法");
   }
   const stops = parseStopSequences(body.stop);
 
   const surfaceType = String(meta.surfaceType || "").trim() || DEFAULT_SURFACE_TYPE;
+
+  // ── 图片输入（Q5）：官方三步附件投递（参考 openai.go:669-692 的时序）
+  //   每条请求一个新的 threadId → 先传图（第 ③ 步的 files/upload/<threadId>）
+  //   → 再开对话回合；附件作为 attachments 交给 executeQuickTurn 的分段规划。
+  //   文本仍由 convertMessages 产出，图片在它之外单独收集（不改文本拼接口径）。
+  let images = [];
+  try {
+    images = collectQuickImages(body.messages).images;
+  } catch (err) {
+    if (err?.code === "too_many_images" || err?.code === "image_too_large") {
+      return jsonError(413, err.code, err.message);
+    }
+    throw err;
+  }
+  let attachments = null;
+  const threadId = randomUUID();
+  if (images.length > 0) {
+    // 出网通道：上传 / 扫描 / 投递用与额度查询相同的登录作用域通道
+    // （参考 server/services/quota-service.js 的 fetchQuickUsage 调用方式）。
+    // 测试通过 attachmentFetch / imageFetch 注入；生产没注入时按账号 relayId 解析，
+    // 解析不到就直连（directFetch 内部再走 safe-fetch 校验）。
+    const relayFetch = attachmentFetch || await loginFetchByRelayId(account?.relayId);
+    // 取远程图片必须走 safe-fetch 的受校验通道（本仓 SSRF 防线，禁止私网 / 回环 /
+    // 元数据地址）。聊天走 WS（直连 / SOCKS），附件走 HTTP，两者出口可能不同。
+    try {
+      attachments = await uploadQuickImages({
+        tenantUrl,
+        accessToken: token,
+        surfaceType,
+        threadId,
+        images,
+        // 未注入时用 attachments.js 的默认实现：fetchFn = directFetch，
+        // fetchImage = safeFetch（本仓 SSRF 防线）。
+        ...(relayFetch ? { fetchFn: relayFetch } : {}),
+        ...(imageFetch ? { fetchImage: imageFetch } : {}),
+        signal: signal || null,
+      });
+    } catch (err) {
+      if (err?.code === "credential_invalid") {
+        // 鉴权错误走现有 401 路径（upstream.js 强制续期 + 同账号重试一次）。
+        return jsonError(401, "upstream_auth", `Amazon Quick 附件上传鉴权失败（HTTP ${err.status || 401}）：${err.message}`);
+      }
+      if (err?.code === "context_canceled") {
+        return quickErrorResponse({ kind: "error", errorCode: "context_canceled", errorMsg: "请求已取消" }, { account });
+      }
+      // uploadQuickImages 正常只向上抛鉴权 / 取消两种错误（其它失败都告警后继续）。
+      // 走到这里说明是契约外的异常：不吞、不假装「无图照常作答」，
+      // 交给 gateway/upstream.js 的 502 分支（冷却 + 换号）。
+      throw err;
+    }
+    logInfo("amazonquick", `附件投递完成 thread=${threadId} images=${images.length} attachments=${attachments.length}`);
+  }
+
   const wantsStream = body.stream === true;
   const includeUsage = body.stream_options?.include_usage === true;
   const outModel = String(body.model || modelId || target.canonicalId);
@@ -950,6 +1004,9 @@ export async function callAmazonQuickChat({
     toolInlineCustomPrompt: converted.toolInlineCustomPrompt,
     stageableSystemBody: converted.stageableSystemBody,
     stageableCustomBody: converted.stageableCustomBody,
+    // 图片附件（Q5）：已投递进会话的附件元数据；threadId 必须与投递时一致。
+    attachments,
+    threadId,
     account,
     signal: signal || null,
     openSocket,
