@@ -565,7 +565,10 @@ export function renewMuseWebForAccount(accountId, cookie, {
   onRotated = null,
 } = {}) {
   const id = String(accountId || "").trim();
-  const cur = String(cookie || "");
+  // 调用方都 trim 过，但函数自身也兜一层：带首尾空格的 cookie 必须与 trim 后
+  // 等价，否则复用表按原值比对会永远 miss，并发合并也会把同一份 Cookie 当成
+  // 两个不同输入的「后来者」，误把进行中那次的续签标记为已被取代。
+  const cur = String(cookie || "").trim();
   const key = id
     ? `id:${id}`
     : `ck:${createHash("sha256").update(cur).digest("hex")}`;
@@ -584,7 +587,7 @@ export function renewMuseWebForAccount(accountId, cookie, {
   }
   const entry = { source: cur, superseded: false, promise: null };
   const promise = (async () => {
-    const result = await renewer(cookie, { wakeVm, fetchFn });
+    const result = await renewer(cur, { wakeVm, fetchFn });
     if (entry.superseded) return result;
     if (result?.ok === true) {
       renewReuse.set(key, { at: now(), source: cur, result });
@@ -592,10 +595,12 @@ export function renewMuseWebForAccount(accountId, cookie, {
         try {
           const committed = await onRotated(result.cookie);
           if (committed === false) {
-            logWarn("gateway", "MuseWeb Cookie 轮换回写失败：账号不存在或未写入");
+            // 文案带来源后缀：另一处同义告警在 museweb-chat.js 的 401 回写路径，
+            // 看日志时要能区分是哪条路径没落盘。
+            logWarn("gateway", "MuseWeb Cookie 轮换回写失败：账号不存在或未写入（续签轮换）");
           }
         } catch (err) {
-          logWarn("gateway", `MuseWeb Cookie 轮换回写失败：${err?.message || err}`);
+          logWarn("gateway", `MuseWeb Cookie 轮换回写失败：${err?.message || err}（续签轮换）`);
         }
       }
     }

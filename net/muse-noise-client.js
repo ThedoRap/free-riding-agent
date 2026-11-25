@@ -81,6 +81,9 @@ function finishRequest(router, streamId, { result = null, error = null } = {}) {
   const pending = router.pending.get(streamId);
   if (!pending) return;
   clearTimeout(pending.timer);
+  if (typeof pending.cleanup === "function") {
+    try { pending.cleanup(); } catch { /* 清理失败不影响结果 */ }
+  }
   router.pending.delete(streamId);
   if (error) pending.reject(error);
   else pending.resolve({
@@ -88,6 +91,14 @@ function finishRequest(router, streamId, { result = null, error = null } = {}) {
     headers: pending.headers,
     body: Buffer.concat(pending.chunks),
   });
+}
+
+/** 取消用的错误：名字/码固定，调用方按 name 判断是「主动取消」而不是上游故障。 */
+function abortError() {
+  const err = new Error("请求已取消");
+  err.name = "AbortError";
+  err.code = "aborted";
+  return err;
 }
 
 /** 单连接按 streamId 分发，允许 subscribe 与 chat.stream 并发。 */
@@ -108,26 +119,46 @@ async function pumpRequests(conn) {
         if (!event) continue;
         const pending = router.pending.get(event.streamId);
         if (!pending) continue;
+        let added = null;
+        let end = false;
         if (event.case === "response") {
           pending.status = event.response.status;
           pending.headers = headersToObject(event.response.headers);
-          if (event.response.body && event.response.body.length) pending.chunks.push(Buffer.from(event.response.body));
-          if (event.response.endBody) {
-            finishRequest(router, event.streamId, { result: true });
-            continue;
+          if (event.response.body && event.response.body.length) {
+            added = Buffer.from(event.response.body);
+            pending.chunks.push(added);
           }
+          end = event.response.endBody === true;
         } else if (event.case === "bodyChunk") {
-          if (event.data && event.data.length) pending.chunks.push(Buffer.from(event.data));
-          if (event.endBody) {
-            finishRequest(router, event.streamId, { result: true });
-            continue;
+          if (event.data && event.data.length) {
+            added = Buffer.from(event.data);
+            pending.chunks.push(added);
           }
+          end = event.endBody === true;
         } else if (event.case === "reset") {
           finishRequest(router, event.streamId, {
             error: new Error(`Noise 流被重置：${event.reset.code} ${event.reset.reason || ""}`.trim()),
           });
           continue;
         } else {
+          continue;
+        }
+        // 按分片回调：只给这次新增的字节，累计语义仍由 stopWhen 承担。
+        // 结束帧带的字节也算一次「并入」，所以回调在 endBody 判断之前。
+        if (added && typeof pending.onBodyChunk === "function") {
+          try {
+            pending.onBodyChunk(added, {
+              status: pending.status,
+              headers: pending.headers,
+              event,
+            });
+          } catch (err) {
+            finishRequest(router, event.streamId, { error: err });
+            continue;
+          }
+        }
+        if (end) {
+          finishRequest(router, event.streamId, { result: true });
           continue;
         }
         if (typeof pending.stopWhen === "function") {
@@ -156,11 +187,18 @@ async function pumpRequests(conn) {
 /**
  * 发一个完整 HTTP 请求，收完整个响应体。
  * stopWhen(rawText, {status,headers,event}) 可在长订阅中提前结束读取。
+ * onBodyChunk(chunk, {status,headers,event}) 每并入一段新响应体字节回调一次。
+ * signal（AbortSignal）中止这次请求（不影响同连接上的其它 streamId）。
  *
  * @returns {Promise<{status:number, headers:object, body:Buffer}>}
  */
-export async function request(conn, { service = "daemon", method = "GET", path, headers = {}, body = null, timeoutMs = 60000, stopWhen = null, onSent = null } = {}) {
+export async function request(conn, {
+  service = "daemon", method = "GET", path, headers = {}, body = null,
+  timeoutMs = 60000, stopWhen = null, onSent = null, onBodyChunk = null, signal = null,
+} = {}) {
   if (!path) throw new Error("request: 缺少 path");
+  // 已经取消的 signal 连请求都不发：否则会把一个注定没人读的请求送给上游。
+  if (signal && signal.aborted) throw abortError();
   const { transport, ws } = conn;
   const reqHeaders = headersFromObject({
     Host: conn.origin ? new URL(conn.origin).host : "hatch.metaaivm.com",
@@ -176,15 +214,31 @@ export async function request(conn, { service = "daemon", method = "GET", path, 
   const router = routerFor(conn);
   const completion = new Promise((resolve, reject) => {
     const timer = setTimeout(() => finishRequest(router, streamId, { error: new Error("Noise 请求超时") }), timeoutMs);
+    // 每个请求自己的清理钩子：结束（成功/失败/中止）都要移除 signal 监听，
+    // 否则长连接上反复取消会把监听器堆在同一个 AbortSignal 上。
+    let onAbort = null;
+    const cleanup = () => {
+      if (onAbort && signal) signal.removeEventListener("abort", onAbort);
+    };
     router.pending.set(streamId, {
       status: 0,
       headers: {},
       chunks: [],
       stopWhen,
+      onBodyChunk,
       resolve,
       reject,
       timer,
+      cleanup,
     });
+    if (signal) {
+      if (signal.aborted) {
+        finishRequest(router, streamId, { error: abortError() });
+        return;
+      }
+      onAbort = () => finishRequest(router, streamId, { error: abortError() });
+      signal.addEventListener("abort", onAbort);
+    }
   });
   pumpRequests(conn);
   try {
