@@ -35,10 +35,34 @@ const CLIENT_ID = "accio-work";
 const DEFAULT_TENANT = "accio-agent";
 /** ADK 推理请求的来源标记（桌面端默认 ADK_IAI_TAG）。 */
 const DEFAULT_IAI_TAG = "phoenix-desktop";
-/** 推理请求头里的客户端版本（桌面端取 appVersion）。 */
-const DEFAULT_APP_VERSION = "0.32.6";
 /** 业务请求语言（额度与目录文案不参与界面展示，固定 en）。 */
 const ACCEPT_LANGUAGE = "en";
+
+/**
+ * 两地区客户端常量，逐字照抄参考实现的端点表（2026-11-24 版）。
+ *
+ * 国际版出自 `_ref-agent2providers/wasm/accio/src/endpoints.rs`：
+ *   VERSION = "0.34.4"、APP_KEY = "OneChat"、USER_AGENT = "agent2api-accio/3.3.0"、REGION = "GLOBAL"
+ * 国内版出自 `_ref-agent2providers/wasm/accio-cn/src/endpoints.rs`：
+ *   VERSION = "0.34.4"、APP_KEY = "OneChat"、USER_AGENT = "agent2api-accio/3.3.0"、REGION = "CN"
+ * 两地当前取值相同，但仍按地区分开保存：上游改任一边时只改对应对象，
+ * 不会因为「改国际版顺手把国内版也改了」而错配。
+ */
+export const ACCIO_INTL_CLIENT = Object.freeze({
+  VERSION: "0.34.4",
+  APP_KEY: "OneChat",
+  USER_AGENT: "agent2api-accio/3.3.0",
+  REGION: "GLOBAL",
+});
+export const ACCIO_CN_CLIENT = Object.freeze({
+  VERSION: "0.34.4",
+  APP_KEY: "OneChat",
+  USER_AGENT: "agent2api-accio/3.3.0",
+  REGION: "CN",
+});
+function clientOf(region) {
+  return region === "CN" ? ACCIO_CN_CLIENT : ACCIO_INTL_CLIENT;
+}
 
 /**
  * 推理请求头 `appKey`（**必带**）。
@@ -46,14 +70,13 @@ const ACCEPT_LANGUAGE = "en";
  * 2026-09 实测：不带它打 generateContent，上游**不报错**，而是回一段
  * 「Your app version is no longer supported. Please update…」的普通文本
  * —— HTTP 200、data: 帧，形态与正常回答完全一样，会被当成模型输出吐给下游。
- * 带上任意**非空**取值即恢复（实测 35298846 / 12345678 / 任意字符串都通，
- * 空串等同没带）——上游只校验「有没有」。这里保留上游的默认值，
- * 可用 ACCIO_APP_KEY 覆盖。只用于推理接口：业务接口（目录/额度/资料）带不带都一样。
+ * 参考实现（wasm/accio/src/endpoints.rs::APP_KEY）的取值是 "OneChat"；
+ * 实测任意**非空**串都能过（上游只校验「有没有」），保留 ACCIO_APP_KEY 覆盖入口。
+ * 只用于推理接口：业务接口（目录/额度/资料）按参考实现 network.rs::headers() 不带它。
  */
-const DEFAULT_APP_KEY = "35298846";
-function appKey() {
+function appKey(region) {
   const fromEnv = String(process.env.ACCIO_APP_KEY || "").trim();
-  return fromEnv || DEFAULT_APP_KEY;
+  return fromEnv || clientOf(region).APP_KEY;
 }
 
 /** 两个地区 = 两个 provider（accio 国际 / accio-cn 国内），同一份实现按地区参数化。 */
@@ -64,18 +87,107 @@ function loginBase(region) {
   return region === "CN" ? "https://www.accio-ai.com" : "https://www.accio.com";
 }
 
-/** 业务接口的通用请求头（桌面端拦截器里我们认得全的那一组；刻意不带 Authorization）。 */
+/**
+ * 请求头 `x-os` 的取值（参考 network.rs::os()，逐字）：
+ * 运行时平台 win → "windows"、mac → "macos"、linux → "linux"。
+ * 本仓只有 Node 的 process.platform 可用，按同一映射折叠。
+ */
+function accioOs() {
+  if (process.platform === "win32") return "windows";
+  if (process.platform === "darwin") return "macos";
+  return "linux";
+}
+
+/**
+ * 请求头取值是否合法（参考 credentials.rs::header_safe，逐字口径）：
+ * 非空、≤ 4096 字节、全部字节落在可打印 ASCII（32..126）。
+ * 非法值一律回落，不把控制字符 / 非 ASCII 塞进请求头（fetch 会直接抛错）。
+ *
+ * 调用前按参考 util::text 的口径 trim 过（参考解析时先 trim 再判 header_safe），
+ * 纯空白因此等价于空值。
+ */
+export function accioHeaderSafe(value) {
+  const text = typeof value === "string" ? value.trim() : "";
+  if (text.length === 0 || text.length > 4096) return false;
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    if (code < 32 || code > 126) return false;
+  }
+  return true;
+}
+
+/**
+ * 推理请求头 `utdid`（设备标识）。
+ *
+ * 参考实现 `credentials.rs::ensure_device` 的**存量账号**口径：
+ *   · 已有合法设备标识（meta.utdid / deviceId）→ 原样使用；
+ *   · 否则 `desktop-<md5(userId 或 accessToken)>` —— 同一份凭据每次算出同一个值。
+ * 上游 WAF（2026-11-25 线上单变量实验）只认 `utdid`，缺了就回 HTTP 200 +
+ * text/html 拦截页（bxpunish: 1），所以这个头是推理路径的硬要求。
+ *
+ * @param {object} meta 账号 meta（可含 utdid）
+ * @param {string} fallbackSeed 兜底种子；调用方传 `meta.userId || accessToken`
+ * @returns {string} 合法的头值（`desktop-<32 位 hex>` 或原值）
+ */
+export function accioDeviceId(meta = {}, fallbackSeed = "") {
+  const existing = meta && typeof meta === "object" ? meta.utdid : "";
+  if (accioHeaderSafe(existing)) return String(existing).trim();
+  return `desktop-${createHash("md5").update(String(fallbackSeed || "")).digest("hex")}`;
+}
+
+/**
+ * **新账号**的设备标识：参考 `credentials.rs::ensure_device` 的 new_account 口径 ——
+ * `desktop-<uuid 去掉连字符>`。入库时写入 `meta.utdid`，之后一直复用这个值。
+ */
+export function newAccioDeviceId() {
+  return `desktop-${randomUUID().replace(/-/g, "")}`;
+}
+
+/** 请求头 `sgcookie`（可选）：参考 credentials.rs::sgcookie —— 非法值等同没有。 */
+function accioSgcookie(meta) {
+  const cookie = meta?.sgcookie;
+  return accioHeaderSafe(cookie) ? String(cookie).trim() : "";
+}
+
+/**
+ * 业务接口的通用请求头（逐字对齐参考实现 network.rs::headers()，2026-11-24 版）：
+ * Content-Type / Accept / Accept-Language / x-language / x-platform / x-os /
+ * x-app-version / x-package-region / User-Agent。刻意不带 Authorization。
+ * 也**不带** appKey / version / utdid / sgcookie —— 参考实现只在推理请求（chat_headers）带。
+ */
 function apiHeaders(region) {
+  const client = clientOf(region);
   return {
     "Content-Type": "application/json",
     Accept: "application/json",
     "Accept-Language": ACCEPT_LANGUAGE,
     "x-language": ACCEPT_LANGUAGE,
     "x-platform": "desktop",
-    "x-os": process.platform,
-    "x-app-version": DEFAULT_APP_VERSION,
-    "x-package-region": region,
+    "x-os": accioOs(),
+    "x-app-version": client.VERSION,
+    "x-package-region": client.REGION,
+    "User-Agent": client.USER_AGENT,
   };
+}
+
+/**
+ * 推理请求头（逐字对齐参考实现 network.rs::chat_headers）：
+ * 在 headers() 基础上把 Accept 换成 text/event-stream，追加「必带」的
+ * appKey / version / utdid，`sgcookie` 仅在 meta 里有合法值时带。
+ */
+function chatHeaders(region, meta, token) {
+  const client = clientOf(region);
+  const headers = {
+    ...apiHeaders(region),
+    Accept: "text/event-stream",
+    appKey: appKey(region),
+    version: client.VERSION,
+    // WAF 硬要求：缺了它上游回 HTTP 200 + text/html 拦截页（bxpunish: 1）
+    utdid: accioDeviceId(meta, meta?.userId || token),
+  };
+  const cookie = accioSgcookie(meta);
+  if (cookie) headers.sgcookie = cookie;
+  return headers;
 }
 
 async function requestJson(url, init) {
@@ -133,11 +245,40 @@ function errorStatus(kind) {
 }
 
 /** 合成一个非 2xx 的错误 Response（upstream 的 special 分支按状态码冷却换号）。 */
-function errorResponse(status, message) {
-  return new Response(JSON.stringify({ error: { message } }), {
+function errorResponse(status, message, headers = {}, code = "") {
+  const error = code ? { message, code } : { message };
+  return new Response(JSON.stringify({ error }), {
     status,
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...headers },
   });
+}
+
+/**
+ * 风控拦截页的识别（参考 chat.rs::classify_http 与 network.rs::read，逐字口径）：
+ * 响应头 `bxpunish: 1`，或 content-type 含 text/html / application/xhtml+xml。
+ *
+ * ── 为什么状态 503 + x-refused ────────────────────────────────
+ * 这是出口 IP 级的风控，与账号无关：换号只会把所有账号各撞一次拦截页
+ * （并逐个打进冷却）。`gateway/upstream.js` 对 `x-refused` 的处置是直接抛
+ * UpstreamError（retry/换号均不生效，只失败一次）；503 是给客户端的可读状态。
+ * 错误码 `accio_challenge_required` 与参考实现的 `.with_code(...)` 一致。
+ */
+const CHALLENGE_CODE = "accio_challenge_required";
+const CHALLENGE_MESSAGE = "Accio 风控拦截（需网页验证），请在官方客户端确认账号状态后重试";
+function challengeResponse() {
+  return errorResponse(
+    503,
+    CHALLENGE_MESSAGE,
+    { "x-refused": CHALLENGE_CODE },
+    CHALLENGE_CODE
+  );
+}
+/** 该响应是否是风控拦截页（只读头，不读体）。 */
+function isChallengeResponse(res) {
+  const punish = res.headers.get("bxpunish");
+  if (punish === "1") return true;
+  const mime = String(res.headers.get("content-type") || "").toLowerCase();
+  return mime.includes("text/html") || mime.includes("application/xhtml+xml");
 }
 
 // ---------------------------------------------------------------------------
@@ -874,9 +1015,10 @@ function openAiStreamFromAdk(reader, state) {
  * @param {string} opts.token accessToken（上游靠 body 里的 token 字段鉴权）
  * @param {Buffer} opts.bodyBuffer 内部 OpenAI 形状的请求体
  * @param {string} opts.modelId 模型发送名（目录 id）
+ * @param {object} [opts.meta] 账号 meta（utdid / sgcookie；缺失时 utdid 由 token 派生）
  * @returns {Promise<Response>} OpenAI 格式的 SSE（或非 2xx 的错误 JSON）
  */
-export async function callAccioChat({ providerId, token, bodyBuffer, modelId }) {
+export async function callAccioChat({ providerId, token, bodyBuffer, modelId, meta: accountMeta = {} }) {
   const region = regionOf(providerId);
   let body;
   try {
@@ -892,23 +1034,24 @@ export async function callAccioChat({ providerId, token, bodyBuffer, modelId }) 
   const { payload, requestId } = buildUpstreamBody(body, meta.upstreamKey, token, meta);
   const digest = createHash("md5").update(requestId).digest("hex");
   const url = `${GATEWAY_BASE}${ADK_LLM_PATH}/generateContent?sg_k=${digest}`;
-  const headers = {
-    "Content-Type": "application/json",
-    Accept: "text/event-stream",
-    "x-language": ACCEPT_LANGUAGE,
-    "x-app-version": DEFAULT_APP_VERSION,
-    "x-package-region": region,
-    // **必带**：缺了它上游不报错，而是回一段「当前版本已不再支持」的普通文本
-    //（HTTP 200 + 正常帧形态），会被当成模型输出吐给下游。
-    appKey: appKey(),
-    version: DEFAULT_APP_VERSION,
-  };
+  // 请求头逐字对齐参考实现 network.rs::chat_headers（含 WAF 硬要求的 utdid）
+  const headers = chatHeaders(region, accountMeta || {}, token);
   const res = await directFetch(url, {
     method: "POST",
     headers,
     body: JSON.stringify(payload),
     signal: AbortSignal.timeout(300_000),
   });
+  // ── 风控拦截页先于一切状态码判断（2026-11-25）──────────────────
+  // 上游缺 utdid 时回的是 HTTP 200 + text/html 拦截页（bxpunish: 1），
+  // 旧实现会把它当「非 SSE 内容」把 HTML 原文拼进错误文案返回给客户端。
+  // 现在直接识别为风控拦截：503 + x-refused（不换号、只失败一次），
+  // 正文只带固定文案与稳定错误码，绝不回显拦截页 HTML。
+  if (isChallengeResponse(res)) {
+    // 把拦截页正文读掉丢弃（不解析、不回显），保证连接释放
+    await res.text().catch(() => "");
+    return challengeResponse();
+  }
   if (!res.ok) {
     const text = await res.text().catch(() => "");
     const detail = text.slice(0, 300);
@@ -942,6 +1085,10 @@ export async function callAccioChat({ providerId, token, bodyBuffer, modelId }) 
  * → {accessToken, refreshToken, expiresAt}。
  * 上游没回 expiresAt 时给保守默认 1 小时：给短了多刷一次（无害），
  * 给长了会让已失效的 token 躲过续期路径（有害）。桌面端 token 有效期小时级。
+ *
+ * 续期响应若带回 `sgcookie`（参考 refresh.rs 约 154 行：`sgcookie(&data)` 非空时
+ * 覆盖进 fresh.sgcookie），按同一口径回写 → 返回 `metaPatch`（accounts/store.js
+ * 的 applyRefreshResult 会把 oauth 与 metaPatch 一起落）。没带就不写。
  */
 export async function refreshAccio({ accessToken, refreshToken: rt, providerId }) {
   if (!rt) return null;
@@ -956,11 +1103,16 @@ export async function refreshAccio({ accessToken, refreshToken: rt, providerId }
     const data = unwrapData(body) || {};
     const nextAccess = String(data.accessToken || data.access_token || data.token || "").trim();
     if (!nextAccess) return null; // 缺 accessToken 时旧凭证不能被覆盖
+    // 参考 credentials.rs::sgcookie：sgcookie / sgCookie 二选一，非法值等同没有
+    const cookie = accioSgcookie({
+      sgcookie: firstText(data, ["sgcookie", "sgCookie"]),
+    });
     return {
       accessToken: nextAccess,
       refreshToken: String(data.refreshToken || data.refresh_token || rt),
       // expiresAt 可能是秒/毫秒时间戳或 RFC3339；统一换算成 expiresIn 秒
       expiresIn: expiresInSeconds(data.expiresAt ?? data.expires_at) ?? 3600,
+      ...(cookie ? { metaPatch: { sgcookie: cookie } } : {}),
     };
   } catch {
     return null;
@@ -1169,7 +1321,16 @@ export function startAccioLogin(providerId, redirectUri) {
   return { state, authUrl: `${loginBase(region)}/login?${query.toString()}` };
 }
 
-/** 用回调里的一次性 code 换凭证（POST /api/oauth/token）。state 取走即失效。 */
+/**
+ * 用回调里的一次性 code 换凭证（POST /api/oauth/token）。state 取走即失效。
+ *
+ * 换码响应里若带设备标识 / sgcookie（参考 credentials.rs::parse 的同义键
+ * deviceId / device_id / utdid 与 sgcookie / sgCookie），原样带回给入库路径；
+ * 没带就由 importAccount 为新账号生成 desktop-<uuid>（不在此处造随机值，
+ * 也不额外打资料接口——换码失败与资料失败要分开报）。
+ *
+ * @returns {Promise<{provider,accessToken,refreshToken,expiresIn,userId,utdid?,sgcookie?}>}
+ */
 export async function exchangeAccioCode(state, code) {
   sweepPending();
   const pending = pendingLogins.get(state);
@@ -1191,11 +1352,19 @@ export async function exchangeAccioCode(state, code) {
   const accessToken = String(data.accessToken || data.access_token || data.token || "").trim();
   if (!accessToken) throw new Error("Accio 换码响应缺少 accessToken");
   const refreshTokenValue = String(data.refreshToken || data.refresh_token || "");
+  // 上游给了合法设备标识就直接用（与参考 ensure_device 的「已有合法值保留」同一取向）；
+  // 非法值丢弃，交给入库路径按新账号口径生成
+  const utdid = firstText(data, ["deviceId", "device_id", "utdid"]);
+  const sgcookie = firstText(data, ["sgcookie", "sgCookie"]);
+  const userId = firstText(data, ["userId", "user_id", "uid"]);
   return {
     provider: pending.providerId,
     accessToken,
     refreshToken: refreshTokenValue,
     expiresIn: expiresInSeconds(data.expiresAt ?? data.expires_at) ?? 3600,
+    userId,
+    ...(accioHeaderSafe(utdid) ? { utdid } : {}),
+    ...(accioHeaderSafe(sgcookie) ? { sgcookie } : {}),
   };
 }
 

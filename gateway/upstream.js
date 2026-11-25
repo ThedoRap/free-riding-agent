@@ -936,7 +936,9 @@ async function callSpecialProvider({ provider, token, refreshToken, account, bod
   if (provider.id === "accio" || provider.id === "accio-cn") {
     // 鉴权只是「body 里放 token」，没有签名层；但请求体要先转成 Gemini 信封、
     // 响应要拆 ADK 的帧，必须走专用通道（适配器已翻成 OpenAI SSE）。
-    return callAccioChat({ providerId: provider.id, token, bodyBuffer, modelId });
+    // meta 带 utdid / sgcookie：utdid 是上游 WAF 的硬要求（缺了回拦截页），
+    // 缺失时适配器用 userId / token 派生稳定值（参考 credentials.rs::ensure_device）。
+    return callAccioChat({ providerId: provider.id, token, bodyBuffer, modelId, meta: account.meta || {} });
   }
   if (provider.id === "codearts") {
     // 凭据是整块 AK/SK/STS + PKCE/DPoP（存进 accessToken 载荷），适配器自己从

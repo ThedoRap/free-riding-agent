@@ -348,6 +348,8 @@ async function doRefresh(providerId, refreshTokenValue, fetchFn, meta = null) {
   if (providerId === "accio" || providerId === "accio-cn") {
     // Accio 的 accessToken/refreshToken 是不透明串，正常导入即可续期；
     // refreshTokenValue 为空说明是纯 accessToken 导入，无从续期（返回 null 走降级）。
+    // 续期响应若回 sgcookie，refreshAccio 会以 metaPatch 返回，调用方的
+    // applyRefreshResult 把 oauth 与 metaPatch 一起落盘（参考 refresh.rs 的口径）。
     const { refreshAccio } = await import("../gateway/accio.js");
     return refreshAccio({ accessToken: meta?.accessToken || "", refreshToken: refreshTokenValue, providerId });
   }

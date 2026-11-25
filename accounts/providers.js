@@ -182,15 +182,19 @@ export function zcodeIdentityHeaders(meta = null, sessionId = "") {
 }
 
 /** Accio 业务接口的通用头集（gateway/accio.js apiHeaders 的只读复本，
- *  供通用链路兜底；两地区只差 x-package-region 一项）。 */
+ *  供通用链路兜底；两地区只差 x-package-region 一项）。
+ *  逐字对齐参考实现 network.rs::headers()（VERSION / USER_AGENT 见
+ *  gateway/accio.js 的 ACCIO_INTL_CLIENT / ACCIO_CN_CLIENT）。 */
 function accioApiHeaders(providerId) {
   return {
     Accept: "application/json",
     "Accept-Language": "en",
     "x-language": "en",
     "x-platform": "desktop",
-    "x-app-version": "0.32.6",
+    "x-os": process.platform === "win32" ? "windows" : process.platform === "darwin" ? "macos" : "linux",
+    "x-app-version": "0.34.4",
     "x-package-region": providerId === "accio-cn" ? "CN" : "GLOBAL",
+    "User-Agent": "agent2api-accio/3.3.0",
   };
 }
 
