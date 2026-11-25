@@ -21,8 +21,14 @@ export function tokenTail(token) {
  * 解析三段式 JWT 的 exp（秒）。
  *
  * 只做 payload 解码，**不验签**：它用于「这枚 access token 还能用多久」这类
- * 本地判据，不承担身份校验职责。不是 JWT、payload 不是对象、exp 不是正数
- * （缺失 / 字符串 / NaN / 0 / 负数）一律返回 0（= 解不出），不抛错。
+ * 本地判据，不承担身份校验职责。不是 JWT、payload 不是对象、`exp` 不是
+ * **整数**（缺失 / 字符串 / NaN / Infinity / 小数 / 0 / 负数）一律返回 0
+ * （= 解不出），不抛错。
+ *
+ * 为什么小数也不能认：`exp` 按 RFC 7519 是整数秒。`exp: 1.9e9`（浮点形态的
+ * 时间戳）会被 `exp * 1000` 算成一个**小于真实到期时刻**的值、`exp: 1234.5`
+ * 则是任何时间都匹配不上的垃圾值；这类畸形载荷宁可当成「解不出」，让调用方
+ * 走各自的兜底口径（渠道常量 / 窗口判定），也不要拿它当权威到期时刻。
  */
 export function jwtExpSeconds(token) {
   const parts = String(token || "").split(".");
@@ -32,7 +38,7 @@ export function jwtExpSeconds(token) {
     const pad = b64 + "=".repeat((4 - (b64.length % 4)) % 4);
     const payload = JSON.parse(Buffer.from(pad, "base64").toString("utf8"));
     const exp = payload?.exp;
-    return typeof exp === "number" && Number.isFinite(exp) && exp > 0 ? exp : 0;
+    return Number.isInteger(exp) && exp > 0 ? exp : 0;
   } catch {
     return 0;
   }

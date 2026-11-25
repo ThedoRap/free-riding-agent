@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { zcodeModels } from "../../models/catalog/zcode.js";
 import { zcodeStartPlanModels } from "../../models/catalog/zcode-start-plan.js";
 import { zcodeQuotaPlanModels } from "../../models/catalog/zcode-quota-plan.js";
-import { readAccounts, writeAccounts, openOAuth, keyringKey, sealOAuth, applyRefreshResult, mergeAccountsMeta } from "../../accounts/store.js";
+import { readAccounts, openOAuth, keyringKey, commitRefreshedCredential, mergeAccountsMeta } from "../../accounts/store.js";
 import { providerMeta, getProvider } from "../../accounts/providers.js";
 import { isKeylessProvider } from "../../accounts/keyless.js";
 import { queryUsage, queryCreditSummary } from "../../accounts/usage.js";
@@ -725,7 +725,9 @@ export const PRE_REFRESH_QUOTA_PROVIDERS = new Set(["kimiwork", "autoclaw-cn", "
 const JWT_EXPIRY_GATED_PROVIDERS = new Set(["autoclaw-cn", "autoclaw-global"]);
 
 /** 该账号的 access token 在额度查询前是否已过期（按渠道口径判定）。 */
-function quotaTokenExpired(provider, oauth, now = Date.now()) {
+function quotaTokenExpired(provider, oauth) {
+  // 同一次判定里只取一次「现在」，避免两次 Date.now() 跨过边界导致口径闪烁。
+  const now = Date.now();
   const stored = oauth?.expiresAt ? new Date(oauth.expiresAt).getTime() : NaN;
   if (Number.isFinite(stored) && stored <= now) return true;
   if (!JWT_EXPIRY_GATED_PROVIDERS.has(provider)) return false;
@@ -753,12 +755,9 @@ async function getToken(account) {
         token = refreshed.accessToken;
         // 回写：查询路径顺手续期，让下次查询继续可用。oauth 与 metaPatch 一起落
         // （CodeArts 等渠道的凭据块在 meta 里，只写 oauth 会留旧 refresh token）。
-        const accounts = await readAccounts();
-        const cur = accounts.find((x) => x.id === account.id);
-        if (cur) {
-          applyRefreshResult(cur, refreshed);
-          await writeAccounts(accounts);
-        }
+        // 走锁内读改写的 commitRefreshedCredential：这里手里的是查询开始时的
+        // 账号快照，锁外 writeAccounts 会把并发续期刚落盘的新 token 覆盖回去。
+        await commitRefreshedCredential(account.id, refreshed);
       }
     } catch { /* 续期失败不影响本次查询（原 token 打一次试试） */ }
     if (!token) token = oauth.accessToken;

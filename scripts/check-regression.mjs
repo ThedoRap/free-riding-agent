@@ -317,6 +317,86 @@ async function checkInjectTermsClean() {
 }
 
 async function checkPureFunctions() {
+  /**
+   * 剥注释后按「函数声明」切出函数体（含外层花括号）。
+   *
+   * 与既有 pure:* 的「slice 两个导出标记之间」同一思路，但本档的目标函数彼此
+   * 不相邻（getToken 是私有函数、updateAccount 后面还跟着 deleteAccount），
+   * 所以按括号配对收口。配对时必须跳过字符串 / 模板字面量：否则模板里的
+   * `${…}` 会让深度算错，把后面的代码当成函数体（或反过来漏掉），断言就变成
+   * 假的。参数列表也要先配平——`updateAccount(id, patch = {})` 的默认值里有
+   * 花括号，直接找第一个 `{` 会把函数体切错。
+   *
+   * @param {string} src  已剥注释的源码
+   * @param {string} name 函数名（只匹配声明：`function NAME(`）
+   * @returns {string|null} 函数体原文；找不到返回 null（调用方必须断言存在）
+   */
+  const functionBody = (src, name) => {
+    const m = new RegExp(`(?:export\\s+)?(?:async\\s+)?function\\s+${name}\\s*\\(`).exec(src);
+    if (!m) return null;
+    let i = m.index + m[0].length - 1; // 指向参数列表的 "("
+    let paren = 0;
+    // 参数列表：配平圆括号（跳过字符串 / 模板）
+    while (i < src.length) {
+      const c = src[i];
+      if (c === '"' || c === "'" || c === "\u0060") {
+        const quote = c;
+        i += 1;
+        while (i < src.length && src[i] !== quote) i += src[i] === "\\" ? 2 : 1;
+        i += 1;
+        continue;
+      }
+      if (c === "(") { paren += 1; i += 1; continue; }
+      if (c === ")") {
+        paren -= 1;
+        i += 1;
+        if (paren === 0) break;
+        continue;
+      }
+      i += 1;
+    }
+    let start = src.indexOf("{", i);
+    if (start < 0) return null;
+    let depth = 0;
+    const stack = [{ mode: "code", exprDepth: 0 }];
+    while (i < src.length) {
+      const top = stack[stack.length - 1];
+      const c = src[i];
+      const c2 = src[i + 1];
+      if (top.mode === "code" || top.mode === "tplExpr") {
+        if (c === "'") { stack.push({ mode: "sq" }); i += 1; continue; }
+        if (c === '"') { stack.push({ mode: "dq" }); i += 1; continue; }
+        if (c === "\u0060") { stack.push({ mode: "tpl", exprDepth: 0 }); i += 1; continue; }
+        if (c === "{") {
+          if (top.mode === "tplExpr") { top.exprDepth += 1; i += 1; continue; }
+          depth += 1; i += 1; continue;
+        }
+        if (c === "}") {
+          if (top.mode === "tplExpr") {
+            if (top.exprDepth > 0) { top.exprDepth -= 1; i += 1; continue; }
+            stack.pop(); i += 1; continue; // 模板表达式结束，回到模板字面量
+          }
+          depth -= 1; i += 1;
+          if (depth === 0) return src.slice(m.index, i);
+          if (depth < 0) return null;
+          continue;
+        }
+        i += 1; continue;
+      }
+      // 字符串 / 模板字面量内部：转义跳过，结束符弹栈
+      if (c === "\\") { i += 2; continue; }
+      if (top.mode === "sq" && c === "'") { stack.pop(); i += 1; continue; }
+      if (top.mode === "dq" && c === '"') { stack.pop(); i += 1; continue; }
+      if (top.mode === "tpl" && c === "\u0060") { stack.pop(); i += 1; continue; }
+      if (top.mode === "tpl" && c === "$" && c2 === "{") {
+        stack.push({ mode: "tplExpr", exprDepth: 0 });
+        i += 2; continue;
+      }
+      i += 1;
+    }
+    return null;
+  };
+
   const specs = [
     {
       id: "models", file: "web/js/models-utils.js",
@@ -1537,6 +1617,56 @@ async function checkPureFunctions() {
         return out;
       },
     },
+    {
+      /**
+       * 续期落盘不得在锁外 read → 改 → writeAccounts（F5，2026-11-25）。
+       *
+       * ── 修的是什么
+       *   `accounts/store.js` 的注释自己写明「不能在外面 read → 改 → writeAccounts：
+       *   那三步之间锁是放开的，并发写会把刚换新的 token 覆盖回旧值」。但聊天路径
+       *   401 强刷（applyRefreshedToken）、账号编辑、额度查询前续期（getToken）、
+       *   维护任务轮末统一落盘（refreshExpiringAccounts）四处都还在这么写。
+       *   对轮换型 refresh_token 来说，被覆盖回旧值等于账号直接判死
+       *   （MiniMax 线上原文：`invalid_grant: this refresh token can no longer be used`）。
+       *
+       * ── 判据
+       *   剥注释后对**真实源码**做结构断言：四个函数体内都不得出现
+       *   `writeAccounts(`；同时要求它们各自走锁内入口（防止把整段逻辑删光也能
+       *   通过 —— 「函数体为空」不该算修好了）。函数体按花括号配对切出，
+       *   字符串 / 模板里的括号不参与配对（见 functionBody 的说明）。
+       *
+       * 变异验收：把任一处改回 `writeAccounts(` → 本档必红。
+       */
+      id: "refresh-commit", file: "accounts/store.js",
+      tests: () => {
+        const out = [];
+        const TARGETS = [
+          ["server/services/accounts-service.js", "applyRefreshedToken", "updateAccountLocked"],
+          ["server/services/accounts-service.js", "updateAccount", "updateAccountLocked"],
+          ["server/services/quota-service.js", "getToken", "commitRefreshedCredential"],
+          ["server/services/account-maintenance.js", "refreshExpiringAccounts", "commitAccountPatches"],
+        ];
+        const cache = new Map();
+        for (const [file, name, lockedCall] of TARGETS) {
+          const p = join(ROOT, file);
+          if (!existsSync(p)) {
+            out.push([`能找到 ${file}`, false]);
+            continue;
+          }
+          let src = cache.get(file);
+          if (src === undefined) {
+            src = stripComments(readFileSync(p, "utf8")); // 与其它 pure:* 同一套剥注释
+            cache.set(file, src);
+          }
+          const body = functionBody(src, name);
+          out.push([`能定位 ${name} 函数体`, body !== null]);
+          if (body === null) continue;
+          out.push([`${name} 不再调用 writeAccounts(`, !/writeAccounts\s*\(/.test(body)]);
+          out.push([`${name} 走锁内入口 ${lockedCall}`, new RegExp(`${lockedCall}\\s*\\(`).test(body)]);
+        }
+        return out;
+      },
+    },
   ];
 
   for (const spec of specs) {
@@ -1695,6 +1825,7 @@ if (LIST_MODE) {
   console.log("  pure:logos     纯函数 logos（8 条，品牌色/几何兜底/彩色 SVG 分支）");
   console.log("  pure:purge     纯函数 purge（26 条，两档分层 + 9 类反拒绝辨析 / boost 段数与内容幂等 / 去重含抗漂移 / 数组不膨胀 / 注入层不被自削）");
   console.log("  pure:mode-footer 纯函数 mode-footer（19 条，多模式卡每个 mode 的底部主动作唯一可见 + wire 调 syncModeDom）");
+  console.log("  pure:refresh-commit 续期落盘锁内提交（12 条：四个函数体不得出现 writeAccounts( + 各自走锁内入口）");
   console.log("");
   console.log("Amazon Quick 的登录/续期/额度断言在 tests/amazonquick-login.test.js（52 条），");
   console.log("WS 传输层加固在 tests/amazonquick-ws-hardening.test.js（23 条），均由 npm test 覆盖。");
