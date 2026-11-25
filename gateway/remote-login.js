@@ -1474,7 +1474,21 @@ export async function handleOAuthCallback({ pathName, query }) {
   let credential;
   if (provider === "accio" || provider === "accio-cn") {
     const { exchangeAccioCode } = await import("./accio.js");
-    credential = await exchangeAccioCode(state, code);
+    const result = await exchangeAccioCode(state, code);
+    // 换码响应里的 userId / utdid / sgcookie 一并落 meta（推理请求头依赖 utdid）；
+    // 上游没给设备号时由 importAccount 生成新账号的 desktop-<uuid>。
+    credential = {
+      provider: result.provider,
+      accessToken: result.accessToken,
+      refreshToken: result.refreshToken || null,
+      expiresIn: result.expiresIn,
+      meta: {
+        loginVia: "remote-browser",
+        ...(result.userId ? { userId: result.userId } : {}),
+        ...(result.utdid ? { utdid: result.utdid } : {}),
+        ...(result.sgcookie ? { sgcookie: result.sgcookie } : {}),
+      },
+    };
   } else if (provider === "codearts") {
     const { exchangeCodeartsLogin } = await import("./codearts.js");
     const result = await exchangeCodeartsLogin(target.oauth.ticketId, code, target.oauth.redirectUri);

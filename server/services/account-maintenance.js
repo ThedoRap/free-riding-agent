@@ -118,6 +118,36 @@ export async function refreshExpiringAccounts({ windowMs = DEFAULT_WINDOW_MS } =
     const results = [];
     let updated = 0;
 
+    // ── 存量 Accio 账号设备号回填（2026-11-25）────────────────────
+    // 参考 refresh.rs:85-96：load_locked 在首次使用前 `ensure_device(false)` 派生
+    // `desktop-<md5(userId 或 accessToken)>` 并**写回账号**。生产库里的存量
+    // Accio 账号既无 userId 也无 utdid；若只在请求时派生，小时级的 accessToken
+    // 每次续期都会换出新 utdid —— 风控看到的是同一账号不停换设备。
+    //
+    // 这里每轮开头对「启用中、utdid 不合法」的 Accio 账号做一次幂等回填：
+    // 已有合法值直接跳过（不覆盖）；派生后与续期共用同一份 patches，落盘仍走
+    // applyMaintenancePatches（落盘前重读、只合 meta 键），不整份回写旧快照。
+    // 不在续期队列里的账号也扫（这层循环在排队筛选之外）。
+    const accioDevicePatches = new Map(); // 账号 id → 派生出的 utdid
+    if (accounts.some((account) => account.provider === "accio" || account.provider === "accio-cn")) {
+      const { accioDeviceId, accioHeaderSafe } = await import("../../gateway/accio.js");
+      for (const account of accounts) {
+        if (account.provider !== "accio" && account.provider !== "accio-cn") continue;
+        // 停用账号不碰：用户明确停掉的东西不替他改数据
+        if (account.enabled === false) continue;
+        // 已有合法 utdid：幂等，不再改写（第二轮不会产生新 patch）
+        if (accioHeaderSafe(account.meta?.utdid)) continue;
+        const oauth = openOAuth(keyringKey(), account.oauth);
+        const seed = account.meta?.userId || oauth.accessToken || "";
+        // 两样都拿不到（keyring 解不开且无 userId）时不写：md5("") 对所有账号
+        // 是同一个值，写进去反而制造「多账号同一设备」的假象；下一轮能读到时再回填。
+        if (!seed) continue;
+        accioDevicePatches.set(account.id, accioDeviceId(account.meta || {}, seed));
+        // 让本轮后续对 account.meta 的使用（续期成功分支的 patch.meta）也带上它
+        account.meta = { ...(account.meta || {}), utdid: accioDevicePatches.get(account.id) };
+      }
+    }
+
     // 先筛出需要续期的账号，再按「过期最近」排序后截断。
     //
     // 为什么排序：账号少时无所谓，但账号多到超过 MAX_PER_RUN 时，按文件顺序截断
@@ -222,6 +252,14 @@ export async function refreshExpiringAccounts({ windowMs = DEFAULT_WINDOW_MS } =
         });
         logWarn("oauth", `账号自动续期失败：${account.provider}（${message}）`);
       }
+    }
+
+    // 设备号回填并入同一份 patches：**在续期循环之后**合并，避免被循环里
+    // 「lastRefreshError only」这类不含 meta 的 patch 覆盖掉。只带 utdid 一个
+    // 键（落盘前会重读账号库，整份写回旧 meta 会冲掉并发写入的其它字段）。
+    for (const [id, utdid] of accioDevicePatches) {
+      const prev = patches.get(id);
+      patches.set(id, { ...(prev || {}), meta: { ...(prev?.meta || {}), utdid } });
     }
 
     // 失败的账号也要落盘：lastRefreshError 不写进去，面板与下一次维护都看不到

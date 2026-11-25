@@ -137,11 +137,15 @@ export async function completeAccioPasteLogin(flowId, callbackUrl) {
   const result = await withLoginRelay(item.relayId, () => exchangeAccioCode(state, parsed.code));
   pending.delete(state);
   logWarn("login", "Accio 粘贴式登录换取凭证成功");
+  // userId / utdid / sgcookie 一并带回：入库路径要把它们写进 meta（推理请求头依赖）
   return {
     providerId: item.providerId,
     accessToken: result.accessToken,
     refreshToken: result.refreshToken || "",
     expiresIn: result.expiresIn || 3600,
+    userId: result.userId || "",
+    utdid: result.utdid || "",
+    sgcookie: result.sgcookie || "",
   };
 }
 

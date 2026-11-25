@@ -285,6 +285,17 @@ export async function importAccount({ provider, accessToken, refreshToken: rt, l
     const { kimiworkDeviceId } = await import("../../gateway/kimiwork.js");
     baseMeta.deviceId = kimiworkDeviceId(baseMeta.userId || token);
   }
+  if (provider === "accio" || provider === "accio-cn") {
+    // 推理请求头 utdid（WAF 硬要求）。新账号口径 = 参考 credentials.rs::ensure_device(true)：
+    // desktop-<uuid 去连字符>。导入时若已带合法 utdid / deviceId 则沿用那个值；
+    // 都没有才生成新的随机设备号（之后一直复用，不再变）。
+    // 从未落过设备标识的**存量**账号由 gateway/accio.js::accioDeviceId 按
+    // userId/token 派生稳定的 desktop-<md5>，这里不回填随机值。
+    const { accioHeaderSafe, newAccioDeviceId } = await import("../../gateway/accio.js");
+    if (!accioHeaderSafe(baseMeta.utdid)) {
+      baseMeta.utdid = accioHeaderSafe(baseMeta.deviceId) ? baseMeta.deviceId : newAccioDeviceId();
+    }
+  }
   if (provider.startsWith("autoclaw-")) {
     if (!baseMeta.deviceId) {
       baseMeta.deviceId = createHash("sha256").update(token).digest("hex").slice(0, 32);

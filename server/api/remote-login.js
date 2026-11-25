@@ -774,7 +774,14 @@ export async function pasteOAuthCompleteHandler(params, ctx, body) {
       refreshToken: result.refreshToken || null,
       expiresIn: result.expiresIn,
       label: "Accio",
-      meta: { loginVia: "paste-oauth" },
+      // 换码响应里的 userId / utdid / sgcookie 一并入库；上游没给设备号时
+      // importAccount 为新账号生成 desktop-<uuid>（见 accounts-service）。
+      meta: {
+        loginVia: "paste-oauth",
+        ...(result.userId ? { userId: result.userId } : {}),
+        ...(result.utdid ? { utdid: result.utdid } : {}),
+        ...(result.sgcookie ? { sgcookie: result.sgcookie } : {}),
+      },
     });
     return { ok: true, data: { account } };
   } catch (e) {
