@@ -341,12 +341,19 @@ export async function callQoderChat({ token, refreshToken, account, bodyBuffer, 
   //   A. 连接层 403 + {"code":"10605","isQueued":true,"retryAfterSeconds":N}
   //   B. HTTP 200 但响应是排队 JSON（非 SSE）——同 A 解析
   //   C. HTTP 200 建 SSE 流，首帧信封 statusCodeValue=403 + 10605（body 含 retryAfterSeconds）
-  // 预算三档（env 可调）：最多 QODER_QUEUE_MAX_ROUNDS 轮、单轮 ≤ QODER_QUEUE_WAIT_MAX_SECS、
-  // 总计 ≤ QODER_QUEUE_BUDGET_SECS。超预算把最后一个排队体按原状态交给上层分类。
+  // 预算（env 可调，实现只有两种）：
+  //   · QODER_QUEUE_BUDGET_SECS —— 排队总预算（跨 host 共享，换 host 不重置）；
+  //     每轮等待时长直接取上游给的 retryAfterSeconds，没有单轮上限。
+  //   · QODER_QUEUE_MAX_ROUNDS —— 只是开关：0 关闭排队等待，大于 0 开启
+  //     （queueRoundsLeft 只判 maxRounds > 0，不按轮计数；实际轮数由总预算约束）。
+  // 排队体 + 预算耗尽 → 返回 503 可读 JSON（error.code = qoder_queue_timeout）；
+  // 非排队 403 / 非排队 200 JSON 仍按上游原状态与原文还原，交给上层分类。
   const maxRounds = Number(process.env.QODER_QUEUE_MAX_ROUNDS || 3);
-  const waitMaxSecs = Number(process.env.QODER_QUEUE_WAIT_MAX_SECS || 180);
   const budgetSecs = Number(process.env.QODER_QUEUE_BUDGET_SECS || 300);
   const totalStart = Date.now();
+  // 最近一次排队体：预算耗尽时用它生成可读错误（N 秒 + 上游原因）。
+  // 跨 host 共享（预算本来就不随 host 重置）。
+  let lastQueueDetail = "";
   for (const host of hosts) {
     const rawUrl = `${host}${CHAT_PATH}`;
     try {
@@ -354,6 +361,9 @@ export async function callQoderChat({ token, refreshToken, account, bodyBuffer, 
       while (true) {
         // 预算在主机循环内共享：换 host 不重置排队预算
         if ((Date.now() - totalStart) / 1000 > budgetSecs) {
+          // 排队超预算：返回可读的 503，而不是把上游排队 JSON 当错误抛给用户。
+          // 只有确实见过排队体才走这条路；异常耗时（非排队）保持原有抛错。
+          if (lastQueueDetail) return queueTimeoutResponse(lastQueueDetail, (Date.now() - totalStart) / 1000);
           throw new Error("Qoder 排队等待超出总预算");
         }
         let res = await directFetch(rawUrl, {
@@ -368,17 +378,22 @@ export async function callQoderChat({ token, refreshToken, account, bodyBuffer, 
           const detail = await res.text().catch(() => "");
           const wait = queueWaitSeconds(detail);
           if (wait > 0) {
+            lastQueueDetail = detail;
             const waited = (Date.now() - totalStart) / 1000;
             if (queueRoundsLeft(maxRounds, waited + wait, budgetSecs)) {
               await new Promise((r) => setTimeout(r, wait * 1000 + 1000));
               continue; // 同账号同 host 重发；客户端零字节
             }
           }
+          if (wait > 0) {
+            // 排队体 + 预算耗尽：503 可读错误（换号/稍后重试语义），不还原原始 JSON
+            return queueTimeoutResponse(detail, (Date.now() - totalStart) / 1000);
+          }
           if (res.status === 403) {
-            // 非排队 403 或超预算：还原状态码交给上层（换号/报错）
+            // 非排队 403：还原状态码交给上层（换号/报错）
             return new Response(detail, { status: 403, headers: { "content-type": "application/json" } });
           }
-          // 200 但 JSON 排队体且超预算：同样还原（避免客户端拿到排队 JSON 当成功）
+          // 200 但 JSON 非排队体：同样还原（避免客户端拿到 JSON 当成功）
           return new Response(detail, { status: 502, headers: { "content-type": "application/json" } });
         }
 
@@ -389,13 +404,14 @@ export async function callQoderChat({ token, refreshToken, account, bodyBuffer, 
           if (probe.error) return probe.error;
           if (probe.queued) {
             const wait = probe.wait;
+            lastQueueDetail = probe.raw;
             const waited = (Date.now() - totalStart) / 1000;
             if (wait > 0 && queueRoundsLeft(maxRounds, waited + wait, budgetSecs)) {
               await new Promise((r) => setTimeout(r, wait * 1000 + 1000));
               continue; // 重发；期间客户端未收到任何字节
             }
-            // 超预算：把排队体按 502 还原
-            return new Response(probe.raw, { status: 502, headers: { "content-type": "application/json" } });
+            // 超预算：排队体返回 503 可读错误（不再把原始 JSON 当 502 交给用户）
+            return queueTimeoutResponse(probe.raw, waited);
           }
           // 非排队：返回探测时缓存的完整流（原样续传给客户端）
           return probe.response;
@@ -415,9 +431,15 @@ export async function callQoderChat({ token, refreshToken, account, bodyBuffer, 
   throw lastError || new Error("Qoder 上游不可达");
 }
 
+/**
+ * 是否还允许继续排队等待。
+ *
+ * `maxRounds` 只当开关用：0 = 关闭排队等待（排队体直接按超预算处理），
+ * 大于 0 = 开启。不按轮计数（调用方 while 里没有可递减的计数器），
+ * 实际能等几轮由总预算 `budgetSecs` 约束 —— projectedTotal 是
+ * 「已等待 + 本轮会再等」的投影，超过总预算就不再等。
+ */
 function queueRoundsLeft(maxRounds, projectedTotal, budgetSecs) {
-  // 轮次在调用方 while 外无法直接递减，这里用预算严格兜底 + 轮次上限由 budget 隐式约束；
-  // 保留 maxRounds 语义：总预算与单轮上限为主。
   return projectedTotal <= budgetSecs && maxRounds > 0;
 }
 
@@ -681,6 +703,53 @@ function queueWaitSeconds(detail) {
   if (!m) return 30;
   const n = Number(m[1]);
   return Number.isFinite(n) && n >= 1 ? n : 30;
+}
+
+/**
+ * 取排队体里的「上游原因」，供可读错误文案使用。
+ *
+ * 上游把排队状态塞在 `message` 字段里，而那个字段本身是**字符串化的 JSON**
+ * （形如 {"code":"10605","message":"{\"isQueued\":true,\"subCode\":\"RESOURCE_LIMIT\"…}"}），
+ * 所以要先解一层再读字段。两层都读：老观测里 serviceAvailable/subCode 在内层，
+ * 也见过直接平铺在外层的形态。
+ */
+function queueReason(detail) {
+  const parse = (text) => {
+    try {
+      const value = JSON.parse(text);
+      return value && typeof value === "object" ? value : null;
+    } catch {
+      return null;
+    }
+  };
+  const outer = parse(String(detail || ""));
+  const inner = outer && typeof outer.message === "string" ? parse(outer.message) : null;
+  const pick = (key) => {
+    if (inner && inner[key] !== undefined && inner[key] !== null) return inner[key];
+    if (outer && outer[key] !== undefined && outer[key] !== null) return outer[key];
+    return undefined;
+  };
+  if (pick("serviceAvailable") === false) return "上游服务暂不可用";
+  const subCode = pick("subCode");
+  if (subCode) return String(subCode);
+  return "上游排队";
+}
+
+/**
+ * 排队预算耗尽时的响应：503 + 可读中文，不再把上游排队 JSON 原样抛给用户。
+ *
+ * 503 在网关里是「换号 / 可重试」语义（gateway/upstream.js 对 5xx 只做 60 秒
+ * 单号冷却后换下一个账号/成员，不会把账号判成凭据失效），因此这里用 503
+ * 而不是原来的 403/502：前者会把账号当成「被拒」冷冻 5 分钟，后者语义是
+ * 「上游崩了」。排队只是本轮没抢到资源，换号或稍后重试都合理。
+ */
+function queueTimeoutResponse(detail, waitedSeconds) {
+  const seconds = Math.max(0, Math.round(Number(waitedSeconds) || 0));
+  const message = `Qoder 上游排队约 ${seconds} 秒后仍未获得服务：${queueReason(detail)}，请稍后重试`;
+  return new Response(
+    JSON.stringify({ error: { type: "upstream_error", code: "qoder_queue_timeout", message } }),
+    { status: 503, headers: { "content-type": "application/json" } }
+  );
 }
 
 /** Qoder 动态模型目录：GET /algo/api/v2/model/list?Encode=1。 */

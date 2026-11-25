@@ -3,7 +3,8 @@ import { zcodeModels } from "../../models/catalog/zcode.js";
 import { zcodeStartPlanModels } from "../../models/catalog/zcode-start-plan.js";
 import { zcodeQuotaPlanModels } from "../../models/catalog/zcode-quota-plan.js";
 import { readAccounts, writeAccounts, openOAuth, keyringKey, sealOAuth, applyRefreshResult, mergeAccountsMeta } from "../../accounts/store.js";
-import { providerMeta } from "../../accounts/providers.js";
+import { providerMeta, getProvider } from "../../accounts/providers.js";
+import { isKeylessProvider } from "../../accounts/keyless.js";
 import { queryUsage, queryCreditSummary } from "../../accounts/usage.js";
 import { directFetch } from "../../net/direct-fetch.js";
 import { jwtExpSeconds } from "../../util/token.js";
@@ -1849,6 +1850,34 @@ export async function queryAllQuotas() {
       error: null,
     };
     try {
+      /**
+       * 免密钥渠道（kilo-free / opencode-zen-free）：占位账号的 token 恒为空，
+       * 上游也没有额度接口 —— 这不是错误。
+       *
+       * 此前这里落到下面的 `if (!token) throw`，额度页把两个可用渠道显示成
+       * 「凭据不可用」，用户会以为账号坏了。这里直接给说明型结果：
+       * 不打上游、不编数字（credits null / quotas {}），只回答「为什么没有额度」。
+       * 文案与 web/js/data/channels.js 的 notice 同源（后端取渠道常量里的
+       * privacyNotice / quotaNotice，两句是同一份提示），且不得出现
+       * 「凭据」「失效」——那会再次把人引向「账号有问题」的错误结论。
+       */
+      if (isKeylessProvider(account.provider)) {
+        const provider = getProvider(account.provider);
+        const label = String(provider?.placeholderAccount?.label || provider?.label || account.provider)
+          .replace(/（免密钥）$/, "");
+        const notice = String(provider?.quotaNotice || provider?.privacyNotice || "").trim();
+        return {
+          ...base,
+          plan: `${label} · 免密钥`,
+          credits: null,
+          quotas: {},
+          // 前端据此把该行归到「无额度接口」而不是「余额 0」（见 quotas.js）
+          noteOnly: true,
+          note: [notice, "免密钥渠道：无需登录，上游不提供额度接口；可用性以实际调用为准"]
+            .filter(Boolean)
+            .join(" "),
+        };
+      }
       const token = await getToken(account);
       if (!token) throw new Error("凭据不可用");
       let result;

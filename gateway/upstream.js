@@ -1005,7 +1005,20 @@ export async function callChatUpstream(opts) {
   // 三路入口都从这里过，刷新一次覆盖全部。
   refreshSoloChannelAccounts(accounts);
 
+  /**
+   * `groupOverride` 是**服务端内部**的可选参数：分组连通性测试用它临时指定
+   * 一个分组对象（形状与 findGroup 返回值一致），让测试走与真实分组请求
+   * 完全相同的候选/上游路径 —— 直连路径要靠 resolveModel 查目录，成员模型
+   * 不在目录里时只能得到「模型不存在」，而真实分组路径从来不查目录。
+   *
+   * ★ 绝不能来自 HTTP 入参：两个入站入口（inbound-server / messages-server）
+   *   构造 opts 时逐个字段显式赋值，没有把请求体展开进 opts。不传时
+   *   行为逐字不变（仍走 findGroup）。
+   */
   const group = await findGroup(inboundModel);
+  // 显式传入的临时分组优先于按名字查到的分组（连通性测试专用）；
+  // 不传时这一行不执行，下面两行与改动前完全一致。
+  if (opts.groupOverride) return callGroupUpstream(opts, opts.groupOverride);
   if (group) return callGroupUpstream(opts, group);
 
   // groupOnly 下公开 API 只允许手动分组；自定义渠道与内置模型目录都不再暴露。
