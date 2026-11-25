@@ -49,29 +49,28 @@ function newCallID() {
 /**
  * 顶层字段按 Go `json.Unmarshal` 到结构体的匹配口径查找（字段名大小写不敏感）。
  *
- * 口径（见参考实现 toolparser.go:154-159 的 struct tag）：
- *   ① 精确匹配（tag 原样）优先 —— 对象里存在 `name` 就用它；
- *   ② 否则取第一个大小写变体（按对象键的出现顺序，即 JSON 文本顺序）；
- *   ③ 都没有 → 视为缺省（null 与缺省同义）。
- *
- * ★ 与 Go 解码器顺序覆盖语义的差异（如实记录）：Go 按出现顺序逐键赋值，
- *   同名字段同时出现时后出现的变体会覆盖前者（`{"name":"f","NAME":"g"}` 在 Go 里
- *   得到 "g"）。本仓按任务书 Q4 的验收口径「精确匹配优先于大小写变体」实现，
- *   因此该样本得到 "f"（tests/amazonquick-staging.test.js 第 12 类钉住）。
+ * 口径（见参考实现 toolparser.go:154-159 的 struct tag；Go 语义由
+ * encoding/json/decode.go:699-701 决定）：
+ *   ① 遍历对象键（保持 JSON 文本的出现顺序）；
+ *   ② 凡是与结构体字段名大小写不敏感相等的键都依次赋值，**最后一个生效**；
+ *      `{"name":"f","NAME":"g"}` 在 Go 里得到 "g"；
+ *   ③ 一个都没有 → 视为缺省（null 与缺省同义）。
  *
  * @param {object} obj JSON.parse 的顶层对象
  * @param {string} tag 结构体 tag（全小写）
  * @returns {{present:boolean, value:unknown}}
  */
 function lookupFieldCaseInsensitive(obj, tag) {
-  if (Object.prototype.hasOwnProperty.call(obj, tag)) {
-    return { present: true, value: obj[tag] };
-  }
   const wanted = tag.toLowerCase();
+  let present = false;
+  let value;
   for (const key of Object.keys(obj)) {
-    if (key.toLowerCase() === wanted) return { present: true, value: obj[key] };
+    if (key.toLowerCase() === wanted) {
+      present = true;
+      value = obj[key];
+    }
   }
-  return { present: false, value: undefined };
+  return { present, value };
 }
 
 /**

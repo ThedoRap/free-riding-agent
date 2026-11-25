@@ -744,7 +744,8 @@ export function parseConnectedUserProfile(rawPayload) {
  * user_message 帧（参考 staging.go:47-74，字段名与取值逐字）。
  * custom_prompt 为空时发 null（不是省略、不是空串）。
  * attachments 非空（数组且 length > 0）时才放进 payload（参考 staging.go:67-69）；
- * 附件对象本批是不透明的，原样透传（真实图片留给 Q5）。
+ * 附件元数据（Q5 图片走 gateway/amazonquick-attachments.js 的三步投递后得到的
+ * path / attachmentId / contentSha256）原样透传。
  */
 export function buildUserMessageFrame({
   threadId, surfaceType, agentMode, thinkingEffort, customPrompt, text, attachments = null,
@@ -791,6 +792,15 @@ export function normalizeTurnUsage(payload) {
 
 function makeEvent(kind, extra = {}) {
   return { kind, text: "", usage: null, errorCode: "", errorMsg: "", retryable: false, failedFrame: "", toolName: "", ...extra };
+}
+
+/** 回合超时事件（文案带实际生效的预算，分段回合下是剩余预算）。 */
+function quickTimeoutEvent(timeoutMs) {
+  return makeEvent("error", {
+    errorCode: "stream_idle_timeout",
+    errorMsg: `Amazon Quick 回合超时（${timeoutMs / 1000}s 未完成）`,
+    retryable: true,
+  });
 }
 
 /* ══════════════════════════════════════════════════════════════
@@ -1133,11 +1143,18 @@ export async function openQuickSession({
  * @param {AbortSignal} [p.signal]
  * @param {(ev:object)=>void} [p.onEvent] 逐事件实时回调（流式下发用）
  * @param {boolean} [p.deleteSession] 回合结束是否发 session_delete（默认 true）
- * @returns {Promise<{usage:object|null, error:object|null, sawComplete:boolean}>}
+ * @param {number} [p.timeoutMs] 本段整体超时（默认 REQUEST_TIMEOUT_MS；分段回合传剩余预算）
+ * @returns {Promise<{usage:object|null, error:object|null, sawComplete:boolean,
+ *            text:string, reasoningText:string, timeoutMs:number}>}
  */
 export async function runQuickTurn({
   session, frame, threadId, signal = null, onEvent = null, deleteSession = true,
+  timeoutMs = REQUEST_TIMEOUT_MS,
 }) {
+  // 整条回合一个时限（参考实现 StreamTurn 的 ctx）：分段回合由 executeQuickTurn
+  // 传入剩余预算，单段回合用默认值。非法 / 非正值回落默认，避免 0 直接超时。
+  const limit = Number(timeoutMs);
+  const effectiveTimeoutMs = Number.isFinite(limit) && limit > 0 ? limit : REQUEST_TIMEOUT_MS;
   let usage = null;
   let settled = false;
   let completed = false;
@@ -1200,12 +1217,8 @@ export async function runQuickTurn({
     try {
       session.send({ type: "stop_generation", payload: { thread_id: threadId } });
     } catch { /* 已断开 */ }
-    finish(makeEvent("error", {
-      errorCode: "stream_idle_timeout",
-      errorMsg: `Amazon Quick 回合超时（${REQUEST_TIMEOUT_MS / 1000}s 未完成）`,
-      retryable: true,
-    }));
-  }, REQUEST_TIMEOUT_MS);
+    finish(quickTimeoutEvent(effectiveTimeoutMs));
+  }, effectiveTimeoutMs);
   if (typeof overallTimer.unref === "function") overallTimer.unref();
 
   try {
@@ -1232,7 +1245,7 @@ export async function runQuickTurn({
     }
   }
 
-  return { usage, error, sawComplete: completed, text, reasoningText };
+  return { usage, error, sawComplete: completed, text, reasoningText, timeoutMs: effectiveTimeoutMs };
 }
 
 /**
@@ -1260,13 +1273,17 @@ export async function runQuickTurn({
  * @param {string} [p.stageableSystemBody]
  * @param {string} [p.stageableCustomBody]
  * @param {Array<object>|null} [p.attachments]
+ * @param {string|null} [p.threadId] 复用调用方给定的 thread（图片附件投递与对话回合必须同 thread）
  * @param {object|null} [p.account]
  * @param {AbortSignal} [p.signal]
  * @param {(ev:object)=>void} [p.onEvent] 实时事件回调（只有末段回调）
  * @param {(args:object)=>Promise<object>} [p.openSocket] 单测注入
+ * @param {number} [p.requestTimeoutMs] 整条回合的总预算（默认 REQUEST_TIMEOUT_MS）
+ * @param {()=>number} [p.now] 时钟注入（单测用，默认 Date.now）
+ * @param {Function} [p.runTurn] 单段执行注入（单测用；默认 runQuickTurn，用来观测每段实际拿到的 timeoutMs）
  * @returns {Promise<{threadId:string, usage:object|null, error:object|null,
  *            sawComplete:boolean, text:string, reasoningText:string,
- *            identity:object|null, turns:number}>}
+ *            identity:object|null, turns:number, segmentTimeouts:number[]}>}
  */
 export async function executeQuickTurn({
   tenantUrl,
@@ -1281,12 +1298,27 @@ export async function executeQuickTurn({
   stageableSystemBody = "",
   stageableCustomBody = "",
   attachments = null,
+  threadId: threadIdIn = null,
   account = null,
   signal = null,
   onEvent = null,
   openSocket = null,
+  requestTimeoutMs = REQUEST_TIMEOUT_MS,
+  now = Date.now,
+  runTurn = runQuickTurn,
 }) {
-  const threadId = randomUUID();
+  // 整条回合一个总时限（参考实现 StreamTurn 的 ctx 语义）：分段用同一个预算，
+  // 每段把 timeoutMs 设为剩余值；预算耗尽就不再发下一段。此前每段各算一次
+  // 600 秒，16 段最坏能拖到约 160 分钟。
+  const parsedBudget = Number(requestTimeoutMs);
+  const budgetMs = Number.isFinite(parsedBudget) && parsedBudget > 0 ? parsedBudget : REQUEST_TIMEOUT_MS;
+  const budgetStart = now();
+  const elapsedMs = () => Math.max(0, now() - budgetStart);
+  const segmentTimeouts = [];
+  // 图片附件（Q5）在第 ③ 步投递进 files/upload/<threadId>，对话回合必须用同一个
+  // thread_id，否则 Quick 侧看不到那些附件（参考 StreamTurn 的
+  // `if threadID == "" { threadID = NewUUID() }`，client.go:259-266）。
+  const threadId = String(threadIdIn == null ? "" : threadIdIn).trim() || randomUUID();
   // 先规划再拨号：context_overflow 是确定性失败，不该白建一条 WS（参考实现
   // 也在 getOrDialConn 之前调 PlanTurnFrames，见 client.go:269-274）。
   const plan = planTurnFrames({
@@ -1331,6 +1363,29 @@ export async function executeQuickTurn({
     for (let idx = 0; idx <= lastIdx; idx += 1) {
       const turn = turns[idx];
       const isFinal = idx === lastIdx;
+      // 整条回合一个总时限：每段拿到的是预算的剩余值。剩余 ≤ 0 时不再发下一段，
+      // 直接按现有超时错误返回（此时前面非末段还没发 session_delete，补发一次）。
+      const remainingMs = budgetMs - elapsedMs();
+      segmentTimeouts.push(remainingMs);
+      if (remainingMs <= 0) {
+        try {
+          session.send({ type: "session_delete", payload: { session_id: threadId } });
+        } catch (err) {
+          logWarn("amazonquick", `发 session_delete 失败：${err?.message || err}`);
+        }
+        return {
+          usage: null,
+          error: quickTimeoutEvent(budgetMs),
+          sawComplete: false,
+          text: "",
+          reasoningText: "",
+          timeoutMs: remainingMs,
+          threadId,
+          identity,
+          turns: turns.length,
+          segmentTimeouts,
+        };
+      }
       const frame = buildUserMessageFrame({
         threadId,
         surfaceType,
@@ -1341,13 +1396,14 @@ export async function executeQuickTurn({
         attachments: turn.attachments,
       });
       // 非末段的事件全部吞掉：onEvent 传 null，deleteSession:false。
-      const result = await runQuickTurn({
+      const result = await runTurn({
         session,
         frame,
         threadId,
         signal,
         onEvent: isFinal ? onEvent : null,
         deleteSession: isFinal,
+        timeoutMs: remainingMs,
       });
       if (result.error) {
         if (!isFinal) {
@@ -1359,11 +1415,11 @@ export async function executeQuickTurn({
             logWarn("amazonquick", `发 session_delete 失败：${err?.message || err}`);
           }
         }
-        return { ...result, threadId, identity, turns: turns.length };
+        return { ...result, threadId, identity, turns: turns.length, segmentTimeouts };
       }
       lastResult = result;
     }
-    return { ...lastResult, threadId, identity, turns: turns.length };
+    return { ...lastResult, threadId, identity, turns: turns.length, segmentTimeouts };
   } finally {
     // 给 session_delete 一个写出窗口再关 socket（本批每条请求关一条连接，
     // 参考实现的连接是常驻的，不涉及这一步）。

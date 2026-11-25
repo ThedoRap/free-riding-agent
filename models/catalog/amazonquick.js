@@ -20,9 +20,11 @@
  *   参考实现六个模型都是 SupportsToolCall=true / SupportsImages=true，那是
  *   「上游 Quick 支持」。本仓的工具调用走文本协议（gateway/amazonquick-chat.js +
  *   amazonquick-toolparser.js），能力由请求里的 tools 决定，与模型条目无关；
- *   SupportsToolCall 在本仓也没有读取方。附件（image_url / image 块）仍未实现，
- *   带图片的请求会明确返回 400。两个都不落字段：目录是模型页与客户端读的能力声明，
- *   写一个没有运行时效力的位只会让人以为存在第二份事实来源。
+ *   SupportsToolCall 在本仓也没有读取方。图片输入（image_url / input_image /
+ *   image 块）已支持：经官方三步附件投递（gateway/amazonquick-attachments.js）
+ *   上传并投递进会话，对话帧只带附件元数据；能力同样与模型条目无关。
+ *   两个都不落字段：目录是模型页与客户端读的能力声明，写一个没有运行时效力的位
+ *   只会让人以为存在第二份事实来源。
  *
  * ── 隐藏的 advanced 模式
  *   参考实现 models.go:238-243 接受 `advanced` / `quick-advanced` 作为 agent_mode，
