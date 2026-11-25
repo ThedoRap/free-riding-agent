@@ -687,8 +687,24 @@ export async function handleMessages(req, res, deps) {
   let translator = null;
   /**
    * 客户端中途断开（F7，与 inbound-server 同一口径）。
-   * 置位后：不再写任何字节、读循环立刻退出、当前上游 reader 取消一次、
-   * 调用记录记 499 client_aborted（不再记 200）。
+   *
+   * ── 主判定 / 兜底清单（复审要求：写明每一处各自防哪种竞态，别误删）
+   *   ① `onClientClose`（res 的 close 监听，`writableFinished` 为假才置标志 + 取消 reader）
+   *      —— **主判定**。
+   *   ② `if (res.destroyed && !res.writableFinished) onClientClose()`（登记后立刻补判）
+   *      —— 兜底「close 在监听登记之前就已发生」的窗口。
+   *   ③ 读循环首/尾各一次 `if (clientDisconnected) break`
+   *      —— 兜底「close 落在 `await reader.read()` 挂起期间」：已返回的分片不能再写。
+   *   ④ `writableNow()` 在 `emitUpstream` / `ensureHead` / 尾帧写出前
+   *      —— 兜底「close 落在两次同步 `res.write` 之间」：synchronous 写没有 await 点，
+   *      但 close 事件可能在读循环任一次 await 之后到达，这时循环可能还在 flush 缓冲。
+   *   ⑤ `reader = upstream.body.getReader()` 之后立刻补一次取消
+   *      —— 兜底「断开发生在 reader 创建之前」。
+   *   ⑥ 拒绝重试发起前（refusal 分支，`await cancelCurrentReader()` 之后）的标志检查
+   *      —— 兜底「close 落在判定与重试请求之间」：必须在请求**发出之前**放弃。
+   *
+   * ★ 这些守卫互为冗余是刻意的：每一条各自覆盖一个 await 点。删任意一条都会让
+   *   对应竞态退回「上游多跑/多写」，不要为了「让变异变红」删守卫。
    */
   let clientDisconnected = false;
   // ★ 先声明再登记 close 监听：否则「登记监听 → 创建 reader」之间收到 close 时
@@ -789,12 +805,32 @@ export async function handleMessages(req, res, deps) {
         if (verdict.decision === "buffer") continue;          // 继续攒，不写 res
 
         if (verdict.decision === "refusal" && streamRefusalRetried < STREAM_REFUSAL_LIMIT) {
+          // 先取消第一路（无论要不要重试，这一路都不再读）：`cancel` 本身是 await 点，
+          // 客户端断开正好可能落在这段时间里 —— 下面必须在发出重试请求前重新判定。
+          try { await cancelCurrentReader(); } catch { /* 忽略 */ }
+          /**
+           * ★ 客户端已断开：这一路重试必须在**发出之前**放弃（F7 复审 P1-3，
+           *   与 inbound-server 同口径）。拒绝判定发生在缓冲期；上面这次
+           *   `await cancelCurrentReader()` 正是 close 事件可能到达的窗口。
+           *   原先只在新建 reader 后由循环顶部标志检查兜住 —— 请求本身照样发出，
+           *   照样消耗一次上游调用 / 额度。
+           *
+           *   放在 `streamRefusalRetried += 1` **之前**：没有真正重试，记录就不该写
+           *   refusal_retried。
+           */
+          if (clientDisconnected || res.destroyed) {
+            logWarn(
+              "gateway",
+              `[PURGE] 客户端已断开，放弃拒绝重试（Anthropic 流式，${logFields.provider || "?"}/${result.modelInfo.modelId}，已缓冲 ${verdict.accLen} 字符）`
+            );
+            await cancelCurrentReader();
+            break;
+          }
           streamRefusalRetried += 1;
           logWarn(
             "gateway",
             `[PURGE] 检测到流式拒绝输出，第 ${streamRefusalRetried}/${STREAM_REFUSAL_LIMIT} 次重试（Anthropic 流式，${logFields.provider || "?"}/${result.modelInfo.modelId}，已缓冲 ${verdict.accLen} 字符 / ${refusalGuard.elapsedMs}ms）`
           );
-          try { await cancelCurrentReader(); } catch { /* 忽略 */ }
           // 追加 nudge 后重发（system + "\n\n" + nudge，不是重新组装）
           const retryBody = buildLoopRetryBody(openaiBuffer, streamRefusalRetried, RETRY_NUDGE);
           const retryAnthropic = buildLoopRetryBody(rawAnthropicBuffer, streamRefusalRetried, RETRY_NUDGE);

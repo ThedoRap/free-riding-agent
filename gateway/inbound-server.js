@@ -370,9 +370,32 @@ export async function handleChatCompletions(req, res, deps) {
     let headWritten = false;
     /**
      * 客户端中途断开（F7）。语义：「响应未写完时收到 close = 客户端走了」。
-     * 置位后：不再写任何字节、读循环立刻退出、当前上游 reader 取消一次、
-     * 背压等待立刻返回 —— 不这样做，用户取消后上游会一直生成到超时，
-     * 额度与连接都被白白占用。
+     *
+     * ── 主判定 / 兜底清单（复审要求：写明每一处各自防哪种竞态，别误删）
+     *   ① `onClientClose`（res 的 close 监听，`writableFinished` 为假才置标志 + 取消当前 reader）
+     *      —— **主判定**。所有断开都以它为准；它也是唯一会主动取消上游的地方之一。
+     *   ② `if (res.destroyed && !res.writableFinished) onClientClose()`（登记后立刻补判）
+     *      —— 兜底「close 在监听登记之前就已发生、不会重放」的窗口（HTTP2 兼容层 /
+     *      已销毁但事件已派发完的极端情形）。
+     *   ③ `restart:` 循环顶部 `if (clientDisconnected) { cancelCurrentReader; break }`
+     *      —— 兜底「断开发生在第一路 reader 已建、但还没进入内层读循环」的窗口；
+     *      也是拒绝重试换第二路后的最后一道取消。
+     *   ④ 内层读循环首/尾各一次 `if (clientDisconnected) break`
+     *      —— 兜底「close 落在 `await reader.read()` 挂起期间」：read 返回后不能把
+     *      这次刚读到的分片写出去（cancel 只是停止上游，已返回的 value 仍可能到达）。
+     *   ⑤ `emitText` 入口 `if (clientDisconnected || res.destroyed) return false`
+     *      —— 兜底「close 落在 flushPending 的两次 emitText 之间」：中间没有 await 点时
+     *      标志已置但调用方还没看到，第二条帧必须被挡住。
+     *   ⑥ `waitForWritable` 同时监听 drain/close —— 兜底「close 落在背压等待里」：
+     *      没有这条，socket 销毁后 promise 永不返回，handler 要挂到上游超时。
+     *   ⑦ `ensureHead` / 守卫 flush / `res.end` 前的标志检查 —— 兜底「close 落在写头或尾帧
+     *      之间」：绝不能再向已销毁的响应写字节。
+     *   ⑧ 拒绝重试发起前（refusal 分支，`await cancelCurrentReader()` 之后）的标志检查
+     *      —— 兜底「close 落在判定与重试请求之间」：必须在请求**发出之前**放弃，不能
+     *      靠 restart 顶部取消第二路（那样请求已经发出去了，实打实多一次上游调用）。
+     *
+     * ★ 这些守卫互为冗余是刻意的：每一条各自覆盖一个 await 点。删任意一条都会让
+     *   对应竞态退回「上游多跑/多写」，不要为了「让变异变红」删守卫。
      */
     let clientDisconnected = false;
     /** 同一条 reader 只取消一次（close 处理器与读循环的退出分支都会取消）。 */
@@ -533,12 +556,31 @@ export async function handleChatCompletions(req, res, deps) {
             }
 
             if (verdict.decision === "refusal" && streamRefusalRetried < STREAM_REFUSAL_LIMIT) {
+              // 先取消第一路（无论要不要重试，这一路都不再读）：`cancel` 本身是 await 点，
+              // 客户端断开正好可能落在这段时间里 —— 下面必须在发出重试请求前重新判定。
+              try { await cancelCurrentReader(); } catch { /* 忽略 */ }
+              /**
+               * ★ 客户端已断开：这一路重试必须在**发出之前**放弃（F7 复审 P1-3）。
+               *   refusal 判定发生在缓冲期，而上面这次 `await cancelCurrentReader()`
+               *   正是 close 事件可能到达的窗口（复审实测就是这个时序：第二路请求照样
+               *   发出，只是响应头到了才被取消）。
+               *
+               *   放在 `streamRefusalRetried += 1` **之前**是刻意的：没有真正重试，
+               *   调用记录就不该写 refusal_retried（否则记录撒谎）。
+               */
+              if (clientDisconnected || res.destroyed) {
+                logWarn(
+                  "gateway",
+                  `[PURGE] 客户端已断开，放弃拒绝重试（${logFields.provider || "?"}/${logFields.model || logFields.requestedModel || "?"}，已缓冲 ${verdict.accLen} 字符）`
+                );
+                await cancelCurrentReader();
+                break;
+              }
               streamRefusalRetried += 1;
               logWarn(
                 "gateway",
                 `[PURGE] 检测到流式拒绝输出，第 ${streamRefusalRetried}/${STREAM_REFUSAL_LIMIT} 次重试（非流式入口的流式响应，${logFields.provider || "?"}/${logFields.model || logFields.requestedModel || "?"}，已缓冲 ${verdict.accLen} 字符 / ${guard.elapsedMs}ms）`
               );
-              try { await cancelCurrentReader(); } catch { /* 忽略 */ }
               // 尾部追加 nudge（不重新组装、不重走 purge），重发后回到读取循环顶部
               const retryBody = buildLoopRetryBody(bodyBuffer, streamRefusalRetried, RETRY_NUDGE);
               try {
