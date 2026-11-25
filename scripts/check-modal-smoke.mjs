@@ -43,6 +43,31 @@ const ONLY = (ARGS.find((a) => a.startsWith("--provider=")) || "").split("=")[1]
 const WIRE_SRC = readFileSync(join(ROOT, "web/js/ui/auth-modal-wire.js"), "utf8");
 const ACTIONS_SRC = readFileSync(join(ROOT, "web/js/accounts/login-actions.js"), "utf8");
 const APP_CSS_SRC = readFileSync(join(ROOT, "web/assets/app.css"), "utf8");
+/**
+ * 剥掉注释后的 wire 源码（仓库护栏的既定做法，见 scripts/lib/regression-lib.mjs）。
+ * ④c 的「调用必须在 login-mode 分支体内」只能对剥完注释的代码做结构断言：
+ * 在全文里 grep `syncModeDom(` 既会被注释命中，也抓不住「调用被挪出分支」。
+ */
+const WIRE_CODE = stripComments(WIRE_SRC).replace(/\r\n/g, "\n");
+
+/**
+ * ④c 的 wire 侧判据：`syncModeDom(card, mode, dom)` 必须真的在
+ * `if (act === "login-mode") {` 分支体内被调用。
+ *
+ * 之前是 `new RegExp("syncModeDom\\(").test(WIRE_SRC)` —— 全文 grep：
+ * 调用点被挪出 login-mode 分支（按钮又变回死的）时照样绿，甚至注释掉调用
+ * 只留一行注释也能绿。现在先剥注释、再按花括号配对取分支体，片段里必须
+ * 出现实参为 `(card, mode, dom)` 的调用。
+ */
+const LOGIN_MODE_BRANCH_HEADER = 'if (act === "login-mode") {';
+const loginModeBranch = branchBodyOf(WIRE_CODE, LOGIN_MODE_BRANCH_HEADER);
+const syncModeDomProblem = loginModeBranch.error
+  ? `wire 里找不到 ${LOGIN_MODE_BRANCH_HEADER} 分支：${loginModeBranch.error}`
+  : !loginModeBranch.body.includes("syncModeDom(")
+    ? "wire 的 login-mode 分支体内没有 syncModeDom( 调用 —— 点 tab 后底部按钮不会跟着切换"
+    : !/syncModeDom\(\s*card\s*,\s*mode\s*,\s*dom\s*\)/.test(loginModeBranch.body)
+      ? "wire 的 login-mode 分支体内 syncModeDom 实参不是 (card, mode, dom) —— 切错对象等于没切换"
+      : null;
 
 const fails = [];
 const warns = [];
@@ -67,6 +92,81 @@ function extractProviderNames(src) {
   for (const m of src.matchAll(/\[\s*"([a-z0-9-]+)"\s*[,\]]/g)) out.add(m[1]);
   for (const m of src.matchAll(/provider\.startsWith\("([a-z0-9-]+)"\)/g)) out.add(m[1]);
   return out;
+}
+
+/**
+ * 取某个 `if (… ) {` 的分支体（不含外层花括号），用于「调用必须在分支体内」这类
+ * 结构断言。用真正的花括号配对，跳过字符串 / 模板 / 正则字面量 —— 只按缩进找
+ * 结束行的话，重新格式化过的文件会让护栏误判（也挡不住把调用挪到分支外）。
+ *
+ * @param {string} src        已剥注释的源码（见 WIRE_CODE）
+ * @param {string} header     分支头，含结尾的 `{`（如 `if (act === "login-mode") {`）
+ * @returns {{body:string}|{error:string}}
+ */
+function branchBodyOf(src, header) {
+  const at = src.indexOf(header);
+  if (at < 0) return { error: `源码里找不到分支头 ${header}` };
+  if (src.indexOf(header, at + header.length) >= 0) return { error: `分支头 ${header} 出现多次，无法唯一定位` };
+  const openIndex = at + header.length - 1; // header 结尾就是 "{"
+  const n = src.length;
+  /** 模式栈：code / sq / dq / tpl / tplExpr / regex；注释已在 WIRE_CODE 剥掉，这里再兜一层 */
+  const modes = ["code"];
+  const top = () => modes[modes.length - 1];
+  const braceDepth = []; // 每层 tplExpr 内 `{` 的深度（与 modes 里的 tplExpr 一一对应）
+  let depth = 0;
+  let i = openIndex;
+  while (i < n) {
+    const c = src[i];
+    const c2 = src[i + 1];
+    const mode = top();
+    if (mode === "code" || mode === "tplExpr") {
+      if (c === "/" && c2 === "/") { modes.push("line"); i += 2; continue; }
+      if (c === "/" && c2 === "*") { modes.push("block"); i += 2; continue; }
+      if (c === "'") { modes.push("sq"); i++; continue; }
+      if (c === '"') { modes.push("dq"); i++; continue; }
+      if (c === "\u0060") { modes.push("tpl"); i++; continue; }
+      if (mode === "tplExpr") {
+        if (c === "{") { braceDepth[braceDepth.length - 1] += 1; depth += 1; i++; continue; }
+        if (c === "}") {
+          if (braceDepth[braceDepth.length - 1] === 0) { modes.pop(); braceDepth.pop(); i++; continue; }
+          braceDepth[braceDepth.length - 1] -= 1; depth -= 1; i++; continue;
+        }
+      }
+      if (c === "{") { depth += 1; i++; continue; }
+      if (c === "}") {
+        depth -= 1;
+        if (depth === 0) return { body: src.slice(openIndex + 1, i) };
+        if (depth < 0) return { error: `分支头 ${header} 的花括号不配对（提前遇到多余的 }）` };
+        i++; continue;
+      }
+      if (c === "/") {
+        // 正则字面量的起始启发式，与 regression-lib 的 stripComments 同口径
+        const prev = src.slice(0, i).trimEnd().slice(-1);
+        if (prev === "" || /[\n(,=:[!&|?{};]/.test(prev)) { modes.push("regex"); i++; continue; }
+      }
+      i++; continue;
+    }
+    if (mode === "line") { if (c === "\n") modes.pop(); i++; continue; }
+    if (mode === "block") { if (c === "*" && c2 === "/") { modes.pop(); i += 2; continue; } i++; continue; }
+    if (mode === "sq" || mode === "dq") {
+      if (c === "\\") { i += 2; continue; }
+      if ((mode === "sq" && c === "'") || (mode === "dq" && c === '"')) modes.pop();
+      i++; continue;
+    }
+    if (mode === "tpl") {
+      if (c === "\\") { i += 2; continue; }
+      if (c === "\u0060") { modes.pop(); i++; continue; }
+      if (c === "$" && c2 === "{") { modes.push("tplExpr"); braceDepth.push(0); i += 2; continue; }
+      i++; continue;
+    }
+    if (mode === "regex") {
+      if (c === "\\") { i += 2; continue; }
+      if (c === "/") modes.pop();
+      i++; continue;
+    }
+    i++;
+  }
+  return { error: `分支头 ${header} 的花括号在文件结束前没有闭合（depth=${depth}）` };
 }
 
 /**
@@ -475,8 +575,8 @@ for (const provider of providers) {
         const footKey = /data-(orca|mc)-foot="/.exec(html)?.[1];
         if (footKey) {
           const footAttr = `data-${footKey}-foot`;
-          if (!new RegExp(`syncModeDom\\(`).test(WIRE_SRC)) {
-            fail(provider, "④c 模式按钮切换", "卡上有模式底部按钮，但 wire 里没有 syncModeDom( 调用 —— 点 tab 后底部按钮不会跟着切换");
+          if (syncModeDomProblem) {
+            fail(provider, "④c 模式按钮切换", syncModeDomProblem);
           }
           for (const mode of tabModes) {
             const oneMode = loginCardFor(provider, { mode });

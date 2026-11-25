@@ -2347,6 +2347,20 @@ async function callGroupUpstream(opts, group) {
       if (specialRelay && isLikelyOldRelayRejection(specialRelay, special.status, message)) {
         logWarn("relay", `响应疑似来自旧版中继（无 x-relay-error 头）：${specialRelay.id || specialRelay.url}，如报 invalid target 请重新部署该中继`);
       }
+      // ── 渠道声明「要求人工验证，换号/换成员都没用」时直接抛出（2026-11-25）──
+      // 与非分组路径（callChatUpstream 里同名分支）**同一语义**：x-refused 是
+      // 出口级风控（Accio 拦截页 503 / 豆包风控验证码 429），逐个成员重试只会
+      // 让每个成员各撞一次、各冷却一轮，把全组打成「暂无可用账号」。
+      // 重试没有意义的事只失败一次：这里不 setCooldown、不 continue，直接抛。
+      const refused = special.headers.get?.("x-refused");
+      if (refused) {
+        logWarn("gateway", `渠道声明拒绝重试（${refused}），停止换号：${message.slice(0, 140)}`);
+        throw new UpstreamError(
+          special.status === 429 ? 429 : 403,
+          "upstream_refused",
+          message || "上游要求人工验证，重试与换号均无效",
+        );
+      }
       if (special.status === 401) {
         lastError = await handleUnrecoverable401(account, hasCredential, opts, {
           evict: () => evictBinding(account),
