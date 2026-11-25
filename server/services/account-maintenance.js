@@ -1,13 +1,17 @@
 import {
   readAccounts,
-  writeAccounts,
   keyringKey,
   openOAuth,
   applyRefreshResult,
+  commitAccountPatches,
 } from "../../accounts/store.js";
 import { refreshToken as doRefresh, refreshMeta, isReloginRenewableMeta } from "../../accounts/refresh.js";
 import { logInfo, logWarn } from "../../gateway/logbuf.js";
 import { jwtExpSeconds } from "../../util/token.js";
+
+// 纯函数实现已搬到 accounts/store.js（与 commitAccountPatches 同处，锁内外共用
+// 一份合并口径）；这里只保留同名导出，调用方（测试/其它服务）无需改动。
+export { applyMaintenancePatches } from "../../accounts/store.js";
 
 /**
  * 账号维护：提前刷新即将过期的 token，避免账号卡长时间显示 expired。
@@ -21,9 +25,19 @@ import { jwtExpSeconds } from "../../util/token.js";
  * 「很多账号莫名失效」。改成 24 小时窗口后，每个账号在过期前有约 144 次
  * 重试机会，单次失败不再等于永久失效。
  *
+ * ── 成功即落盘（2026-11-25）──────────────────────────────────
+ * 原先整轮的续期结果攒到循环结束才一次性落盘，而循环最长可达数分钟
+ * （≤40 个账号 × 网络往返）。期间进程重启（部署 / 崩溃）→ 本轮已在上游
+ * **轮换过**的 refresh_token 全部丢失，库里留的是已被消费的旧值 —— MiniMax
+ * 的 `invalid_grant: this refresh token can no longer be used` 正是会得到
+ * 这句话的一类原因。现在每个账号续期成功就立即 `commitAccountPatches`
+ * （锁内重读、只合并本次续期的 metaPatch 键），轮末只补落失败的补丁。
+ *
  * ── 失败也要留证 ────────────────────────────────────────────
- * 原来上游拒绝续期只返回 null，日志里什么都没有。现在把失败原因记进
- * lastRefreshError 并写日志，账号卡片上能看到「为什么没续上」。
+ * 原来上游拒绝续期只返回 null，日志里什么都没有。现在把失败原因（含上游
+ * 错误码）记进 lastRefreshError 并写日志，账号卡片上能看到「为什么没续上」。
+ * 上游明确答复「需重新授权」（抛 credential_invalid）的账号进 6 小时退避，
+ * 不再每 10 分钟重试一次；用户重新登录会清掉 lastRefreshError，自然恢复。
  */
 
 const DEFAULT_WINDOW_MS = 24 * 60 * 60_000;
@@ -60,6 +74,37 @@ export function shouldThrottleMuseWebRefresh(account, now = Date.now()) {
  * 缺 expiresAt（导入时没给）→ false（不节流，让维护任务自己判断窗口）。
  */
 const AMAZONQUICK_REFRESH_LEAD_MS = 600_000;
+
+/**
+ * 「上游明确答复需重新授权」的退避窗口。
+ *
+ * 这类失败（`doRefresh` 抛 `credential_invalid`：invalid_grant / invalid_client /
+ * access_denied 等）重试再多次也不会变好 —— 唯一的修法是用户重新登录。
+ * 原先维护任务每 10 分钟照刷一次，等于用已消费的 refresh_token 反复打上游，
+ * 既放大风控（MiniMax 会直接回 `this refresh token can no longer be used`），
+ * 也在日志里刷出无穷的失败记录。改成 6 小时内不再重试。
+ */
+const CREDENTIAL_INVALID_BACKOFF_MS = 6 * 60 * 60_000;
+
+/**
+ * 该账号本轮是否应当跳过续期（上游已明确说过「需重新授权」）。
+ *
+ * 判据：`lastRefreshError.code === "credential_invalid"` 且距 `lastRefreshError.at`
+ * 不足 6 小时 → true。只认这个错误码；5xx / 超时 / 网络错误等其它失败维持每轮
+ * 重试（那些重试是有意义的）。`at` 缺失 / 解析失败 → 不退避（宁可重试一次，
+ * 也不要因为一条坏记录让账号永久停在失效态）。用户重新登录会清掉
+ * lastRefreshError，退避自然结束。
+ *
+ * @param {object} account
+ * @param {number} [now]
+ * @returns {boolean} true = 本轮跳过该账号
+ */
+export function shouldBackOffRefreshRetry(account, now = Date.now()) {
+  if (account?.lastRefreshError?.code !== "credential_invalid") return false;
+  const at = Date.parse(String(account.lastRefreshError.at || ""));
+  if (!Number.isFinite(at)) return false;
+  return now - at < CREDENTIAL_INVALID_BACKOFF_MS;
+}
 
 export function shouldThrottleAmazonQuickRefresh(account, now = Date.now()) {
   if (account?.provider !== "amazonquick") return false;
@@ -198,7 +243,7 @@ export async function refreshExpiringAccounts({ windowMs = DEFAULT_WINDOW_MS } =
     //
     // 这里每轮开头对「启用中、utdid 不合法」的 Accio 账号做一次幂等回填：
     // 已有合法值直接跳过（不覆盖）；派生后与续期共用同一份 patches，落盘仍走
-    // applyMaintenancePatches（落盘前重读、只合 meta 键），不整份回写旧快照。
+    // commitAccountPatches（锁内重读、只合 metaPatch 键），不整份回写旧快照。
     // 不在续期队列里的账号也扫（这层循环在排队筛选之外）。
     const accioDevicePatches = new Map(); // 账号 id → 派生出的 utdid
     if (accounts.some((account) => account.provider === "accio" || account.provider === "accio-cn")) {
@@ -215,7 +260,7 @@ export async function refreshExpiringAccounts({ windowMs = DEFAULT_WINDOW_MS } =
         // 是同一个值，写进去反而制造「多账号同一设备」的假象；下一轮能读到时再回填。
         if (!seed) continue;
         accioDevicePatches.set(account.id, accioDeviceId(account.meta || {}, seed));
-        // 让本轮后续对 account.meta 的使用（续期成功分支的 patch.meta）也带上它
+        // 让本轮后续对 account.meta 的使用（续期成功分支的 metaPatch）也带上它
         account.meta = { ...(account.meta || {}), utdid: accioDevicePatches.get(account.id) };
       }
     }
@@ -234,6 +279,9 @@ export async function refreshExpiringAccounts({ windowMs = DEFAULT_WINDOW_MS } =
       // 永远等不到自动续期（用户反馈的「loomy 不能自动续签」即此）。
       const canRelogin = isReloginRenewableMeta(account.provider, account.meta);
       if (!oauth.refreshToken && !canRelogin) continue;
+      // 上游已明确答复「需重新授权」的账号 6 小时内不再重试：重试不会成功，
+      // 只会拿已消费的 refresh_token 反复打上游（见 shouldBackOffRefreshRetry）。
+      if (shouldBackOffRefreshRetry(account, now)) continue;
       const invalid = account.status === "credential_invalid";
       // ── 三个渠道各自的节流口径（都在「24 小时窗口」之内再收窄一次）──
       // · museweb：12 小时派生凭据，成功后 12 小时内不重复刷（看 obtainedAt）
@@ -279,8 +327,9 @@ export async function refreshExpiringAccounts({ windowMs = DEFAULT_WINDOW_MS } =
     const freshQuota = Math.max(0, MAX_PER_RUN - retryCapped.length);
     const capped = [...retryCapped, ...freshCandidates.slice(0, freshQuota)];
     const skipped = pending.length - capped.length;
-    // 本轮实际改动（按账号 id）：oauth 新值 / status / lastRefreshError 增删。
-    // 收集成 patch 而不是直接写整份快照——落盘时重读合并（见下方）。
+    // 本轮还需在轮末落盘的补丁（按账号 id）：失败记录 / 落盘失败的续期成功补丁 /
+    // Accio utdid 回填。**续期成功的补丁不进这里**——它在下面对每个账号成功时
+    // 立即落盘，进程重启也不会丢已轮换的 refresh_token。
     const patches = new Map();
 
     for (const { account, refreshToken, accessToken } of capped) {
@@ -299,13 +348,27 @@ export async function refreshExpiringAccounts({ windowMs = DEFAULT_WINDOW_MS } =
           // 续期成功后清掉上一次的失败痕迹，否则卡片会一直挂着旧错误
           if (account.lastRefreshError) delete account.lastRefreshError;
           updated += 1;
-          patches.set(account.id, {
+          results.push({ id: account.id, provider: account.provider, ok: true });
+          // ── 成功即落盘 ────────────────────────────────────────
+          // 补丁只带**本次续期返回的 metaPatch 键**，不带轮初的整份 meta：
+          // 否则合并回去时会把循环期间别的写入（quotaExpiry / cooldownUntil /
+          // 任务时间戳）覆盖成旧值。
+          const patch = {
             oauth: account.oauth,
-            meta: account.meta,
+            ...(refreshed.metaPatch && typeof refreshed.metaPatch === "object"
+              ? { metaPatch: refreshed.metaPatch }
+              : {}),
             status: "valid",
             clearRefreshError: true,
-          });
-          results.push({ id: account.id, provider: account.provider, ok: true });
+          };
+          try {
+            await commitAccountPatches(new Map([[account.id, patch]]));
+          } catch (err) {
+            // 落盘失败不静默：本轮续期已在上游轮换掉旧 refresh_token，丢了就是
+            // 账号被判死。记下来，轮末再试一次。
+            logWarn("oauth", `账号续期落盘失败，留待轮末重试：${account.provider}（${err?.message || err}）`);
+            patches.set(account.id, patch);
+          }
         } else {
           const reason = describeRefreshRejection(account.provider);
           account.lastRefreshError = { at: new Date().toISOString(), message: reason };
@@ -320,7 +383,13 @@ export async function refreshExpiringAccounts({ windowMs = DEFAULT_WINDOW_MS } =
         }
       } catch (err) {
         const message = err.message || String(err);
-        account.lastRefreshError = { at: new Date().toISOString(), message };
+        account.lastRefreshError = {
+          at: new Date().toISOString(),
+          message,
+          // 错误码要留证：credential_invalid 的账号据此走 6 小时退避，
+          // 不然「上游已明确说需重新授权」和「这次只是网络抖动」无法区分。
+          ...(err?.code ? { code: err.code } : {}),
+        };
         patches.set(account.id, { lastRefreshError: account.lastRefreshError });
         results.push({
           id: account.id,
@@ -337,20 +406,16 @@ export async function refreshExpiringAccounts({ windowMs = DEFAULT_WINDOW_MS } =
     // 键（落盘前会重读账号库，整份写回旧 meta 会冲掉并发写入的其它字段）。
     for (const [id, utdid] of accioDevicePatches) {
       const prev = patches.get(id);
-      patches.set(id, { ...(prev || {}), meta: { ...(prev?.meta || {}), utdid } });
+      patches.set(id, { ...(prev || {}), metaPatch: { ...(prev?.metaPatch || {}), utdid } });
     }
 
     // 失败的账号也要落盘：lastRefreshError 不写进去，面板与下一次维护都看不到
     // 「上一次为什么没续上」，排查时只能靠猜。
     if (patches.size > 0) {
-      // 本轮循环最长可达数分钟（≤40 个账号 × 网络往返），期间请求路径的 401 强刷
-      // （applyRefreshedToken）或手动任务都可能已写过 accounts.json。用开头读的旧
-      // 快照整体回写会把它们冲掉：别的账号 token 回退成刷新前的死 token、
-      // lastTasks 时间戳丢回旧值。落盘前必须重读，只合并本轮触碰账号的字段
-      // （与 tasks-service 写 lastTasks 前重读同一模式）。
-      const latest = await readAccounts();
-      applyMaintenancePatches(latest, patches);
-      await writeAccounts(latest);
+      // 轮末 flush 只含「失败记录 / 刚才落盘失败的续期成功 / utdid 回填」。
+      // 整段在锁内重读再合并：循环期间请求路径的 401 强刷（applyRefreshedToken）
+      // 或手动任务都可能已写过 accounts.json，锁外整体回写会把它们冲掉。
+      await commitAccountPatches(patches);
     }
     if (updated > 0) {
       logInfo("oauth", `账号自动续期完成：${updated} 个（本轮处理 ${capped.length} 个${skipped > 0 ? `，跳过 ${skipped} 个留待下轮` : ""}）`);
@@ -385,31 +450,6 @@ export async function refreshExpiringAccounts({ windowMs = DEFAULT_WINDOW_MS } =
 
 export function accountMaintenanceStatus() {
   return { lastRunAt: lastRunAt ? new Date(lastRunAt).toISOString() : null };
-}
-
-/**
- * 把本轮维护的改动合并进「最新读到的账号列表」（纯函数，便于测试）。
- *
- * 只动本轮触碰账号的 oauth / status / lastRefreshError；其余账号（含维护循环
- * 运行期间被并发写入的新 oauth、lastTasks）原样保留，防止旧快照整体回写把
- * 并发更新冲掉。账号若在循环期间被删除，自然跳过。
- */
-export function applyMaintenancePatches(latestAccounts, patches) {
-  for (const fresh of latestAccounts) {
-    const patch = patches.get(fresh.id);
-    if (!patch) continue;
-    if (patch.oauth) fresh.oauth = patch.oauth;
-    // meta 也要合（CodeArts 刷新后凭据块在 metaPatch 里；漏了它 oauth 是新的、
-    // meta 还是旧的，两条读取路径会分叉）。
-    if (patch.meta) fresh.meta = { ...(fresh.meta || {}), ...patch.meta };
-    if (patch.status) fresh.status = patch.status;
-    if (patch.lastRefreshError) {
-      fresh.lastRefreshError = patch.lastRefreshError;
-    } else if (patch.clearRefreshError) {
-      delete fresh.lastRefreshError;
-    }
-  }
-  return latestAccounts;
 }
 
 /**

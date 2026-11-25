@@ -157,6 +157,34 @@ export async function mergeAccountMetaFields(accountId, patch) {
 }
 
 /**
+ * 锁内对指定账号做「读—改—写」。
+ *
+ * 这是上面那段注释的统一入口：调用方手里的账号快照可能已经过时（聊天路径
+ * 401 强刷、手工编辑、额度查询前续期都发生在锁外），拿旧快照改完再
+ * `writeAccounts` 会把并发写入（新 token / 别的 meta 键）覆盖回去。
+ * 这里整段放进同一个锁，`mutate` 拿到的永远是**最新**账号记录。
+ *
+ * `mutate` 返回 `false` 表示放弃写入（校验失败但不抛错等场景）；返回其它值
+ * （含 undefined）照常落盘。`mutate` 内抛错时锁释放、错误原样上抛、不落盘。
+ *
+ * @param {string} accountId
+ * @param {(account: object) => unknown | Promise<unknown>} mutate
+ * @returns {Promise<boolean>} 是否真的写入了（账号不存在 / 入参为空 → false）
+ */
+export async function updateAccountLocked(accountId, mutate) {
+  const id = String(accountId || "").trim();
+  if (!id || typeof mutate !== "function") return false;
+  return withLock("accounts.json", async () => {
+    const latest = await readAccounts();
+    const target = latest.find((a) => a.id === id);
+    if (!target) return false;
+    if ((await mutate(target)) === false) return false;
+    await writeJsonAtomic(ACCOUNTS_FILE(), { version: STORAGE_VERSION, accounts: latest });
+    return true;
+  });
+}
+
+/**
  * 锁内把一次续期结果写进指定账号（oauth + metaPatch 一起落）。
  *
  * `applyRefreshResult` 的「锁内读—改—写」版本：读最新账号、原地应用、整块写回。
@@ -176,10 +204,7 @@ export async function mergeAccountMetaFields(accountId, patch) {
 export async function commitRefreshedCredential(accountId, refreshed, { keepExpiry = false } = {}) {
   const id = String(accountId || "").trim();
   if (!id || !refreshed || typeof refreshed !== "object") return false;
-  return withLock("accounts.json", async () => {
-    const latest = await readAccounts();
-    const target = latest.find((a) => a.id === id);
-    if (!target) return false;
+  return updateAccountLocked(id, (target) => {
     let payload = refreshed;
     if (keepExpiry) {
       const expiresAt = Date.parse(String(target?.oauth?.expiresAt || ""));
@@ -187,6 +212,62 @@ export async function commitRefreshedCredential(accountId, refreshed, { keepExpi
       payload = { ...refreshed, expiresIn: remaining > 0 ? Math.max(60, remaining) : 0 };
     }
     applyRefreshResult(target, payload);
+  });
+}
+
+/**
+ * 把一批维护补丁合并进「最新读到的账号列表」（纯函数，便于测试）。
+ *
+ * 只动本轮触碰账号的 oauth / meta / status / lastRefreshError；其余账号（含
+ * 循环运行期间被并发写入的新 oauth、lastTasks）原样保留，防止旧快照整体回写
+ * 把并发更新冲掉。账号若在循环期间被删除，自然跳过。
+ *
+ * ── 为什么补丁字段叫 metaPatch 而不是 meta ─────────────────────
+ * 旧版调用方把**轮初的整份 account.meta 快照**放进补丁，这里再
+ * `{...fresh.meta, ...patch.meta}` —— 等于用轮初快照把循环期间别的写入
+ * （额度刷新写的 quotaExpiry、冷却 cooldownUntil、任务时间戳）覆盖回旧值。
+ * 现在补丁只带**本次续期返回的键**（metaPatch），合并方向是「最新盘上 meta
+ * + 本轮新增键」，并发写入的其它键不会被冲掉。
+ *
+ * @param {object[]} latestAccounts
+ * @param {Map<string, { oauth?: object, metaPatch?: object, status?: string,
+ *   lastRefreshError?: object, clearRefreshError?: boolean }>} patches
+ * @returns {object[]} latestAccounts
+ */
+export function applyMaintenancePatches(latestAccounts, patches) {
+  for (const fresh of latestAccounts) {
+    const patch = patches.get(fresh.id);
+    if (!patch) continue;
+    if (patch.oauth) fresh.oauth = patch.oauth;
+    // meta 只合入本次续期返回的键（CodeArts/Accio 的凭据块在 metaPatch 里；
+    // 漏了它 oauth 是新的、meta 还是旧的，两条读取路径会分叉）。
+    if (patch.metaPatch && typeof patch.metaPatch === "object") {
+      fresh.meta = { ...(fresh.meta || {}), ...patch.metaPatch };
+    }
+    if (patch.status) fresh.status = patch.status;
+    if (patch.lastRefreshError) {
+      fresh.lastRefreshError = patch.lastRefreshError;
+    } else if (patch.clearRefreshError) {
+      delete fresh.lastRefreshError;
+    }
+  }
+  return latestAccounts;
+}
+
+/**
+ * 锁内把一批维护补丁落盘：重读 → 合并 → 原子写。
+ *
+ * 维护任务不再在锁外 read → applyMaintenancePatches → writeAccounts：那三步
+ * 之间锁是放开的，并发写会把补丁覆盖掉（与上面 updateAccountLocked 同一类问题）。
+ *
+ * @param {Map<string, object>} patches
+ * @returns {Promise<boolean>} 是否真的写入了（空补丁 / 非 Map → false）
+ */
+export async function commitAccountPatches(patches) {
+  if (!(patches instanceof Map) || patches.size === 0) return false;
+  return withLock("accounts.json", async () => {
+    const latest = await readAccounts();
+    applyMaintenancePatches(latest, patches);
     await writeJsonAtomic(ACCOUNTS_FILE(), { version: STORAGE_VERSION, accounts: latest });
     return true;
   });

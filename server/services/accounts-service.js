@@ -1,6 +1,7 @@
 import {
   readAccounts,
   writeAccounts,
+  updateAccountLocked,
   keyringKey,
   sealOAuth,
   openOAuth,
@@ -371,98 +372,104 @@ export async function importAccount({ provider, accessToken, refreshToken: rt, l
   return accountForApi(record);
 }
 
-/** 更新账号的可编辑字段（label / enabled / relayId / relayIp / opencodePlan）。 */
+/** 更新账号的可编辑字段（label / enabled / relayId / relayIp / opencodePlan）。
+ *
+ * 校验与改写全部在 `updateAccountLocked` 的锁内跑：调用方可能拿着旧列表发
+ * 编辑请求，锁外 read → 改 → writeAccounts 会把这段时间里续期落盘的新 token
+ * 覆盖回旧值（MuseWeb Cookie / 各类一次性 refresh_token 尤其致命）。
+ */
 export async function updateAccount(id, patch = {}) {
-  const accounts = await readAccounts();
-  const account = accounts.find((a) => a.id === id);
-  if (!account) {
+  let saved = null;
+  const written = await updateAccountLocked(id, (account) => {
+    if (patch.label !== undefined) account.label = String(patch.label || "").slice(0, 64);
+    if (patch.enabled !== undefined) account.enabled = Boolean(patch.enabled);
+    if (patch.relayId !== undefined) account.relayId = patch.relayId ? String(patch.relayId) : null;
+    if (patch.relayIp !== undefined) account.relayIp = patch.relayIp ? String(patch.relayIp).trim() : null;
+    // OpenCode Go 套餐选择（go/go-plus/go-teams）：写入 meta.opencodePlan，
+    // quota-service 的 opencodeQuota 按它区分三档标签。非法值明确拒绝（400），
+    // 不静默回落默认档——用户选错了要看得见，而不是显示成 Go。
+    // 仅 opencode 家族可设；其它渠道传了同样拒绝，不给「设了没用」的假象。
+    if (patch.opencodePlan !== undefined) {
+      if (providerMeta(account.provider)?.family !== "opencode") {
+        const err = new Error("该渠道不支持套餐选择（仅 OpenCode 支持 go/go-plus/go-teams）");
+        err.code = "validation_failed";
+        throw err;
+      }
+      const plan = String(patch.opencodePlan || "").trim();
+      if (!OPENCODE_PLAN_VALUES.has(plan)) {
+        const err = new Error(`非法套餐 ${JSON.stringify(plan)}（可选：go / go-plus / go-teams）`);
+        err.code = "validation_failed";
+        throw err;
+      }
+      account.meta = { ...(account.meta || {}), opencodePlan: plan };
+    }
+    // OpenDesign 控制台控制键 + workspaceId（额度查询用；API Key 官方不支持，见 issue #8674）。
+    // 仅 opendesign 家族可设；传空串表示清除。
+    if (patch.odSession !== undefined || patch.odWorkspaceId !== undefined) {
+      if (providerMeta(account.provider)?.family !== "opendesign") {
+        const err = new Error("该渠道不支持控制键配置（仅 OpenDesign 支持）");
+        err.code = "validation_failed";
+        throw err;
+      }
+      const meta = { ...(account.meta || {}) };
+      if (patch.odSession !== undefined) {
+        const session = String(patch.odSession || "").trim();
+        // Cookie 头可能很长（控制台一次会带多个 cookie），上限放宽到 8192
+        if (session.length > 8192 || /\r|\n/.test(session)) {
+          const err = new Error("控制台 Cookie/控制键长度须 ≤8192 且不含换行");
+          err.code = "validation_failed";
+          throw err;
+        }
+        if (session) meta.session = session;
+        else delete meta.session;
+      }
+      if (patch.odWorkspaceId !== undefined) {
+        const ws = String(patch.odWorkspaceId || "").trim();
+        if (ws.length > 128 || /\s/.test(ws)) {
+          const err = new Error("workspaceId 不能含空白且长度 ≤128");
+          err.code = "validation_failed";
+          throw err;
+        }
+        if (ws) meta.workspaceId = ws;
+        else delete meta.workspaceId;
+      }
+      account.meta = meta;
+    }
+    // 覆盖凭据：把已登录账号的 OAuth token 换成平台 API Key（反之亦然）。
+    // 校验口径与 importAccount 一致，避免写入超长/带换行的脏值。
+    if (patch.accessToken !== undefined) {
+      const token = String(patch.accessToken || "").trim();
+      const maxTokenLength = cookieChannelProviders.has(account.provider) ? 16384 : 4096;
+      if (token.length < 16 || token.length > maxTokenLength || /\r|\n/.test(token)) {
+        const err = new Error(`access_token 长度须在 16–${maxTokenLength} 之间且不含换行`);
+        err.code = "validation_failed";
+        throw err;
+      }
+      const current = openOAuth(keyringKey(), account.oauth);
+      account.oauth = sealOAuth(keyringKey(), {
+        accessToken: token,
+        // 手填 API Key 不继承旧 refresh_token：两者是不同凭据体系，
+        // 留着会让后续自动续期拿 API Key 去走 OAuth 刷新而被上游拒绝。
+        refreshToken: patch.authStyle === "x-api-key" ? null : current.refreshToken,
+        expiresAt: current.expiresAt,
+        obtainedAt: current.obtainedAt,
+      });
+      if (account.provider === "museweb") {
+        // 续期优先读 meta.cookie；手工换 Cookie 时同步两份副本并丢弃旧 VM 派生状态。
+        account.meta = { ...(account.meta || {}), cookie: token, vmId: "", notaryToken: "", lastProvisionError: "" };
+      }
+    }
+    if (patch.authStyle !== undefined) {
+      account.meta = { ...(account.meta || {}), authStyle: String(patch.authStyle) };
+    }
+    saved = account;
+  });
+  if (!written || !saved) {
     const err = new Error("账号不存在");
     err.code = "not_found";
     throw err;
   }
-  if (patch.label !== undefined) account.label = String(patch.label || "").slice(0, 64);
-  if (patch.enabled !== undefined) account.enabled = Boolean(patch.enabled);
-  if (patch.relayId !== undefined) account.relayId = patch.relayId ? String(patch.relayId) : null;
-  if (patch.relayIp !== undefined) account.relayIp = patch.relayIp ? String(patch.relayIp).trim() : null;
-  // OpenCode Go 套餐选择（go/go-plus/go-teams）：写入 meta.opencodePlan，
-  // quota-service 的 opencodeQuota 按它区分三档标签。非法值明确拒绝（400），
-  // 不静默回落默认档——用户选错了要看得见，而不是显示成 Go。
-  // 仅 opencode 家族可设；其它渠道传了同样拒绝，不给「设了没用」的假象。
-  if (patch.opencodePlan !== undefined) {
-    if (providerMeta(account.provider)?.family !== "opencode") {
-      const err = new Error("该渠道不支持套餐选择（仅 OpenCode 支持 go/go-plus/go-teams）");
-      err.code = "validation_failed";
-      throw err;
-    }
-    const plan = String(patch.opencodePlan || "").trim();
-    if (!OPENCODE_PLAN_VALUES.has(plan)) {
-      const err = new Error(`非法套餐 ${JSON.stringify(plan)}（可选：go / go-plus / go-teams）`);
-      err.code = "validation_failed";
-      throw err;
-    }
-    account.meta = { ...(account.meta || {}), opencodePlan: plan };
-  }
-  // OpenDesign 控制台控制键 + workspaceId（额度查询用；API Key 官方不支持，见 issue #8674）。
-  // 仅 opendesign 家族可设；传空串表示清除。
-  if (patch.odSession !== undefined || patch.odWorkspaceId !== undefined) {
-    if (providerMeta(account.provider)?.family !== "opendesign") {
-      const err = new Error("该渠道不支持控制键配置（仅 OpenDesign 支持）");
-      err.code = "validation_failed";
-      throw err;
-    }
-    const meta = { ...(account.meta || {}) };
-    if (patch.odSession !== undefined) {
-      const session = String(patch.odSession || "").trim();
-      // Cookie 头可能很长（控制台一次会带多个 cookie），上限放宽到 8192
-      if (session.length > 8192 || /\r|\n/.test(session)) {
-        const err = new Error("控制台 Cookie/控制键长度须 ≤8192 且不含换行");
-        err.code = "validation_failed";
-        throw err;
-      }
-      if (session) meta.session = session;
-      else delete meta.session;
-    }
-    if (patch.odWorkspaceId !== undefined) {
-      const ws = String(patch.odWorkspaceId || "").trim();
-      if (ws.length > 128 || /\s/.test(ws)) {
-        const err = new Error("workspaceId 不能含空白且长度 ≤128");
-        err.code = "validation_failed";
-        throw err;
-      }
-      if (ws) meta.workspaceId = ws;
-      else delete meta.workspaceId;
-    }
-    account.meta = meta;
-  }
-  // 覆盖凭据：把已登录账号的 OAuth token 换成平台 API Key（反之亦然）。
-  // 校验口径与 importAccount 一致，避免写入超长/带换行的脏值。
-  if (patch.accessToken !== undefined) {
-    const token = String(patch.accessToken || "").trim();
-    const maxTokenLength = cookieChannelProviders.has(account.provider) ? 16384 : 4096;
-    if (token.length < 16 || token.length > maxTokenLength || /\r|\n/.test(token)) {
-      const err = new Error(`access_token 长度须在 16–${maxTokenLength} 之间且不含换行`);
-      err.code = "validation_failed";
-      throw err;
-    }
-    const current = openOAuth(keyringKey(), account.oauth);
-    account.oauth = sealOAuth(keyringKey(), {
-      accessToken: token,
-      // 手填 API Key 不继承旧 refresh_token：两者是不同凭据体系，
-      // 留着会让后续自动续期拿 API Key 去走 OAuth 刷新而被上游拒绝。
-      refreshToken: patch.authStyle === "x-api-key" ? null : current.refreshToken,
-      expiresAt: current.expiresAt,
-      obtainedAt: current.obtainedAt,
-    });
-    if (account.provider === "museweb") {
-      // 续期优先读 meta.cookie；手工换 Cookie 时同步两份副本并丢弃旧 VM 派生状态。
-      account.meta = { ...(account.meta || {}), cookie: token, vmId: "", notaryToken: "", lastProvisionError: "" };
-    }
-  }
-  if (patch.authStyle !== undefined) {
-    account.meta = { ...(account.meta || {}), authStyle: String(patch.authStyle) };
-  }
-  await writeAccounts(accounts);
-  return accountForApi(account);
+  return accountForApi(saved);
 }
 
 export async function deleteAccount(id) {
@@ -547,29 +554,33 @@ export async function accountUsage(id, { relay = null } = {}) {
   return { checkedAt: result.checkedAt, quotas: result.quotas, plan: result.plan };
 }
 
-/** serve 上游 401 刷新后的 token 回写（gateway/persistAccountPatch 落点） */
+/** serve 上游 401 刷新后的 token 回写（gateway/persistAccountPatch 落点）
+ *
+ * 401 强刷发生在锁外，调用方拿到的 token 可能是并发续期前的那一份；这里按
+ * 账号 id 走 `updateAccountLocked`，在锁内重读最新记录再合并，避免把别人刚
+ * 落盘的新 refresh_token 覆盖回旧值（轮换型渠道会因此在下一次续期被判失效）。
+ */
 export async function applyRefreshedToken(id, refreshed) {
-  const accounts = await readAccounts();
-  const account = accounts.find((a) => a.id === id);
-  if (!account) return;
-  // 只带 metaPatch（聊天链路换钥落库）的 patch 不许动 oauth：sealOAuth 对缺省
-  // token 会封出 null——access/refresh 一起被抹掉（2026-10-25 KimiWork 0365 实锤）。
-  if (refreshed?.accessToken || refreshed?.refreshToken) {
-    account.oauth = sealOAuth(keyringKey(), refreshed);
-    account.status = "valid";
-  }
-  // CodeArts 等渠道的刷新会把新凭据整块塞在 metaPatch 里（短期材料 + 一次性
-  // refresh token 是一体的，meta 不同步落盘的话下次刷新就用回旧 verifier/私钥）
-  if (refreshed?.metaPatch && typeof refreshed.metaPatch === "object") {
-    account.meta = { ...(account.meta || {}), ...refreshed.metaPatch };
-  }
-  // 老账号补齐 uid（重登/导入都写 meta.uid 了；存量账号在下次续期时回填，
-  // X-Conversation-Prompt-Cache-Key 从此可用，不必等用户重新登录）。
-  if (account.provider.startsWith("codebuddy-") && !(account.meta?.uid)) {
-    const uid = codebuddyUidFromToken(refreshed.accessToken || "");
-    if (uid) account.meta = { ...(account.meta || {}), uid };
-  }
-  await writeAccounts(accounts);
+  if (!refreshed || typeof refreshed !== "object") return false;
+  return updateAccountLocked(id, (account) => {
+    // 只带 metaPatch（聊天链路换钥落库）的 patch 不许动 oauth：sealOAuth 对缺省
+    // token 会封出 null——access/refresh 一起被抹掉（2026-10-25 KimiWork 0365 实锤）。
+    if (refreshed.accessToken || refreshed.refreshToken) {
+      account.oauth = sealOAuth(keyringKey(), refreshed);
+      account.status = "valid";
+    }
+    // CodeArts 等渠道的刷新会把新凭据整块塞在 metaPatch 里（短期材料 + 一次性
+    // refresh token 是一体的，meta 不同步落盘的话下次刷新就用回旧 verifier/私钥）
+    if (refreshed.metaPatch && typeof refreshed.metaPatch === "object") {
+      account.meta = { ...(account.meta || {}), ...refreshed.metaPatch };
+    }
+    // 老账号补齐 uid（重登/导入都写 meta.uid 了；存量账号在下次续期时回填，
+    // X-Conversation-Prompt-Cache-Key 从此可用，不必等用户重新登录）。
+    if (account.provider.startsWith("codebuddy-") && !(account.meta?.uid)) {
+      const uid = codebuddyUidFromToken(refreshed.accessToken || "");
+      if (uid) account.meta = { ...(account.meta || {}), uid };
+    }
+  });
 }
 
 // ---------------------------------------------------------------------------
