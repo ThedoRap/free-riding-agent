@@ -2,11 +2,14 @@
  * Amazon Quick 聊天适配：OpenAI Chat 请求 ⇄ Quick 回合。
  *
  * ── 移植来源
- *   消息转换：参考 quick2api internal/prompt/convert.go:159-471（Convert 的无工具路径
- *   与 repackMessagesForTranscript）、content 抽取 :64-110。
- *   响应行为：internal/server/openai.go 的 serveSSE :820-1104 与 serveNonStreaming
- *   :1106-1250（delta.content / delta.reasoning_content / finish_reason / usage /
- *   空回答判定），usage 归一 :782-820（toOpenAIUsage）。
+ *   消息转换：参考 quick2api internal/prompt/convert.go:159-407（工具指令、tool_choice、
+ *   response_format 与 transcript）、:482-571（collectTools / parseToolChoice）、
+ *   :573-674（buildToolSystemDirective / parseResponseFormatDirective）、content 抽取
+ *   :64-110。
+ *   工具文本协议：internal/prompt/toolparser.go（→ gateway/amazonquick-toolparser.js）。
+ *   响应行为：internal/server/openai.go 的 serveSSE :821-1109 与 serveNonStreaming
+ *   :1112-1277（parser / stopFilter 接线、tool_calls 增量、finish_reason、content=null、
+ *   usage 与空回答判定），usage 归一 :782-820（toOpenAIUsage）。
  *   错误 → 状态码：本仓 gateway/upstream.js 对 special 通道的分支语义（见下）。
  *
  * ── 外层形状跟本仓，不跟参考实现
@@ -28,11 +31,13 @@
  *     5xx 分支冷却 60s 并换下一个号。
  *   · 客户端主动断开 → 499（upstream.js 对 499 不换号）。
  *
- * ── 本批明确不支持（返回 400 + 稳定 error code，不静默忽略）
- *   · tools / tool_choice / functions / function_call（工具文本协议后续批次）
- *   · 图片等内容块（附件投递后续批次）
- *   · response_format、stop（过滤与 JSON 模式后续批次；静默忽略会让客户端
- *     以为拿到了 JSON / 以为输出会在 stop 处截断）
+ * ── 本批支持 / 仍不支持
+ *   · 已支持：tools / tool_choice / functions / function_call（工具清单写进
+ *     custom_prompt，模型输出 <quick_tool_call> 文本块，在流里解析成 tool_calls）；
+ *     response_format（json_object / json_schema 转成输出格式指令）；
+ *     stop（流式与聚合两条路径都按命中位置截断并取消上游）。
+ *   · 仍不支持：图片等内容块（附件投递后续批次），仍返回 400 + 稳定 error code。
+ *   · 不移植分段上下文（Q4 的 staging / buildCompactToolReminder / buildToolCatalogOnly）。
  */
 
 import { randomUUID } from "node:crypto";
@@ -43,13 +48,17 @@ import {
   quickReasoningEffort,
 } from "../models/amazonquick.js";
 import { markQuotaExhausted } from "./quota-marker.js";
+import {
+  TOOL_CALL_OPEN_TAG,
+  TOOL_CALL_CLOSE_TAG,
+  ToolStreamParser,
+  StopFilter,
+  parseStopSequences,
+} from "./amazonquick-toolparser.js";
 
 /** 稳定错误码（客户端/日志据此识别，不随文案变化）。 */
 export const AMQ_ERROR_CODES = Object.freeze({
-  tools: "amazonquick_tools_unsupported",
   image: "amazonquick_image_unsupported",
-  responseFormat: "amazonquick_response_format_unsupported",
-  stop: "amazonquick_stop_unsupported",
   invalidJson: "invalid_request",
   accountIncomplete: "account_incomplete",
   noModel: "model_not_found",
@@ -153,25 +162,274 @@ export function repackMessagesForTranscript(messages) {
   return changed ? out : messages;
 }
 
-/** tool_call 的 arguments 字段：字符串就原样，对象就序列化（参考 ToolCallFunction.UnmarshalJSON）。 */
+/**
+ * 历史消息里 tool_call 的 arguments（参考 ToolCallFunction.UnmarshalJSON + convert.go:328-345）。
+ *
+ * 参考实现分两步：
+ *   ① UnmarshalJSON 把 arguments 规整成「一段 JSON 文本或空串」——缺省 / JSON
+ *      null / 空白 → 空串；JSON 字符串字面量 → 取解出的那层内容；其余保留原文；
+ *   ② convert.go 再用 json.Valid 判断这段文本：合法就作为 JSON 对象 / 值内嵌
+ *      （`"arguments":{"a":1}`），不合法才作为字符串内嵌。
+ * Q1 漏了这一步，合法 JSON 字符串被二次编码成了字符串
+ * （`"arguments":"{\"a\":1}"`），模型会把参数当成一个字符串而不是对象。
+ *
+ * 客户端直接传对象 / 数组 / 数字（不合规范但常见，参考 UnmarshalJSON 的容错）时：
+ * null / 空 → `""`；否则原值（渲染成对应 JSON 值）。
+ */
 function renderToolArguments(args) {
-  if (typeof args === "string") return args;
-  return args === null ? "" : JSON.stringify(args);
+  if (args === undefined || args === null) return "";
+  if (typeof args !== "string") return args;
+  let text = args.trim();
+  if (text === "" || text === "null") return "";
+  // ① 只解一层 JSON 字符串字面量（Go 的 json.Unmarshal 到 string 同语义）。
+  try {
+    const decoded = JSON.parse(text);
+    if (typeof decoded === "string") text = decoded;
+  } catch { /* 不是合法 JSON：保留原文 */ }
+  // ② 合法 JSON → 内嵌为值；否则作为字符串内嵌。
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
+  }
 }
 
 /**
- * OpenAI messages → Quick 的 custom_prompt + text（参考 convert.go:159-407 的无工具路径）。
+ * 收集工具清单（参考 convert.go:473-503 的 collectTools）。
+ *
+ * 两种形状都收：OpenAI 的 `{type:"function", function:{…}}` 与 Responses 风格的
+ * 扁平 `{name, description, parameters}`；旧式 `functions` 追加在最后。
+ * 按 trim 后的 name 去重，空名跳过。
+ *
+ * @param {object} body OpenAI Chat 请求体
+ * @returns {Array<{name:string, description:string, parameters:unknown}>}
+ */
+export function collectTools(body) {
+  const out = [];
+  const seen = new Set();
+  const add = (fd) => {
+    const name = typeof fd?.name === "string" ? fd.name.trim() : "";
+    if (!name || seen.has(name)) return;
+    seen.add(name);
+    out.push({
+      name,
+      description: typeof fd.description === "string" ? fd.description : "",
+      parameters: fd.parameters === undefined ? null : fd.parameters,
+    });
+  };
+  const tools = Array.isArray(body?.tools) ? body.tools : [];
+  for (const t of tools) {
+    if (!t || typeof t !== "object") continue;
+    if (t.function && typeof t.function === "object" && String(t.function.name ?? "").trim()) {
+      add(t.function);
+      continue;
+    }
+    if (String(t.name ?? "").trim()) add(t);
+  }
+  const functions = Array.isArray(body?.functions) ? body.functions : [];
+  for (const f of functions) {
+    if (f && typeof f === "object") add(f);
+  }
+  return out;
+}
+
+/**
+ * tool_choice 对象的字段类型校验（模拟 Go json.Unmarshal 到结构体的严格性）。
+ *
+ * 参考实现把整个对象 Unmarshal 进一个具体结构体：任何一个字段类型不匹配都会让
+ * **整次解析失败**，随后返回 auto。JS 的松散读取会「尽力解读」，语义就漂了
+ * （例如 `{type:123, function:{name:"x"}}` 在 Go 里是 auto，宽松读取会变成
+ * function）。null 在 Go 里等价于缺省，这里同样放行。
+ */
+function toolChoiceShapeValid(obj) {
+  const typeOk = (v) => v === undefined || v === null || typeof v === "string";
+  const objOk = (v) => v === undefined || v === null
+    || (typeof v === "object" && !Array.isArray(v));
+  if (!typeOk(obj.type) || !typeOk(obj.name) || !objOk(obj.function)) return false;
+  if (obj.function && !typeOk(obj.function.name)) return false;
+  if (!objOk(obj.allowed_tools)) return false;
+  if (obj.allowed_tools) {
+    if (!typeOk(obj.allowed_tools.mode)) return false;
+    const list = obj.allowed_tools.tools;
+    if (list !== undefined && list !== null) {
+      if (!Array.isArray(list)) return false;
+      for (const sel of list) {
+        if (!objOk(sel)) return false;
+        if (sel && !typeOk(sel.name)) return false;
+        if (sel && sel.function !== undefined && sel.function !== null) {
+          if (!objOk(sel.function) || !typeOk(sel.function.name)) return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+/**
+ * 解析 tool_choice / 旧式 function_call（参考 convert.go:505-579 的 parseToolChoice）。
+ *
+ * @param {unknown} toolChoice body.tool_choice（客户端可能传字符串或对象）
+ * @param {unknown} functionCall body.function_call（旧式，仅当 tool_choice 为空时生效）
+ * @returns {{mode:"auto"|"none"|"required"|"function", forcedName:string,
+ *           allowedSubset:Set<string>|null}}
+ */
+export function parseToolChoice(toolChoice, functionCall) {
+  let src = toolChoice;
+  if (src === undefined || src === null) src = functionCall;
+  if (src === undefined || src === null) {
+    return { mode: "auto", forcedName: "", allowedSubset: null };
+  }
+  if (typeof src === "string") {
+    const s = src.trim().toLowerCase();
+    if (s === "none") return { mode: "none", forcedName: "", allowedSubset: null };
+    if (s === "required" || s === "any") return { mode: "required", forcedName: "", allowedSubset: null };
+    return { mode: "auto", forcedName: "", allowedSubset: null };
+  }
+  if (typeof src === "object" && !Array.isArray(src)) {
+    // Go 的 json.Unmarshal 对类型不匹配的字段会让**整次解析失败**，参考实现因此
+    // 落到末尾的 auto。这里对会被解释的字段做同样的严格校验（null 视为缺省）。
+    if (!toolChoiceShapeValid(src)) {
+      return { mode: "auto", forcedName: "", allowedSubset: null };
+    }
+    const type = typeof src.type === "string" ? src.type.trim().toLowerCase() : "";
+    if (type === "none") return { mode: "none", forcedName: "", allowedSubset: null };
+    if (type === "auto") return { mode: "auto", forcedName: "", allowedSubset: null };
+    if (type === "required" || type === "any") return { mode: "required", forcedName: "", allowedSubset: null };
+    if (type === "allowed_tools" && src.allowed_tools && typeof src.allowed_tools === "object") {
+      const subset = new Set();
+      const list = Array.isArray(src.allowed_tools.tools) ? src.allowed_tools.tools : [];
+      for (const sel of list) {
+        if (!sel || typeof sel !== "object") continue;
+        let name = typeof sel.name === "string" ? sel.name.trim() : "";
+        const fnName = sel.function && typeof sel.function.name === "string" ? sel.function.name.trim() : "";
+        if (fnName !== "") name = fnName;
+        if (name !== "") subset.add(name);
+      }
+      const mode = typeof src.allowed_tools.mode === "string"
+        ? src.allowed_tools.mode.trim().toLowerCase()
+        : "";
+      // 空子集且不是 required：等价于不允许调用任何工具。
+      if (subset.size === 0 && mode !== "required") {
+        return { mode: "none", forcedName: "", allowedSubset: null };
+      }
+      if (mode === "required") return { mode: "required", forcedName: "", allowedSubset: subset };
+      return { mode: "auto", forcedName: "", allowedSubset: subset };
+    }
+    const fnName = src.function && typeof src.function.name === "string" ? src.function.name.trim() : "";
+    if (fnName !== "") return { mode: "function", forcedName: fnName, allowedSubset: null };
+    const topName = typeof src.name === "string" ? src.name.trim() : "";
+    if (topName !== "") return { mode: "function", forcedName: topName, allowedSubset: null };
+  }
+  return { mode: "auto", forcedName: "", allowedSubset: null };
+}
+
+/** 用 allowed_tools 子集过滤工具清单（参考 convert.go:163-171）。空子集 = 不过滤。 */
+export function filterToolsBySubset(tools, subset) {
+  if (!subset || subset.size === 0) return tools;
+  return tools.filter((t) => subset.has(t.name));
+}
+
+/** 工具条目 → 单行 JSON（键序照 Go json.Marshal 的字母序：description/name/parameters）。 */
+function toolEntryJSON(tool) {
+  const parts = [];
+  if (tool.description) parts.push(`"description":${JSON.stringify(tool.description)}`);
+  parts.push(`"name":${JSON.stringify(tool.name)}`);
+  if (tool.parameters !== undefined && tool.parameters !== null) {
+    parts.push(`"parameters":${JSON.stringify(tool.parameters)}`);
+  }
+  return `{${parts.join(",")}}`;
+}
+
+/**
+ * 工具指令文本（逐字照抄参考实现 convert.go:581-615 的 buildToolSystemDirective）。
+ *
+ * ★ JSON 序列化口径（有意为之的差异，产品决定）：
+ *   参考实现用 Go 的 json.Marshal —— map 的键按字母序、字符串里的 `< > &`
+ *   会被转义成 \u003c / \u003e / \u0026；本仓用 JSON.stringify —— 保持键的插入
+ *   顺序、不做 HTML 转义。两者解析后语义等价。为了让**指令文本本身**与参考
+ *   实现逐字一致，工具条目的键这里按 Go 的字母序手工拼装（description → name →
+ *   parameters），而不是依赖调用方对象的键顺序。测试里对指令文本做逐字比对。
+ *
+ * 本批不移植 buildCompactToolReminder / buildToolCatalogOnly（只服务于 Q4 的
+ * 分段上下文）。
+ */
+export function buildToolSystemDirective(tools) {
+  let sb = "";
+  sb += "[Direct API Tool-Calling Mode]\n";
+  sb += "CRITICAL RULES:\n";
+  sb += "1. NEVER invoke any AWS Quick built-in tools (such as run_python, file_read, file_write, file_matches, web_search, kg_search, memory_*, browser_*, acp_*, etc.). Those host tools are DISABLED for this API caller.\n";
+  sb += "2. You may ONLY invoke the caller-declared tools listed below by emitting EXACT XML-delimited JSON blocks:\n";
+  sb += TOOL_CALL_OPEN_TAG;
+  sb += "\n{\"name\": \"<exact_tool_name>\", \"arguments\": {<JSON object matching parameters schema>}}\n";
+  sb += TOOL_CALL_CLOSE_TAG;
+  sb += "\n";
+  sb += "3. You may emit multiple ";
+  sb += TOOL_CALL_OPEN_TAG;
+  sb += " blocks in one turn for parallel tool calls. When calling tools, STOP IMMEDIATELY after the final ";
+  sb += TOOL_CALL_CLOSE_TAG;
+  sb += " and NEVER fabricate tool outputs.\n";
+  sb += "4. Arguments MUST be valid JSON strictly following the tool's parameter schema.\n";
+  sb += "\nDeclared Caller Tools:\n";
+  for (const t of tools) sb += `- ${toolEntryJSON(t)}\n`;
+  return sb;
+}
+
+/**
+ * response_format → 输出格式指令（参考 convert.go:655-674 的 parseResponseFormatDirective）。
+ * 认不出的 type / 结构不合法一律返回空串（不报错）。
+ */
+export function parseResponseFormatDirective(responseFormat) {
+  if (responseFormat === undefined || responseFormat === null) return "";
+  if (typeof responseFormat !== "object" || Array.isArray(responseFormat)) return "";
+  const type = typeof responseFormat.type === "string" ? responseFormat.type : "";
+  if (type === "json_object") {
+    return "[Output Format] Respond with a single valid JSON object only, with no surrounding markdown code fences or extra commentary.";
+  }
+  if (type === "json_schema") {
+    // 参考实现把 RawMessage 原样内嵌：字段缺失 → 空串；显式 null → "null"。
+    let schema = "";
+    if (Object.prototype.hasOwnProperty.call(responseFormat, "json_schema")) {
+      schema = JSON.stringify(responseFormat.json_schema ?? null);
+    }
+    return "[Output Format] Respond with a single valid JSON value strictly conforming to this JSON Schema, with no surrounding markdown fences or extra commentary:\n" + schema;
+  }
+  return "";
+}
+
+/**
+ * OpenAI messages → Quick 的 custom_prompt + text（参考 convert.go:159-407）。
+ *
+ * custom_prompt 的拼接顺序照抄参考实现（缓存友好：静态指令在前、逐轮动态指令在后）：
+ *   ① 工具指令（toolMode）或 NO_TOOL_DIRECTIVE
+ *   ② 前导 system / developer（合并成一段）
+ *   ③ tool_choice 的 REQUIRED / FORCED 指令（仅 toolMode）
+ *   ④ response_format 指令
  *
  * @param {Array} messages
- * @returns {{customPrompt:string, text:string}}
+ * @param {object} [opts]
+ * @param {Array} [opts.tools] collectTools 的结果（已按 allowed_tools 子集过滤）
+ * @param {string|object|null} [opts.toolChoice] 已解析的 mode 字符串，或原始 body.tool_choice
+ * @param {string} [opts.forcedName] toolChoice 已经是 "function" 字符串时的工具名
+ * @param {unknown} [opts.functionCall] 旧式 body.function_call（toolChoice 未给 mode 时生效）
+ * @param {unknown} [opts.responseFormat] body.response_format 原值
+ * @returns {{customPrompt:string, text:string, toolMode:boolean, allowedTools:Set<string>}}
  * @throws {Error & {code:string}} 结构不合法（没有 messages / 图片块）
  */
-export function convertMessages(messages) {
+export function convertMessages(messages, {
+  tools = [], toolChoice = null, forcedName = "", functionCall = null, responseFormat = null,
+} = {}) {
   if (!Array.isArray(messages) || messages.length === 0) {
     const err = new Error("messages 不能为空");
     err.code = AMQ_ERROR_CODES.invalidJson;
     throw err;
   }
+
+  // toolChoice 允许两种形态：已解析的 mode 字符串（适配器入口路径），或原始
+  // body.tool_choice（直接调用本函数时）。参考实现的 Convert 内部会自己调
+  // parseToolChoice(req.ToolChoice, req.FunctionCall)，两种入口结果一致。
+  const choice = typeof toolChoice === "string"
+    ? { mode: toolChoice, forcedName }
+    : parseToolChoice(toolChoice, functionCall);
 
   // ① 前导 system/developer 折进 custom_prompt（convert.go:179-195）
   const leadingSystems = [];
@@ -194,10 +452,29 @@ export function convertMessages(messages) {
     }
   }
 
-  // ② custom_prompt：无工具模式下只有一条固定指令 + 前导 system（convert.go:211-221）
-  const cpParts = [NO_TOOL_DIRECTIVE];
+  // ② custom_prompt：缓存友好顺序（convert.go:198-250）
+  const mode = choice.mode;
+  const toolMode = Array.isArray(tools) && tools.length > 0 && mode !== "none";
+  const toolSet = new Set(tools.map((t) => t.name));
+  const cpParts = [];
+  if (toolMode) {
+    cpParts.push(buildToolSystemDirective(tools));
+  } else {
+    cpParts.push(NO_TOOL_DIRECTIVE);
+  }
   if (leadingSystems.length > 0) cpParts.push(leadingSystems.join("\n\n"));
+  if (toolMode && mode === "required") {
+    cpParts.push("[Tool Choice = REQUIRED] You MUST call at least one of the declared caller tools in this turn.");
+  } else if (toolMode && mode === "function") {
+    cpParts.push(`[Tool Choice = FORCED] You MUST call the declared tool named ${goQuote(choice.forcedName)} in this turn.`);
+  }
+  const rfDirective = parseResponseFormatDirective(responseFormat);
+  if (rfDirective !== "") cpParts.push(rfDirective);
   const customPrompt = cpParts.join("\n\n");
+
+  // allowedTools 与参考实现一致：从**过滤后的**工具列表构建（不在清单里的名字不被接受）。
+  // 与 toolMode 无关地始终返回集合（空集与 null 在解析器里等价：都不启用白名单）。
+  const result = { customPrompt, toolMode, allowedTools: toolSet };
 
   // ③ 单条 user 且无工具调用：原样作为 text（convert.go:257-274）
   const only = rest.length === 1 ? rest[0] : null;
@@ -205,7 +482,7 @@ export function convertMessages(messages) {
   if (only && String(only.role || "").toLowerCase() === "user" && !onlyHasToolCalls && only.function_call == null) {
     let { text } = extractMessageContent(only.content);
     if (!text.trim()) text = "Continue.";
-    return { customPrompt, text };
+    return { ...result, text };
   }
 
   // ④ 多轮 / 预填 / 工具结果：拼成 transcript（convert.go:275-395）
@@ -293,12 +570,16 @@ export function convertMessages(messages) {
   if (lastIsAssistantPrefill) {
     lines.push("");
     lines.push("Continue seamlessly from the end of the final assistant turn above. Do NOT repeat text already written in that final assistant turn, and do NOT wrap your reply in <turn> tags.");
+  } else if (toolMode) {
+    // 工具模式下的结尾提示（参考 convert.go:387-392，逐字）
+    lines.push("");
+    lines.push(`Respond now as the assistant. Either provide your final response directly OR emit one or more ${TOOL_CALL_OPEN_TAG}...${TOOL_CALL_CLOSE_TAG} blocks to invoke caller tools.`);
   } else {
     lines.push("");
     lines.push("Respond now as the assistant. Do NOT wrap your reply in <turn> tags.");
   }
 
-  return { customPrompt, text: lines.join("\n") };
+  return { ...result, text: lines.join("\n") };
 }
 
 /* ══════════════════════════════════════════════════════════════
@@ -412,6 +693,24 @@ function sseChunk({ id, created, model, delta, finishReason = null, usage = null
 const SSE_KEEPALIVE_MS = 15_000;
 
 /**
+ * 把外部 AbortSignal 转发到一个内部 controller。
+ *
+ * 用途：命中 stop 时网关自己要取消上游（参考 serveSSE/serveNonStreaming 的
+ * `cancel()`），同时又不能丢掉客户端自带 signal 的取消语义。返回 detach，
+ * 回合结束必须调用 —— 长生命周期的请求级 signal 上不能堆积死监听器。
+ */
+function linkAbortSignal(external, controller) {
+  if (!external) return () => {};
+  if (external.aborted) {
+    controller.abort(external.reason);
+    return () => {};
+  }
+  const onAbort = () => controller.abort(external.reason);
+  external.addEventListener("abort", onAbort, { once: true });
+  return () => external.removeEventListener("abort", onAbort);
+}
+
+/**
  * 调用 Amazon Quick 并返回 OpenAI 兼容响应（流式 / 非流式）。
  *
  * @param {object} p
@@ -447,24 +746,11 @@ export async function callAmazonQuickChat({
     return jsonError(401, AMQ_ERROR_CODES.accountIncomplete, "该 Amazon Quick 账号缺少 access token，请补齐账号信息");
   }
 
-  // ── 本批不支持的能力：明确 400（不静默忽略）
-  const tools = Array.isArray(body.tools) ? body.tools : [];
-  const functions = Array.isArray(body.functions) ? body.functions : [];
-  if (tools.length > 0 || functions.length > 0
-    || (body.tool_choice !== undefined && body.tool_choice !== null)
-    || (body.function_call !== undefined && body.function_call !== null)) {
-    return jsonError(400, AMQ_ERROR_CODES.tools,
-      "Amazon Quick 渠道本批暂不支持工具调用（tools / tool_choice / functions / function_call）；请移除这些参数后重试。静默忽略会让客户端误以为模型可以选择调用工具。");
-  }
-  if (body.response_format && body.response_format.type && body.response_format.type !== "text") {
-    return jsonError(400, AMQ_ERROR_CODES.responseFormat,
-      `Amazon Quick 渠道本批暂不支持 response_format（${body.response_format.type}）；请改用提示词约束输出格式。`);
-  }
-  const stops = Array.isArray(body.stop) ? body.stop.filter((s) => typeof s === "string" && s) : (typeof body.stop === "string" && body.stop ? [body.stop] : []);
-  if (stops.length > 0) {
-    return jsonError(400, AMQ_ERROR_CODES.stop,
-      "Amazon Quick 渠道本批暂不支持 stop 停止序列；请改用提示词约束输出，或移除 stop 参数。");
-  }
+  // ── 工具与 tool_choice（参考 convert.go:161-177）
+  //   allowed_tools 子集非空时先过滤工具列表；tool_choice: none 会关掉工具模式
+  //   （此时工具清单不进 custom_prompt，也就不该被解析器接受）。
+  const toolChoice = parseToolChoice(body.tool_choice, body.function_call);
+  const tools = filterToolsBySubset(collectTools(body), toolChoice.allowedSubset);
 
   // ── 模型 / 思考强度
   const reasoningRaw = quickReasoningEffort(body, rawBodyBuffer);
@@ -476,11 +762,17 @@ export async function callAmazonQuickChat({
   // ── 消息 → custom_prompt + text
   let converted;
   try {
-    converted = convertMessages(body.messages);
+    converted = convertMessages(body.messages, {
+      tools,
+      toolChoice: body.tool_choice,
+      functionCall: body.function_call,
+      responseFormat: body.response_format,
+    });
   } catch (err) {
     if (err?.code === AMQ_ERROR_CODES.image) return jsonError(400, AMQ_ERROR_CODES.image, err.message);
     return jsonError(400, err?.code || AMQ_ERROR_CODES.invalidJson, err?.message || "请求体不合法");
   }
+  const stops = parseStopSequences(body.stop);
 
   const surfaceType = String(meta.surfaceType || "").trim() || DEFAULT_SURFACE_TYPE;
   const wantsStream = body.stream === true;
@@ -507,16 +799,85 @@ export async function callAmazonQuickChat({
   };
 
   if (!wantsStream) {
-    const result = await executeQuickTurn(turnArgs).catch((err) => ({ fatal: err }));
-    if (result.fatal) return fatalTransportResponse(result.fatal);
-    if (result.error) {
+    // 非流式：聚合（参考 openai.go:1112-1277 的 serveNonStreaming）。
+    // parser / stopFilter 逐事件消费，命中 stop 时取消上游（与本仓取消路径同语义：
+    // runQuickTurn 收到 abort 会先发 stop_generation 再收尾）。
+    const parser = new ToolStreamParser(converted.toolMode, converted.allowedTools);
+    const stopFilter = new StopFilter(stops);
+    const abort = new AbortController();
+    const detach = linkAbortSignal(signal, abort);
+    const contentParts = [];
+    const reasoningParts = [];
+    const toolCalls = [];
+    let hitStop = false;
+
+    const collect = (textOut, calls) => {
+      if (textOut) {
+        const { emit, hit } = stopFilter.feed(textOut);
+        if (emit) contentParts.push(emit);
+        if (hit) {
+          hitStop = true;
+          abort.abort();
+          return;
+        }
+      }
+      for (const tc of calls) {
+        toolCalls.push({
+          id: tc.id,
+          type: "function",
+          function: { name: tc.name, arguments: tc.argumentsJSON },
+        });
+      }
+    };
+
+    const result = await executeQuickTurn({
+      ...turnArgs,
+      signal: abort.signal,
+      onEvent: (ev) => {
+        // 命中 stop 之后不再消费后续事件（参考实现的 goto done）。
+        if (hitStop) return;
+        if (ev.kind === "thinking_delta" && ev.text) {
+          reasoningParts.push(ev.text);
+          return;
+        }
+        if (ev.kind === "text_delta" && ev.text) {
+          const { text, calls } = parser.feed(ev.text);
+          collect(text, calls);
+          return;
+        }
+        if (ev.kind === "tool_start") {
+          logInfo("amazonquick", `上游请求内置工具：${ev.toolName || "-"}（已自动拒绝）`);
+        }
+      },
+    }).catch((err) => ({ fatal: err }));
+    detach();
+
+    // 命中 stop 后上游的错误/断流都不该再影响响应（参考实现命中即 goto done）。
+    if (result.fatal && !hitStop) return fatalTransportResponse(result.fatal);
+    if (result.error && !hitStop) {
       return quickErrorResponse(result.error, { emitted: false });
     }
-    const content = String(result.text || "");
-    if (!content && !(result.usage && result.usage.output_tokens > 0)) {
+
+    // 收尾：解析器残余 + stopFilter 尾巴（参考 openai.go:1226-1231）
+    const flushed = parser.flush();
+    collect(flushed.text, flushed.calls);
+    const tail = stopFilter.flush();
+    if (tail) contentParts.push(tail);
+
+    const content = contentParts.join("");
+    const reasoningText = reasoningParts.join("");
+    if (content === "" && reasoningText === "" && toolCalls.length === 0 && !hitStop) {
       return quickErrorResponse(null, { emitted: false });
     }
+
+    const finishReason = toolCalls.length > 0 ? "tool_calls" : "stop";
     const usage = toOpenAIUsage(result.usage);
+    const message = { role: "assistant", refusal: null };
+    // 只有工具调用时 content 必须是 null（参考 openai.go:1246-1251）
+    message.content = toolCalls.length > 0 && content.trim() === "" ? null : content;
+    // 参考 openai.go:1252-1254：思考内容挂在 reasoning_content（OpenAI 兼容惯例）
+    if (reasoningText) message.reasoning_content = reasoningText;
+    if (toolCalls.length > 0) message.tool_calls = toolCalls;
     const payload = {
       id: chatId,
       object: "chat.completion",
@@ -524,15 +885,9 @@ export async function callAmazonQuickChat({
       model: outModel,
       choices: [{
         index: 0,
-        message: {
-          role: "assistant",
-          content,
-          refusal: null,
-          // 参考 openai.go:1253：思考内容挂在 reasoning_content（OpenAI 兼容惯例）
-          ...(result.reasoningText ? { reasoning_content: result.reasoningText } : {}),
-        },
+        message,
         logprobs: null,
-        finish_reason: "stop",
+        finish_reason: finishReason,
       }],
       ...(usage ? { usage } : {}),
     };
@@ -592,84 +947,147 @@ export async function callAmazonQuickChat({
   }, SSE_KEEPALIVE_MS);
   if (typeof heartbeatTimer.unref === "function") heartbeatTimer.unref();
 
-  const emitPromise = (async () => {
-    const result = await executeQuickTurn({
-      ...turnArgs,
-      onEvent: async (ev) => {
-        if (ev.kind === "thinking_delta" && ev.text) {
-          state.emitted = true;
-          settle({ type: "output" });
-          await writeDelta({ reasoning_content: ev.text });
-          return;
-        }
-        if (ev.kind === "text_delta" && ev.text) {
-          state.emitted = true;
-          settle({ type: "output" });
-          await writeDelta({ content: ev.text });
-          return;
-        }
-        if (ev.kind === "turn_usage") {
-          state.usage = ev.usage || null;
-          return;
-        }
-        if (ev.kind === "tool_start") {
-          // 仅调试：上游内置工具被调用（本批自动拒绝审批，不向客户端暴露 tool_calls）
-          logInfo("amazonquick", `上游请求内置工具：${ev.toolName || "-"}（已自动拒绝）`);
-        }
-      },
-    }).catch((err) => ({ fatal: err }));
+  // 工具文本协议与 stop 过滤（参考 openai.go:935-971 的 parser / stopFilter 接线）
+  const parser = new ToolStreamParser(converted.toolMode, converted.allowedTools);
+  const stopFilter = new StopFilter(stops);
+  const abort = new AbortController();
+  const detachAbort = linkAbortSignal(signal, abort);
+  let hitStop = false;
+  let finishReason = "stop";
 
-    if (result.fatal) {
-      stopHeartbeat();
-      settle({ type: "fatal", error: result.fatal });
-      return;
+  /** 把解析器产出（正文 + 完整调用）转成 SSE 帧；命中 stop 时取消上游并返回 true。 */
+  const emitParsed = async (textOut, calls) => {
+    if (textOut) {
+      const { emit, hit } = stopFilter.feed(textOut);
+      if (emit) {
+        state.emitted = true;
+        settle({ type: "output" });
+        await writeDelta({ content: emit });
+      }
+      if (hit) {
+        hitStop = true;
+        settle({ type: "output" });
+        // 参考实现：命中停止词即取消上游（runQuickTurn 的 abort 路径会发 stop_generation）
+        abort.abort();
+        return true;
+      }
     }
+    for (const tc of calls) {
+      state.emitted = true;
+      settle({ type: "output" });
+      // 一次性带完整 arguments（参考实现不在流里分片，客户端累积即可）
+      await writeDelta({
+        tool_calls: [{
+          index: tc.index,
+          id: tc.id,
+          type: "function",
+          function: { name: tc.name, arguments: tc.argumentsJSON },
+        }],
+      });
+    }
+    return false;
+  };
 
-    const usage = toOpenAIUsage(state.usage || result.usage);
-    if (result.error) {
-      stopHeartbeat();
-      if (!state.emitted) {
-        settle({ type: "error", error: result.error });
+  const emitPromise = (async () => {
+    try {
+      const result = await executeQuickTurn({
+        ...turnArgs,
+        signal: abort.signal,
+        onEvent: async (ev) => {
+          // 命中 stop 后上游仍在收尾：与参考实现的 goto finalize 同语义，不再吐新内容。
+          if (hitStop) return;
+          if (ev.kind === "thinking_delta" && ev.text) {
+            state.emitted = true;
+            settle({ type: "output" });
+            await writeDelta({ reasoning_content: ev.text });
+            return;
+          }
+          if (ev.kind === "text_delta" && ev.text) {
+            const { text, calls } = parser.feed(ev.text);
+            await emitParsed(text, calls);
+            return;
+          }
+          if (ev.kind === "turn_usage") {
+            state.usage = ev.usage || null;
+            return;
+          }
+          if (ev.kind === "tool_start") {
+            // 上游内置工具：本批自动拒绝审批，且不向客户端暴露为 tool_calls
+            logInfo("amazonquick", `上游请求内置工具：${ev.toolName || "-"}（已自动拒绝）`);
+          }
+        },
+      }).catch((err) => ({ fatal: err }));
+
+      if (result.fatal && !hitStop) {
+        stopHeartbeat();
+        settle({ type: "fatal", error: result.fatal });
         return;
       }
-      // 已经有输出：状态码收不回来了，只能走 SSE 错误帧（参考 openai.go:1088-1099）
-      await write(`data: ${JSON.stringify({ error: { type: "api_error", code: result.error.errorCode || "upstream_error", message: result.error.errorMsg || "" } })}\n\n`);
+
+      const usage = toOpenAIUsage(state.usage || result.usage);
+      if (result.error && !hitStop) {
+        stopHeartbeat();
+        if (!state.emitted) {
+          settle({ type: "error", error: result.error });
+          return;
+        }
+        // 已经有输出：状态码收不回来了，只能走 SSE 错误帧（参考 openai.go:1088-1099）
+        await write(`data: ${JSON.stringify({ error: { type: "api_error", code: result.error.errorCode || "upstream_error", message: result.error.errorMsg || "" } })}\n\n`);
+        await write("data: [DONE]\n\n");
+        state.closed = true;
+        try { await writer.close(); } catch { /* 已关闭 */ }
+        settle({ type: "done" });
+        return;
+      }
+
+      // 收尾：解析器残余 + stopFilter 尾巴（参考 openai.go:1072-1078）
+      const flushed = parser.flush();
+      await emitParsed(flushed.text, flushed.calls);
+      const tail = stopFilter.flush();
+      if (tail) {
+        state.emitted = true;
+        await writeDelta({ content: tail });
+      }
+
+      if (!state.emitted && !hitStop) {
+        stopHeartbeat();
+        settle({ type: "empty" });
+        return;
+      }
+
+      // 参考 openai.go:1089-1091：解析出工具调用且没有被 guardrail 等改写时，
+      // finish_reason 必须是 tool_calls。
+      if (parser.hasToolCalls() && finishReason === "stop") finishReason = "tool_calls";
+
+      stopHeartbeat();
+      // 参考 openai.go:1093-1095：一帧 delta 都没发过（例如首个增量就命中停止词，
+      // 或只有 usage）时，先补一个空 content 帧把 role 送出去。
+      if (!state.roleSent) await writeDelta({ content: "" });
+      if (usage) {
+        /**
+         * ★ 与本仓其它渠道（capy-chat.js:521-527）一致：usage 挂在收尾帧上**总是**带。
+         *   参考实现只在 stream_options.include_usage 时才报 usage，但本仓的 Anthropic
+         *   入站转换层（protocol/anthropic.js::OpenAIToAnthropicStream）与用量嗅探
+         *   （gateway/inbound-server.js::createUsageSniffer）都从任意帧的 usage 读，
+         *   Anthropic 客户端也不会发 include_usage —— 只在 include_usage 时报，
+         *   Anthropic 侧就永远拿不到 token 数。
+         *   include_usage 时**额外**再发一帧 reference 形态的 usage-only 帧（choices 为空）。
+         */
+        await write(sseChunk({ id: chatId, created, model: outModel, delta: {}, finishReason, usage }));
+      } else {
+        await writeDelta({}, finishReason);
+      }
+      if (includeUsage && usage) {
+        // 参考 openai.go:1098-1102：usage 帧只有 usage、choices 为空
+        await write(sseChunk({ id: chatId, created, model: outModel, choices: [], usage }));
+      }
       await write("data: [DONE]\n\n");
       state.closed = true;
       try { await writer.close(); } catch { /* 已关闭 */ }
       settle({ type: "done" });
-      return;
+    } finally {
+      detachAbort();
     }
-
-    if (!state.emitted) {
-      stopHeartbeat();
-      settle({ type: "empty" });
-      return;
-    }
-
-    stopHeartbeat();
-    if (usage) {
-      /**
-       * ★ 与本仓其它渠道（capy-chat.js:521-527）一致：usage 挂在收尾帧上**总是**带。
-       *   参考实现只在 stream_options.include_usage 时才报 usage，但本仓的 Anthropic
-       *   入站转换层（protocol/anthropic.js::OpenAIToAnthropicStream）与用量嗅探
-       *   （gateway/inbound-server.js::createUsageSniffer）都从任意帧的 usage 读，
-       *   Anthropic 客户端也不会发 include_usage —— 只在 include_usage 时报，
-       *   Anthropic 侧就永远拿不到 token 数。
-       *   include_usage 时**额外**再发一帧 reference 形态的 usage-only 帧（choices 为空）。
-       */
-      await write(sseChunk({ id: chatId, created, model: outModel, delta: {}, finishReason: "stop", usage }));
-    } else {
-      await writeDelta({}, "stop");
-    }
-    if (includeUsage && usage) {
-      // 参考 openai.go:1099-1103：usage 帧只有 usage、choices 为空
-      await write(sseChunk({ id: chatId, created, model: outModel, choices: [], usage }));
-    }
-    await write("data: [DONE]\n\n");
-    state.closed = true;
-    try { await writer.close(); } catch { /* 已关闭 */ }
-    settle({ type: "done" });
   })().catch((err) => {
     // 兜底：任何未预期异常都不能变成 unhandledRejection 把进程打挂。
     stopHeartbeat();
