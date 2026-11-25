@@ -1398,8 +1398,12 @@ textarea.is-invalid {
 /* ── 登录卡里的「一步一行」（2026-11-24）
    步骤 2 的两个控件（输入框 + 完成按钮）并排成一行，而不是各占一整行。
    原来三个控件纵向堆叠、每个都全宽：看不出「输入 → 点按钮」是一个动作。
-   .is-pending = 上一步还没做（没开登录页）：整行降不透明度并把按钮禁掉，
-   让视线落在当前步的主按钮上；开了页后解除。 */
+   .is-pending = 上一步还没做（没开登录页）：整行降不透明度；开了页后解除。
+   ★ 2026-11-25（线上缺陷 F6）：这里原本还写着「把按钮禁掉」，而下方
+     `.is-pending > .btn { pointer-events: none }` 确实会让粘贴类登录卡的
+     「完成登录」在没开页时点不动。LobsterAI / Capy 两张卡已不再使用这个类
+     （它们的完成动作不依赖页面内存，服务端按回调链接里的 state 兜底查找）；
+     规则本身保留给仍在用的卡（Amazon Quick 的三段式等）。 */
 .auth-step-row { display: flex; gap: var(--space-2); align-items: flex-end; }
 /* 里面的 aInput 产出的是 .input-row（label 在上、input 在下的块），不是裸 <input>。
    第一版直接 `:first-child { flex: 1 1 auto }` + 按钮 `0 0 auto`：按钮被

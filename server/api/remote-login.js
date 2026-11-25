@@ -889,7 +889,31 @@ export async function autoclawOauthCompleteHandler(params, ctx, body) {
 
 /** 未完成登录的流程：flowId → { uuid, firstKeyfrom, state, createdAt }。只在内存。 */
 const lobsteraiPending = new Map();
-const LOBSTERAI_FLOW_TTL_MS = 10 * 60_000;
+/**
+ * 登录流程有效期：30 分钟。
+ *
+ * ★ 2026-11-25 从 10 分钟提到 30 分钟（线上缺陷 F6：「完成登录」点不了）。
+ *   用户走的是「打开登录页 → 在有道登录（可能要注册 / 收短信验证码）→ 复制回调
+ *   链接 → 粘回面板」。10 分钟对「首次注册 + 收验证码」太紧，超时后即使用户手里
+ *   的链接仍然有效，后端也换不出凭证。30 分钟与前端 sessionStorage 的恢复窗口一致。
+ */
+const LOBSTERAI_FLOW_TTL_MS = 30 * 60_000;
+
+/**
+ * 测试注入缝：换票 / 版本号用的 fetch。
+ *
+ * 生产路径不设置 → `directFetch`（原行为）。测试里换成桩，才能离线断言
+ * 「拿到 state 就能换票并入库」而不用真连 lobsterai.youdao.com。
+ * 形状照抄本仓既有做法（gateway/amazonquick.js 的 __setIdentityProbeOpenSocketForTest
+ * 与 server/services/amazonquick-login-service.js 的 __setOAuthSessionClockForTest）：
+ * 默认 null，传非函数即复位。
+ */
+let lobsteraiFetchForTest = null;
+
+/** 仅供测试：注入换票 fetch（传 null 复位）。生产代码不得调用。 */
+export function __setLobsteraiFetchForTest(fn) {
+  lobsteraiFetchForTest = typeof fn === "function" ? fn : null;
+}
 
 /**
  * 本地回调端口。
@@ -932,21 +956,33 @@ export async function lobsteraiStartHandler(params, ctx, body) {
 }
 
 /**
- * POST /api/accounts/lobsterai/complete { flowId, callbackUrl }
+ * POST /api/accounts/lobsterai/complete { flowId?, callbackUrl }
  *
- * 回调链接形如 `http://127.0.0.1:53682/auth/callback?authCode=...&state=...`
- * 也接受 `code=` 作为回退（上游字段名在不同构建里出现过两种）。
+ * 回调链接形如 `http://127.0.0.1:53682/auth/callback?code=...&state=...`
+ * 也接受 `authCode=`（上游不同构建用过两种字段名，后端一直兼容）。
+ *
+ * ── flowId 为什么变成可选（2026-11-25，线上缺陷 F6）
+ *   原来只按 flowId 找登录流程，而 flowId 只存在于**面板页面的内存**里：
+ *   用户刷新页面 / 换标签页打开面板后，手里那条有效的回调链接就既点不了、
+ *   后端也换不出来。回调链接里本来就带着 `state`（发起时生成、原样带回），
+ *   所以这里用 `state` 在 pending 表里兜底查找 —— 查找顺序：
+ *     ① 有 flowId 且表里有 → 用它；
+ *     ② 否则用回调里的 `state` 找 `item.state === state` 的那一条；
+ *     ③ 都找不到 → 400 flow_not_found，文案说清下一步。
+ *   流程只存内存（网关重启即清），文案里已如实说明 —— 不做落盘持久化。
  */
 export async function lobsteraiCompleteHandler(params, ctx, body) {
   const flowId = String(body?.flowId || "").trim();
   const callbackUrl = String(body?.callbackUrl || "").trim();
-  if (!flowId || !callbackUrl) return err(422, "validation_failed", "flowId 与回调链接必填");
+  // flowId 已变为可选：只有「两条都没给」才算必填缺失；缺链接时如实要链接
+  // （只给 flowId 也换不出票 —— 凭据只能从回调链接里的 code 来）。
+  if (!callbackUrl) {
+    return flowId
+      ? err(422, "validation_failed", "请粘贴回调链接")
+      : err(422, "validation_failed", "flowId 与回调链接必填");
+  }
 
-  sweepLobsteraiPending();
-  const pending = lobsteraiPending.get(flowId);
-  if (!pending) return err(400, "flow_expired", "这次登录已取消或已过期（超过 10 分钟），请重新发起");
-
-  // 从整条 URL 里取授权码。用 URL 解析而不是正则，链接里有 hash/编码也能处理。
+  // 从整条 URL 里取授权码与 state。用 URL 解析而不是正则，链接里有 hash/编码也能处理。
   let authCode = "";
   let stateInCallback = "";
   try {
@@ -958,6 +994,21 @@ export async function lobsteraiCompleteHandler(params, ctx, body) {
     authCode = callbackUrl;
   }
   if (!authCode) return err(422, "validation_failed", "回调链接里没有 authCode，请确认粘的是完整的地址栏链接");
+
+  sweepLobsteraiPending();
+  let pending = flowId ? lobsteraiPending.get(flowId) : null;
+  if (!pending && stateInCallback) {
+    for (const item of lobsteraiPending.values()) {
+      if (item.state === stateInCallback) { pending = item; break; }
+    }
+  }
+  if (!pending) {
+    return err(
+      400,
+      "flow_not_found",
+      "没找到这次登录：可能已超过 30 分钟，或网关重启过。请重新点「打开登录页」发起登录，再粘贴新的回调链接",
+    );
+  }
   if (stateInCallback && pending.state && stateInCallback !== pending.state) {
     return err(400, "state_mismatch", "回调的 state 与本次登录不匹配，请重新发起登录");
   }
@@ -965,9 +1016,15 @@ export async function lobsteraiCompleteHandler(params, ctx, body) {
   try {
     const { exchangeLobsteraiAuthCode, lobsteraiClientVersion } = await import("../../gateway/lobsterai.js");
     const { directFetch } = await import("../../net/direct-fetch.js");
-    const version = await lobsteraiClientVersion(directFetch);
-    const cred = await exchangeLobsteraiAuthCode(authCode, pending, version, directFetch);
-    lobsteraiPending.delete(flowId);
+    // 测试注入缝优先；生产恒为 directFetch（见 __setLobsteraiFetchForTest）
+    const fetchFn = lobsteraiFetchForTest || directFetch;
+    const version = await lobsteraiClientVersion(fetchFn);
+    const cred = await exchangeLobsteraiAuthCode(authCode, pending, version, fetchFn);
+    // 用 state 兜底找到的条目也要按它自己的 key 删除（之前只删请求里的 flowId）
+    const foundFlowId = flowId && lobsteraiPending.get(flowId) === pending
+      ? flowId
+      : [...lobsteraiPending.entries()].find(([, item]) => item === pending)?.[0];
+    if (foundFlowId) lobsteraiPending.delete(foundFlowId);
 
     const { importAccount } = await import("../services/accounts-service.js");
     const account = await importAccount({

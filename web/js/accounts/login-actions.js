@@ -131,6 +131,121 @@ const loginTimers = new Map();
  */
 const pollSeq = new Map();
 
+// ════════════════════════════════════════════════════════════
+// 登录流程持久化（2026-11-25，线上缺陷 F6）
+// ════════════════════════════════════════════════════════════
+//
+// ── 修的是什么
+//   LobsterAI（有道）登录卡的「完成登录」原来由**页面内存**里的 flowId 门控：
+//   用户点「打开登录页」→ 去浏览器登录 → 回来时页面刷新过 / 换了标签页，
+//   内存里的 flowId 就没了，卡片回到初始样子、按钮灰着点不动，
+//   而用户手里那条回调链接其实是完全有效的。
+//
+// ── 做法
+//   ① 发起登录成功后把 { flowId, authUrl, callbackPort, at } 写进 sessionStorage；
+//   ② 模块初始化时按 30 分钟窗口恢复「已开页」状态，卡片重新显示链接行与第 2 步；
+//   ③ 登录成功 / 用户取消时清掉。
+//   选 sessionStorage 而不是 localStorage：同标签页内刷新、被浏览器休眠后恢复都在，
+//   关标签页即清 —— 登录流程本来就是短时的，不该跨会话粘在设备上。
+//
+// ── 降级
+//   隐私模式 / 禁用存储时 sessionStorage 的**访问本身**就可能抛异常（Safari），
+//   不是只有写会抛。所有读写都 try/catch：持久化失败只意味着刷新后要重新发起，
+//   绝不能因此让登录流程本身失败。
+const LOGIN_FLOW_KEY_PREFIX = "flw:login-flow:";
+/** 与 server/api/remote-login.js 的 LOBSTERAI_FLOW_TTL_MS 保持一致（30 分钟）。 */
+const LOGIN_FLOW_TTL_MS = 30 * 60_000;
+
+function loginFlowStorage() {
+  try {
+    if (typeof sessionStorage === "undefined") return null;
+    return sessionStorage;
+  } catch {
+    return null;   // 隐私模式下访问 sessionStorage 会抛
+  }
+}
+
+/**
+ * 记下这次登录流程的关键字段（供刷新后恢复）。
+ * @param {string} provider
+ * @param {{flowId?:string, authUrl?:string, callbackPort?:number, at?:number}} data
+ */
+export function persistLoginFlow(provider, data) {
+  const store = loginFlowStorage();
+  if (!store || !provider) return;
+  try {
+    store.setItem(`${LOGIN_FLOW_KEY_PREFIX}${provider}`, JSON.stringify({
+      flowId: String(data?.flowId || ""),
+      authUrl: String(data?.authUrl || ""),
+      callbackPort: Number(data?.callbackPort) || 0,
+      at: Number(data?.at) || Date.now(),
+    }));
+  } catch {
+    /* 配额满 / 存储被禁用：静默降级，刷新后重新发起登录即可 */
+  }
+}
+
+/**
+ * 读回登录流程；过期（或结构损坏）就顺手删掉并返回 null。
+ * @param {string} provider
+ * @param {number} [maxAgeMs]
+ */
+export function readPersistedLoginFlow(provider, maxAgeMs = LOGIN_FLOW_TTL_MS) {
+  const store = loginFlowStorage();
+  if (!store || !provider) return null;
+  const key = `${LOGIN_FLOW_KEY_PREFIX}${provider}`;
+  try {
+    const raw = store.getItem(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") { store.removeItem(key); return null; }
+    const at = Number(parsed.at) || 0;
+    if (!at || Date.now() - at > maxAgeMs) { store.removeItem(key); return null; }
+    return {
+      flowId: String(parsed.flowId || ""),
+      authUrl: String(parsed.authUrl || ""),
+      callbackPort: Number(parsed.callbackPort) || 0,
+      at,
+    };
+  } catch {
+    // 存储不可用或内容不是 JSON：当作没有，并尽力清掉坏条目
+    try { store.removeItem(key); } catch { /* 忽略 */ }
+    return null;
+  }
+}
+
+/** 清掉该 provider 的持久化登录流程（成功 / 取消时调）。 */
+export function clearPersistedLoginFlow(provider) {
+  const store = loginFlowStorage();
+  if (!store || !provider) return;
+  try {
+    store.removeItem(`${LOGIN_FLOW_KEY_PREFIX}${provider}`);
+  } catch {
+    /* 忽略：清不掉也不会让登录失败 */
+  }
+}
+
+/**
+ * 模块初始化时恢复 LobsterAI 的「已开页」状态。
+ *
+ * 只在当前**没有** authUrl 时写，避免覆盖刚发起、仍在内存里的新流程
+ * （恢复的窗口是 30 分钟，用户可能已经重新点了一次「打开登录页」）。
+ * 不调 onStateChange：此刻还没有接线方（弹层尚未打开）。
+ */
+function restorePersistedLobsteraiFlow() {
+  const saved = readPersistedLoginFlow("lobsterai");
+  if (!saved?.authUrl) return;
+  const current = logins.get("lobsterai") || {};
+  if (current.authUrl) return;
+  logins.set("lobsterai", {
+    ...current,
+    authUrl: saved.authUrl,
+    flowId: saved.flowId || null,
+    step: 1,
+  });
+}
+restorePersistedLobsteraiFlow();
+
 /** 状态变化回调（新弹层用它重渲染卡片） */
 let onStateChange = null;
 let onRefresh = null;
@@ -177,6 +292,8 @@ function setLogin(provider, patch) {
   const current = logins.get(provider) || {};
   // 成功后立即回到可再次登录的初始卡片（旧实现逐字逻辑：清掉 authUrl/flowId/qrUrl/userCode）
   if (patch.status === "success") {
+    // 持久化的登录流程一并清掉（F6）：登录已经完成，刷新后不该再出现「已开页」的旧链接
+    clearPersistedLoginFlow(provider);
     logins.set(provider, {
       ...(current.mode ? { mode: current.mode } : {}),
       status: "",
@@ -963,6 +1080,9 @@ export async function completeCpaCallback(provider, ctx) {
  */
 export function cancelProviderLogin(provider) {
   stopProviderLogin(provider);
+  // 取消 = 用户主动放弃这次登录：持久化条目也要清（F6），否则刷新后
+  // 卡片仍显示「已开页」的旧链接行，用户以为流程还在。
+  clearPersistedLoginFlow(provider);
   // cline 的设备码状态归 components/cline-login.js 自持（不在本模块的 logins Map 里），
   // 必须调它自己的 stop 才会清掉定时器与设备码状态。动态 import 避免
   // 顶层引入旧组件造成循环依赖（startClineLogin 也是这么做的）。
