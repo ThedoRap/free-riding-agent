@@ -86,12 +86,22 @@ export function renderMonkeycodeLoginCard(provider) {
   });
 }
 
-function statusOf(card, selector, text, tone = "", dom = legacyDom()) {
+/**
+ * 写状态行文本 + 语气 + 显隐（与 orcaterm-login.js::statusOf 同一口径）。
+ *
+ * ★ 2026-11-25：class 改成新设计语言的 `status-line status-line--*`。
+ *   旧写法 `login-status is-xxx` 会把卡上 aStatus() 渲染出的
+ *   `status-line status-line--pending` 整个替换掉 → 新卡的颜色规则失效。
+ *   tone: "" → pending（等待中）｜"failed" → danger｜"success" → success。
+ *   显示/隐藏仍走 hidden（`dom.show`）。
+ */
+export function statusOf(card, selector, text, tone = "", dom = legacyDom()) {
   const status = dom.get(selector, card);
   if (!status) return;
   dom.show(status, !!text);
   dom.setText(status, text || "");
-  dom.setClassName(status, `login-status${tone ? ` is-${tone}` : ""}`);
+  const toneCls = tone === "failed" ? "danger" : tone === "success" ? "success" : "pending";
+  dom.setClassName(status, `status-line status-line--${toneCls}`);
 }
 
 function runToastError(err) {

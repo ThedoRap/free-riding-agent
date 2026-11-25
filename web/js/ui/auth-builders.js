@@ -552,25 +552,29 @@ function buildMonkeycode({ provider, flow = {} }) {
   });
 
   /**
-   * ★ footer：按当前 mode 放该模式的**主动作**（2026-11-14 打磨 item ①，与 loomy 同一套路）
+   * ★ footer：**三个模式的主动作全部渲染**，非当前模式的带 hidden（2026-11-25）
    *
-   * 原先：footer 恒为「登录并加入账号池」，而 sms / wechat 两个 pane 各自还带一个 primary，
-   * 于是 footer 只能用 `tone: mode === "password" ? "primary" : "ghost"` 打补丁来躲
-   * 「可见区 2 个主按钮」—— 那条三元本身就是「卡片缺 footer 语义」留下的痕迹。
-   * 现在主动作全部集中到 footer 且随 mode 切换，补丁可以删掉，每个 mode 恰好一个 primary。
+   * 原先只渲染当前 mode 的那一个，靠整卡重渲染换按钮；而 wire 的 login-mode
+   * 分支是「轻量切换」（只切 tab 高亮 + pane 的 hidden，不重渲染）→ 点「短信」或
+   * 「微信扫码」后底部始终是密码模式的「登录并加入账号池」，扫码/短信的主动作
+   * 永远不出现（用户实测：微信扫码完全不可用）。
    *
-   * ★ 锚点必须随按钮搬（这三个锚点是在跑的流程真读的）：
-   *   mc-submit        ← monkeycode-login.js:97  密码登录期间禁用/恢复按钮
-   *   mc-sms-submit    ← monkeycode-login.js:138 短信验证期间禁用/恢复
+   * 现在每个按钮带 data-mc-foot 模式标记，wire 的 login-mode 分支按标记切 hidden
+   * （见 ui/auth-modal-wire.js::syncModeDom）→ 每个 mode 恰好一个可见主按钮。
+   *
+   * ★ 锚点必须留在对应按钮上（这三个锚点是在跑的流程真读的）：
+   *   mc-submit        ← monkeycode-login.js:118 密码登录期间禁用/恢复按钮
+   *   mc-sms-submit    ← monkeycode-login.js:159 短信验证期间禁用/恢复
    *   mc-wechat-start  ← （本轮保留绑定；扫码流程自身用模块级 wechatBusy 守卫，不读该锚点）
    *   这些查找都发生在**各自模式内**，而 footer 在对应模式下恰好携带对应锚点 → 不会落空；
    *   即便落空也不崩：dom-adapter.js:66 的 setDisabled 有 null 保护。
    */
-  const footerAction = mode === "sms"
-    ? aBtn("验证并加入账号池", "sms-submit", { anchor: "mc-sms-submit", provider, mode, tone: "primary" })
-    : mode === "wechat"
-      ? aBtn("获取微信二维码", "wechat-start", { anchor: "mc-wechat-start", provider, mode, tone: "primary" })
-      : aBtn("登录并加入账号池", ACT_LOGIN_START, { anchor: "mc-submit", provider, mode, tone: "primary" });
+  const foot = (id) => `data-mc-foot="${id}"${id === mode ? "" : " hidden"}`;
+  const footerActions = [
+    aBtn("登录并加入账号池", ACT_LOGIN_START, { anchor: "mc-submit", provider, mode: "password", extra: foot("password") }),
+    aBtn("验证并加入账号池", "sms-submit", { anchor: "mc-sms-submit", provider, mode: "sms", extra: foot("sms") }),
+    aBtn("获取微信二维码", "wechat-start", { anchor: "mc-wechat-start", provider, mode: "wechat", extra: foot("wechat") }),
+  ].join("");
 
   return loginCardShell({
     title: `${name} · 登录`,
@@ -582,7 +586,7 @@ function buildMonkeycode({ provider, flow = {} }) {
       ${paneSms}
       ${paneWechat}
       ${hintBox({ lines: ["登录态有效期 30 天，且上游不提供续期，过期需重新登录", "登录成功会自动发现 imageId（无历史任务的账号需手动补）"] })}`,
-    actions: footerAction,
+    actions: footerActions,
   });
 }
 
@@ -968,12 +972,18 @@ function buildOrcaterm({ provider, flow = {} }) {
    * ★ 留在 pane 内不动的是「内容」而非「动作」：
    *   data-orca-qr-wrap / data-orca-qr / data-orca-qr-status（三者都按值取 wechat|wework）
    *   以及邮箱流程读的 data-orca-email / data-orca-password / data-orca-email-status。
+   *
+   * ★ 2026-11-25：改为**三个按钮全渲染**、非当前 mode 的带 hidden，每个按钮带
+   *   data-orca-foot 模式标记。原因：wire 的 login-mode 分支只做轻量切换（pane 的
+   *   hidden + tab 高亮），不重渲染卡片 —— 旧写法只渲染当前 mode 的按钮，于是点
+   *   「微信扫码」后底部还是邮箱模式的「登录」，二维码按钮永远不出现。
    */
-  const footerAction = mode === "wechat"
-    ? aBtn("获取微信二维码", "qr-start", { anchor: "orca-qr-start", anchorVal: "wechat", mode })
-    : mode === "wework"
-      ? aBtn("获取企业微信二维码", "qr-start", { anchor: "orca-qr-start", anchorVal: "wework", mode })
-      : aBtn("登录", ACT_LOGIN_START, { anchor: "orca-email-submit", provider, step: "email-login", mode });
+  const foot = (id) => `data-orca-foot="${id}"${id === mode ? "" : " hidden"}`;
+  const footerActions = [
+    aBtn("获取微信二维码", "qr-start", { anchor: "orca-qr-start", anchorVal: "wechat", mode: "wechat", extra: foot("wechat") }),
+    aBtn("获取企业微信二维码", "qr-start", { anchor: "orca-qr-start", anchorVal: "wework", mode: "wework", extra: foot("wework") }),
+    aBtn("登录", ACT_LOGIN_START, { anchor: "orca-email-submit", provider, step: "email-login", mode: "email", extra: foot("email") }),
+  ].join("");
 
   return loginCardShell({
     title: `${name} · 登录`,
@@ -998,7 +1008,7 @@ function buildOrcaterm({ provider, flow = {} }) {
           ${aStatus({ anchor: "orca-qr-status", anchorVal: "wework" })}`,
       })}
       ${hintBox({ lines: ["JWT 约 2 小时，网关会自动续期", "腾讯云已下线手机号验证码登录，故不提供该入口"] })}`,
-    actions: footerAction,
+    actions: footerActions,
   });
 }
 
