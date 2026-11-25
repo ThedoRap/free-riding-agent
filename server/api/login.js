@@ -825,3 +825,23 @@ export async function musewebOtpVerifyHandler(body) {
     return err(400, "museweb_login_failed", e.message || "MuseWeb 登录失败");
   }
 }
+
+/**
+ * Amazon Quick 登录 handler 的 **re-export**（2026-11-24）。
+ *
+ * ── 为什么必须在这里 re-export，而不是只 import
+ *   server/http-server.js 的路由全部通过 `loginApi.*` 命名空间取 handler。
+ *   只 `import { x } from "./remote-login.js"` 而不 re-export 时：
+ *     · `node --check` 通过（语法没问题）
+ *     · 单测通过（测试直接 import remote-login.js）
+ *     · 但运行时路由表拿到的是 `undefined` → 调用时
+ *       `loginApi.amazonquickStartHandler is not a function` → 500
+ *   本仓已踩过这个坑（capy / lobsterai 的接线记录见 remote-login.js 文件头），
+ *   所以这里显式透出四个入口。
+ */
+export {
+  amazonquickDiscoverHandler,
+  amazonquickStartHandler,
+  amazonquickCompleteHandler,
+  amazonquickImportHandler,
+} from "./remote-login.js";

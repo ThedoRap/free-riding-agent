@@ -33,6 +33,17 @@ import { usageFromMap } from "./capy.js";
 
 export const REALTIME_URL = "wss://realtime-production.cloud.capy.ai/realtime";
 
+/**
+ * 仅供测试：替换订阅用的 WebSocket 构造（传 null 还原真实构造）。生产代码不得调用。
+ *
+ * 默认 null 时 subscribeRealtime 走 `new WebSocket(REALTIME_URL, {...})` ——
+ * 生产出网路径与没有这个缝之前逐字节相同。单测用它换成假 WS，避免连真实地址。
+ */
+let realtimeSocketFactory = null;
+export function __setRealtimeSocketFactoryForTest(factory) {
+  realtimeSocketFactory = typeof factory === "function" ? factory : null;
+}
+
 function hexVal(b) {
   if (b >= 48 && b <= 57) return b - 48;          // 0-9
   if (b >= 97 && b <= 102) return b - 87;         // a-f
@@ -134,7 +145,9 @@ export function jsonStringFieldPrefix(buf, field) {
  */
 export function subscribeRealtime({ jwt, jamId, onDelta, onReason }) {
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket(REALTIME_URL, { origin: "https://capy.ai", handshakeTimeout: 10_000 });
+    const ws = realtimeSocketFactory
+      ? realtimeSocketFactory(REALTIME_URL, { origin: "https://capy.ai", handshakeTimeout: 10_000 })
+      : new WebSocket(REALTIME_URL, { origin: "https://capy.ai", handshakeTimeout: 10_000 });
     let firstAt = 0;
     let lastAt = 0;
     let chars = 0;

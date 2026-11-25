@@ -2724,6 +2724,23 @@ button.is-primary { background: var(--color-accent); border-color: var(--color-a
   cursor: pointer;
   list-style: none;
 }
+/* .auth-json-import 是 Amazon Quick 登录卡上的「导入 quick2api 账号 JSON」折叠块
+   （auth-builders.js::buildAmazonquick）。同一条不变量：每个 details 类都必须有
+   自己的 :not([open]) 规则，否则 UA 收起规则被作者样式覆盖，表现为
+   「视觉收起但几何仍占位」「折叠点不开」那一类事故。 */
+.auth-json-import:not([open]) > *:not(summary) {
+  display: none !important;
+}
+.auth-json-import > summary {
+  cursor: pointer;
+  list-style: none;
+  font-size: var(--font-sm);
+  color: var(--color-ink-2);
+  padding: var(--space-2) 0;
+}
+.auth-json-import > summary:hover { color: var(--color-ink-1); }
+.auth-json-import > summary::-webkit-details-marker { display: none; }
+.auth-json-import .textarea { margin-top: var(--space-2); }
 .lab-adv > summary {
   cursor: pointer;
   list-style: none;

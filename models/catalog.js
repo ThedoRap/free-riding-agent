@@ -63,6 +63,9 @@ import { ollamaModels } from './catalog/ollama.js';
 import { lobsteraiCatalogModels } from './catalog/lobsterai.js';
 // ★ 2026-11-24：Capy。种子表只有一条，刷新时整表替换。
 import { capyCatalogModels } from './catalog/capy.js';
+// ★ 2026-11-24：Amazon Quick（AWS AIDP）。静态表 6 条（参考实现 models.go 的 Catalog），
+//   上游没有模型列表接口，不参与动态刷新。
+import { amazonquickModels } from './catalog/amazonquick.js';
 
 export const PROVIDER_MODELS = {
   "codebuddy-cn": codebuddyCnModels,
@@ -113,6 +116,7 @@ export const PROVIDER_MODELS = {
   ollama: ollamaModels,
   lobsterai: lobsteraiCatalogModels,
   capy: capyCatalogModels,
+  amazonquick: amazonquickModels,
 };
 
 export const FAMILIES = [
@@ -358,6 +362,16 @@ export const FAMILIES = [
     label: "Ollama",
     providers: ["ollama"],
     channelLabels: { ollama: "Cloud" },
+  },
+  {
+    // ★ 2026-11-24 新增：Amazon Quick（AWS AIDP 的 Quick Work 桌面协议）。
+    //   账号渠道：每账号自己的 tenant_url（<cell>.dp.appintegrations.<region>.prod.plato.ai.aws.dev），
+    //   对话是 WebSocket 二进制帧 + AWS EventStream 两层封装（见 gateway/amazonquick*.js）。
+    //   模型 6 条全部静态（上游没有列表接口），不支持动态刷新。
+    id: "amazonquick",
+    label: "Amazon Quick",
+    providers: ["amazonquick"],
+    channelLabels: { amazonquick: "Quick" },
   },
 ];
 

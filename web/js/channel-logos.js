@@ -133,6 +133,8 @@ const BRAND = {
   lobsterai: "#1a6cf5",
   // Capy：品牌主色（官网深色主题的强调色）。
   capy: "#f97316",
+  // Amazon Quick / AWS：AWS 主品牌橙（Squid Ink 橙 #FF9900 是 AWS 官方强调色）。
+  amazonquick: "#ff9900",
   opendesign: "#7c8cf8",
   kuku: "#60a5fa",
   monkeycode: "#a3e635",
@@ -158,6 +160,16 @@ const BRAND = {
 /** 各渠道的几何兜底图形（24×24）。 */
 const GLYPH = {
   dumate: '<rect x="3.5" y="6" width="11" height="8" rx="2.4" fill="none" stroke="currentColor" stroke-width="1.7"/><rect x="10.5" y="11" width="10" height="7" rx="2.2" fill="none" stroke="currentColor" stroke-width="1.7" opacity=".75"/>',
+  /**
+   * Amazon Quick：**几何兜底**，不是官方 logo。
+   *
+   * 本机没有 AWS / Amazon Quick 的官方图形资源（仓库 web/assets/providers/ 里
+   * 没有 aws/quick/amazon 相关文件，参考实现 Go 仓库也不带图标），而本轮禁止
+   * 联网下载 —— 所以按文件头「没有官方图标就现画几何图形」的约定给一个
+   * 可辨识的兜底：方框 + 右下角的「快进」双三角（Quick 的语义）。颜色用 AWS 橙。
+   * 将来拿到官方 SVG 时登记进 IMAGE 即可替换（一行）。
+   */
+  amazonquick: '<rect x="3" y="4" width="12.5" height="16" rx="2.2" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M15.5 9.2 22 12l-6.5 2.8z" fill="currentColor" stroke="none"/><path d="M15.5 14.4 22 17.2 15.5 20z" fill="currentColor" stroke="none" opacity=".7"/>',
   custom: '<path d="M9 4v4M15 4v4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M6.5 8h11v3.5a5.5 5.5 0 0 1-11 0z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M12 17v3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>',
 };
 

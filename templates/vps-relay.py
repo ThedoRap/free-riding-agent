@@ -84,6 +84,29 @@ ALLOWED_HOSTS = {
     "daily-cloudcode-pa.googleapis.com", "cloudcode-pa.googleapis.com",
     "oauth2.googleapis.com",
     "antigravity-hub-auto-updater-974169037036.us-central1.run.app",
+
+    # ── Amazon Quick（AWS sso-oidc，2026-11-24）─────────────────
+    # 与 templates/target-policy.js 严格同步。登录 /client/register 与
+    # 登录+续期的 /token 都打在 oidc.<region>.amazonaws.com；发现与 issuer
+    # 两域只出现在浏览器侧链接与注册体里（列入理由同 oauth2.googleapis.com）。
+    # 聊天与额度打每账号的 tenant host（<cell>.dp.appintegrations.…，cell 随机），
+    # 白名单不许通配 → 绑 HTTP 中继时额度查询会被 400；聊天走 SOCKS5。
+    "quick.aws.com", "identitycenter.amazonaws.com",
+    "oidc.us-east-1.amazonaws.com", "oidc.us-east-2.amazonaws.com",
+    "oidc.us-west-1.amazonaws.com", "oidc.us-west-2.amazonaws.com",
+    "oidc.af-south-1.amazonaws.com", "oidc.ap-east-1.amazonaws.com",
+    "oidc.ap-south-1.amazonaws.com", "oidc.ap-south-2.amazonaws.com",
+    "oidc.ap-northeast-1.amazonaws.com", "oidc.ap-northeast-2.amazonaws.com",
+    "oidc.ap-northeast-3.amazonaws.com", "oidc.ap-southeast-1.amazonaws.com",
+    "oidc.ap-southeast-2.amazonaws.com", "oidc.ap-southeast-3.amazonaws.com",
+    "oidc.ap-southeast-4.amazonaws.com", "oidc.ca-central-1.amazonaws.com",
+    "oidc.ca-west-1.amazonaws.com", "oidc.eu-central-1.amazonaws.com",
+    "oidc.eu-central-2.amazonaws.com", "oidc.eu-west-1.amazonaws.com",
+    "oidc.eu-west-2.amazonaws.com", "oidc.eu-west-3.amazonaws.com",
+    "oidc.eu-south-1.amazonaws.com", "oidc.eu-south-2.amazonaws.com",
+    "oidc.eu-north-1.amazonaws.com", "oidc.me-south-1.amazonaws.com",
+    "oidc.me-central-1.amazonaws.com", "oidc.sa-east-1.amazonaws.com",
+    "oidc.il-central-1.amazonaws.com",
 }
 # 高危域的 path 前缀约束。
 #

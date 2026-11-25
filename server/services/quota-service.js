@@ -206,8 +206,13 @@ const SUM_ALL_FAMILIES = new Set(["codebuddy", "trae", "xiaohuanxiong"]);
  * 其余渠道（kimiwork / kimicode / ollama / opendesign / antigravity / opencode）
  * 的上行都是 `percent: true`，已由 percentRows 的最紧窗口逻辑覆盖，
  * 列在这里只是为了将来它们改回数值型时仍然正确。
+ *
+ * ★ 2026-11-24：amazonquick 加入（月度配额 + 会话配额是两个窗口，不是两份额度）。
+ *   参考实现 client.go:550-587 的 ParseQuota 就是这两个字段，语义明确是
+ *   「同一份额度的月度上限与会话上限」，加总等于把一个月额度和一次会话额度
+ *   加在一起，毫无意义。
  */
-const WINDOWED_FAMILIES = new Set(["zcode", "kimiwork", "kimicode", "ollama", "opendesign", "antigravity", "opencode"]);
+const WINDOWED_FAMILIES = new Set(["zcode", "kimiwork", "kimicode", "ollama", "opendesign", "antigravity", "opencode", "amazonquick"]);
 
 /**
  * 从 quota 表里取「当前余额」。
@@ -250,7 +255,77 @@ const PROVIDERS_WITH_TRUE_TOTAL = new Set([
   "xiaohuanxiong", // 限时包 + 永久奖励都是「发放总量 / 已用」，真分母
   "doubao",      // 活动赠送额度：上游给 total_amount + used（实测 2242 / 13）
   "dumate",      // totalPoints + usedPoints（实测 15400 / 3.9）
+  "amazonquick", // monthly/session 的 used + limit 都由上游 profile/usage 给出（真分母）
 ]);
+
+/**
+ * Amazon Quick 额度 → 面板额度结构（纯函数，便于单测）。
+ *
+ * ── 来源
+ *   参考实现 quick2api internal/quick/client.go:550-587 ParseQuota，真实样本在
+ *   client_test.go:26-46：monthly{used:42,limit:600,percent:7,resets_at:...}、
+ *   session{used:100,limit:100,percent:100,resets_at:...,resume_in_minutes:18}、
+ *   subscription{subscription_type:"FREE_TRIAL", free_trial_metadata:{status:"ACTIVE"}}。
+ *
+ * ── 窗口行
+ *   月度配额 → 「月窗口」（WINDOW_LABELS.monthly，与其它渠道同名的那个）
+ *   会话配额 → 「会话窗口」——**刻意不用「5 小时窗口」**：Quick 的 session 是一段
+ *     受限的会话配额（用满后要等 resume_in_minutes），不是固定 5 小时节奏窗口；
+ *     套上「5 小时窗口」会让用户以为是按时间滚动的限速闸门。
+ *   两行都按 percent 轴输出（percent: true）：上游给的是百分比 + used/limit，
+ *   与 KimiCode / Ollama 同一形态，走 summarizeQuota 的窗口口径。
+ *   若上游**没给 limit 或 percent**（缺字段），该行**不出**（任务要求：不许造 0）。
+ *
+ * ── 套餐/试用说明
+ *   subscription.subscription_type + free_trial_metadata.status 拼成一句 note；
+ *   两者都没有就不出 note。
+ *
+ * @param {{monthly:object|null, session:object|null, subscription:object|null}|null} parsed
+ * @returns {{plan:string, credits:null, quotas:object, quotaUnit:string, note?:string}}
+ */
+export function buildQuickQuotaResult(parsed) {
+  const quotas = {};
+  const monthly = parsed?.monthly || null;
+  const session = parsed?.session || null;
+  const subscription = parsed?.subscription || null;
+
+  if (monthly && monthly.has.limit && monthly.limit > 0) {
+    const used = Math.max(0, Math.min(monthly.used, monthly.limit));
+    quotas[WINDOW_LABELS.monthly] = {
+      used: round2((used / monthly.limit) * 100),
+      total: 100,
+      percent: true,
+      resetAt: monthly.resetsAt > 0 ? new Date(monthly.resetsAt * 1000).toISOString() : null,
+      // 原始数值一并带上：面板要显示「42 / 600」这类绝对数时不必再换算
+      raw: { used: monthly.used, limit: monthly.limit, percent: monthly.percent },
+    };
+  }
+  if (session && session.has.limit && session.limit > 0) {
+    const used = Math.max(0, Math.min(session.used, session.limit));
+    quotas["会话窗口"] = {
+      used: round2((used / session.limit) * 100),
+      total: 100,
+      percent: true,
+      resetAt: session.resetsAt > 0 ? new Date(session.resetsAt * 1000).toISOString() : null,
+      ...(session.resumeInMinutes > 0 ? { resumeInMinutes: session.resumeInMinutes } : {}),
+      raw: { used: session.used, limit: session.limit, percent: session.percent },
+    };
+  }
+
+  const notes = [];
+  if (subscription?.subscriptionType) notes.push(`订阅：${subscription.subscriptionType}`);
+  if (subscription?.trialStatus) notes.push(`试用状态：${subscription.trialStatus}`);
+  if (session?.resumeInMinutes > 0) notes.push(`会话额度用尽后约 ${session.resumeInMinutes} 分钟恢复`);
+
+  return {
+    plan: subscription?.subscriptionType || "Amazon Quick",
+    // 百分比制渠道没有绝对积分数（与 KimiCode / Ollama 同口径）
+    credits: null,
+    quotas,
+    quotaUnit: "%",
+    ...(notes.length ? { note: notes.join("；") } : {}),
+  };
+}
 
 /**
  * OpenDesign 用量 → 面板额度结构（纯函数，便于单测）。
@@ -1838,6 +1913,36 @@ export async function queryAllQuotas() {
            */
           quotaUnit: "词元",
         };
+      }
+      else if (base.family === "amazonquick") {
+        /**
+         * Amazon Quick：POST {tenant_url}/integration/quick-work/qbs-event
+         * （信封 path=profile/usage，参考 client.go:473-547）。
+         *
+         * ── 为什么走「登录作用域」而不是聊天中继
+         *   额度查询是**一次性 HTTP**，不需要 WS 隧道，所以能经 HTTP 中继出网
+         *   （与聊天不同，见 gateway/upstream.js 的 RELAY_UNSUPPORTED_PROVIDERS）。
+         *   账号绑定的中继对这条查询同样生效：与 museweb / ollama 同一写法。
+         *
+         * ── 401/403 的处置
+         *   fetchQuickUsage 带 authRejected 标记。这里**不**把它当成「上游没实现」，
+         *   而是原样抛出 —— 面板要看到「凭据被拒」而不是「暂不支持」。
+         *   续期与换号由聊天路径的 401 强刷负责，这里不做（额度查询不改账号状态）。
+         */
+        const { fetchQuickUsage, parseQuickQuota } = await import("../../gateway/amazonquick-usage.js");
+        const { loginFetchByRelayId } = await import("../../net/login-scope.js");
+        const fetchFn = await loginFetchByRelayId(account.relayId);
+        const raw = await withTimeout(() => fetchQuickUsage({
+          tenantUrl: account.meta?.tenantUrl,
+          accessToken: token,
+          surfaceType: account.meta?.surfaceType || undefined,
+          fetchFn: fetchFn || directFetch,
+        }));
+        const parsed = parseQuickQuota(raw);
+        if (!parsed) throw new Error("上游未返回可识别的额度字段（monthly / session / subscription）");
+        result = buildQuickQuotaResult(parsed);
+        // 原始快照留给账号卡（与登录时的 quickUsage 同一形状）
+        result.quickUsage = { ...parsed, updatedAt: new Date().toISOString() };
       }
       else if (base.family === "capy") {
         /**

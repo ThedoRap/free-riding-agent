@@ -32,6 +32,7 @@ import { callCatpawChat } from "./catpaw.js";
 import { callXiaohuanxiongChat } from "./xiaohuanxiong.js";
 import { callLobsteraiChat, refreshLobsteraiToken } from "./lobsterai.js";
 import { callCapyChat } from "./capy-chat.js";
+import { callAmazonQuickChat } from "./amazonquick-chat.js";
 import { callTraeChat, wrapTraeResponse } from "./trae.js";
 import { wrapOpenDesignResponse } from "./opendesign-stream.js";
 import { callQoderChat } from "./qoder.js";
@@ -109,9 +110,17 @@ export { refreshMeta };
  * 于是一次上游抖动就能把健康账号永久停用。只有上游明确说「这个 refresh_token
  * 我不认了」才该判死。
  */
-async function forceRefreshOn401(account, rt, accessToken, persistAccountPatch) {
+async function forceRefreshOn401(account, rt, accessToken, persistAccountPatch, refreshFetch = null) {
   try {
-    const forced = await refreshToken(account.provider, rt, undefined, refreshMeta(account, accessToken));
+    const forced = await refreshToken(
+      account.provider,
+      rt,
+      // 单测注入点：生产调用方不传（undefined → refreshToken 的严格直连默认值）。
+      // 401 强刷路径要求真实打一次 OIDC /token，测试不能联网，所以这里留一个
+      // 与适配器 openSocket 同类的注入参数（见 callChatUpstream 的说明）。
+      typeof refreshFetch === "function" ? refreshFetch : undefined,
+      refreshMeta(account, accessToken),
+    );
     if (forced?.accessToken) {
       if (persistAccountPatch) await persistAccountPatch(account.id, forced);
       return forced;
@@ -758,6 +767,14 @@ export function withUpstreamContext(err, context) {
  * 长连接。这里不再套一层 HTTP 作用域，否则会把它内部的 socks 选择覆盖成
  * 一个必定失败的 HTTP 通道。
  *
+ * ── Amazon Quick（amazonquick）─────────────────────────────────
+ * 对话是 **WebSocket 长连接**（AWS EventStream 二进制帧），和 museweb 一样
+ * 要的是 **SOCKS 隧道**而不是 HTTP 中继 —— HTTP 中继只能转发一次性请求，
+ * 撑不起 WS 升级。出网由 callAmazonQuickChat 内部按 account.relayId 解析
+ * （gateway/amazonquick.js::resolveWsTransport），这里不套 HTTP 作用域，
+ * 否则会把「账号绑的是 HTTP 中继」这件事变成一次静默直连（上游会看到两个
+ * 出口 IP，与 monkeycode 同一风控风险）。绑定 HTTP 中继时通道内**如实报错**。
+ *
  * ── Qoder（qoder-cn / qoder-intl）——凭据会随聊天外泄────────────
  * `callQoderChat` 把 **refresh_token 明文**放进 identity，再整体 AES 加密
  * 后塞进每次聊天请求的 `cosy-user` / `authorization` 头
@@ -773,6 +790,7 @@ const RELAY_UNSUPPORTED_PROVIDERS = new Set([
   "monkeycode",
   "monkeycode-intl",
   "museweb",
+  "amazonquick",
   "qoder-cn",
   "qoder-intl",
 ]);
@@ -810,7 +828,7 @@ async function callSpecialWithRelay(args, globalRelay) {
  * 需要专用上游形态的 provider（非通用 OpenAI/Anthropic 转发）。
  * 返回 Response 或 null（走通用链路）。
  */
-async function callSpecialProvider({ provider, token, refreshToken, account, bodyBuffer, modelId, modelFormat, persistAccount }) {
+async function callSpecialProvider({ provider, token, refreshToken, account, bodyBuffer, modelId, modelFormat, persistAccount, requestAborted = null, rawBodyBuffer = null }) {
   if (provider.id === "kimicode" && modelFormat === "openai_responses") {
     return callKimiCodeResponsesChat({ token, meta: account.meta || {}, bodyBuffer, modelId });
   }
@@ -830,6 +848,36 @@ async function callSpecialProvider({ provider, token, refreshToken, account, bod
     // token 是 Clerk 的 __client cookie；meta 带 orgId（路由必需）。
     // 出网走 directFetch：自动吃登录/上游两个中继作用域（capy.ai 是境外站）。
     return callCapyChat({ cookie: token, bodyBuffer, modelId, meta: account.meta || {}, fetchFn: directFetch });
+  }
+  if (provider.id === "amazonquick") {
+    // Amazon Quick（AWS AIDP）：不是 chat 端点，是 WebSocket 会话 + 一条 thread 的回合
+    // （AWS EventStream 二进制帧 + rawInputEvent/rawOutputEvent 信封）。通道内部已把
+    // 事件流翻成 OpenAI 响应（流式/非流式都处理）。
+    // token 是 access token（account.oauth.accessToken）；meta 带每账号的 tenantUrl /
+    // surfaceType；account 供 WS 出网读 relayId（HTTP 中继撑不起 WS，通道内会如实报错）。
+    // requestAborted：入站请求对象（IncomingMessage）。客户端断开时通道要发
+    // stop_generation 让上游停生成 —— 从它翻译出真正的 AbortSignal 再交给通道
+    // （直接传 IncomingMessage 不行，fetch 会报 "member signal is not of type AbortSignal"）。
+    const abort = new AbortController();
+    if (requestAborted) {
+      const onClose = () => abort.abort();
+      if (requestAborted.destroyed) onClose();
+      else requestAborted.on?.("close", onClose);
+    }
+    return callAmazonQuickChat({
+      token,
+      bodyBuffer,
+      modelId,
+      meta: account.meta || {},
+      account,
+      signal: abort.signal,
+      // 剥离承载字段**之前**的原始请求体：Anthropic 形入站的
+      // thinking.budget_tokens 只存在于 x_anthropic_thinking 里，而
+      // stripCacheControlBuffer 会把 budget 丢掉（只留 type）。本渠道需要它把
+      // budget 映射成 thinking_effort（见 models/amazonquick.js::quickReasoningEffort）。
+      // 只影响本渠道，其它渠道的行为一个字节不变。
+      rawBodyBuffer: rawBodyBuffer || null,
+    });
   }
   if (provider.id === "trae" || provider.id === "trae-intl") {
     // 区域端点由 providerId 决定（trae → CN，trae-intl → 国际）
@@ -933,6 +981,11 @@ async function callSpecialProvider({ provider, token, refreshToken, account, bod
 
 /**
  * 执行一次 chat completions 上游调用。
+ *
+ * @param {object} opts
+ * @param {Function} [opts.oauthRefreshFetch] 单测注入：`refreshToken` 用的 fetcher。
+ *   401 强刷路径默认严格直连 OIDC /token（硬约束 5），测试进程无法联网时需要
+ *   注入假上游；生产调用方不传（默认 null → 严格直连）。
  * @returns { upstreamResponse: Response, account, modelInfo, provider }
  */
 export async function callChatUpstream(opts) {
@@ -1250,6 +1303,10 @@ export async function callChatUpstream(opts) {
         persistAccount: opts.persistAccountPatch
           ? (patch) => opts.persistAccountPatch(account.id, patch)
           : null,
+        requestAborted: opts.requestAborted || null,
+        // 剥离前的原始体：只有 amazonquick 适配器会读（见 callSpecialProvider
+        // 的 amazonquick 分支），其它渠道收到也不使用。
+        rawBodyBuffer: bodyBuffer,
       }, relay);
       special = outcome.response;
       specialRelay = outcome.relay;
@@ -1269,7 +1326,7 @@ export async function callChatUpstream(opts) {
     // 不补这一段，前面的门控修复对这 14 个渠道等于白做。
     if (special && special.status === 401 && refreshable && !refreshedOn401.has(account.id)) {
       refreshedOn401.add(account.id);
-      const forced = await forceRefreshOn401(account, rt, token, opts.persistAccountPatch);
+      const forced = await forceRefreshOn401(account, rt, token, opts.persistAccountPatch, opts.oauthRefreshFetch || null);
       if (forced?.invalid) {
         evictBinding();
         await markAccountInvalid(account, opts.persistAccountPatch, forced.message);
@@ -1292,6 +1349,11 @@ export async function callChatUpstream(opts) {
             persistAccount: opts.persistAccountPatch
               ? (patch) => opts.persistAccountPatch(account.id, patch)
               : null,
+            requestAborted: opts.requestAborted || null,
+            // 与首次调用同义：401 强刷后的同号重试也必须带剥离前的原始体，
+            // 否则 amazonquick 在 Anthropic 形入站下拿不到 thinking.budget_tokens，
+            // 思考强度会从 medium 退化成 high（第 2 批审查 P1）。
+            rawBodyBuffer: bodyBuffer,
           }, relay);
           special = retried.response;
           specialRelay = retried.relay;
@@ -1552,7 +1614,7 @@ export async function callChatUpstream(opts) {
      */
     if (res.status === 401 && refreshable && !refreshedOn401.has(account.id)) {
       refreshedOn401.add(account.id);
-      const forced = await forceRefreshOn401(account, rt, token, opts.persistAccountPatch);
+      const forced = await forceRefreshOn401(account, rt, token, opts.persistAccountPatch, opts.oauthRefreshFetch || null);
       if (forced?.invalid) {
         evictBinding();
         await markAccountInvalid(account, opts.persistAccountPatch, forced.message);
@@ -2149,6 +2211,9 @@ async function callGroupUpstream(opts, group) {
         persistAccount: opts.persistAccountPatch
           ? (patch) => opts.persistAccountPatch(account.id, patch)
           : null,
+        requestAborted: opts.requestAborted || null,
+        // 与直连路径同义：剥离前的原始体，仅供 amazonquick 读取
+        rawBodyBuffer: bodyBuffer,
       }, relay);
       special = outcome.response;
       specialRelay = outcome.relay;
@@ -2189,7 +2254,7 @@ async function callGroupUpstream(opts, group) {
     // 分组里用它们时 401 依然会把健康账号直接判成 credential_invalid。
     if (special && special.status === 401 && refreshable && !refreshedOn401.has(account.id)) {
       refreshedOn401.add(account.id);
-      const forced = await forceRefreshOn401(account, rt, token, opts.persistAccountPatch);
+      const forced = await forceRefreshOn401(account, rt, token, opts.persistAccountPatch, opts.oauthRefreshFetch || null);
       if (forced?.invalid) {
         evictBinding(account);
         await markAccountInvalid(account, opts.persistAccountPatch, forced.message);
@@ -2212,6 +2277,10 @@ async function callGroupUpstream(opts, group) {
             persistAccount: opts.persistAccountPatch
               ? (patch) => opts.persistAccountPatch(account.id, patch)
               : null,
+            requestAborted: opts.requestAborted || null,
+            // 分组路径同非分组路径：401 强刷后的重试也要带剥离前的原始体
+            // （amazonquick 的 thinking.budget_tokens 只在那里；第 2 批审查 P1）。
+            rawBodyBuffer: bodyBuffer,
           }, relay);
           special = retried.response;
           specialRelay = retried.relay;
@@ -2430,7 +2499,7 @@ async function callGroupUpstream(opts, group) {
     // 分组路径此前同样是「401 直接判账号失效」，会把可续期的账号永久停用。
     if (res.status === 401 && refreshable && !refreshedOn401.has(account.id)) {
       refreshedOn401.add(account.id);
-      const forced = await forceRefreshOn401(account, rt, token, opts.persistAccountPatch);
+      const forced = await forceRefreshOn401(account, rt, token, opts.persistAccountPatch, opts.oauthRefreshFetch || null);
       if (forced?.invalid) {
         evictBinding(account);
         await markAccountInvalid(account, opts.persistAccountPatch, forced.message);

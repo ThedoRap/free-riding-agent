@@ -102,6 +102,7 @@ export const PROVIDER_META = {
   "kilo-free": { label: "Kilo", short: "KILO", tone: "kl" },
   lobsterai: { label: "LobsterAI（有道）", short: "LOBSTER", tone: "lb" },
   capy: { label: "Capy", short: "CAPY", tone: "cp" },
+  amazonquick: { label: "Amazon Quick", short: "QUICK", tone: "aq" },
   opendesign: { label: "OpenDesign", short: "OD", tone: "od" },
   // 单渠道 family 同名 provider：补齐后 providerTag() 才不会退化成裸 id
   kuku: { label: "KukuAI", short: "KUKU", tone: "kk" },
@@ -162,6 +163,7 @@ export const FAMILY_META = {
   kilo: { label: "Kilo", short: "Kilo", tone: "kl" },
   lobsterai: { label: "LobsterAI（有道）", short: "LobsterAI", tone: "lb" },
   capy: { label: "Capy", short: "Capy", tone: "cp" },
+  amazonquick: { label: "Amazon Quick", short: "Quick", tone: "aq" },
   opendesign: { label: "OpenDesign", short: "OpenDesign", tone: "od" },
   kuku: { label: "KukuAI", short: "KukuAI", tone: "kk" },
   monkeycode: { label: "MonkeyCode", short: "MonkeyCode", tone: "mkc" },

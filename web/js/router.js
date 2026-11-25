@@ -65,7 +65,11 @@ const STYLE_OLD = "/assets/styles.css?v=20261109-ds1";
 // ★ 本次（-20261121-2）对应「交互打磨第 1 批」：
 //     · 新增 .modal-back（弹层标题左侧的「返回上一级」按钮，
 //       添加账号弹层的渠道目录 ⇄ 登录卡之间双向走）
-const STYLE_NEW = "/assets/app.css?v=20261121-2";
+// ★ 本次（-20261125-1）对应「Amazon Quick 登录卡的 JSON 导入折叠块」：
+//     · 新增 .auth-json-import / .auth-json-import > summary（及 hover /
+//       ::-webkit-details-marker / 内含 .textarea 的间距）；按 details 不变量
+//       带 `:not([open]) > *:not(summary)` 收起规则
+const STYLE_NEW = "/assets/app.css?v=20261125-1";
 
 const ROUTES = {
   overview: {

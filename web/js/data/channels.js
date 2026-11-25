@@ -36,7 +36,7 @@
  * 下一个人看到「Free/Pass 没统一」时，不应以为是漏改。
  */
 
-/** 41 个 provider 的扁平清单，每项带所属渠道 */
+/** 47 个 provider 的扁平清单，每项带所属渠道 */
 export const PROVIDERS = [
   { family: "codebuddy", familyLabel: "CodeBuddy", provider: "codebuddy-cn", label: "国内版", oauth: true },
   { family: "codebuddy", familyLabel: "CodeBuddy", provider: "codebuddy-intl", label: "国际版", oauth: true },
@@ -101,6 +101,19 @@ export const PROVIDERS = [
   { family: "lobsterai", familyLabel: "LobsterAI（有道）", provider: "lobsterai", label: "有道" },
   // ★ 2026-11-24：Capy（capy.ai）—— 账号渠道，粘贴 Clerk __client cookie；广告赞助免费模型。
   { family: "capy", familyLabel: "Capy", provider: "capy", label: "广告赞助" },
+  // ★ 2026-11-24：Amazon Quick（AWS sso-oidc 三段式粘贴 PKCE）。
+  //   notice 必须如实说明三件用户在别处查不到的事：
+  //   ① 登录要在浏览器完成一次 AWS 登录（本机回环回调，靠粘贴链接回来）；
+  //   ② 对话是 WebSocket 长连接 → 只支持直连或 SOCKS5 中继，HTTP 中继会明确报错；
+  //   ③ 额度查询走普通 HTTP，但每账号 tenant 域名含随机 cell 段、进不了中继白名单，
+  //      绑 HTTP 中继时额度查询也会失败（审查实测上游回 400 invalid target）。
+  {
+    family: "amazonquick", familyLabel: "Amazon Quick", provider: "amazonquick", label: "AWS",
+    notice: "登录需在浏览器完成一次 AWS 登录（回调落在 127.0.0.1，靠粘贴链接回来）。"
+      + "对话走 WebSocket 长连接：出网只支持直连或 SOCKS5 中继，绑 HTTP 中继会明确报错；"
+      + "额度查询虽走普通 HTTP，但你的 tenant 域名含随机 cell 段、不在中继白名单里，"
+      + "绑 HTTP 中继时也会失败（400 invalid target）——建议用 SOCKS5 中继或直连。",
+  },
   { family: "commandcode", familyLabel: "Command Code", provider: "commandcode", label: "Command Code" },
   { family: "custom", familyLabel: "自定义渠道", provider: "custom", label: "Custom" },
 ];
@@ -142,7 +155,7 @@ export const CUSTOM_FAMILIES = new Set(["custom"]);
  */
 export const KEYLESS_PROVIDERS = new Set(["kilo-free", "opencode-zen-free"]);
 
-/** 45 provider 的 id 清单（顺序即声明顺序，用于遍历/校验） */
+/** 47 provider 的 id 清单（顺序即声明顺序，用于遍历/校验） */
 export const PROVIDER_IDS = PROVIDERS.map((p) => p.provider);
 
 /**

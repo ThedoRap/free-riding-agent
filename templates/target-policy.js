@@ -145,6 +145,50 @@ export const ALLOWED_TARGET_HOSTS = [
   "cloudcode-pa.googleapis.com",
   "oauth2.googleapis.com",              // Antigravity 续期（access_token 一小时一换）
   "antigravity-hub-auto-updater-974169037036.us-central1.run.app", // Hub 版本 manifest
+
+  // ── Amazon Quick（AWS sso-oidc，2026-11-24）─────────────────
+  // 登录：POST /client/register 与 POST /token 打在 `oidc.<region>.amazonaws.com`
+  //   （参考实现 login.go:403-440 / :456-493）。续期同样打 /token（store.go:947-1023）。
+  //   区域由账号 tenant host 推断，Quick 账号分散在多个 AWS 商业区，所以按
+  //   AWS 商业区清单逐一列出（白名单无通配，见文件头「只放固定域名」）。
+  // 发现 / issuer 两域由**用户浏览器**访问（网关只把它们拼进链接与注册体），
+  //   列入的理由与 Antigravity 的 oauth2.googleapis.com 相同：
+  //   「登录作用域内的请求一旦解析到它们也能被选中继放行」。
+  "quick.aws.com",                       // 发现入口（qwSurface）
+  "identitycenter.amazonaws.com",        // Identity Center issuer
+  // ★ 已知限制：Quick 的**聊天与额度**打的是每账号自己的 tenant host
+  //   （`<cell>.dp.appintegrations.<region>.prod.plato.ai.aws.dev`，cell 随机）。
+  //   白名单不许通配，无法穷举 → 绑 HTTP 中继时额度查询会被中继 400；
+  //   聊天走 SOCKS5（不经本白名单）。前端 notice 已如实说明这一限制。
+  "oidc.us-east-1.amazonaws.com",
+  "oidc.us-east-2.amazonaws.com",
+  "oidc.us-west-1.amazonaws.com",
+  "oidc.us-west-2.amazonaws.com",
+  "oidc.af-south-1.amazonaws.com",
+  "oidc.ap-east-1.amazonaws.com",
+  "oidc.ap-south-1.amazonaws.com",
+  "oidc.ap-south-2.amazonaws.com",
+  "oidc.ap-northeast-1.amazonaws.com",
+  "oidc.ap-northeast-2.amazonaws.com",
+  "oidc.ap-northeast-3.amazonaws.com",
+  "oidc.ap-southeast-1.amazonaws.com",
+  "oidc.ap-southeast-2.amazonaws.com",
+  "oidc.ap-southeast-3.amazonaws.com",
+  "oidc.ap-southeast-4.amazonaws.com",
+  "oidc.ca-central-1.amazonaws.com",
+  "oidc.ca-west-1.amazonaws.com",
+  "oidc.eu-central-1.amazonaws.com",
+  "oidc.eu-central-2.amazonaws.com",
+  "oidc.eu-west-1.amazonaws.com",
+  "oidc.eu-west-2.amazonaws.com",
+  "oidc.eu-west-3.amazonaws.com",
+  "oidc.eu-south-1.amazonaws.com",
+  "oidc.eu-south-2.amazonaws.com",
+  "oidc.eu-north-1.amazonaws.com",
+  "oidc.me-south-1.amazonaws.com",
+  "oidc.me-central-1.amazonaws.com",
+  "oidc.sa-east-1.amazonaws.com",
+  "oidc.il-central-1.amazonaws.com",
 ];
 
 const IPV4_RE = /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;

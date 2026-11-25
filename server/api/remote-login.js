@@ -1419,6 +1419,127 @@ function escapeHtml(text) {
   }[ch]));
 }
 
+// ── Amazon Quick（AWS sso-oidc 三段式粘贴 PKCE）────────────────────────────
+//
+// 三段（对应参考实现的 /admin/oauth/discover /start /callback）：
+//   ① discover → 官方发现链接（qwSurface），用户浏览器登录后把 127.0.0.1 地址粘回
+//   ② start    → 解析 tenant/issuer/region → 注册 OIDC client → 授权链接
+//   ③ complete → 粘贴 http://127.0.0.1:18080/oauth/callback?code=…&state=… → 换 token 入池
+//
+// ★ 为什么全部靠粘贴：AWS sso-oidc 只接受本机回环 redirect_uri，网关在远端
+//   服务器上收不到（见 gateway/amazonquick-login.js 文件头）。
+// ★ relayId：discover 只是拼链接（不出网），start / complete / import 都会出网，
+//   必须把面板选的通道带上。http-server 只对「请求体里有 relayId」自动包作用域，
+//   而 complete 的 relayId 来自会话表（前端可能没带），所以编排层内部再包一次。
+
+/**
+ * POST /api/accounts/amazonquick/discover { callbackPort? }
+ * 只拼链接，不出网。callbackPort 必须在 1024–65535（oauth_admin.go:191-193）。
+ */
+export async function amazonquickDiscoverHandler(params, ctx, body) {
+  try {
+    const { discoverQuick } = await import("../services/amazonquick-login-service.js");
+    return { ok: true, data: discoverQuick({ callbackPort: body?.callbackPort ?? body?.callback_port }) };
+  } catch (e) {
+    if (e?.code === "invalid_callback_port") return err(422, e.code, e.message);
+    return err(500, "amazonquick_discover_failed", e?.message || "无法生成发现链接");
+  }
+}
+
+/**
+ * POST /api/accounts/amazonquick/start
+ * { discoveryCallbackUrl?, tenantUrl?, region?, issuerUrl?, scopes?, callbackPort?, relayId? }
+ *
+ * 分场景报错（本仓惯例，不让用户对着「失败」猜）：
+ *   · 发现回调里是 error → invalid_discovery_url（带上游原话）
+ *   · 没给 tenant 且池里也没有 → invalid_tenant_url
+ *   · issuer 不是 https → invalid_issuer_url
+ *   · client/register 失败 → 502 + 上游原文
+ */
+export async function amazonquickStartHandler(params, ctx, body) {
+  const { startQuickOAuth } = await import("../services/amazonquick-login-service.js");
+  try {
+    const data = await startQuickOAuth({
+      tenantUrl: body?.tenantUrl,
+      discoveryCallbackUrl: body?.discoveryCallbackUrl,
+      region: body?.region,
+      issuerUrl: body?.issuerUrl,
+      scopes: body?.scopes,
+      callbackPort: body?.callbackPort ?? body?.callback_port,
+      relayId: body?.relayId,
+    });
+    return { ok: true, data };
+  } catch (e) {
+    const code = e?.code || "amazonquick_start_failed";
+    if (code === "invalid_callback_port" || code === "invalid_issuer_url"
+      || code === "invalid_discovery_url" || code === "invalid_tenant_url") {
+      return err(422, code, e.message);
+    }
+    // 注册失败（上游拒 / 网络不通）按 502：与其它渠道的 start 一致
+    return err(502, "amazonquick_register_failed", e?.message || "注册 OIDC 客户端失败");
+  }
+}
+
+/**
+ * POST /api/accounts/amazonquick/complete { state, redirectUrl, code?, tenantUrl? }
+ *
+ * 状态码映射（oauth_admin.go:424-446）：
+ *   缺 state / 回调 state 不匹配 → 400（参考实现 missing_state 与
+ *     oauth_state_mismatch 都回 StatusBadRequest）；回调里带 error 也回 400；
+ *   缺 code / 回调链接无法解析 → 400（参考实现 oauth_admin.go:393 与 :429
+ *     同样回 StatusBadRequest）；
+ *   未找到 → 404 oauth_session_not_found；过期 → 410 oauth_session_expired；
+ *   正在换码 → 409 oauth_session_in_flight。
+ *   前端只按 error.code 与 message 展示（web/js/components/amazonquick-login.js），
+ *   不读状态码，所以这处对齐参考实现不影响面板行为。
+ */
+export async function amazonquickCompleteHandler(params, ctx, body) {
+  const { completeQuickOAuth } = await import("../services/amazonquick-login-service.js");
+  try {
+    const data = await completeQuickOAuth({
+      state: body?.state,
+      redirectUrl: body?.redirectUrl ?? body?.callbackUrl ?? body?.redirect_url,
+      code: body?.code,
+      tenantUrl: body?.tenantUrl,
+      relayId: body?.relayId,
+    });
+    return { ok: true, data };
+  } catch (e) {
+    const code = e?.code || "amazonquick_login_failed";
+    const status = code === "oauth_session_not_found" ? 404
+      : code === "oauth_session_expired" ? 410
+        : code === "oauth_session_in_flight" ? 409
+          : (code === "missing_state" || code === "oauth_state_mismatch"
+            || code === "oauth_callback_error" || code === "missing_code"
+            || code === "invalid_callback_url") ? 400
+              : code === "save_account_failed" ? 500
+                : 502;
+    return err(status, code, e?.message || "Amazon Quick 登录失败");
+  }
+}
+
+/**
+ * POST /api/accounts/amazonquick/import { payload, relayId? }
+ *
+ * payload 支持 quick2api accounts.json 的三种形态（单对象 / 数组 / {accounts:[]}）。
+ * 账号里的 client_secret 经 metaForStorage 加密后才落盘（见 gateway/amazonquick-login.js）。
+ */
+export async function amazonquickImportHandler(params, ctx, body) {
+  const { importQuickAccounts } = await import("../services/amazonquick-login-service.js");
+  try {
+    const data = await importQuickAccounts({
+      payload: body?.payload,
+      relayId: body?.relayId,
+    });
+    return { ok: true, data };
+  } catch (e) {
+    const message = e?.message || "Amazon Quick 账号导入失败";
+    if (e?.code === "empty_accounts") return err(422, "empty_accounts", "JSON 里没有任何账号");
+    // 解析类错误：把「哪个账号缺什么」原样给前端（参考实现同口径）
+    return err(422, e?.code || "invalid_accounts_json", message);
+  }
+}
+
 function err(status, code, message) {
   return { status, body: { ok: false, error: { code, message } } };
 }

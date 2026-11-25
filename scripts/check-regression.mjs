@@ -1145,6 +1145,23 @@ async function checkPureFunctions() {
           out.push([`${pid} 提示文案前后端一致`, backendText === frontText]);
         }
 
+        // ⑨ 2026-11-24 新增渠道也要过同样的「三处 family 一致」锁：
+        //    渠道常量（accounts/providers/amazonquick.js）/ catalog FAMILIES /
+        //    前端 channels.js 的 family 字段必须逐字相同。三处只要漂一处，
+        //    账号页会把它归进 A 家族、模型页归进 B 家族（同一渠道两张页面不一致）。
+        for (const pid of ["capy", "amazonquick"]) {
+          const providerConst = providersMod.getProvider(pid);
+          const frontEntry = channelsFront.PROVIDERS.find((p) => p.provider === pid);
+          out.push([`${pid} 已注册渠道常量`, Boolean(providerConst)]);
+          out.push([`${pid} 前后端 family 一致`, frontEntry?.family === providerConst?.family]);
+          const catalogFam = catalogMod.FAMILIES.find((family) => family.id === providerConst?.family);
+          out.push([`${pid} catalog FAMILIES 里有该家族`, Boolean(catalogFam)]);
+        }
+        // ⑩ 渠道常量与 catalog 的 models 对应：amazonquick 的 6 条种子模型必须全部注册
+        const amqCatalog = catalogMod.PROVIDER_MODELS["amazonquick"];
+        out.push(["amazonquick 已注册模型表", Array.isArray(amqCatalog)]);
+        out.push(["amazonquick 模型表有 6 条", (amqCatalog?.length ?? 0) === 6]);
+
         return out;
       },
     },
@@ -1606,9 +1623,14 @@ if (LIST_MODE) {
   console.log("  pure:custom-icon 纯函数 custom-icon（7 条，图标 data URL 白名单/大小上限）");
   console.log("  pure:credit-stats 纯函数 credit-stats（12 条，积分/token 分组 + 多账号差分）");
   console.log("  pure:credit-gate 纯函数 credit-gate（6 条，非积分单位不得进统计）");
-  console.log("  pure:lobsterai 纯函数 lobsterai（46 条：信封 message 字段/URL 编码/能力头/续期三字段与终态判定/余额逐笔/白名单/名单注册）");
-  console.log("  pure:keyless   纯函数 keyless（27 条，免密钥渠道登记 / 空凭据不发 Authorization / 免费目录过滤）");
+  console.log("  pure:refresh-buttons 纯函数 refresh-buttons（9 条，刷新按钮状态机）");
+  console.log("  pure:lobsterai 纯函数 lobsterai（82 条：信封 message 字段/URL 编码/能力头/续期三字段与终态判定/余额逐笔/白名单/名单注册）");
+  console.log("  pure:keyless   纯函数 keyless（35 条，免密钥渠道登记 / 空凭据不发 Authorization / 免费目录过滤）");
+  console.log("  pure:logos     纯函数 logos（8 条，品牌色/几何兜底/彩色 SVG 分支）");
   console.log("  pure:purge     纯函数 purge（26 条，两档分层 + 9 类反拒绝辨析 / boost 段数与内容幂等 / 去重含抗漂移 / 数组不膨胀 / 注入层不被自削）");
+  console.log("");
+  console.log("Amazon Quick 的登录/续期/额度断言在 tests/amazonquick-login.test.js（52 条），");
+  console.log("WS 传输层加固在 tests/amazonquick-ws-hardening.test.js（23 条），均由 npm test 覆盖。");
   console.log("\n--browser 档（需 preview server + Chrome，不进 CI）：");
   for (const [id, name] of BROWSER_CHECKS) console.log(`  ${id.padEnd(14)} ${name}`);
   console.log("\n退出码：0 全过 · 1 有违规 · 2 无法执行");

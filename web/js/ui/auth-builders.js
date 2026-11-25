@@ -753,6 +753,103 @@ function buildCapy({ provider, flow = {} }) {
   });
 }
 
+/**
+ * ⑬d amazonquick（Amazon Quick / AWS sso-oidc）：三段式粘贴 PKCE。
+ *
+ * ── 三步（对应参考实现 /admin/oauth/discover → /start → /callback）
+ *   ① 点「获取官方发现链接」→ 浏览器打开 quick.aws.com 登录，跳到 127.0.0.1，
+ *      把整条地址粘回第 1 个输入框；
+ *   ② 点「生成授权链接」→ 面板展示/打开 AWS 授权页，登录后跳到
+ *      http://127.0.0.1:18080/oauth/callback?code=…&state=…；
+ *   ③ 把那条地址粘回第 2 个输入框 → 换 token 入池。
+ *
+ * ── 为什么是「粘链接」
+ *   AWS sso-oidc 只接受 http://127.0.0.1:<port>/oauth/callback 这种本机回环回调；
+ *   网关跑在服务器上，浏览器的 127.0.0.1 是用户自己的电脑，服务器收不到。
+ *   与 LobsterAI / Capio / CodeArts 完全同一处境（见 gateway/paste-oauth.js 文件头）。
+ *
+ * ── flow 的字段契约
+ *   flow.discoveryUrl  发现链接（① 成功后写入）
+ *   flow.discovered    发现回调是否已解析成功（② 的按钮由它门控）
+ *   flow.discoveryHint 解析结果摘要（"tenant=… · region=…"），给用户对号用
+ *   flow.authUrl       授权链接（② 成功后写入）
+ *   flow.callbackPort  回环端口（默认 18080，仅用于文案）
+ *   flow.jsonOpen      「导入 quick2api 账号 JSON」是否展开
+ *   flow.step          0..3 当前步（驱动 stepList）
+ */
+function buildAmazonquick({ provider, flow = {} }) {
+  const name = displayName(provider);
+  const hasDiscovery = Boolean(flow?.discoveryUrl);
+  const discovered = flow?.discovered === true;
+  const hasAuth = Boolean(flow?.authUrl);
+  const jsonOpen = flow?.jsonOpen === true;
+  const step = Number(flow?.step) || 0;
+  const port = Number(flow?.callbackPort) || 18080;
+  /**
+   * 主按钮权重（可见区域至多一个 primary，见 check-modal-smoke ⑤）：
+   *   ① 还没生成发现链接 → 「获取发现链接」是唯一 primary；
+   *   ② 已生成链接、还没解析 → 「解析并继续」升为 primary；
+   *   ③ 已解析、还没授权链接 → 「生成授权链接」primary；
+   *   ④ 已有授权链接 → 「完成登录」primary。
+   */
+  const discoverTone = !hasDiscovery && !discovered && !hasAuth ? "primary" : "ghost";
+  const parseTone = hasDiscovery && !discovered && !hasAuth ? "primary" : "ghost";
+  const authorizeTone = discovered && !hasAuth ? "primary" : "ghost";
+  const completeTone = hasAuth ? "primary" : "ghost";
+  return loginCardShell({
+    title: `${name} · 授权登录`,
+    desc: "在浏览器完成一次 AWS 登录，把两条 127.0.0.1 链接依次粘回来",
+    kind: "login",
+    attrs: `data-aq-card`,
+    body: `${stepList(["获取发现链接", "生成授权链接", "粘贴回调完成"], step)}
+
+      <div class="auth-step-row">
+        ${hasDiscovery
+          ? `<div class="auth-url-row auth-url-row--inline">
+              <code class="auth-url" title="${esc(flow.discoveryUrl)}">${esc(flow.discoveryUrl)}</code>
+              ${aBtn("重新获取", "login-start", { anchor: "aq-discover", provider, step: "discover", tone: "ghost" })}
+            </div>`
+          : aBtn("① 获取官方发现链接", "login-start", { anchor: "aq-discover", provider, step: "discover", tone: discoverTone })}
+      </div>
+      <div class="auth-step-row">
+        ${aInput({ id: `aq-discovery-${provider}`, anchor: "aq-discovery-callback", label: "发现回调链接", placeholder: `http://127.0.0.1:${port}/…?tenant_url=…（登录后浏览器跳到的那条）`, type: "url", provider })}
+        ${aBtn("解析并继续", "discovery-submit", { anchor: "aq-discovery-submit", provider, tone: parseTone })}
+      </div>
+      ${discovered
+        ? `<p class="muted tiny" data-aq-discovered>已识别：${esc(flow.discoveryHint || "")}</p>`
+        : ""}
+
+      <div class="auth-step-row${discovered ? "" : " is-pending"}">
+        ${hasAuth
+          ? `<div class="auth-url-row auth-url-row--inline">
+              <code class="auth-url" title="${esc(flow.authUrl)}">${esc(flow.authUrl)}</code>
+              ${aBtn("重新生成", "login-start", { anchor: "aq-start", provider, step: "authorize", tone: "ghost" })}
+            </div>`
+          : aBtn("② 生成授权链接", "login-start", { anchor: "aq-start", provider, step: "authorize", tone: authorizeTone, extra: discovered ? "" : "disabled aria-disabled=\"true\"" })}
+      </div>
+      <div class="auth-step-row${hasAuth ? "" : " is-pending"}">
+        ${aInput({ id: `aq-callback-${provider}`, anchor: "aq-callback", label: "授权回调链接", placeholder: `http://127.0.0.1:${port}/oauth/callback?code=…&state=…`, type: "url", provider })}
+        ${aBtn("③ 完成登录", "login-complete", { anchor: "aq-complete", provider, tone: completeTone, extra: hasAuth ? "" : "disabled aria-disabled=\"true\"" })}
+      </div>
+      ${aStatus({ anchor: "aq-status" })}
+      ${hintBox({ lines: [
+        ["两步都会跳到 ", { code: `127.0.0.1:${port}` }, "（", { b: "页面打不开是正常的" }, "），复制那时地址栏里的整条链接"],
+        ["授权链接一次有效；若 AWS 提示 session expired，请点「重新生成」并在新标签页重新登录"],
+        ["对话是 WebSocket 长连接：出网只支持直连或 ", { b: "SOCKS5" }, " 中继（绑 HTTP 中继会明确报错）"],
+        ["额度查询走普通 HTTP，但每账号 tenant 域名含随机 cell 段、不在中继白名单里：绑 HTTP 中继时额度也会查不到（400 invalid target）——建议用 SOCKS5 中继或直连"],
+      ]})}
+
+      <details class="auth-json-import" data-aq-json ${jsonOpen ? "open" : ""}>
+        <summary>导入 quick2api 账号 JSON</summary>
+        <p class="muted tiny">支持单账号对象、账号数组，或完整 accounts.json（形如 {"accounts":[…]}）。client_secret 会加密后保存。</p>
+        <textarea class="textarea" id="aq-json-${provider}" data-aq-json-input rows="5" placeholder='{"tenant_url":"https://…","access_token":"…","refresh_token":"…","client_id":"…","client_secret":"…"}'></textarea>
+        <div class="auth-step-row">
+          ${aBtn("导入", "json-import", { anchor: "aq-json-import", provider, tone: "ghost" })}
+        </div>
+      </details>`,
+  });
+}
+
 /** ⑭ officeace：补 slot 容器（旧组件 repaint 会重绘它） */
 function buildOfficeAceV2({ provider, flow = {} }) {
   const name = displayName(provider);
@@ -981,6 +1078,8 @@ function aCardRoot(anchor, anchorVal) {
 const KIND_BY_PROVIDER = {
   lobsterai: "lobsterai",
   capy: "capy",
+  // ★ 2026-11-24：Amazon Quick 三段式粘贴 PKCE（发现 → 授权 → 回调）
+  amazonquick: "amazonquick",
   // ① OAuth 跳转 + 粘贴回调
   "codebuddy-cn": "oauth", "codebuddy-intl": "oauth",
   "codex": "oauth", "claude": "oauth", "devin": "oauth",
@@ -1048,6 +1147,7 @@ const BUILDERS = {
   autoclaw: buildAutoclaw,
   lobsterai: buildLobsterai,
   capy: buildCapy,
+  amazonquick: buildAmazonquick,
   orcaterm: buildOrcaterm,
   kimiwork: buildKimiwork,
 };

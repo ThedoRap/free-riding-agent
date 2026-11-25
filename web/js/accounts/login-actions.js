@@ -62,6 +62,14 @@ export const START_ENDPOINTS = Object.freeze({
   //   实际按钮走 auth-modal-wire 的专用分支（components/capy-login.js），
   //   这里登记是为了通用 start 路径也能找到端点，不至于落到「未接入」。
   capy: { path: "/api/accounts/capy/start", body: () => ({}) },
+  // 组 9：Amazon Quick（AWS sso-oidc）—— 三段式粘贴 PKCE。
+  //   实际按钮全部走 auth-modal-wire 的专用分支（components/amazonquick-login.js）：
+  //   ① 发现走 /amazonquick/discover，② 授权走 /amazonquick/start，
+  //   ③ 完成走 /amazonquick/complete，④ 导入走 /amazonquick/import。
+  //   这里登记的是 /start —— 它同时承担「有登录端点」的声明（供
+  //   handlesProvider 与 check-provider-cards 的登录可用判定），
+  //   且不带 tenant 时会复用池里同渠道的 tenant_url，直接调用也不会 500。
+  amazonquick: { path: "/api/accounts/amazonquick/start", body: () => ({}) },
 });
 
 /**

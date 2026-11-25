@@ -93,15 +93,18 @@ export function checkOutboundUrl(rawUrl, { allowPrivateBypass = false } = {}) {
 /**
  * 域名解析后再校验一次：防止公网域名被 DNS 解析到环回/私有/保留地址。
  * 仅做解析前检查；不改变 fetch 的连接目标，但能挡掉常见 SSRF 解析绕过。
+ *
+ * `lookupFn` 是单测注入点：fake-ip 环境（本机所有域名解析到 198.18.0.0/15）
+ * 下用真实 DNS 验不了「解析到私网」这一支，测试传假解析结果进来。
  */
-async function assertResolvedPublicHost(rawUrl) {
+export async function assertResolvedPublicHost(rawUrl, { lookupFn = lookup } = {}) {
   const url = new URL(rawUrl);
   const host = url.hostname.toLowerCase().replace(/\.$/, "");
   if (isIP(host.replace(/^\[|\]$/g, ""))) return;
 
   let addresses;
   try {
-    addresses = await lookup(host, { all: true });
+    addresses = await lookupFn(host, { all: true });
   } catch {
     throw new SafeFetchError(`域名解析失败：${host}`);
   }

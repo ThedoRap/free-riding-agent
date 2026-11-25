@@ -220,6 +220,22 @@ export function registerApiRoutes(router) {
   router.addRoute("POST", "/api/accounts/capy/complete", (p, ctx, body) =>
     remoteLoginApi.capyCompleteHandler(p, ctx, body)
   );
+  // Amazon Quick（AWS sso-oidc 三段式粘贴 PKCE）：发现 → 发起授权 → 粘贴回调完成。
+  //   ★ 走 loginApi.* 命名空间（http-server 的既有取法），所以 server/api/login.js
+  //     里必须有这四个名字的 re-export —— 只 import 不 re-export 会在运行时变成
+  //     `loginApi.amazonquickXxxHandler is not a function`（语法检查与单测都测不出）。
+  router.addRoute("POST", "/api/accounts/amazonquick/discover", (p, ctx, body) =>
+    loginApi.amazonquickDiscoverHandler(p, ctx, body)
+  );
+  router.addRoute("POST", "/api/accounts/amazonquick/start", (p, ctx, body) =>
+    loginApi.amazonquickStartHandler(p, ctx, body)
+  );
+  router.addRoute("POST", "/api/accounts/amazonquick/complete", (p, ctx, body) =>
+    loginApi.amazonquickCompleteHandler(p, ctx, body)
+  );
+  router.addRoute("POST", "/api/accounts/amazonquick/import", (p, ctx, body) =>
+    loginApi.amazonquickImportHandler(p, ctx, body)
+  );
   // CPA 六渠道登录（codex/claude/devin 粘贴式；grok/kimi/muse 设备码）
   router.addRoute("POST", "/api/accounts/cpa/start", (p, ctx, body) =>
     remoteLoginApi.cpaStartHandler(p, ctx, body)

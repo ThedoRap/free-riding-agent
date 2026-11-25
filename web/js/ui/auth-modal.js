@@ -285,12 +285,24 @@ export function authModalHtml(family, provider, flow = {}, options = {}) {
     : "";
 
   const cardCount = fallbackImport ? 2 : 1;
+  /**
+   * 渠道级提示文案（channels.js 的 notice 字段）。
+   *
+   * ★ 2026-11-24：原先只有 KEYLESS_PROVIDERS 分支消费 meta.notice ——
+   *   Amazon Quick 的 notice 写了「登录要在浏览器完成一次 AWS 登录」「对话走
+   *   WebSocket，只支持直连或 SOCKS5 中继」，但普通登录卡从不显示它，
+   *   用户要自己踩一次 HTTP 中继的报错才知道。这里在弹层出口统一渲染：
+   *   除 keyless（它自己那张说明卡已经印了 notice，避免重复）以外，
+   *   有 notice 的 provider 都在卡下方带一行警示。
+   */
+  const providerNotice = KEYLESS_PROVIDERS.has(active) ? "" : (providerMeta(active)?.notice || "");
   return `<div class="auth-modal" data-auth-modal data-family="${esc(family)}" data-provider="${esc(active)}">
   ${tabs}
   <div class="auth-grid" data-cards="${cardCount}">
     ${card}
     ${fallbackImport}
   </div>
+  ${providerNotice ? `<p class="status-line status-line--warn auth-modal__notice" data-provider-notice>${esc(providerNotice)}</p>` : ""}
 </div>`;
 }
 

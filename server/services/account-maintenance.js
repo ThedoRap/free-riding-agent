@@ -42,6 +42,32 @@ export function shouldThrottleMuseWebRefresh(account, now = Date.now()) {
 }
 
 /**
+ * Amazon Quick 的续期提前量节流：距到期不足 600 秒才刷。
+ *
+ * ── 为什么必须单独节流
+ *   本仓维护任务的窗口是 24 小时、每 10 分钟一轮。Quick 的 access_token 默认
+ *   只活 1 小时，于是「24 小时内到期」对它**每一轮都成立** —— 不加节流就是
+ *   每 10 分钟刷一次，一小时被刷 6 次，把 sso-oidc 打成限流。
+ *   参考实现只要求「距到期不足 refresh_lead（600s）才刷」
+ *   （config.go:47 / store.go:617 / :640）。这里用同一个判据。
+ *
+ * ── 判据取 oauth.expiresAt 而不是 obtainedAt
+ *   expiresAt 是上游 expiresIn 算出来的**真到期时刻**；obtainedAt 只是本地
+ *   记录动作的时间。手工导入带 access_token_expiry 时前者也更准。
+ *
+ * 返回 true = 还没到提前量，本轮不要刷。
+ * 缺 expiresAt（导入时没给）→ false（不节流，让维护任务自己判断窗口）。
+ */
+const AMAZONQUICK_REFRESH_LEAD_MS = 600_000;
+
+export function shouldThrottleAmazonQuickRefresh(account, now = Date.now()) {
+  if (account?.provider !== "amazonquick") return false;
+  const expiresAt = Date.parse(account?.oauth?.expiresAt || "");
+  if (!Number.isFinite(expiresAt)) return false;
+  return expiresAt - now > AMAZONQUICK_REFRESH_LEAD_MS;
+}
+
+/**
  * 该账号「真正决定能否干活」的到期时刻（毫秒），拿不到就 NaN。
  *
  * ── 为什么不能一律用 oauth.expiresAt ───────────────────────
@@ -108,6 +134,9 @@ export async function refreshExpiringAccounts({ windowMs = DEFAULT_WINDOW_MS } =
       if (!oauth.refreshToken && !canRelogin) continue;
       const invalid = account.status === "credential_invalid";
       if (!invalid && shouldThrottleMuseWebRefresh(account, now)) continue;
+      // Amazon Quick：1 小时寿命 + 24 小时窗口 → 不节流会每轮都刷
+      // （参考 config.go 的 refresh_lead_sec=600，见函数注释）。
+      if (!invalid && shouldThrottleAmazonQuickRefresh(account, now)) continue;
       // 用「真正会先死的那个凭据」的到期时刻排队与判定窗口：OfficeAce 的
       // oauth 写了 365 天，但控制面临时凭据 ~2 小时就没了 —— 只看 oauth 会
       // 永不续期（见 effectiveExpiryMs 注释）。

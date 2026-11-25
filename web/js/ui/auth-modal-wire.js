@@ -60,6 +60,8 @@ const FLOW_MODULES = {
   lobsterai: () => import("../components/lobsterai-login.js"),
   // ★ 2026-11-24：Capy（capy.ai）—— 浏览器登录 + 粘贴 Clerk __client cookie
   capy: () => import("../components/capy-login.js"),
+  // ★ 2026-11-24：Amazon Quick（AWS sso-oidc）—— 三段式粘贴 PKCE
+  amazonquick: () => import("../components/amazonquick-login.js"),
 };
 
 /** 弹层当前状态
@@ -582,7 +584,12 @@ function bindBodyHandlers(body, family, provider, onLogin) {
      *   把 open-auth 加进下面的白名单，交给 dispatch 的 teleagent 分支执行。
      */
     if (act === "copy") return;
-    if (!["login-start", "sms-send", "login-complete", "sms-submit", "wechat-start", "qr-start", "cancel", "login-cancel", "copy-device-code", "import-submit", "login-mode", "open-auth", "start-manual", "keyless-relay-save"].includes(act)) return;
+    // ★ 2026-11-24：新增 discovery-submit / json-import 两个 act（Amazon Quick）。
+    //   discovery-submit：解析发现回调并生成授权链接（不是登录完成，不能复用
+    //   login-start —— 后者在通用调度里会被当成「重开登录页」）。
+    //   json-import：粘贴 quick2api accounts.json 导入（与通用 import-submit 不同，
+    //   后者的字段是 accessToken/refreshToken 表单，本渠道要整段 JSON）。
+    if (!["login-start", "sms-send", "login-complete", "sms-submit", "wechat-start", "qr-start", "cancel", "login-cancel", "copy-device-code", "import-submit", "login-mode", "open-auth", "start-manual", "keyless-relay-save", "discovery-submit", "json-import"].includes(act)) return;
 
     e.preventDefault();
     await dispatch(act, btn, onLogin);
@@ -995,6 +1002,29 @@ async function dispatch(act, btn, onLogin) {
     if (provider === "capy") {
       if (act === "login-start") return void (await mod.startCapyLogin(onNeedsRerender, ctx));
       if (act === "login-complete") return void (await mod.completeCapyLogin(onSuccess, ctx));
+      return;
+    }
+    // ★ Amazon Quick（AWS sso-oidc）：三段式粘贴 PKCE。
+    //   ① login-start        → 获取发现链接（onNeedsRerender：要显示链接行）
+    //   ② discovery-submit   → 解析发现回调 + 生成授权链接（同上）
+    //   ③ login-complete     → 粘贴回调完成
+    //   ④ json-import        → 导入 quick2api accounts.json
+    //
+    //   ★ ② 用 act 区分而不是复用 login-start：通用调度把 login-start 当
+    //     「重开登录流程」，复用会让「解析并继续」变成「再生成一条发现链接」——
+    //     用户粘的链接就白粘了（与 LobsterAI 的 login-complete 缺口同类）。
+    if (provider === "amazonquick") {
+      if (act === "login-start") {
+        // 卡片在第 1 步（未解析发现回调）给的是「获取发现链接」；
+        // 第 2 步给的是「重新生成授权链接」。两者看 flow 状态区分：
+        // 已经拿到 authUrl → 重新生成授权；否则重新获取发现链接。
+        const current = loginStateOf(provider) || {};
+        if (current.authUrl) return void (await mod.startAmazonquickAuthorize(onNeedsRerender, ctx));
+        return void (await mod.startAmazonquickDiscover(onNeedsRerender, ctx));
+      }
+      if (act === "discovery-submit") return void (await mod.submitAmazonquickDiscovery(onNeedsRerender, ctx));
+      if (act === "login-complete") return void (await mod.completeAmazonquickLogin(onSuccess, ctx));
+      if (act === "json-import") return void (await mod.importAmazonquickJson(onSuccess, ctx));
       return;
     }
     // ★ 免密钥渠道的 keyless-relay-save 已上移到 dispatch 最前面

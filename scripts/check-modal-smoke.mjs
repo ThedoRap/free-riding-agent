@@ -204,6 +204,11 @@ const EXPECTED_KIND = {
   // 邮箱 OTP 卡（#museweb-email / #museweb-code）。所以这里按 cardKindOf 的真实值断言，
   // 另外用内容断言确认它确实是 OTP 卡（见下方 ①b）。
   museweb: "platform",
+  // ★ 2026-11-24：Amazon Quick —— 三段式粘贴 PKCE。
+  //   锁死「卡型 ↔ 后端链路」：必须是专用 amazonquick 卡（三步 + JSON 导入入口），
+  //   不能退化成 generic 兜底卡。后端链路见 server/api/remote-login.js 的
+  //   amazonquickDiscover/Start/Complete/ImportHandler。
+  amazonquick: "amazonquick",
 };
 
 // ════════════════════════════════════════════════════════════

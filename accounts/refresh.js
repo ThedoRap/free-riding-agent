@@ -114,6 +114,11 @@ const NATIVE_REFRESH_PROVIDERS = new Set([
   // MuseWeb：Cookie 长效，但 notary token 短期 + vmId 可能因 VM 重建而变，
   // 续期=重新跑 /api/session → /api/hatch/token（gateway/museweb.js）。
   "museweb",
+  // ★ 2026-11-24：Amazon Quick（AWS sso-oidc）。access_token 默认 1 小时寿命，
+  //   refresh_token + 每账号动态注册的 client_id/client_secret 换新
+  //   （gateway/amazonquick-login.js::refreshOidcToken，端口自 store.go:947-1023）。
+  //   clientSecret 从 meta.clientSecretSealed 解密，所以 doRefresh 分支必须拿 meta。
+  "amazonquick",
 ]);
 
 /**
@@ -518,6 +523,48 @@ async function doRefresh(providerId, refreshTokenValue, fetchFn, meta = null) {
       // 保留原始错误给维护任务和面板，不能吞成 null 后统一误报「重新登录」。
       throw err;
     }
+  }
+
+  if (providerId === "amazonquick") {
+    // Amazon Quick（AWS sso-oidc）：POST https://oidc.<region>.amazonaws.com/token
+    // JSON body {clientId, clientSecret, grantType:"refresh_token", refreshToken}
+    //（store.go:947-1023 逐字）。
+    //
+    // ★ 判死口径（逐条对齐参考实现 EnsureFresh / store.go:651-664 与本仓 401 分支）：
+    //   · 只有上游**明确拒绝**这个 grant（invalid_grant / invalid_client /
+    //     unauthorized_client / access_denied / expired_token，且是 4xx）才抛
+    //     credential_invalid —— 那是「换不出来了」的唯一证据；
+    //   · 5xx / 429 / 网络错误 / 超时 / 响应体不是 JSON → 保留原始错误抛出，
+    //     调用方（维护任务）记 lastRefreshError、保留账号；
+    //   · 参考实现本身从不因续期失败判死（只 MarkCooldown 2 分钟），所以本仓
+    //     这层判定必须比它更保守，不能把临时故障升级成停号。
+    const { refreshOidcToken, openClientSecret, oidcBaseForRegion, inferRegion } =
+      await import("../gateway/amazonquick-login.js");
+    // 材料从 meta 取（clientSecret 是加密的 clientSecretSealed；明文只在
+    // 手工导入的老账号里出现，openClientSecret 两种都认）。
+    const metaObj = meta || {};
+    const clientId = String(metaObj.clientId || "").trim();
+    const clientSecret = openClientSecret(metaObj);
+    const region = String(metaObj.region || "").trim() || inferRegion(metaObj.tenantUrl, clientId);
+    if (!clientId || !clientSecret || !refreshTokenValue) {
+      // 材料不齐 = 无从续期，不是「凭据失效」。返回 null 让调用方保留旧 token。
+      return null;
+    }
+    const out = await refreshOidcToken({
+      oidcBase: oidcBaseForRegion(region),
+      clientId,
+      clientSecret,
+      refreshToken: refreshTokenValue,
+      // 续期永远严格直连（directFetchStrict 已是本函数的默认 fetchFn）：
+      // clientSecret + refresh_token 是长期主凭证，绝不发给中继机器。
+      fetchFn: D,
+    });
+    return {
+      accessToken: out.accessToken,
+      // 响应带新 refreshToken 才替换（store.go:1019-1021 逐字同款）
+      refreshToken: out.refreshToken || refreshTokenValue,
+      expiresIn: out.expiresIn,
+    };
   }
 
   if (!provider.oauth) return null;

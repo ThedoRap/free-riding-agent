@@ -107,6 +107,7 @@ function keysOf(src, startMark, endMark) {
 const FLOW_KEYS = keysOf(WIRE_SRC, "const FLOW_MODULES = {", "};");
 const ENDPOINT_KEYS = keysOf(ACTIONS_SRC, "export const START_ENDPOINTS = Object.freeze({", "});");
 const OAUTH_PROVIDERS = ["codebuddy-cn", "codebuddy-intl"];
+const KEYLESS_PROVIDERS = ["kilo-free", "opencode-zen-free"];
 // wire 里的显式 provider 分支（多步 / 独立组件）
 const EXPLICIT = [...new Set([...WIRE_SRC.matchAll(/provider\s*===\s*"([a-z0-9-]+)"/g)].map((m) => m[1]))];
 
@@ -117,6 +118,10 @@ const EXPLICIT = [...new Set([...WIRE_SRC.matchAll(/provider\s*===\s*"([a-z0-9-]
 function loginAvailableOf(provider, apiKeyOnly) {
   // custom 是「渠道管理」不是「添加账号」，没有登录流程也不该有
   if (provider === "custom") return "excluded";
+  // 免密钥渠道（kilo-free / opencode-zen-free）没有登录也不该有：账号由
+  // cli/serve.js 启动时自动补位，用户不需要任何操作。与 apiKeyOnly 同为 n/a，
+  // 但要分开判 —— 它们连 Key 都不要，不是「只支持导入」。
+  if (KEYLESS_PROVIDERS.includes(provider)) return "n/a";
   if (apiKeyOnly) return "n/a";
   if (FLOW_KEYS.includes(provider)) return "ok";
   if (ENDPOINT_KEYS.includes(provider)) return "ok";
@@ -135,7 +140,13 @@ let famSeg;
 if (MODE === "demo") {
   const DATA = readFileSync(join(ROOT, "web/js/data/channels.js"), "utf8").replace(/\r\n/g, "\n");
   // 新文件是扁平数组，逐条 provider 转成旧 FAMILIES 段同构的文本以便复用下面的解析
-  const rows = [...DATA.matchAll(/\{ family: "([^"]+)", familyLabel: "([^"]+)", provider: "([^"]+)", label: "([^"]+)"[^}]*\}/g)];
+  // ★ 2026-11-24：原正则要求四个字段在**同一行**，于是多行书写的条目
+  //   （kilo / opencode-zen-free / amazonquick 这类带 notice 的对象）会被整条漏掉
+  //   —— 护栏「provider 总数」因此少算 3 个，基线一改就误报「总数下降」。
+  //   改成允许字段之间有换行与任意空白（对象体内不含嵌套对象，用 [^{}]* 足够）。
+  const rows = [...DATA.matchAll(
+    /{[^{}]*?family:\s*"([^"]+)"[^{}]*?familyLabel:\s*"([^"]+)"[^{}]*?provider:\s*"([^"]+)"[^{}]*?label:\s*"([^"]+)"[^{}]*?}/g,
+  )];
   const byFam = new Map();
   for (const m of rows) {
     if (!byFam.has(m[1])) byFam.set(m[1], { label: m[2], chans: [] });
@@ -248,7 +259,8 @@ async function measureBody(page) {
       ...[...body.querySelectorAll("[data-channel-tab]")].map((t) => ({ id: t.dataset.channelTab, label: (t.textContent || "").trim() })),
       ...[...body.querySelectorAll('[data-act="pick-provider"]')].map((t) => ({ id: t.dataset.provider, label: (t.textContent || "").trim() })),
     ];
-    return { empty: false, loginCards, importForms, loginBtns, channelTabs };
+    const keylessCards = body.querySelectorAll('[data-card-kind="keyless"]').length;
+    return { empty: false, loginCards, importForms, loginBtns, channelTabs, keylessCards };
   }, LOGIN_BTN_RE.source);
 }
 
@@ -288,7 +300,9 @@ async function measureProviderInModal(page, family, provider) {
  * ══════════════════════════════════════════════════════════════
  */
 const BASELINE = Object.freeze({
-  providers: 41,     // FAMILIES 展开后的 provider 总数（不含 hidden）—— 与 MODE 无关
+  providers: 47,     // FAMILIES 展开后的 provider 总数（不含 hidden）—— 与 MODE 无关
+                     // ★ 2026-11-24：41 → 47（+2 免密钥、+LobsterAI、+Capy、+Amazon Quick 等；
+                     //   以 web/js/data/channels.js 的 PROVIDERS 实际条数为准）
   // ★ reachable 必须按 MODE 分开，否则会在我方引入假阳性：
   //   实测 --mode old → ok=31（9 个「多 provider 未暴露」+ 1 个「标记不一致」
   //   是旧 pages/accounts.js 的已知缺陷，见 task-13 的旧基线 ✓31 / ✗9 / ⚠1）。
@@ -297,7 +311,7 @@ const BASELINE = Object.freeze({
   //   这正是本 commit 要防的「假阳性」，只是换了个位置。
   reachableByMode: Object.freeze({
     // ★ C3：old 基线已随旧实现一起删除（删了被测对象，基线就失去意义）
-    demo: 41,
+    demo: 47,
   }),
 });
 
@@ -322,8 +336,8 @@ async function run() {
   //   ② 内容就绪（waitForSelector / waitForFunction）—— 连上了但页面没渲染好
   //   ★ 原代码只在 ② 处 `.catch(() => {})` 把超时吞掉后继续执行 →
   //     每个 family 的 pickFamily 都 picked.clicked = false
-  //     → 41 行全「✗ 无任何入口」→ exit 1 → **误诊为产品缺陷**。
-  //     这是假阳性：人看到 41 个 ✗ 会去改好的代码。
+  //     → 47 行全「✗ 无任何入口」→ exit 1 → **误诊为产品缺陷**。
+  //     这是假阳性：人看到 47 个 ✗ 会去改好的代码。
   const loadTimeout = MODE === "old" ? 90000 : 20000;
   let navErr = null;
   let waitErr = null;
@@ -385,6 +399,11 @@ async function run() {
 
       const hasLoginUi = (m.loginCards || 0) >= 1 || (m.loginBtns || 0) >= 1;
       const hasImport = (m.importForms || 0) >= 1;
+      // ★ 2026-11-24：免密钥渠道（kilo-free / opencode-zen-free）既没有登录卡也没有
+      //   导入卡 —— 弹层给的是一张「开箱即用」说明卡（data-card-kind="keyless"，
+      //   auth-modal.js 的 KEYLESS_PROVIDERS 分支）。原先这里不认它，判成
+      //   「✗ 无任何入口」；两个渠道一直存在但这条检查在它们身上是假阳性。
+      const hasKeylessCard = (m.keylessCards || 0) >= 1;
       const factApiKeyOnly = FACT_APIKEY_ONLY.has(provider);
       const markedApiKeyOnly = f.apiKeyOnly;
 
@@ -392,7 +411,7 @@ async function run() {
       let verdict;
       if (f.custom) {
         verdict = "✓ 达标";
-      } else if (!hasLoginUi && !hasImport) {
+      } else if (!hasLoginUi && !hasImport && !hasKeylessCard) {
         verdict = "✗ 无任何入口";
       } else if (f.providers.length > 1 && tabCount !== f.providers.length) {
         // 多 provider 但弹层里 tab 数不足 → 该 provider 选不到
@@ -448,7 +467,7 @@ async function run() {
   //   ★ 即使加载阶段那条漏了，这条也能兜住。
   if (total > 0 && ok === 0) {
     console.error("★ 疑似工具失败 —— " + total + " 个 provider 全部不达标");
-    console.error("   41 个渠道同时缺入口不是真实的产品状态。这是假阳性。");
+    console.error("   47 个渠道同时缺入口不是真实的产品状态。这是假阳性。");
     console.error("   请检查：MODE 选对了吗？页面加载完成了吗？页面错误见上。");
     if (pageErrs.length) console.error(`   页面错误 ${pageErrs.length} 条: ${pageErrs.slice(0, 3).join(" | ")}`);
     console.error("   ★ 人工升级路径：如果确认服务在跑、页面能手动打开、CHROME 路径正确，");

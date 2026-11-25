@@ -70,6 +70,8 @@ import { ollama } from "./providers/ollama.js";
 import { lobsterai } from "./providers/lobsterai.js";
 // ★ 2026-11-24：Capy（capy.ai）。账号渠道，粘贴 Clerk __client cookie；agent 线程协议。
 import { capy } from "./providers/capy.js";
+// ★ 2026-11-24：Amazon Quick（AWS AIDP）。账号渠道，WS 二进制帧 + EventStream 双层封装。
+import { amazonquick } from "./providers/amazonquick.js";
 
 export const PROVIDERS = {
   "codebuddy-cn": codebuddyCn,
@@ -121,6 +123,7 @@ export const PROVIDERS = {
   ollama,
   lobsterai,
   capy,
+  amazonquick,
 };
 
 export function getProvider(id) {
