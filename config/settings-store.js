@@ -98,11 +98,17 @@ export function apiKeyConfigured(config, envKey) {
  * ★ 与 apiKeyConfigured 的口径**有意不同**，别合并：
  *   · apiKeyConfigured（上面那个）只管 `/api/*` 控制面守卫，只看 env key 与
  *     config.gatewayApiKeyHash；
- *   · 本条是 `/v1/*` 数据面的口径 —— http-server.js 的 hasGatewayKey（L557-561）
- *     与 gatewayDeps 的 hasKeys（L675-679）都是「env key 或 config 哈希或
- *     **任一启用的多 Key**」。用户在「API Keys」页建的 Key 属于后者。
- *   若把 apiKeyConfigured 也改成含多 Key，会让 `/api/*` 开始要求网关 Key，
- *   属于控制面行为变更（可能把只配了多 Key 的用户挡在面板外），超出本次修复范围。
+ *   · 本条是 `/v1/*` 数据面的口径 —— http-server.js 的 hasKeys（gatewayDeps）
+ *     是「env key 或 config 哈希或**任一启用的多 Key**」。用户在「API Keys」页
+ *     建的 Key 属于后者。
+ *   · 两个口径在守卫处的配合（2026-11-25 修正 fail-open）：handleApi 先用
+ *     apiKeyConfigured 决定是否进 unconfiguredAccessGate；只有没配单一密钥时
+ *     才把请求里出现的多 Key 认出来并 401（多 Key 不得进控制面）。
+ *     因此把 apiKeyConfigured 改成含多 Key **也不行**：那会要求用多 Key 也能
+ *     通过 guard 的 verifyApiKey 校验（verifyApiKey 只认单一密钥），结果是
+ *     控制面反而更乱。多 Key 的拒绝必须留在 unconfiguredAccessGate 之前。
+ *   · 本函数**只用于展示**：settings-service 用它回答「/v1/* 是否校验 Key」，
+ *     不能被任何控制面守卫拿来判断放行 —— 那正是本次 fail-open 的成因。
  */
 export function gatewayAuthEnabled(config, envKey) {
   return Boolean(

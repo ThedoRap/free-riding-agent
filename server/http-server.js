@@ -1,13 +1,13 @@
 import { createServer } from "node:http";
 import { createRouter } from "./router.js";
 import { serveStatic } from "./static.js";
-import { guard, apiHeaders } from "./guard.js";
+import { guard, apiHeaders, extractCandidateKey } from "./guard.js";
 import { handleChatCompletions, createRateLimiter } from "../gateway/inbound-server.js";
 import { runWithLoginFetch, loginFetchByRelayId } from "../net/login-scope.js";
 import { handleMessages, handleCountTokens, handleModels } from "../gateway/messages-server.js";
 import { handleImagesGenerations, handleImagesEdits } from "../gateway/image-server.js";
 import { handleSearch } from "../gateway/search-server.js";
-import { readConfig } from "../config/settings-store.js";
+import { readConfig, apiKeyConfigured } from "../config/settings-store.js";
 import { readAccounts } from "../accounts/store.js";
 import { readRelays } from "../store/relays-store.js";
 import { resolveRelay } from "../relays/registry.js";
@@ -401,25 +401,46 @@ export function registerApiRoutes(router) {
 
 
 /**
- * 未配置凭据时的访问门（纯函数，便于测试）。
+ * 未持有面板会话时的访问门（纯函数，便于测试）。
  *
- * 完全未配置（无网关 key、面板登录未启用）时，管理 API 只允许本机回环访问：
+ * 控制面只认**单一**网关密钥（env GATEWAY_API_KEY 或 config.gatewayApiKeyHash）；
+ * 面板里建的多 API Key 是发给客户端的 `/v1/*` 数据面凭据，出现在管理 API 请求里
+ * 一律 401，不获得控制面权限。
+ *
+ * 完全未配置（无单一网关 key、面板登录未启用）时，管理 API 只允许本机回环访问：
  * 写操作的同源校验挡不住非浏览器客户端（Origin 头可随意伪造），绑到
  * 0.0.0.0 且不配 key 的部署等于把账号池 / 设置暴露给整个网络。
  * /api/status 保持公开（总览不含机密）；面板登录已启用时维持原「必须登录」语义。
  * 返回 { status, body } 表示拦截；null 表示放行。
  */
-export function unconfiguredAccessGate(pathname, clientIp, { panelEnabled, hasGatewayKey }) {
+export function unconfiguredAccessGate(pathname, clientIp, { panelEnabled, hasGatewayKey, presentsMultiKey = false }) {
   if (hasGatewayKey) return null;
+  // /api/status 的既有豁免保持原语义（总览不含机密）：面板登录关闭时始终公开
+  // （含远程、含请求里带了多 Key）；面板登录启用时与原实现一致，仍需登录。
+  if (pathname === "/api/status" && !panelEnabled) return null;
+  // 多 Key 只在「没有单一网关密钥」时才可能走到这里；有单一密钥时由下方 guard
+  // 校验，多 Key 通不过 verifyApiKey，同样是 401。
+  if (presentsMultiKey) {
+    return {
+      status: 401,
+      body: {
+        ok: false,
+        error: {
+          code: "unauthorized",
+          message: "多 API Key 属于数据面凭据，不能访问管理 API；请使用面板登录或网关 API Key",
+        },
+      },
+    };
+  }
   if (panelEnabled) {
     return {
       status: 401,
-      body: { ok: false, error: { code: "unauthorized", message: "需要面板登录" } },
+      body: { ok: false, error: { code: "unauthorized", message: "需要面板登录或网关 API Key" } },
     };
   }
   const loopback = clientIp === "127.0.0.1" || clientIp === "::1"
     || clientIp === "::ffff:127.0.0.1" || /^::ffff:127\./.test(clientIp);
-  if (pathname === "/api/status" || loopback) return null;
+  if (loopback) return null;
   return {
     status: 403,
     body: {
@@ -594,14 +615,26 @@ export function createHttpServer({ port, host }) {
       ? verifySessionCookie(req.headers.cookie, config.panelAuth)
       : false;
     if (!isAuthPath && !panelAuthenticated) {
-      const hasGatewayKey = Boolean(
-        envKey ||
-        config.gatewayApiKeyHash ||
-        (Array.isArray(config.apiKeys) && config.apiKeys.some((key) => key.enabled !== false))
-      );
+      // ★ 控制面只认**单一**网关密钥：env GATEWAY_API_KEY 或 config.gatewayApiKeyHash。
+      // 面板「API Keys」页建的多 Key 是发给客户端的 /v1/* 数据面凭据，出现在
+      // /api/* 请求里一律 401 —— 否则「只建了多 Key」的部署会让整个管理 API
+      // （含返回明文 Key 的 /api/api-keys）对公网裸奔。口径与 guard() 的
+      // apiKeyConfigured 完全一致。
+      const hasGatewayKey = apiKeyConfigured(config, envKey);
+      // 仅在「没有单一密钥」时才可能轮到多 Key 判定；有单一密钥时由 guard 校验，
+      // 多 Key 过不了 verifyApiKey，同样是 401。
+      // 多 Key 的识别要多看一个 x-api-key 通道：数据面客户端用的是它
+      // （web/js/core/api.js 也带这个头），漏掉就会把「拿多 Key 打控制面」
+      // 误判成纯未配置场景（远程只是 403，回环直接放行）。
+      const headerKey = req.headers["x-api-key"] ? String(req.headers["x-api-key"]).trim() : "";
+      const candidateKey = extractCandidateKey(req, requestUrl.searchParams) || headerKey || null;
+      const presentsMultiKey = !hasGatewayKey && candidateKey != null
+        ? Boolean(await verifyKey(candidateKey))
+        : false;
       const gate = unconfiguredAccessGate(pathname, String(req.socket?.remoteAddress || ""), {
         panelEnabled,
         hasGatewayKey,
+        presentsMultiKey,
       });
       if (gate) {
         res.writeHead(gate.status, apiHeaders());
@@ -615,6 +648,7 @@ export function createHttpServer({ port, host }) {
       envKey,
       config,
       panelAuthenticated: isAuthPath || panelAuthenticated,
+      panelLoginAvailable: panelEnabled,
     });
     if (block) {
       res.writeHead(block.status, apiHeaders());

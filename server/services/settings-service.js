@@ -71,6 +71,10 @@ export async function getSettings() {
   const apiKeyCount = enabledApiKeyCount(config);
   return {
     // 语义已扩为「数据面鉴权是否启用」（含多 Key 与 env key），见 config/settings-store.js
+    // ★ 这是 /v1/* 数据面口径，**不代表**管理 API（/api/*）已受保护：
+    //   多 Key 是发给客户端的，不能访问控制面；没有单一网关密钥时 /api/* 只靠
+    //   面板登录会话或回环限制（见 server/http-server.js 的 unconfiguredAccessGate）。
+    //   首页「鉴权」一栏是数据面状态，读成「管理台已上锁」是误读。
     gatewayApiKeySet: gatewayAuthEnabled(config, envKey),
     gatewayApiKeyHint: legacyKeySet ? `****${config.gatewayApiKeyHint || ""}` : null,
     // 新增字段（只加不删，向后兼容）：env key 是否生效、以及可管理的已启用 Key 数量。
