@@ -37,7 +37,8 @@
  *     response_format（json_object / json_schema 转成输出格式指令）；
  *     stop（流式与聚合两条路径都按命中位置截断并取消上游）。
  *   · 仍不支持：图片等内容块（附件投递后续批次），仍返回 400 + 稳定 error code。
- *   · 不移植分段上下文（Q4 的 staging / buildCompactToolReminder / buildToolCatalogOnly）。
+ *   · 超大请求的分段上下文（staging）在 gateway/amazonquick-staging.js 规划、
+ *     gateway/amazonquick.js::executeQuickTurn 执行（Q4）。
  */
 
 import { randomUUID } from "node:crypto";
@@ -68,6 +69,10 @@ export const AMQ_ERROR_CODES = Object.freeze({
 
 const NO_TOOL_DIRECTIVE =
   "[Direct API Mode] Respond directly as the assistant defined below. Do NOT invoke any built-in AWS Quick workspace, file, code, browser, memory, search, or connector tools; reply directly with text only.";
+
+/** 无工具时 compactParts 的提示（参考实现 convert.go:213，逐字；末句比 NO_TOOL_DIRECTIVE 短）。 */
+const NO_TOOL_COMPACT_DIRECTIVE =
+  "[Direct API Mode] Use the reference notes and context from earlier parts of this conversation. Do NOT invoke any built-in AWS Quick workspace, file, code, browser, memory, search, or connector tools; reply directly with text only.";
 
 /* ══════════════════════════════════════════════════════════════
  * 消息转换（纯函数，单测覆盖）
@@ -350,8 +355,8 @@ function toolEntryJSON(tool) {
  *   实现逐字一致，工具条目的键这里按 Go 的字母序手工拼装（description → name →
  *   parameters），而不是依赖调用方对象的键顺序。测试里对指令文本做逐字比对。
  *
- * 本批不移植 buildCompactToolReminder / buildToolCatalogOnly（只服务于 Q4 的
- * 分段上下文）。
+ * 本批同时移植 buildCompactToolReminder / buildToolCatalogOnly（Q4 分段上下文
+ * 的末帧 CP 与可分段正文，见下方两个函数）。
  */
 export function buildToolSystemDirective(tools) {
   let sb = "";
@@ -372,6 +377,41 @@ export function buildToolSystemDirective(tools) {
   sb += "\nDeclared Caller Tools:\n";
   for (const t of tools) sb += `- ${toolEntryJSON(t)}\n`;
   return sb;
+}
+
+/**
+ * 紧凑工具提醒（逐字照抄参考实现 convert.go:638-654 的 buildCompactToolReminder）。
+ *
+ * 分段上下文时放进末帧的 compact custom_prompt：只保留规则与 XML 协议，
+ * 工具清单本身由前面「reference notes」分段承载。
+ */
+export function buildCompactToolReminder() {
+  let s = "";
+  s += "[Direct API Tool-Calling Mode]\n";
+  s += "Use the reference notes and declared caller tools provided in earlier parts of this conversation.\n";
+  s += "CRITICAL RULES:\n";
+  s += "1. NEVER invoke any AWS Quick built-in tools (run_python, file_read, file_write, file_matches, web_search, kg_search, memory_*, browser_*, acp_*, etc.).\n";
+  s += "2. Invoke ONLY caller-declared tools using exact XML-delimited JSON blocks:\n";
+  s += TOOL_CALL_OPEN_TAG;
+  s += "\n{\"name\": \"<exact_tool_name>\", \"arguments\": {<JSON object matching parameters schema>}}\n";
+  s += TOOL_CALL_CLOSE_TAG;
+  s += "\n3. You may emit multiple ";
+  s += TOOL_CALL_OPEN_TAG;
+  s += " blocks for parallel calls; stop immediately after the final ";
+  s += TOOL_CALL_CLOSE_TAG;
+  s += " and NEVER fabricate tool outputs.";
+  return s;
+}
+
+/**
+ * 只有工具清单（逐字照抄参考实现 convert.go:617-636 的 buildToolCatalogOnly）。
+ * 分段上下文时作为 stageable 正文的一部分（指令与规则放在末帧或前导分段）。
+ */
+export function buildToolCatalogOnly(tools) {
+  let s = "";
+  s += "Declared Caller Tools:\n";
+  for (const t of tools) s += `- ${toolEntryJSON(t)}\n`;
+  return s;
 }
 
 /**
@@ -405,6 +445,9 @@ export function parseResponseFormatDirective(responseFormat) {
  *   ③ tool_choice 的 REQUIRED / FORCED 指令（仅 toolMode）
  *   ④ response_format 指令
  *
+ * 同时返回分段上下文（Q4）要用的四份变体（拼装规则照 convert.go:197-254）：
+ *   compactCustomPrompt / toolInlineCustomPrompt / stageableSystemBody / stageableCustomBody。
+ *
  * @param {Array} messages
  * @param {object} [opts]
  * @param {Array} [opts.tools] collectTools 的结果（已按 allowed_tools 子集过滤）
@@ -412,7 +455,10 @@ export function parseResponseFormatDirective(responseFormat) {
  * @param {string} [opts.forcedName] toolChoice 已经是 "function" 字符串时的工具名
  * @param {unknown} [opts.functionCall] 旧式 body.function_call（toolChoice 未给 mode 时生效）
  * @param {unknown} [opts.responseFormat] body.response_format 原值
- * @returns {{customPrompt:string, text:string, toolMode:boolean, allowedTools:Set<string>}}
+ * @returns {{customPrompt:string, compactCustomPrompt:string,
+ *            toolInlineCustomPrompt:string, stageableSystemBody:string,
+ *            stageableCustomBody:string, text:string, toolMode:boolean,
+ *            allowedTools:Set<string>}}
  * @throws {Error & {code:string}} 结构不合法（没有 messages / 图片块）
  */
 export function convertMessages(messages, {
@@ -452,29 +498,79 @@ export function convertMessages(messages, {
     }
   }
 
-  // ② custom_prompt：缓存友好顺序（convert.go:198-250）
+  // ② custom_prompt 与分段上下文用的四份变体（convert.go:198-254）
   const mode = choice.mode;
   const toolMode = Array.isArray(tools) && tools.length > 0 && mode !== "none";
   const toolSet = new Set(tools.map((t) => t.name));
   const cpParts = [];
+  /** 末帧候选 CP：工具指令或紧凑提醒 + 前导 system + REQUIRED/FORCED + response_format */
+  const compactParts = [];
+  /** 工具指令（含完整清单）单独进末帧 CP 时用 */
+  const toolInlineParts = [];
+  /** 只有「前导 system + 超大 response_format」的可分段系统正文 */
+  const stageableSystemParts = [];
+  /** 工具清单 + 前导 system + 超大 response_format（全量可分段正文） */
+  const stageableParts = [];
   if (toolMode) {
-    cpParts.push(buildToolSystemDirective(tools));
+    const toolDir = buildToolSystemDirective(tools);
+    cpParts.push(toolDir);
+    toolInlineParts.push(toolDir);
+    compactParts.push(buildCompactToolReminder());
+    stageableParts.push(buildToolCatalogOnly(tools));
   } else {
     cpParts.push(NO_TOOL_DIRECTIVE);
+    // 无工具时的 compact 提示（convert.go:211-221 第二句，逐字）
+    compactParts.push(NO_TOOL_COMPACT_DIRECTIVE);
   }
-  if (leadingSystems.length > 0) cpParts.push(leadingSystems.join("\n\n"));
+  if (leadingSystems.length > 0) {
+    const joinedSys = leadingSystems.join("\n\n");
+    cpParts.push(joinedSys);
+    stageableSystemParts.push(joinedSys);
+    stageableParts.push(joinedSys);
+  }
   if (toolMode && mode === "required") {
-    cpParts.push("[Tool Choice = REQUIRED] You MUST call at least one of the declared caller tools in this turn.");
+    const d = "[Tool Choice = REQUIRED] You MUST call at least one of the declared caller tools in this turn.";
+    cpParts.push(d);
+    toolInlineParts.push(d);
+    compactParts.push(d);
   } else if (toolMode && mode === "function") {
-    cpParts.push(`[Tool Choice = FORCED] You MUST call the declared tool named ${goQuote(choice.forcedName)} in this turn.`);
+    const d = `[Tool Choice = FORCED] You MUST call the declared tool named ${goQuote(choice.forcedName)} in this turn.`;
+    cpParts.push(d);
+    toolInlineParts.push(d);
+    compactParts.push(d);
   }
   const rfDirective = parseResponseFormatDirective(responseFormat);
-  if (rfDirective !== "") cpParts.push(rfDirective);
+  if (rfDirective !== "") {
+    cpParts.push(rfDirective);
+    // Go 的 len() 是字节数：> 4000 字节的 response_format 不进末帧 CP，改为可分段正文。
+    if (Buffer.byteLength(rfDirective, "utf8") <= 4000) {
+      toolInlineParts.push(rfDirective);
+      compactParts.push(rfDirective);
+    } else {
+      stageableSystemParts.push(rfDirective);
+      stageableParts.push(rfDirective);
+      const rfHint = "[Output Format] Follow the JSON Schema output format from the reference notes above, returning valid JSON only with no markdown fences.";
+      toolInlineParts.push(rfHint);
+      compactParts.push(rfHint);
+    }
+  }
   const customPrompt = cpParts.join("\n\n");
+  const compactCustomPrompt = compactParts.join("\n\n");
+  const toolInlineCustomPrompt = toolInlineParts.join("\n\n");
+  const stageableSystemBody = stageableSystemParts.join("\n\n");
+  const stageableCustomBody = stageableParts.join("\n\n");
 
   // allowedTools 与参考实现一致：从**过滤后的**工具列表构建（不在清单里的名字不被接受）。
   // 与 toolMode 无关地始终返回集合（空集与 null 在解析器里等价：都不启用白名单）。
-  const result = { customPrompt, toolMode, allowedTools: toolSet };
+  const result = {
+    customPrompt,
+    compactCustomPrompt,
+    toolInlineCustomPrompt,
+    stageableSystemBody,
+    stageableCustomBody,
+    toolMode,
+    allowedTools: toolSet,
+  };
 
   // ③ 单条 user 且无工具调用：原样作为 text（convert.go:257-274）
   const only = rest.length === 1 ? rest[0] : null;
@@ -623,6 +719,55 @@ function jsonError(status, code, message, headers = {}) {
   });
 }
 
+/* ══════════════════════════════════════════════════════════════
+ * rate_limited 指数退避（参考 store.go:724-756 的 MarkRateLimited / NoteSuccess）
+ * ══════════════════════════════════════════════════════════════ */
+
+/**
+ * 每个账号的连续限流计数（参考 auth.Store 的 rateStreak；进程内即可，
+ * 冷却的真正执行在上游层 setCooldown）。
+ *
+ * ★ 与参考实现的口径差异（如实记录）：
+ *   参考实现 d = 1min << min(rateStreak, 4)，再封顶 15min（900s，store.go:726-744）；
+ *   本仓 retry-after 走 upstream.js::retryAfterMs，那里把 retry-after 封顶在
+ *   600s（10 分钟上限）。所以对外发出的秒数再按 600s 收紧：连续第 5 次起是
+ *   600s（而不是参考实现的 900s），与上游层实际冷却时长一致。
+ */
+const RATE_LIMIT_STREAKS = new Map();
+
+/** 参考实现的退避上限（store.go:733 的 15*time.Minute）。 */
+const RATE_LIMIT_REFERENCE_MAX_SECONDS = 900;
+
+/** 本仓上游层（upstream.js::retryAfterMs）对 retry-after 的 10 分钟上限。 */
+const RATE_LIMIT_WIRE_MAX_SECONDS = 600;
+
+/**
+ * 记一次 rate_limited 并返回**实际写进 retry-after** 的秒数（参考 store.go:726-744）。
+ * 参考退避：seconds = min(60 << min(streak, 4), 900)；调用后 streak 自增。
+ * 本仓再按上游层 600s 上限收紧（见上方差异说明）。
+ * @param {string} accountId
+ * @returns {number}
+ */
+export function markQuickRateLimited(accountId) {
+  const streak = RATE_LIMIT_STREAKS.get(accountId) || 0;
+  const backoff = Math.min(60 << Math.min(streak, 4), RATE_LIMIT_REFERENCE_MAX_SECONDS);
+  RATE_LIMIT_STREAKS.set(accountId, streak + 1);
+  return Math.min(backoff, RATE_LIMIT_WIRE_MAX_SECONDS);
+}
+
+/**
+ * 一次回合成功后清零该账号的限流计数（参考 store.go:746-756 的 NoteSuccess）。
+ * @param {string} accountId
+ */
+export function noteQuickTurnSuccess(accountId) {
+  if (accountId) RATE_LIMIT_STREAKS.delete(accountId);
+}
+
+/** 单测/进程复原用：清空所有计数（不改变生产冷却，只是模块内状态）。 */
+export function resetQuickRateLimitStreaks() {
+  RATE_LIMIT_STREAKS.clear();
+}
+
 /**
  * 回合错误事件 → HTTP 响应（状态语义见文件头）。
  *
@@ -632,9 +777,9 @@ function jsonError(status, code, message, headers = {}) {
  * 别的同义词而落进 502 换号分支。
  *
  * @param {object|null} error runQuickTurn 的错误事件（null = 空回答）
- * @param {{emitted:boolean, usage:object|null}} ctx
+ * @param {{emitted:boolean, account:object|null}} ctx
  */
-export function quickErrorResponse(error, { emitted = false } = {}) {
+export function quickErrorResponse(error, { emitted = false, account = null } = {}) {
   if (!error) {
     return jsonError(502, "empty_stream", "Amazon Quick 上游没有输出任何内容");
   }
@@ -645,8 +790,15 @@ export function quickErrorResponse(error, { emitted = false } = {}) {
     case "usage_blocked":
       // 额度类：429 + 额度标记（upstream.js 会冷却到该号额度重置时刻）
       return markQuotaExhausted(jsonError(429, "upstream_quota", message));
-    case "rate_limited":
-      return jsonError(429, "upstream_rate_limited", message);
+    case "rate_limited": {
+      // 短时限流：按账号连续次数做指数退避（60→120→240→480→600/900，见上）。
+      // 没有 account.id（单测 / 无账号上下文）时不带 retry-after，行为同现状。
+      const accountId = String(account?.id || "").trim();
+      if (!accountId) return jsonError(429, "upstream_rate_limited", message);
+      const seconds = markQuickRateLimited(accountId);
+      logInfo("amazonquick", `rate_limited 退避 account=${accountId} seconds=${seconds}`);
+      return jsonError(429, "upstream_rate_limited", message, { "retry-after": String(seconds) });
+    }
     case "guardrail_blocked":
       // 内容拦截：别换号（下一个号也会拦同一份内容）
       return jsonError(400, AMQ_ERROR_CODES.guardrail, message, { "x-refused": "guardrail_blocked" });
@@ -793,9 +945,36 @@ export async function callAmazonQuickChat({
     thinkingEffort: target.thinkingEffort,
     customPrompt: converted.customPrompt,
     text: converted.text,
+    // 分段上下文（Q4）：末帧 CP 的三份候选与可分段正文（见 convertMessages）
+    compactCustomPrompt: converted.compactCustomPrompt,
+    toolInlineCustomPrompt: converted.toolInlineCustomPrompt,
+    stageableSystemBody: converted.stageableSystemBody,
+    stageableCustomBody: converted.stageableCustomBody,
     account,
     signal: signal || null,
     openSocket,
+  };
+
+  /**
+   * 一次成功回合后的收尾（参考 openai.go:1108 / :1275 的 store.NoteSuccess）：
+   * 清掉该账号的 rate_limited 连续计数。
+   *
+   * 注意 `context_overflow` 是同步抛出的（不是回合事件）：这里在调用
+   * executeQuickTurn 之前就把它接住并映射成 400，避免它变成 502 换号。
+   */
+  const accountId = String(account?.id || "").trim();
+  const noteSuccess = () => {
+    if (accountId) noteQuickTurnSuccess(accountId);
+  };
+
+  /** 把 executeQuickTurn 的失败（context_overflow / 拨号前校验）翻成回合结果。 */
+  const turnPromise = (args) => executeQuickTurn(args).catch((err) => ({ fatal: err }));
+  // context_overflow 不是传输层问题：按 400 确定性失败处理（quickErrorResponse 已映射）。
+  const fatalOrOverflowResponse = (err) => {
+    if (err?.code === "context_overflow") {
+      return quickErrorResponse({ kind: "error", errorCode: "context_overflow", errorMsg: err.message }, { account });
+    }
+    return fatalTransportResponse(err);
   };
 
   if (!wantsStream) {
@@ -830,7 +1009,7 @@ export async function callAmazonQuickChat({
       }
     };
 
-    const result = await executeQuickTurn({
+    const result = await turnPromise({
       ...turnArgs,
       signal: abort.signal,
       onEvent: (ev) => {
@@ -849,13 +1028,13 @@ export async function callAmazonQuickChat({
           logInfo("amazonquick", `上游请求内置工具：${ev.toolName || "-"}（已自动拒绝）`);
         }
       },
-    }).catch((err) => ({ fatal: err }));
+    });
     detach();
 
     // 命中 stop 后上游的错误/断流都不该再影响响应（参考实现命中即 goto done）。
-    if (result.fatal && !hitStop) return fatalTransportResponse(result.fatal);
+    if (result.fatal && !hitStop) return fatalOrOverflowResponse(result.fatal);
     if (result.error && !hitStop) {
-      return quickErrorResponse(result.error, { emitted: false });
+      return quickErrorResponse(result.error, { emitted: false, account });
     }
 
     // 收尾：解析器残余 + stopFilter 尾巴（参考 openai.go:1226-1231）
@@ -891,6 +1070,8 @@ export async function callAmazonQuickChat({
       }],
       ...(usage ? { usage } : {}),
     };
+    // 非流式成功（参考 openai.go:1275 的 NoteSuccess）：清零该账号的限流 streak。
+    noteSuccess();
     return new Response(JSON.stringify(payload), {
       status: 200,
       headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" },
@@ -990,7 +1171,7 @@ export async function callAmazonQuickChat({
 
   const emitPromise = (async () => {
     try {
-      const result = await executeQuickTurn({
+      const result = await turnPromise({
         ...turnArgs,
         signal: abort.signal,
         onEvent: async (ev) => {
@@ -1016,7 +1197,7 @@ export async function callAmazonQuickChat({
             logInfo("amazonquick", `上游请求内置工具：${ev.toolName || "-"}（已自动拒绝）`);
           }
         },
-      }).catch((err) => ({ fatal: err }));
+      });
 
       if (result.fatal && !hitStop) {
         stopHeartbeat();
@@ -1031,7 +1212,11 @@ export async function callAmazonQuickChat({
           settle({ type: "error", error: result.error });
           return;
         }
-        // 已经有输出：状态码收不回来了，只能走 SSE 错误帧（参考 openai.go:1088-1099）
+        // 已经有输出：状态码收不回来了，只能走 SSE 错误帧（参考 openai.go:1088-1099）。
+        // rate_limited 在此**只累计 streak**（markQuickRateLimited），不发 retry-after
+        // —— 响应头早已写定，无法再改状态码（Q4 任务书 D 项）。
+        const id = String(account?.id || "").trim();
+        if ((result.error.kind || "") === "rate_limited" && id) markQuickRateLimited(id);
         await write(`data: ${JSON.stringify({ error: { type: "api_error", code: result.error.errorCode || "upstream_error", message: result.error.errorMsg || "" } })}\n\n`);
         await write("data: [DONE]\n\n");
         state.closed = true;
@@ -1082,6 +1267,9 @@ export async function callAmazonQuickChat({
         await write(sseChunk({ id: chatId, created, model: outModel, choices: [], usage }));
       }
       await write("data: [DONE]\n\n");
+      // 流式成功（参考 openai.go:1108 的 NoteSuccess）：清零该账号的限流 streak。
+      // 必须在关闭写端之前清：读端拿到完整 body 时 streak 已复位，不存在竞态。
+      noteSuccess();
       state.closed = true;
       try { await writer.close(); } catch { /* 已关闭 */ }
       settle({ type: "done" });
@@ -1113,11 +1301,11 @@ export async function callAmazonQuickChat({
   };
   if (decision.type === "error") {
     discardStream();
-    return quickErrorResponse(decision.error, { emitted: false });
+    return quickErrorResponse(decision.error, { emitted: false, account });
   }
   if (decision.type === "fatal") {
     discardStream();
-    return fatalTransportResponse(decision.error);
+    return fatalOrOverflowResponse(decision.error);
   }
   if (decision.type === "empty") {
     discardStream();
