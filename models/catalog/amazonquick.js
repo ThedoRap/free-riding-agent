@@ -18,10 +18,11 @@
  *
  * ── 为什么 SupportsToolCall / SupportsImages 都不落字段
  *   参考实现六个模型都是 SupportsToolCall=true / SupportsImages=true，那是
- *   「上游 Quick 支持」。但本批适配器**未实现**工具文本协议与附件投递：
- *   带 tools 或 image_url 的请求会明确返回 400（见 gateway/amazonquick-chat.js）。
- *   目录是模型页与客户端读的能力声明，写 true 就是在宣称一个必报错的能力，
- *   所以两个都不写 —— 等对应批次真正接上再补。
+ *   「上游 Quick 支持」。本仓的工具调用走文本协议（gateway/amazonquick-chat.js +
+ *   amazonquick-toolparser.js），能力由请求里的 tools 决定，与模型条目无关；
+ *   SupportsToolCall 在本仓也没有读取方。附件（image_url / image 块）仍未实现，
+ *   带图片的请求会明确返回 400。两个都不落字段：目录是模型页与客户端读的能力声明，
+ *   写一个没有运行时效力的位只会让人以为存在第二份事实来源。
  *
  * ── 隐藏的 advanced 模式
  *   参考实现 models.go:238-243 接受 `advanced` / `quick-advanced` 作为 agent_mode，
