@@ -368,9 +368,84 @@ export async function handleChatCompletions(req, res, deps) {
     let streamHeaders = streamUpstream.headers;
     let reader;
     let headWritten = false;
+    /**
+     * 客户端中途断开（F7）。语义：「响应未写完时收到 close = 客户端走了」。
+     *
+     * ── 主判定 / 兜底清单（复审要求：写明每一处各自防哪种竞态，别误删）
+     *   ① `onClientClose`（res 的 close 监听，`writableFinished` 为假才置标志 + 取消当前 reader）
+     *      —— **主判定**。所有断开都以它为准；它也是唯一会主动取消上游的地方之一。
+     *   ② `if (res.destroyed && !res.writableFinished) onClientClose()`（登记后立刻补判）
+     *      —— 兜底「close 在监听登记之前就已发生、不会重放」的窗口（HTTP2 兼容层 /
+     *      已销毁但事件已派发完的极端情形）。
+     *   ③ `restart:` 循环顶部 `if (clientDisconnected) { cancelCurrentReader; break }`
+     *      —— 兜底「断开发生在第一路 reader 已建、但还没进入内层读循环」的窗口；
+     *      也是拒绝重试换第二路后的最后一道取消。
+     *   ④ 内层读循环首/尾各一次 `if (clientDisconnected) break`
+     *      —— 兜底「close 落在 `await reader.read()` 挂起期间」：read 返回后不能把
+     *      这次刚读到的分片写出去（cancel 只是停止上游，已返回的 value 仍可能到达）。
+     *   ⑤ `emitText` 入口 `if (clientDisconnected || res.destroyed) return false`
+     *      —— 兜底「close 落在 flushPending 的两次 emitText 之间」：中间没有 await 点时
+     *      标志已置但调用方还没看到，第二条帧必须被挡住。
+     *   ⑥ `waitForWritable` 同时监听 drain/close —— 兜底「close 落在背压等待里」：
+     *      没有这条，socket 销毁后 promise 永不返回，handler 要挂到上游超时。
+     *   ⑦ `ensureHead` / 守卫 flush / `res.end` 前的标志检查 —— 兜底「close 落在写头或尾帧
+     *      之间」：绝不能再向已销毁的响应写字节。
+     *   ⑧ 拒绝重试发起前（refusal 分支，`await cancelCurrentReader()` 之后）的标志检查
+     *      —— 兜底「close 落在判定与重试请求之间」：必须在请求**发出之前**放弃，不能
+     *      靠 restart 顶部取消第二路（那样请求已经发出去了，实打实多一次上游调用）。
+     *
+     * ★ 这些守卫互为冗余是刻意的：每一条各自覆盖一个 await 点。删任意一条都会让
+     *   对应竞态退回「上游多跑/多写」，不要为了「让变异变红」删守卫。
+     */
+    let clientDisconnected = false;
+    /** 同一条 reader 只取消一次（close 处理器与读循环的退出分支都会取消）。 */
+    const cancelledReaders = new WeakSet();
+    /** 取消「当前这一路」上游读取；restart 换第二路后 reader 会被替换。 */
+    const cancelCurrentReader = async () => {
+      const current = reader;
+      if (!current || cancelledReaders.has(current)) return;
+      cancelledReaders.add(current);
+      try { await current.cancel(); } catch { /* 客户端已断开 / 流已关闭：忽略 */ }
+    };
+    /**
+     * 背压等待：drain 或 close 任一到来即返回；两个监听都会清理，不累积。
+     *
+     * ★ 这里**只**留这一条返回路径（不在 close 处理器里再补一次 release）：
+     *   任务书的回归自变异是「把背压等待改回只等 drain」，保留第二条路径会把那条
+     *   变异掩盖掉，真实回归就测不出来。
+     */
+    const waitForWritable = () => {
+      if (clientDisconnected || res.destroyed) return Promise.resolve();
+      return new Promise((resolve) => {
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          res.removeListener("drain", finish);
+          res.removeListener("close", finish);
+          resolve();
+        };
+        res.once("drain", finish);
+        res.once("close", finish);
+      });
+    };
+    /**
+     * res 的 close 监听：writableFinished 为假 = 响应没写完客户端就走了。
+     * 不用 req 的 abort 事件：响应可能已开始，判定依据必须是「这次响应写完没有」。
+     * 背压中的等待由 waitForWritable 自己的 close 监听负责放行 —— 两者同源事件，
+     * 不需要在这里跨函数释放。
+     */
+    const onClientClose = () => {
+      if (res.writableFinished) return;
+      if (clientDisconnected) return;
+      clientDisconnected = true;
+      void cancelCurrentReader();
+    };
+    res.on("close", onClientClose);
+    if (res.destroyed && !res.writableFinished) onClientClose();
     /** 写响应头（只写一次）；content-type 取当前这一路上游的。 */
     const ensureHead = () => {
-      if (headWritten) return;
+      if (headWritten || clientDisconnected || res.destroyed) return;
       headWritten = true;
       res.writeHead(streamUpstream.status, {
         "content-type": streamHeaders.get("content-type") || "text/event-stream",
@@ -396,6 +471,8 @@ export async function handleChatCompletions(req, res, deps) {
      * @returns {Promise<boolean>} false = 复读守卫已截断（调用方应停止读上游）
      */
     const emitText = async (text) => {
+      // 客户端已断开：一个字节都不再写（含 ensureHead 之外的守卫 flush / [DONE]）。
+      if (clientDisconnected || res.destroyed) return false;
       if (!String(streamHeaders.get("content-type") || "").includes("application/json")) {
         const guarded = dsmlGuard.push(text);
         const loopState = loopGuard.push(guarded);
@@ -418,18 +495,18 @@ export async function handleChatCompletions(req, res, deps) {
           const rewritten = new TextEncoder().encode(guarded);
           usageSniffer.push(rewritten);
           if (!res.write(rewritten)) {
-            await new Promise((resolve) => res.once("drain", resolve));
+            await waitForWritable();
           }
-          return true;
+          return !clientDisconnected;
         }
       }
       const bytes = new TextEncoder().encode(text);
       usageSniffer.push(bytes);
       if (!res.write(bytes)) {
-        // 背压：客户端消费慢则暂停读上游
-        await new Promise((resolve) => res.once("drain", resolve));
+        // 背压：客户端消费慢则暂停读上游；close 到来时立刻返回（见 waitForWritable）
+        await waitForWritable();
       }
-      return true;
+      return !clientDisconnected;
     };
     /** 吐掉全部已缓冲帧（过守卫管线；只吐一次，重复调用无副作用）。false = 已复读截断。 */
     const flushPending = async () => {
@@ -445,6 +522,12 @@ export async function handleChatCompletions(req, res, deps) {
     try {
       restart: for (;;) {
         reader = streamUpstream.body.getReader();
+        // 「断开发生在 reader 创建之前 / 登记 close 监听之前」的窗口：
+        // 这里补一次取消，否则这条上游 body 会一直没人读也没人取消。
+        if (clientDisconnected) {
+          await cancelCurrentReader();
+          break;
+        }
         dsmlGuard = createDsmlStreamGuard({
           source: logFields.provider || "",
           model: logFields.model || logFields.requestedModel || "",
@@ -454,8 +537,11 @@ export async function handleChatCompletions(req, res, deps) {
         // 复读守卫：上游模型偶发复读时提前截断，避免客户端「一直转圈」（见 loop-guard.js）
         loopGuard = createLoopGuard({ enabled: await loopGuardEnabledFor(req, deps) });
         for (;;) {
+          // 客户端已断开：不再读上游（reader.cancel 已在 close 处理器里触发）
+          if (clientDisconnected) break;
           const readResult = await reader.read();
           if (readResult.done) break;
+          if (clientDisconnected) break;
           if (ttfbMs == null) ttfbMs = Date.now() - startedAt;
           const chunk = readResult.value;
           const asText = dsmlDecoder.decode(chunk, { stream: true });
@@ -470,12 +556,31 @@ export async function handleChatCompletions(req, res, deps) {
             }
 
             if (verdict.decision === "refusal" && streamRefusalRetried < STREAM_REFUSAL_LIMIT) {
+              // 先取消第一路（无论要不要重试，这一路都不再读）：`cancel` 本身是 await 点，
+              // 客户端断开正好可能落在这段时间里 —— 下面必须在发出重试请求前重新判定。
+              try { await cancelCurrentReader(); } catch { /* 忽略 */ }
+              /**
+               * ★ 客户端已断开：这一路重试必须在**发出之前**放弃（F7 复审 P1-3）。
+               *   refusal 判定发生在缓冲期，而上面这次 `await cancelCurrentReader()`
+               *   正是 close 事件可能到达的窗口（复审实测就是这个时序：第二路请求照样
+               *   发出，只是响应头到了才被取消）。
+               *
+               *   放在 `streamRefusalRetried += 1` **之前**是刻意的：没有真正重试，
+               *   调用记录就不该写 refusal_retried（否则记录撒谎）。
+               */
+              if (clientDisconnected || res.destroyed) {
+                logWarn(
+                  "gateway",
+                  `[PURGE] 客户端已断开，放弃拒绝重试（${logFields.provider || "?"}/${logFields.model || logFields.requestedModel || "?"}，已缓冲 ${verdict.accLen} 字符）`
+                );
+                await cancelCurrentReader();
+                break;
+              }
               streamRefusalRetried += 1;
               logWarn(
                 "gateway",
                 `[PURGE] 检测到流式拒绝输出，第 ${streamRefusalRetried}/${STREAM_REFUSAL_LIMIT} 次重试（非流式入口的流式响应，${logFields.provider || "?"}/${logFields.model || logFields.requestedModel || "?"}，已缓冲 ${verdict.accLen} 字符 / ${guard.elapsedMs}ms）`
               );
-              try { await reader.cancel(); } catch { /* 忽略 */ }
               // 尾部追加 nudge（不重新组装、不重走 purge），重发后回到读取循环顶部
               const retryBody = buildLoopRetryBody(bodyBuffer, streamRefusalRetried, RETRY_NUDGE);
               try {
@@ -523,8 +628,8 @@ export async function handleChatCompletions(req, res, deps) {
               // ★ 帧序：必须**先** flush 历史帧（1..N-1，上游原序），**再**写本帧 N。
               //   反过来写会让客户端按 N, 1, 2, …, N-1 的顺序收到内容 ——
               //   拒绝回答的开头段跑到末尾，用户可见的乱序。
-              if (!(await flushPending())) { try { await reader.cancel(); } catch { /* ignore */ } break; }
-              if (!(await emitText(asText))) { try { await reader.cancel(); } catch { /* ignore */ } break; }
+              if (!(await flushPending())) { await cancelCurrentReader(); break; }
+              if (!(await emitText(asText))) { await cancelCurrentReader(); break; }
               continue;   // 本帧已写，后续帧走正常透传
             }
 
@@ -537,7 +642,7 @@ export async function handleChatCompletions(req, res, deps) {
             //   与 pendingChunks 里保存的帧是**同一批**，两者都写会重复输出。
             // ★ 这里**不能 continue**：本帧还没写，必须落到下面的正常透传路径。
             if (!(await flushPending())) {
-              try { await reader.cancel(); } catch { /* ignore */ }
+              await cancelCurrentReader();
               break;
             }
           }
@@ -547,23 +652,31 @@ export async function handleChatCompletions(req, res, deps) {
             if (!streamRefusalOn) ensureHead();
           }
           if (!(await emitText(asText))) {
-            try { await reader.cancel(); } catch { /* ignore */ }
+            await cancelCurrentReader();
             break;
           }
         }
         break;
       }
       ensureHead();
-      const flushed = dsmlGuard.flush();
-      if (flushed && !loopTruncated) {
-        const chunk = new TextEncoder().encode(flushed);
-        usageSniffer.push(chunk);
-        res.write(chunk);
+      // 客户端已断开：守卫 flush 与结束帧一个字节都不写
+      if (!clientDisconnected && !res.destroyed) {
+        const flushed = dsmlGuard.flush();
+        if (flushed && !loopTruncated) {
+          const chunk = new TextEncoder().encode(flushed);
+          usageSniffer.push(chunk);
+          if (!res.write(chunk)) await waitForWritable();
+        }
       }
     } catch {
       // 客户端断开
     } finally {
-      res.end();
+      // close 监听必须在 finally 里移除：restart 会换 reader，监听只该有一个。
+      // ★ 上游 reader 的取消只发生在 close 处理器与读循环的退出分支 —— 这里**不**
+      //   兜底再取消一次：那会把「close 处理器里的 cancel 被误删」这类回归掩盖成
+      //   静默通过（两条路径只要有一条在，测试看到的 cancel 次数就仍是 1）。
+      res.removeListener("close", onClientClose);
+      try { res.end(); } catch { /* 客户端已断开 / socket 已销毁 */ }
       if (dsmlGuard) {
         const dsml = dsmlGuard.summary();
         if (dsml.leaked) {
@@ -582,6 +695,12 @@ export async function handleChatCompletions(req, res, deps) {
       }
       usageSniffer?.flush();
       const usage = usageSniffer?.usage() || {};
+      /**
+       * F7：客户端中途断开时，这一条请求统一记 499 client_aborted
+       * （与请求体上传阶段 / 等待首字节阶段同一口径），不得与 200 共存。
+       * latency / usage 照常带上（断开前嗅探到的用量仍然要计入，否则少算）。
+       */
+      const abortedOverride = clientDisconnected ? { status: 499 } : {};
       await appendRequest({
         ...logFields,
         // ★ 必须取 streamUpstream.status，不能取 streamHeaders.status（2026-11-14 修）：
@@ -593,14 +712,17 @@ export async function handleChatCompletions(req, res, deps) {
         //   streamUpstream 在「拒绝重试」换第二路时会同步更新（见上方 restart 分支），
         //   所以这里取到的就是最终这一路的真实状态码。
         status: streamUpstream.status,
+        // F7：客户端中途断开时覆盖为 499（不得与 200 共存）
+        ...abortedOverride,
         latencyMs: Date.now() - startedAt,
         ttfbMs,
         promptTokens: usage.promptTokens,
         completionTokens: usage.completionTokens,
         cachedTokens: usage.cachedTokens,
         cacheCreationTokens: usage.cacheCreationTokens,
-        // 拒绝重试 / 复读截断 / Trae 上游错误可能同时发生：合并成 A+B，避免后者被遮蔽
+        // 客户端断开 / 拒绝重试 / 复读截断 / Trae 上游错误可能同时发生：合并成 A+B，避免后者被遮蔽
         error: [
+          clientDisconnected ? "client_aborted" : null,
           streamRefusalRetried > 0 ? "refusal_retried" : null,
           loopTruncated ? "repetition_loop_truncated" : null,
           traeErrorTag(streamUpstream),

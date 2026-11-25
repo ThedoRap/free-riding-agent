@@ -685,10 +685,55 @@ export async function handleMessages(req, res, deps) {
   const STREAM_REFUSAL_LIMIT = 1;
   let headWritten = false;
   let translator = null;
+  /**
+   * 客户端中途断开（F7，与 inbound-server 同一口径）。
+   *
+   * ── 主判定 / 兜底清单（复审要求：写明每一处各自防哪种竞态，别误删）
+   *   ① `onClientClose`（res 的 close 监听，`writableFinished` 为假才置标志 + 取消 reader）
+   *      —— **主判定**。
+   *   ② `if (res.destroyed && !res.writableFinished) onClientClose()`（登记后立刻补判）
+   *      —— 兜底「close 在监听登记之前就已发生」的窗口。
+   *   ③ 读循环首/尾各一次 `if (clientDisconnected) break`
+   *      —— 兜底「close 落在 `await reader.read()` 挂起期间」：已返回的分片不能再写。
+   *   ④ `writableNow()` 在 `emitUpstream` / `ensureHead` / 尾帧写出前
+   *      —— 兜底「close 落在两次同步 `res.write` 之间」：synchronous 写没有 await 点，
+   *      但 close 事件可能在读循环任一次 await 之后到达，这时循环可能还在 flush 缓冲。
+   *   ⑤ `reader = upstream.body.getReader()` 之后立刻补一次取消
+   *      —— 兜底「断开发生在 reader 创建之前」。
+   *   ⑥ 拒绝重试发起前（refusal 分支，`await cancelCurrentReader()` 之后）的标志检查
+   *      —— 兜底「close 落在判定与重试请求之间」：必须在请求**发出之前**放弃。
+   *
+   * ★ 这些守卫互为冗余是刻意的：每一条各自覆盖一个 await 点。删任意一条都会让
+   *   对应竞态退回「上游多跑/多写」，不要为了「让变异变红」删守卫。
+   */
+  let clientDisconnected = false;
+  // ★ 先声明再登记 close 监听：否则「登记监听 → 创建 reader」之间收到 close 时
+  //   cancelCurrentReader 读 reader 会踩 TDZ（let 声明在下方）抛 ReferenceError。
+  let reader = null;
+  /** 同一条 reader 只取消一次（close 处理器 / 读循环退出分支 / 拒绝重试都会取消）。 */
+  const cancelledReaders = new WeakSet();
+  const cancelCurrentReader = async () => {
+    if (!reader || cancelledReaders.has(reader)) return;
+    cancelledReaders.add(reader);
+    try { await reader.cancel(); } catch { /* 客户端已断开 / 流已关闭：忽略 */ }
+  };
+  /**
+   * 本路径的写出是同步 res.write（无 await 背压等待），但仍要保证断开后不再写：
+   * 所有写点都经 emitUpstream / 本函数出口，这里统一拦一次。
+   */
+  const writableNow = () => !clientDisconnected && !res.destroyed;
+  const onClientClose = () => {
+    if (res.writableFinished) return;
+    if (clientDisconnected) return;
+    clientDisconnected = true;
+    void cancelCurrentReader();
+  };
+  res.on("close", onClientClose);
+  if (res.destroyed && !res.writableFinished) onClientClose();
 
   /** 写响应头（只写一次） */
   const ensureHead = () => {
-    if (headWritten) return;
+    if (headWritten || !writableNow()) return;
     headWritten = true;
     res.writeHead(200, {
       "content-type": "text/event-stream; charset=utf-8",
@@ -705,7 +750,9 @@ export async function handleMessages(req, res, deps) {
     model: result.modelInfo.modelId || "",
   });
   const dsmlDecoder = new TextDecoder();
-  let reader = upstream.body.getReader();
+  reader = upstream.body.getReader();
+  // 「断开发生在 reader 创建之前」的窗口补一次取消（与 inbound-server 同口径）
+  if (clientDisconnected) await cancelCurrentReader();
   // 复读守卫：与 OpenAI 入站同口径；命中后给翻译器补一帧 finish_reason=length
   const loopGuard = createLoopGuard({ enabled: await loopGuardEnabledFor(req, deps) });
   let loopTruncated = false;
@@ -722,6 +769,8 @@ export async function handleMessages(req, res, deps) {
    * @returns {boolean} false = 复读守卫已截断（调用方应停止读上游）
    */
   const emitUpstream = (text) => {
+    // 客户端已断开：一个字节都不再写（含守卫 flush / translator.end）
+    if (!writableNow()) return false;
     const guarded = dsmlGuard.push(text);
     const contentBefore = loopGuard.content().length;
     if (loopGuard.push(guarded).tripped) {
@@ -742,8 +791,11 @@ export async function handleMessages(req, res, deps) {
   };
   try {
     while (true) {
+      // 客户端已断开：不再读上游（reader.cancel 已在 close 处理器里触发）
+      if (clientDisconnected) break;
       const { done, value } = await reader.read();
       if (done) break;
+      if (clientDisconnected) break;
       if (ttfbMs == null) ttfbMs = Date.now() - startedAt;
       const asText = dsmlDecoder.decode(value, { stream: true });
 
@@ -753,12 +805,32 @@ export async function handleMessages(req, res, deps) {
         if (verdict.decision === "buffer") continue;          // 继续攒，不写 res
 
         if (verdict.decision === "refusal" && streamRefusalRetried < STREAM_REFUSAL_LIMIT) {
+          // 先取消第一路（无论要不要重试，这一路都不再读）：`cancel` 本身是 await 点，
+          // 客户端断开正好可能落在这段时间里 —— 下面必须在发出重试请求前重新判定。
+          try { await cancelCurrentReader(); } catch { /* 忽略 */ }
+          /**
+           * ★ 客户端已断开：这一路重试必须在**发出之前**放弃（F7 复审 P1-3，
+           *   与 inbound-server 同口径）。拒绝判定发生在缓冲期；上面这次
+           *   `await cancelCurrentReader()` 正是 close 事件可能到达的窗口。
+           *   原先只在新建 reader 后由循环顶部标志检查兜住 —— 请求本身照样发出，
+           *   照样消耗一次上游调用 / 额度。
+           *
+           *   放在 `streamRefusalRetried += 1` **之前**：没有真正重试，记录就不该写
+           *   refusal_retried。
+           */
+          if (clientDisconnected || res.destroyed) {
+            logWarn(
+              "gateway",
+              `[PURGE] 客户端已断开，放弃拒绝重试（Anthropic 流式，${logFields.provider || "?"}/${result.modelInfo.modelId}，已缓冲 ${verdict.accLen} 字符）`
+            );
+            await cancelCurrentReader();
+            break;
+          }
           streamRefusalRetried += 1;
           logWarn(
             "gateway",
             `[PURGE] 检测到流式拒绝输出，第 ${streamRefusalRetried}/${STREAM_REFUSAL_LIMIT} 次重试（Anthropic 流式，${logFields.provider || "?"}/${result.modelInfo.modelId}，已缓冲 ${verdict.accLen} 字符 / ${refusalGuard.elapsedMs}ms）`
           );
-          try { await reader.cancel(); } catch { /* 忽略 */ }
           // 追加 nudge 后重发（system + "\n\n" + nudge，不是重新组装）
           const retryBody = buildLoopRetryBody(openaiBuffer, streamRefusalRetried, RETRY_NUDGE);
           const retryAnthropic = buildLoopRetryBody(rawAnthropicBuffer, streamRefusalRetried, RETRY_NUDGE);
@@ -803,7 +875,7 @@ export async function handleMessages(req, res, deps) {
         //   再写。曾经直写原始帧（2026-11-14 事故）：Anthropic 客户端认不出 OpenAI 形、
         //   整段丢弃，tool_call 起始帧丢失 → translator 从续帧合成 name="" 的 tool_use。
         if (flushed && !emitUpstream(flushed)) {
-          try { await reader.cancel(); } catch { /* 忽略 */ }
+          await cancelCurrentReader();
           break;
         }
         continue;   // 当前 chunk 已写，后续走正常路径
@@ -812,19 +884,25 @@ export async function handleMessages(req, res, deps) {
       // 非拒绝检测路径（关闭 / 已放行）
       if (!headWritten && !streamRefusalOn) ensureHead();
       if (!emitUpstream(asText)) {
-        try { await reader.cancel(); } catch { /* 忽略 */ }
+        await cancelCurrentReader();
         break;
       }
     }
     ensureHead();
-    const flushed = dsmlGuard.flush();
-    // 命中复读时结束帧已经发过，残留文本不能再补在后面
-    if (flushed && !loopTruncated) res.write(translator.push(flushed));
-    res.write(translator.end());
+    // 客户端已断开：守卫 flush 与结束帧一个字节都不写
+    if (writableNow()) {
+      const flushed = dsmlGuard.flush();
+      // 命中复读时结束帧已经发过，残留文本不能再补在后面
+      if (flushed && !loopTruncated) res.write(translator.push(flushed));
+      res.write(translator.end());
+    }
   } catch {
     // 客户端断开
   } finally {
-    res.end();
+    // 上游 reader 的取消只发生在 close 处理器与读循环退出分支 —— 这里**不**兜底再取消
+    // （与 inbound-server 同口径：自变异「去掉 close 里的 cancel」必须能被测试抓住）。
+    res.removeListener("close", onClientClose);
+    try { res.end(); } catch { /* 客户端已断开 / socket 已销毁 */ }
     if (loopTruncated) {
       const hit = loopGuard.detail();
       logWarn(
@@ -844,9 +922,14 @@ export async function handleMessages(req, res, deps) {
     // 注意：OpenAIToAnthropicStream.usage.input_tokens 读的就是上游的 prompt_tokens，
     // 已是 **含缓存** 的总量（Anthropic 形上游经 AnthropicToOpenAIStream 合成过），
     // 这里不能再叠加 cachedTokens，否则输入量被重复计一次。
+    /**
+     * 客户端中途断开：只记 499 client_aborted（与请求体上传阶段 / 等待首字节
+     * 阶段同一口径），不再记 200 —— 同一个请求不能既记成功又记中断。
+     * usage / latency 照常带上（断开前嗅探到的用量仍要计入）。
+     */
     await appendRequest({
       ...logFields,
-      status: 200,
+      status: clientDisconnected ? 499 : 200,
       latencyMs: Date.now() - startedAt,
       ttfbMs,
       // ★ translator 可能为 null（流式拒绝重试失败时未写过响应头）→ 全部可选链兜底
@@ -855,6 +938,7 @@ export async function handleMessages(req, res, deps) {
       cachedTokens: translator?.cachedTokens ?? 0,
       cacheCreationTokens: translator?.cacheCreationTokens ?? 0,
       error: [
+        clientDisconnected ? "client_aborted" : null,
         loopTruncated ? "repetition_loop_truncated" : null,
         traeErrorTag(upstream),
       ].filter(Boolean).join("+") || null,

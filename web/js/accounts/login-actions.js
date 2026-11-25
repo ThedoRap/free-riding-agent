@@ -226,25 +226,35 @@ export function clearPersistedLoginFlow(provider) {
 }
 
 /**
- * 模块初始化时恢复 LobsterAI 的「已开页」状态。
+ * 模块初始化时恢复「已开页」状态（LobsterAI / Capy）。
  *
  * 只在当前**没有** authUrl 时写，避免覆盖刚发起、仍在内存里的新流程
- * （恢复的窗口是 30 分钟，用户可能已经重新点了一次「打开登录页」）。
+ * （恢复窗口 30 分钟，用户可能已经重新点了一次「打开登录页」）。
  * 不调 onStateChange：此刻还没有接线方（弹层尚未打开）。
+ *
+ * ── 为什么两个渠道的窗口不同
+ *   LobsterAI 服务端流程 30 分钟（LOBSTERAI_FLOW_TTL_MS），前端恢复窗口与之一致；
+ *   Capy 服务端流程只有 10 分钟（CAPY_FLOW_TTL_MS），恢复出一条服务端早已过期的
+ *   flowId 只会让「完成登录」必然 400 flow_expired。所以取**两者较小值**。
  */
-function restorePersistedLobsteraiFlow() {
-  const saved = readPersistedLoginFlow("lobsterai");
+const LOGIN_FLOW_MAX_AGE_MS = {
+  lobsterai: LOGIN_FLOW_TTL_MS,
+  capy: 10 * 60_000,   // 与 server/api/remote-login.js 的 CAPY_FLOW_TTL_MS 一致
+};
+
+function restorePersistedLoginFlow(provider) {
+  const saved = readPersistedLoginFlow(provider, LOGIN_FLOW_MAX_AGE_MS[provider] ?? LOGIN_FLOW_TTL_MS);
   if (!saved?.authUrl) return;
-  const current = logins.get("lobsterai") || {};
+  const current = logins.get(provider) || {};
   if (current.authUrl) return;
-  logins.set("lobsterai", {
+  logins.set(provider, {
     ...current,
     authUrl: saved.authUrl,
     flowId: saved.flowId || null,
     step: 1,
   });
 }
-restorePersistedLobsteraiFlow();
+for (const provider of ["lobsterai", "capy"]) restorePersistedLoginFlow(provider);
 
 /** 状态变化回调（新弹层用它重渲染卡片） */
 let onStateChange = null;

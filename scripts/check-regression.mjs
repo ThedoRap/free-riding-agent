@@ -1643,9 +1643,51 @@ async function checkPureFunctions() {
         out.push(["login-actions 导出 readPersistedLoginFlow", /export function readPersistedLoginFlow\(/.test(actionsSrc)]);
         out.push(["login-actions 导出 clearPersistedLoginFlow", /export function clearPersistedLoginFlow\(/.test(actionsSrc)]);
         out.push(["持久化用 sessionStorage", /sessionStorage/.test(actionsSrc)]);
-        out.push(["恢复函数在模块顶层被调用", /^\s*restorePersistedLobsteraiFlow\(\);$/m.test(actionsSrc)]);
-        const restoreBody = sliceFn(actionsSrc, "function restorePersistedLobsteraiFlow(", ["\nrestorePersistedLobsteraiFlow();"]);
+        out.push(["恢复函数在模块顶层被调用",
+          /for \(const provider of \["lobsterai", "capy"\]\) restorePersistedLoginFlow\(provider\);/.test(actionsSrc)]);
+        const restoreBody = sliceFn(actionsSrc, "function restorePersistedLoginFlow(", ["for (const provider of"]);
         out.push(["恢复写入 step:1（卡片回到「已开页」）", restoreBody.length > 0 && /step:\s*1/.test(restoreBody)]);
+        out.push(["恢复对 lobsterai / capy 两个渠道都生效",
+          /for \(const provider of \["lobsterai", "capy"\]\)/.test(actionsSrc)
+          && /restorePersistedLoginFlow\(provider\)/.test(actionsSrc)]);
+        // ★ Capy 的恢复窗口不得长于服务端流程 TTL（CAPY_FLOW_TTL_MS = 10 分钟）
+        const capyTtl = /capy:\s*10\s*\*\s*60_000/.test(actionsSrc);
+        out.push(["Capy 恢复窗口与服务端 10 分钟 TTL 对齐", capyTtl]);
+
+        // ── Capy 组件（F7）：与 LobsterAI 同一套持久化，不再被页面内存锁死
+        const capySrc = stripComments(readFileSync(join(ROOT, "web/js/components/capy-login.js"), "utf8"));
+        const capyStart = sliceFn(capySrc, "export async function startCapyLogin(", ["\n/**", "\nexport function", "\nexport async function"]);
+        const capyComplete = sliceFn(capySrc, "export async function completeCapyLogin(", ["\n/**", "\nexport function", "\nexport async function"]);
+        out.push(["startCapyLogin 函数体可定位", capyStart.length > 0]);
+        out.push(["正确定位 completeCapyLogin 函数体", capyComplete.length > 0]);
+        out.push(["startCapyLogin 成功后调 persistLoginFlow(\"capy\")",
+          /persistLoginFlow\(\s*"capy"\s*,/.test(capyStart)]);
+        out.push(["completeCapyLogin 成功后清持久化",
+          /clearPersistedLoginFlow\(\s*"capy"\s*\)/.test(capyComplete)]);
+        out.push(["completeCapyLogin 从 loginStateOf(\"capy\") 补 flowId",
+          /loginStateOf\(\s*"capy"\s*\)/.test(capyComplete)]);
+        // 扫描 if(...) 条件：条件只提 state.flowId 且分支里 return → 旧拦截回退
+        const capyGuardedReturn = (() => {
+          let i = 0;
+          while ((i = capyComplete.indexOf("if ", i)) !== -1) {
+            const open = capyComplete.indexOf("(", i);
+            if (open < 0) break;
+            let depth = 0, close = -1;
+            for (let k = open; k < capyComplete.length; k++) {
+              if (capyComplete[k] === "(") depth++;
+              else if (capyComplete[k] === ")") { depth--; if (depth === 0) { close = k; break; } }
+            }
+            if (close < 0) break;
+            const cond = capyComplete.slice(open + 1, close);
+            if (cond.includes("state.flowId") && !cond.includes("loginStateOf")) {
+              const after = capyComplete.slice(close + 1, close + 120);
+              if (/\breturn\b/.test(after)) return true;
+            }
+            i = close + 1;
+          }
+          return false;
+        })();
+        out.push(["completeCapyLogin 没有仅以 state.flowId 为条件的 return", capyComplete.length > 0 && !capyGuardedReturn]);
 
         return out;
       },
@@ -1924,7 +1966,7 @@ if (LIST_MODE) {
   console.log("  pure:logos     纯函数 logos（8 条，品牌色/几何兜底/彩色 SVG 分支）");
   console.log("  pure:purge     纯函数 purge（26 条，两档分层 + 9 类反拒绝辨析 / boost 段数与内容幂等 / 去重含抗漂移 / 数组不膨胀 / 注入层不被自削）");
   console.log("  pure:mode-footer 纯函数 mode-footer（19 条，多模式卡每个 mode 的底部主动作唯一可见 + wire 调 syncModeDom）");
-  console.log("  pure:paste-login 纯函数 paste-login（17 条，LobsterAI/Capy 完成按钮不再被页面内存锁死 + sessionStorage 恢复）");
+  console.log("  pure:paste-login 纯函数 paste-login（25 条，LobsterAI/Capy 完成按钮不再被页面内存锁死 + sessionStorage 恢复 + Capy 持久化/TTL 断言）");
   console.log("  pure:refresh-commit 续期落盘锁内提交（12 条：四个函数体不得出现 writeAccounts( + 各自走锁内入口）");
   console.log("");
   console.log("Amazon Quick 的登录/续期/额度断言在 tests/amazonquick-login.test.js（52 条），");

@@ -879,7 +879,8 @@ export async function autoclawOauthCompleteHandler(params, ctx, body) {
 // 两步式（与 AutoClaw / OfficeAce 同一手法，因为回调落在**用户本机**
 // 127.0.0.1:{port}/auth/callback，网关收不到）：
 //   ① start  → 生成 uuid/firstKeyfrom + state，返回 portal 登录 URL
-//   ② complete → 用户把地址栏整条回调链接粘回来 → 取 authCode → exchange
+//   ② complete → 用户把地址栏整条回调链接粘回来 → 取 `code` → exchange
+//      （回调里的授权码参数名是 `code`；历史构建用过 `authCode`，后端两种都认）
 //
 // ★ 这里**不选端口**：portal 会校验 redirect_uri 必须是
 //   `http://127.0.0.1:{port}/auth/callback` 形态，但那个端口不需要真的监听 ——

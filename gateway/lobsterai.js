@@ -194,7 +194,7 @@ export function buildLobsteraiLoginUrl(port, state, cfg = CFG()) {
  * 请求体**必须**含 5 个字段：`authCode` / `firstKeyfrom` / `latestKeyfrom` /
  * `uuid` / `version`。该端点**不需要** Authorization（此时还没有 token）。
  *
- * @param {string} code 回调里的 authCode
+ * @param {string} code 回调里的 `code`（真实参数名；历史构建用过 `authCode`，后端两种都认）
  * @param {{uuid:string, firstKeyfrom:string}} session
  * @param {string} clientVersion
  * @param {Function} fetchFn directFetch / relayFetch
