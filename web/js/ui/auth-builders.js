@@ -343,8 +343,9 @@ function buildPasteOAuth({ provider, flow = {} }) {
  *   kimiwork 是唯一「扫码 / 短信」两条真实链路都通的渠道：
  *     qr   → login-actions.startKimiworkQr（后端 /kimiwork/qr/start + 轮询）
  *     sms  → login-actions.sendKimiworkSms / verifyKimiworkSms
- *   dispatch 层（auth-modal-wire.js L233-238）已经按 data-act 分别处理
- *   login-start / sms-send / sms-submit，所以卡里必须同时存在这三类锚点。
+ *   dispatch 层（auth-modal-wire.js 的 click 分派里 `provider === "kimiwork"` 段）
+ *   已经按 data-act 分别处理 login-start / sms-send / sms-submit，所以卡里必须
+ *   同时存在这三类锚点。
  *   只挂 qr-poll 时短信链路在弹层里根本没入口 —— 用户只能扫码，扫不了就卡死。
  *
  * ── 扫码模式的三个状态要分开渲染
@@ -368,7 +369,8 @@ function buildKimiwork({ provider, flow = {} }) {
   //   等于死字段。这里在「有 qrText 没 qrUrl」时把它渲染出来，用户还能用别的
   //   工具生成二维码，比空白占位强。
   //   ★ 不给复制按钮：dispatch 里 `copy` / `copy-qr-text` 都没有落点
-  //     （auth-modal-wire.js L131 直接 return），挂上去又是一个点了没反应的按钮。
+  //     （auth-modal-wire.js 的 click 分派里 `if (act === "copy") return;` 早退），
+  //     挂上去又是一个点了没反应的按钮。
   //     文本本身可选中复制，codeDisplay 已用等宽字体 + break 友好的容器。
   const qrFallback = !flow.qrUrl && flow.qrText
     ? `<div class="qr-text-fallback">${codeDisplay({ label: "二维码内容", code: flow.qrText })}</div>`
@@ -385,7 +387,8 @@ function buildKimiwork({ provider, flow = {} }) {
   })}${qrFallback}`;
 
   // 短信模式：锚点 id 与 sendKimiworkSms / verifyKimiworkSms 读取的选择器一致
-  // （#kimiwork-phone / #kimiwork-code，见 login-actions.js L382 / L401）
+  // （#kimiwork-phone / #kimiwork-code，读取点在 login-actions.js::sendKimiworkSms /
+  //  verifyKimiworkSms 里对这两个 id 的 dom.get）
   const smsBody = `${inputRow({
     id: "kimiwork-phone",
     label: "手机号",
@@ -563,11 +566,11 @@ function buildMonkeycode({ provider, flow = {} }) {
    * （见 ui/auth-modal-wire.js::syncModeDom）→ 每个 mode 恰好一个可见主按钮。
    *
    * ★ 锚点必须留在对应按钮上（这三个锚点是在跑的流程真读的）：
-   *   mc-submit        ← monkeycode-login.js:118 密码登录期间禁用/恢复按钮
-   *   mc-sms-submit    ← monkeycode-login.js:159 短信验证期间禁用/恢复
+   *   mc-submit        ← monkeycode-login.js::submitMonkeycodeLogin 密码登录期间禁用/恢复按钮
+   *   mc-sms-submit    ← monkeycode-login.js::submitMonkeycodeSmsLogin 短信验证期间禁用/恢复
    *   mc-wechat-start  ← （本轮保留绑定；扫码流程自身用模块级 wechatBusy 守卫，不读该锚点）
    *   这些查找都发生在**各自模式内**，而 footer 在对应模式下恰好携带对应锚点 → 不会落空；
-   *   即便落空也不崩：dom-adapter.js:66 的 setDisabled 有 null 保护。
+   *   即便落空也不崩：dom-adapter.js 的 setDisabled 有 null 保护。
    */
   const foot = (id) => `data-mc-foot="${id}"${id === mode ? "" : " hidden"}`;
   const footerActions = [
@@ -875,7 +878,7 @@ function buildOfficeAceV2({ provider, flow = {} }) {
 }
 
 /** ⑮ orcaterm：邮箱密码 + 微信/企业微信扫码 + 模式 tab（旧组件 9 项） */
-/** ⑯ loomy：密码 / 短信 / 微信扫码 三模式（旧页面 L1400-1475 的三种登录） */
+/** ⑯ loomy：密码 / 短信 / 微信扫码 三模式（沿用旧 accounts 页的三模式登录交互，旧实现已随 C3 删除） */
 function buildLoomy({ provider, flow = {} }) {
   const name = displayName(provider);
   const mode = flow.mode || "password";
@@ -964,8 +967,8 @@ function buildOrcaterm({ provider, flow = {} }) {
    * 这张卡原先**完全没有 footer**（三个 pane 各带自己的 primary），与并排的导入卡解剖不一致。
    *
    * 锚点必须随按钮搬 —— 这三个都是 orcaterm-login.js 在跑的流程真读的：
-   *   orca-email-submit        ← orcaterm-login.js:162 邮箱登录期间禁用/恢复
-   *   orca-qr-start="wechat"   ← orcaterm-login.js:96  扫码期间禁用/恢复（**按值取**）
+   *   orca-email-submit        ← orcaterm-login.js::submitOrcatermEmail 邮箱登录期间禁用/恢复
+   *   orca-qr-start="wechat"   ← orcaterm-login.js::startOrcatermQr 扫码期间禁用/恢复（**按值取**）
    *   orca-qr-start="wework"   ← 同上
    * 查找都发生在各自模式内，footer 在对应模式下恰好携带对应锚点 → 不会落空。
    *
@@ -1104,7 +1107,7 @@ const KIND_BY_PROVIDER = {
   "cline-free": "device-code", "cline-pass": "device-code",
   // ③ 扫码轮询
   "orcaterm": "orcaterm",
-  // ★ 小浣熊不是扫码渠道：gateway/xiaohuanxiong.js:473-476 返回的是
+  // ★ 小浣熊不是扫码渠道：gateway/xiaohuanxiong.js::startXiaohuanxiongLogin 返回的是
   //   `{ flowId, authUrl, mode: "loopback" }` —— 浏览器授权 + 本机回环回调，
   //   全程不产生二维码。原来映射成 qr-poll，卡上显示「生成二维码」，
   //   用户点下去拿到的是一个授权链接（无码可扫）→ 正是「你叫人生成什么二维码」的来源。
