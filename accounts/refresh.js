@@ -501,7 +501,10 @@ async function doRefresh(providerId, refreshTokenValue, fetchFn, meta = null) {
     // MuseWeb 的凭据主体是 Cookie（长效，数月），但要周期性刷新派生凭据：
     //   ① Noise 通道的 notary token 有有效期（前端按 JWT restrictions 判过期）
     //   ② vmId 可能因 VM 重建而变
-    // Cookie 本身失效时上游 401/403，抛 credential_invalid 让账号进重新登录态。
+    // ★ 只有 **401** 才是 Cookie 失效（gateway/museweb.js 映射成 credential_invalid）。
+    //   403 按 M1 的口径是「出口 / 地区受限」（museweb_session_forbidden），
+    //   原样上抛由维护任务按普通失败记录 —— 否则一次地区限制会让账号被标成
+    //   credential_invalid 并按 F5 的退避停摆 6 小时。
     //
     // 维护任务手里的 meta 是本轮开头的快照；对话路径可能刚把轮换后的 Cookie
     // 落盘。有 accountId 就重读库里的最新副本，优先用它 —— 拿旧 Cookie 去
@@ -536,7 +539,11 @@ async function doRefresh(providerId, refreshTokenValue, fetchFn, meta = null) {
         metaPatch: { cookie: activeCookie, vmId: provisioned.vmId, notaryToken: provisioned.notaryToken || "", lastProvisionError: "" },
       };
     } catch (err) {
-      if (err?.status === 401 || err?.status === 403) {
+      // 只有上游**明确拒绝**这个 Cookie（401 → credential_invalid）才判失效。
+      // 写成 `status === 401 || status === 403` 会把「出口 / 地区受限」
+      // （museweb_session_forbidden，403）也当成 Cookie 失效 → 账号被钉死
+      // 并停摆 6 小时。403 原样上抛（保留 err.code / err.status）。
+      if (err?.code === "credential_invalid" || err?.status === 401) {
         const e = new Error("MuseWeb Cookie 已失效，需重新粘贴 Cookie 登录");
         e.code = "credential_invalid";
         throw e;

@@ -673,9 +673,10 @@ function buildAutoclaw({ provider, flow = {} }) {
  * ── 两步，与 AutoClaw 同一手法
  *   ① 点「打开登录页」→ 网关生成 uuid/firstKeyfrom + state，返回 portal 地址；
  *   ② 用户在浏览器登录完成后，地址栏停在
- *      `http://127.0.0.1:53682/auth/callback?authCode=...&state=...`
+ *      `http://127.0.0.1:53682/auth/callback?code=...&state=...`
  *      （**页面打不开是正常的** —— 那个端口我们没监听，也不需要监听）；
  *      把整条链接粘回来完成登录。
+ *      （授权码参数名是 `code`；历史构建用过 `authCode`，后端两种都认。）
  *
  * ── 为什么不在网关起本地回调服务器
  *   参考实现的做法是在本机起 http.Server 收 code。但在这里没必要：

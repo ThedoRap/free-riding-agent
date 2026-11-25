@@ -88,7 +88,5 @@ export const lobsterai = {
   fallbackClientVersion: "2026.11.20",
   /** 控制面请求超时（对话流式不适用）。 */
   requestTimeoutMs: 30_000,
-  /** 登录流程总超时（对齐官方客户端 10 分钟回调窗口）。 */
-  loginTimeoutMs: 10 * 60_000,
   headers: {},
 };

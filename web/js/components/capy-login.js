@@ -18,7 +18,7 @@
 
 import { apiPost } from "../api.js";
 import { toast } from "../toast.js";
-import { patchLoginState } from "../accounts/login-actions.js";
+import { patchLoginState, loginStateOf, persistLoginFlow, clearPersistedLoginFlow } from "../accounts/login-actions.js";
 import { legacyDom } from "./dom-adapter.js";
 
 const state = { flowId: "", authUrl: "" };
@@ -48,6 +48,11 @@ export async function startCapyLogin(onRerender, ctx) {
     // 写进卡片渲染数据源，重绘后链接行才不会消失（TeleAgent 踩过的坑）
     // step:1 = 「已开页，等用户在浏览器登录并复制」—— 步骤条第 2 格高亮、主按钮切到「完成登录」
     patchLoginState("capy", { authUrl: state.authUrl, flowId: state.flowId, step: 1, status: "", message: "" });
+    // ★ 与 LobsterAI 同一套 sessionStorage 持久化（F7）：flowId 只活在页面内存里时，
+    //   刷新后「完成登录」必然失败（旧实现直接 toast「这次登录已失效」）。
+    //   恢复窗口取服务端 Capy 流程 TTL（10 分钟），见 login-actions.js 的
+    //   LOGIN_FLOW_MAX_AGE_MS —— 恢复一条服务端早已过期的流程只会换来 400 flow_expired。
+    persistLoginFlow("capy", { flowId: state.flowId, authUrl: state.authUrl, at: Date.now() });
     if (onRerender) onRerender();
     window.open(state.authUrl, "_blank", "noopener,noreferrer");
     toast.info("登录后按 F12 → Application → Cookies → capy.ai，复制 __client 的值");
@@ -67,15 +72,20 @@ export async function completeCapyLogin(onSuccess, ctx) {
     toast.error("请粘贴 __client cookie 的值");
     return;
   }
-  if (!state.flowId) {
-    toast.error("这次登录已失效，请先点「打开登录页」重新发起");
+  // ★ flowId 的兜底来源（F7）：本模块 state → login-actions 的状态 Map（刷新后由
+  //   sessionStorage 恢复的那份）。不再因页面内存里没有 flowId 就拦下来 —— 那正是
+  //   「刷新后点完成登录必然失败」的根因。两处都没有时服务端只回
+  //   「flowId 与 __client cookie 必填」，用户看不出下一步，所以这里直接给明确文案。
+  const flowId = state.flowId || loginStateOf("capy")?.flowId || "";
+  if (!flowId) {
+    toast.error("请先点「打开登录页」重新发起登录（这条登录流程已过期）");
     return;
   }
   setStatus("正在校验会话、注册设备并建立隧道（约十几秒）…", "", dom);
   const btn = dom.get("[data-cy-complete]", card);
   if (btn) btn.disabled = true;
   try {
-    const data = await apiPost("/api/accounts/capy/complete", { flowId: state.flowId, clientCookie });
+    const data = await apiPost("/api/accounts/capy/complete", { flowId, clientCookie });
     /**
      * ★ 如实回报隧道状态（2026-11-24 审查 P0-2）。
      *   原来无条件写「设备隧道已建立」—— 而后端在 daemon 起不来时也返回 ok，
@@ -87,6 +97,8 @@ export async function completeCapyLogin(onSuccess, ctx) {
       setStatus(`登录成功（${data?.freeModels ?? "?"} 个免费模型），但设备隧道未建立 —— 对话前会自动重试；持续失败请重新登录`, "failed", dom);
     }
     toast.success("Capy 账号已加入账号池");
+    // 登录完成：清掉持久化副本（成功路径；失败时保留，用户可以直接重试同一条流程）
+    clearPersistedLoginFlow("capy");
     stopCapyLogin();
     if (onSuccess) onSuccess(data?.account);
   } catch (err) {
