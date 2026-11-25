@@ -7,15 +7,20 @@
  *   错误帧归一 :544-641。行号只标出处，本文件的结构与参考实现不同（Go 用 goroutine
  *   + channel，这里用一条读循环 + 回调）。
  *
- * ── 一条请求 = 一条 WS 会话 + 一条 thread 的回合
+ * ── 一条请求 = 一条 WS 会话 + 一条 thread 的分段回合
  *   ① 拨 wss://<tenant host>/streaming/quickwork-chat-bidirectional-stream
  *        ?surfaceType=<surface>&workingSessionId=<uuid>
  *      握手头只有 Authorization: Bearer <access_token>（client.go:989-1005）。
  *   ② 发 {"type":"session_connect","payload":{"surfaceType":...}}（:1049-1054），
  *      等 `connected` 帧（25s 超时，:1068-1070）；payload.user 带 email/name/
  *      aws_account_id/external_id（:1418-1432）。
- *   ③ 发 user_message（staging.go:47-74），同一 thread 上收增量事件。
- *   ④ 回合结束发 session_delete（:298-308，参考实现默认开启）。
+ *   ③ 规划分段（amazonquick-staging.js::planTurnFrames，staging.go:90-404）：
+ *      放得下就 1 段；放不下就在**同一 thread_id** 上依次发 part 1..N，前 N-1 段
+ *      只要求模型回 OK（stagingSystemDirective + effort=low），末段带 finalCP
+ *      与请求的 effort（client.go:413-437）。
+ *   ④ 非末段的事件（含 turn_usage）内部吞掉，只有 error / guardrail_blocked /
+ *      usage_blocked / rate_limited 透出并终止；session_delete 只在最后发一次
+ *      （client.go:298-308 的 defer 语义）。
  *
  * ── 为什么自己实现 WS 客户端（而不是用 ws 包）
  *   账号绑了中继时必须经中继出网。HTTP 中继只能转发一次性 HTTP 请求，转发不了
@@ -51,6 +56,10 @@ import {
   decodeAIDPEvent,
   frameErrorString,
 } from "./amazonquick-eventstream.js";
+import {
+  MaxInnerUserMessageBytes,
+  planTurnFrames,
+} from "./amazonquick-staging.js";
 
 /** 参考 client.go:992 的路径；默认 surfaceType 见 client.go:108-110 与 login.go。 */
 export const QUICK_WS_PATH = "/streaming/quickwork-chat-bidirectional-stream";
@@ -734,26 +743,29 @@ export function parseConnectedUserProfile(rawPayload) {
 /**
  * user_message 帧（参考 staging.go:47-74，字段名与取值逐字）。
  * custom_prompt 为空时发 null（不是省略、不是空串）。
+ * attachments 非空（数组且 length > 0）时才放进 payload（参考 staging.go:67-69）；
+ * 附件对象本批是不透明的，原样透传（真实图片留给 Q5）。
  */
-export function buildUserMessageFrame({ threadId, surfaceType, agentMode, thinkingEffort, customPrompt, text }) {
-  return {
-    type: "user_message",
-    payload: {
-      traceId: randomUUID(),
-      text,
-      message_id: randomUUID(),
-      thread_id: threadId,
-      agent_mode: agentMode,
-      thinking_effort: thinkingEffort,
-      auto_routing: false,
-      web_search_enabled: false,
-      chat_agent_id: null,
-      user_timezone: "UTC",
-      user_locale: "en-US",
-      surfaceType,
-      custom_prompt: customPrompt ? customPrompt : null,
-    },
+export function buildUserMessageFrame({
+  threadId, surfaceType, agentMode, thinkingEffort, customPrompt, text, attachments = null,
+}) {
+  const payload = {
+    traceId: randomUUID(),
+    text,
+    message_id: randomUUID(),
+    thread_id: threadId,
+    agent_mode: agentMode,
+    thinking_effort: thinkingEffort,
+    auto_routing: false,
+    web_search_enabled: false,
+    chat_agent_id: null,
+    user_timezone: "UTC",
+    user_locale: "en-US",
+    surfaceType,
+    custom_prompt: customPrompt ? customPrompt : null,
   };
+  if (Array.isArray(attachments) && attachments.length > 0) payload.attachments = attachments;
+  return { type: "user_message", payload };
 }
 
 /** turn_usage 字段（参考 client.go:64-75，逐字）。 */
@@ -1106,12 +1118,13 @@ export async function openQuickSession({
 /**
  * 跑一个回合：发 user_message → 收事件直到 message_complete / 错误 / 超时。
  *
- * 与参考实现 StreamTurn（client.go:259-470）的差异（本批范围所致，如实列出）：
- *   · 本批不做超大 prompt 的分段 staging（staging.go 的 PlanTurnFrames），
- *     因此只有单轮 —— 参考实现的 stageIdx 分段推进逻辑不在这里。
+ * 与参考实现 StreamTurn（client.go:259-470）的差异（如实列出）：
+ *   · 本函数只跑**一段**；跨段的推进（同一 thread 依次发 part 1..N、吞掉非末段
+ *     事件）在 executeQuickTurn 里，照 client.go:413-437。
  *   · message_complete 后若尚未收到 turn_usage，等 800ms 收尾（client.go:450-457）。
  *   · 取消发 stop_generation（client.go:367-373）。
- *   · 回合结束（成功/失败/取消）都发 session_delete（client.go:298-308 的 defer）。
+ *   · deleteSession=true（默认）时回合结束发 session_delete（client.go:298-308 的 defer）；
+ *     分段回合的前 N-1 段传 false，否则上游会话会被提前删掉。
  *
  * @param {object} p
  * @param {object} p.session openQuickSession 的返回
@@ -1119,9 +1132,12 @@ export async function openQuickSession({
  * @param {string} p.threadId
  * @param {AbortSignal} [p.signal]
  * @param {(ev:object)=>void} [p.onEvent] 逐事件实时回调（流式下发用）
+ * @param {boolean} [p.deleteSession] 回合结束是否发 session_delete（默认 true）
  * @returns {Promise<{usage:object|null, error:object|null, sawComplete:boolean}>}
  */
-export async function runQuickTurn({ session, frame, threadId, signal = null, onEvent = null }) {
+export async function runQuickTurn({
+  session, frame, threadId, signal = null, onEvent = null, deleteSession = true,
+}) {
   let usage = null;
   let settled = false;
   let completed = false;
@@ -1206,18 +1222,30 @@ export async function runQuickTurn({ session, frame, threadId, signal = null, on
   clearTimeout(overallTimer);
   if (signal) signal.removeEventListener("abort", onAbort);
 
-  // 回合结束一律 session_delete（参考 client.go:298-308 的 defer）
-  try {
-    session.send({ type: "session_delete", payload: { session_id: threadId } });
-  } catch (err) {
-    logWarn("amazonquick", `发 session_delete 失败：${err?.message || err}`);
+  // 回合结束一律 session_delete（参考 client.go:298-308 的 defer）；
+  // 分段回合的非末段传 deleteSession=false（会话要留给下一段）。
+  if (deleteSession) {
+    try {
+      session.send({ type: "session_delete", payload: { session_id: threadId } });
+    } catch (err) {
+      logWarn("amazonquick", `发 session_delete 失败：${err?.message || err}`);
+    }
   }
 
   return { usage, error, sawComplete: completed, text, reasoningText };
 }
 
 /**
- * 一条请求 = 一条会话：拨号 + 握手 + 一个回合 + 关连接。
+ * 一条请求 = 一条会话：拨号 + 握手 + 规划分段 + 按序跑 1..N 段 + 关连接。
+ *
+ * ★ 分段执行照参考实现 StreamTurn（client.go:259-470）：
+ *   · 所有段共用同一个 thread_id / session（Quick 靠 thread 保留前几段的上下文）；
+ *   · 非末段的事件全部内部吞掉（onEvent 传 null，含它们的 turn_usage），
+ *     但 error / guardrail_blocked / usage_blocked / rate_limited 会作为回合错误
+ *     返回并终止后续段（client.go:414-420）；
+ *   · 非末段不发 session_delete（deleteSession:false），末段/出错时恰好发一次
+ *     （client.go:298-308 的 defer 语义）；
+ *   · 末段按普通回合流式，onEvent 逐事件下发。
  *
  * @param {object} p
  * @param {string} p.tenantUrl
@@ -1227,11 +1255,18 @@ export async function runQuickTurn({ session, frame, threadId, signal = null, on
  * @param {string} p.thinkingEffort
  * @param {string} [p.customPrompt]
  * @param {string} p.text
+ * @param {string} [p.compactCustomPrompt]
+ * @param {string} [p.toolInlineCustomPrompt]
+ * @param {string} [p.stageableSystemBody]
+ * @param {string} [p.stageableCustomBody]
+ * @param {Array<object>|null} [p.attachments]
  * @param {object|null} [p.account]
  * @param {AbortSignal} [p.signal]
- * @param {(ev:object)=>void} [p.onEvent] 实时事件回调
+ * @param {(ev:object)=>void} [p.onEvent] 实时事件回调（只有末段回调）
  * @param {(args:object)=>Promise<object>} [p.openSocket] 单测注入
- * @returns {Promise<{threadId:string, usage:object|null, error:object|null, sawComplete:boolean, identity:object|null}>}
+ * @returns {Promise<{threadId:string, usage:object|null, error:object|null,
+ *            sawComplete:boolean, text:string, reasoningText:string,
+ *            identity:object|null, turns:number}>}
  */
 export async function executeQuickTurn({
   tenantUrl,
@@ -1241,12 +1276,41 @@ export async function executeQuickTurn({
   thinkingEffort,
   customPrompt = "",
   text,
+  compactCustomPrompt = "",
+  toolInlineCustomPrompt = "",
+  stageableSystemBody = "",
+  stageableCustomBody = "",
+  attachments = null,
   account = null,
   signal = null,
   onEvent = null,
   openSocket = null,
 }) {
   const threadId = randomUUID();
+  // 先规划再拨号：context_overflow 是确定性失败，不该白建一条 WS（参考实现
+  // 也在 getOrDialConn 之前调 PlanTurnFrames，见 client.go:269-274）。
+  const plan = planTurnFrames({
+    text,
+    customPrompt,
+    thinkingEffort,
+    compactCustomPrompt,
+    toolInlineCustomPrompt,
+    stageableSystemBody,
+    stageableCustomBody,
+    attachments,
+  }, surfaceType, agentMode, MaxInnerUserMessageBytes);
+  const turns = plan.turns;
+  if (turns.length > 1) {
+    const finalCP = turns[turns.length - 1].customPrompt;
+    const keepCpInline = customPrompt === "" || finalCP === customPrompt;
+    logInfo("amazonquick",
+      `[quick-ws] staging oversized prompt account=${account?.id || "-"} thread=${threadId}`
+      + ` inner_bytes=${plan.singleSize} cp_bytes=${Buffer.byteLength(customPrompt, "utf8")}`
+      + ` final_cp_bytes=${Buffer.byteLength(finalCP, "utf8")}`
+      + ` text_bytes=${Buffer.byteLength(String(text == null ? "" : text), "utf8")}`
+      + ` atts=${attachments ? attachments.length : 0} keep_cp_inline=${keepCpInline} parts=${turns.length}`);
+  }
+
   let identity = null;
   const session = await openQuickSession({
     tenantUrl,
@@ -1260,17 +1324,46 @@ export async function executeQuickTurn({
     // 把 early 事件排队，runQuickTurn 装上处理器时再回放（不会丢首字）。
     onEvent: null,
   });
-  const frame = buildUserMessageFrame({
-    threadId,
-    surfaceType,
-    agentMode,
-    thinkingEffort,
-    customPrompt,
-    text,
-  });
+
+  const lastIdx = turns.length - 1;
+  let lastResult = null;
   try {
-    const result = await runQuickTurn({ session, frame, threadId, signal, onEvent });
-    return { ...result, threadId, identity };
+    for (let idx = 0; idx <= lastIdx; idx += 1) {
+      const turn = turns[idx];
+      const isFinal = idx === lastIdx;
+      const frame = buildUserMessageFrame({
+        threadId,
+        surfaceType,
+        agentMode,
+        thinkingEffort: turn.thinkingEffort,
+        customPrompt: turn.customPrompt,
+        text: turn.text,
+        attachments: turn.attachments,
+      });
+      // 非末段的事件全部吞掉：onEvent 传 null，deleteSession:false。
+      const result = await runQuickTurn({
+        session,
+        frame,
+        threadId,
+        signal,
+        onEvent: isFinal ? onEvent : null,
+        deleteSession: isFinal,
+      });
+      if (result.error) {
+        if (!isFinal) {
+          // 参考实现的 defer 在**任何**返回路径都发一次 session_delete
+          // （client.go:298-308）；这里补发，保证上游会话不被留在半途。
+          try {
+            session.send({ type: "session_delete", payload: { session_id: threadId } });
+          } catch (err) {
+            logWarn("amazonquick", `发 session_delete 失败：${err?.message || err}`);
+          }
+        }
+        return { ...result, threadId, identity, turns: turns.length };
+      }
+      lastResult = result;
+    }
+    return { ...lastResult, threadId, identity, turns: turns.length };
   } finally {
     // 给 session_delete 一个写出窗口再关 socket（本批每条请求关一条连接，
     // 参考实现的连接是常驻的，不涉及这一步）。

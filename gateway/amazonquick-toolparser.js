@@ -47,6 +47,34 @@ function newCallID() {
 }
 
 /**
+ * 顶层字段按 Go `json.Unmarshal` 到结构体的匹配口径查找（字段名大小写不敏感）。
+ *
+ * 口径（见参考实现 toolparser.go:154-159 的 struct tag）：
+ *   ① 精确匹配（tag 原样）优先 —— 对象里存在 `name` 就用它；
+ *   ② 否则取第一个大小写变体（按对象键的出现顺序，即 JSON 文本顺序）；
+ *   ③ 都没有 → 视为缺省（null 与缺省同义）。
+ *
+ * ★ 与 Go 解码器顺序覆盖语义的差异（如实记录）：Go 按出现顺序逐键赋值，
+ *   同名字段同时出现时后出现的变体会覆盖前者（`{"name":"f","NAME":"g"}` 在 Go 里
+ *   得到 "g"）。本仓按任务书 Q4 的验收口径「精确匹配优先于大小写变体」实现，
+ *   因此该样本得到 "f"（tests/amazonquick-staging.test.js 第 12 类钉住）。
+ *
+ * @param {object} obj JSON.parse 的顶层对象
+ * @param {string} tag 结构体 tag（全小写）
+ * @returns {{present:boolean, value:unknown}}
+ */
+function lookupFieldCaseInsensitive(obj, tag) {
+  if (Object.prototype.hasOwnProperty.call(obj, tag)) {
+    return { present: true, value: obj[tag] };
+  }
+  const wanted = tag.toLowerCase();
+  for (const key of Object.keys(obj)) {
+    if (key.toLowerCase() === wanted) return { present: true, value: obj[key] };
+  }
+  return { present: false, value: undefined };
+}
+
+/**
  * 增量分离普通正文与 <quick_tool_call>...</quick_tool_call> 块。
  *
  * calls 元素形状 { index, id, name, argumentsJSON }；argumentsJSON 永远是字符串
@@ -194,17 +222,24 @@ export class ToolStreamParser {
       return null;
     }
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    // 四个顶层键按 Go json.Unmarshal 的口径大小写不敏感查找（见
+    // lookupFieldCaseInsensitive 的口径说明）。
+    const nameField = lookupFieldCaseInsensitive(parsed, "name");
+    const idField = lookupFieldCaseInsensitive(parsed, "id");
+    const argsField = lookupFieldCaseInsensitive(parsed, "arguments");
+    const paramsField = lookupFieldCaseInsensitive(parsed, "parameters");
+
     // Go 的 json.Unmarshal 到 struct 时，字段类型不匹配会让整次解析失败
     // （null 例外：按零值处理）。这里保持一致，不做「尽力解读」。
-    if (parsed.name !== undefined && parsed.name !== null && typeof parsed.name !== "string") return null;
-    if (parsed.id !== undefined && parsed.id !== null && typeof parsed.id !== "string") return null;
+    if (nameField.present && nameField.value !== null && typeof nameField.value !== "string") return null;
+    if (idField.present && idField.value !== null && typeof idField.value !== "string") return null;
 
-    const name = typeof parsed.name === "string" ? parsed.name.trim() : "";
+    const name = typeof nameField.value === "string" ? nameField.value.trim() : "";
     if (name === "") return null;
     if (this.allowedTools && this.allowedTools.size > 0 && !this.allowedTools.has(name)) return null;
 
-    let rawArgs = parsed.arguments;
-    if (rawArgs === undefined || rawArgs === null) rawArgs = parsed.parameters;
+    let rawArgs = argsField.value;
+    if (!argsField.present || rawArgs === null) rawArgs = paramsField.value;
 
     let argsJSON = "{}";
     if (rawArgs !== undefined && rawArgs !== null) {
@@ -226,7 +261,7 @@ export class ToolStreamParser {
       }
     }
 
-    let id = typeof parsed.id === "string" ? parsed.id.trim() : "";
+    let id = typeof idField.value === "string" ? idField.value.trim() : "";
     if (id === "") id = newCallID();
     const index = this.nextIndex;
     this.nextIndex += 1;
