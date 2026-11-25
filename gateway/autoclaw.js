@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { directFetch } from "../net/direct-fetch.js";
+import { jwtExpSeconds } from "../util/token.js";
 
 /**
  * AutoClaw（云龙虾 / 智谱云沙箱）接入。
@@ -438,6 +439,34 @@ function newDeviceId() {
   return randomBytes(32).toString("hex");
 }
 
+/**
+ * access token 的**真实**剩余寿命（秒），供落库算 expiresAt。
+ *
+ * ── 为什么不能写死 28 天/7 天 ────────────────────────────────
+ * 上游下发的 access_token 是 JWT，payload 的 exp = iat + 24h（线上 12 个账号
+ * 全部如此）。原先三处登录/续期返回 `expiresIn: 28 * 24 * 3600`（OAuth 路径
+ * 7 天），库里记的到期时间比真实过期晚 6～27 天 —— 于是后台续期任务「距到期
+ * 不足 24 小时才刷」对 AutoClaw 永不成立，额度查询直接拿过期 token 打上游，
+ * 回「用户未登录，请重新登录」。寿命必须从 token 本身读，不能靠渠道常量。
+ *
+ * ── 口径 ────────────────────────────────────────────────────
+ * JWT 且 payload 有数值 exp → `exp - now/1000 - 60`（60 秒余量，最小 60）：
+ * 余量是为了让续期/查询在「马上要过期」的那一分钟之前就动手，而不是卡在
+ * 上游时钟与本地时钟的边界上。解析失败（非 JWT / 没有 exp / exp 非法）→
+ * 返回 `fallbackSeconds`（各调用点原有的固定常量），不抛错 —— 老版本账号
+ * 若拿到不透明串仍要能落库。
+ *
+ * 上游登录/续期响应里**没有**可用的 `expires_in`/`expiresAt` 字段（grep 全仓
+ * 参考实现与本文件均无），所以不做字段猜测，只认 JWT exp。
+ */
+export function autoclawTokenLifetimeSeconds(accessToken, { now = Date.now(), fallbackSeconds = null } = {}) {
+  const jwtExp = jwtExpSeconds(accessToken);
+  if (!jwtExp) return fallbackSeconds;
+  // exp 已过 / 剩余不足 1 分钟：给 60 秒下限，让调用方仍然算出一个「马上过期」
+  // 的到期时刻（sealOAuth 会按它落库），而不是 0 或负数。
+  return Math.max(60, jwtExp - Math.floor(now / 1000) - 60);
+}
+
 export async function autoclawSendSms(phone) {
   const value = normalizePhone(phone);
   if (!value) throw new Error("请填写 11 位中国大陆手机号");
@@ -480,7 +509,8 @@ export async function autoclawVerifySms(phone, code, deviceId) {
     provider: "autoclaw-cn",
     accessToken: String(accessToken),
     refreshToken: data?.refresh_token ? String(data.refresh_token) : null,
-    expiresIn: 28 * 24 * 3600,
+    // 真实寿命取自 token 的 exp；不透明串（老版本）仍按原有 28 天兜底
+    expiresIn: autoclawTokenLifetimeSeconds(accessToken, { fallbackSeconds: 28 * 24 * 3600 }),
     label: String(data?.user_name || data?.userName || value),
     meta: {
       deviceId: device,
@@ -525,7 +555,8 @@ export async function autoclawRefresh(providerId, refreshTokenValue, meta = {}) 
     accessToken: String(accessToken),
     // 服务端会轮换 refresh_token：有新值就用新值
     refreshToken: data?.refresh_token ? String(data.refresh_token) : refreshTokenValue,
-    expiresIn: 28 * 24 * 3600,
+    // 真实寿命取自新 token 的 exp；不透明串仍按 28 天兜底（见函数注释）
+    expiresIn: autoclawTokenLifetimeSeconds(accessToken, { fallbackSeconds: 28 * 24 * 3600 }),
   };
 }
 
@@ -983,7 +1014,8 @@ export async function completeAutoclawOauth(flowId, callbackUrl) {
     provider: item.providerId,
     accessToken,
     refreshToken: String(data?.refresh_token || data?.refreshToken || "") || null,
-    expiresIn: 7 * 24 * 3600,
+    // 真实寿命取自 token 的 exp；不透明串仍按原有 7 天兜底
+    expiresIn: autoclawTokenLifetimeSeconds(accessToken, { fallbackSeconds: 7 * 24 * 3600 }),
     label: String(data?.user_name || data?.userName || "AutoClaw"),
     meta: {
       loginVia: `oauth-${item.vendor}`,

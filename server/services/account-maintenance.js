@@ -7,6 +7,7 @@ import {
 } from "../../accounts/store.js";
 import { refreshToken as doRefresh, refreshMeta, isReloginRenewableMeta } from "../../accounts/refresh.js";
 import { logInfo, logWarn } from "../../gateway/logbuf.js";
+import { jwtExpSeconds } from "../../util/token.js";
 
 /**
  * 账号维护：提前刷新即将过期的 token，避免账号卡长时间显示 expired。
@@ -93,6 +94,77 @@ export function effectiveExpiryMs(account, oauth) {
 }
 
 /**
+ * 该账号 access token 的「权威」到期时刻（毫秒）：库里的 oauth.expiresAt 与
+ * 「accessToken 若是带数值 exp 的 JWT」的 exp 时刻，取**更早**的一个。
+ * 两者都拿不到返回 NaN。
+ *
+ * ── 为什么需要它 ──────────────────────────────────────────────
+ * 有些渠道库里记的 expiresAt 是渠道常量拍出来的，比 token 真实寿命长得多：
+ *   · AutoClaw：真实寿命 24h（exp = iat + 24h），历史上落库是 28 天/7 天；
+ *   · KimiWork：落库 24h，上游不给 expires_in，只剩 JWT exp 可信。
+ * JWT 的 exp 是上游签发时写死的权威值，不可能被本地记错；两者取更早的那个，
+ * 存量账号（库里 28 天、实际明天就过期）无需数据迁移即可被正确排进续期队列。
+ *
+ * 取更早而不是直接信任 JWT：某些渠道的 accessToken 不是 JWT（不透明串），
+ * 也有渠道 expire 早于 JWT（控制面临时凭据），任一更早都意味着「干不了活了」。
+ */
+export function effectiveTokenExpiryMs(account, oauth) {
+  const times = [];
+  // oauth 优先（调用方通常已解密）；未传时退回 account.oauth —— 落盘形态里
+  // expiresAt 是明文，accessToken 是密文（解不出 JWT，自然不参与）
+  const source = oauth ?? account?.oauth ?? null;
+  const oauthExpiry = source?.expiresAt ? new Date(source.expiresAt).getTime() : NaN;
+  if (Number.isFinite(oauthExpiry)) times.push(oauthExpiry);
+  const jwtExp = jwtExpSeconds(source?.accessToken);
+  if (jwtExp > 0) times.push(jwtExp * 1000);
+  if (!times.length) return NaN;
+  return Math.min(...times);
+}
+
+/**
+ * 多个到期时刻里取**更早**的有限值；全不是有限数时返回 NaN。
+ * （维护任务的窗口判定与排队都用这个口径：谁先到期谁决定本轮优先级。）
+ */
+function earliestExpiry(...values) {
+  const finite = values.filter((v) => Number.isFinite(v));
+  return finite.length ? Math.min(...finite) : NaN;
+}
+
+/**
+ * 短寿命 JWT 渠道（AutoClaw）的续期提前量节流：距真实到期超过 30 分钟 → 本轮跳过。
+ *
+ * ── 为什么必须单独节流 ──────────────────────────────────────
+ * AutoClaw 的 access_token 真实寿命 24 小时，而维护窗口也是 24 小时 —— 用
+ * effectiveTokenExpiryMs 判定后，账号在换取新 token 的那一刻就落在窗口内。
+ * 不节流就是每 10 分钟刷一次，一天 140+ 次 refresh_token 轮换，每条链路都
+ * 在放大上游风控对账号的怀疑。照 Amazon Quick（refresh_lead=600s）同一口径，
+ * 改成「距到期不足 30 分钟才刷」，一天最多约 2 次。
+ *
+ * ── 边界 ────────────────────────────────────────────────────
+ * 已过期（remaining <= 0）或剩余不足 30 分钟 → false（要刷）；
+ * 缺到期信息（NaN）→ false（交给外层窗口判断，不在此拦截）；
+ * 已标记 credential_invalid 的账号由调用点放行（不在本函数里）。
+ *
+ * 返回 true = 还没到提前量，本轮不要刷。
+ *
+ * ── 第三个参数 ────────────────────────────────────────────────
+ * `oauth` 传**解密后**的 openOAuth() 结果（维护任务手里就有）。account.oauth
+ * 落盘形态是密文，直接拿它解 JWT 永远解不出来。不传时退回 account.oauth：
+ * 只对调用方已解密/明文构造的账号有意义（测试与手工导入场景）。
+ */
+const SHORT_LIVED_TOKEN_REFRESH_LEAD_MS = 30 * 60_000;
+const SHORT_LIVED_TOKEN_PROVIDERS = new Set(["autoclaw-cn", "autoclaw-global"]);
+
+export function shouldThrottleShortLivedTokenRefresh(account, now = Date.now(), oauth = null) {
+  if (!SHORT_LIVED_TOKEN_PROVIDERS.has(account?.provider)) return false;
+  // 已标记失效的账号要走「重试续期」这条道，不能被提前量拦下（否则永久停在红线）
+  if (account?.status === "credential_invalid") return false;
+  const expiry = effectiveTokenExpiryMs(account, oauth ?? account?.oauth);
+  if (!Number.isFinite(expiry)) return false;
+  return expiry - now > SHORT_LIVED_TOKEN_REFRESH_LEAD_MS;
+}
+
+/**
  * 单轮最多尝试的账号数：避免一次维护把上游打爆。
  *
  * 说明：这是**每轮的截断**，不是总量限制。被截掉的账号下一轮（10 分钟后）继续，
@@ -133,14 +205,20 @@ export async function refreshExpiringAccounts({ windowMs = DEFAULT_WINDOW_MS } =
       const canRelogin = isReloginRenewableMeta(account.provider, account.meta);
       if (!oauth.refreshToken && !canRelogin) continue;
       const invalid = account.status === "credential_invalid";
+      // ── 三个渠道各自的节流口径（都在「24 小时窗口」之内再收窄一次）──
+      // · museweb：12 小时派生凭据，成功后 12 小时内不重复刷（看 obtainedAt）
+      // · amazonquick：1 小时 access_token，距到期不足 600s 才刷（看 expiresAt）
+      // · autoclaw：24 小时 JWT，距**真实**到期不足 30 分钟才刷（看 effectiveTokenExpiryMs）
+      // 共同原因：窗口 24h 远大于 token 寿命，不节流就会每 10 分钟刷一次，
+      // 把上游打成限流 / 把 refresh_token 轮换到风控阈值。
       if (!invalid && shouldThrottleMuseWebRefresh(account, now)) continue;
-      // Amazon Quick：1 小时寿命 + 24 小时窗口 → 不节流会每轮都刷
-      // （参考 config.go 的 refresh_lead_sec=600，见函数注释）。
       if (!invalid && shouldThrottleAmazonQuickRefresh(account, now)) continue;
+      if (!invalid && shouldThrottleShortLivedTokenRefresh(account, now, oauth)) continue;
       // 用「真正会先死的那个凭据」的到期时刻排队与判定窗口：OfficeAce 的
       // oauth 写了 365 天，但控制面临时凭据 ~2 小时就没了 —— 只看 oauth 会
-      // 永不续期（见 effectiveExpiryMs 注释）。
-      const expiresAt = effectiveExpiryMs(account, oauth);
+      // 永不续期（见 effectiveExpiryMs 注释）。AutoClaw 则反过来：库里记的
+      // 28 天是渠道常量，JWT 的 exp 才是权威（24h）——两者取更早。
+      const expiresAt = earliestExpiry(effectiveExpiryMs(account, oauth), effectiveTokenExpiryMs(account, oauth));
       if (!invalid && (!Number.isFinite(expiresAt) || expiresAt - now > windowMs)) continue;
       pending.push({
         account,
