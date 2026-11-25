@@ -1280,6 +1280,7 @@ export async function runQuickTurn({
  * @param {(args:object)=>Promise<object>} [p.openSocket] 单测注入
  * @param {number} [p.requestTimeoutMs] 整条回合的总预算（默认 REQUEST_TIMEOUT_MS）
  * @param {()=>number} [p.now] 时钟注入（单测用，默认 Date.now）
+ * @param {Function} [p.runTurn] 单段执行注入（单测用；默认 runQuickTurn，用来观测每段实际拿到的 timeoutMs）
  * @returns {Promise<{threadId:string, usage:object|null, error:object|null,
  *            sawComplete:boolean, text:string, reasoningText:string,
  *            identity:object|null, turns:number, segmentTimeouts:number[]}>}
@@ -1304,6 +1305,7 @@ export async function executeQuickTurn({
   openSocket = null,
   requestTimeoutMs = REQUEST_TIMEOUT_MS,
   now = Date.now,
+  runTurn = runQuickTurn,
 }) {
   // 整条回合一个总时限（参考实现 StreamTurn 的 ctx 语义）：分段用同一个预算，
   // 每段把 timeoutMs 设为剩余值；预算耗尽就不再发下一段。此前每段各算一次
@@ -1394,7 +1396,7 @@ export async function executeQuickTurn({
         attachments: turn.attachments,
       });
       // 非末段的事件全部吞掉：onEvent 传 null，deleteSession:false。
-      const result = await runQuickTurn({
+      const result = await runTurn({
         session,
         frame,
         threadId,

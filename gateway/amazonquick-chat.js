@@ -47,7 +47,7 @@
 import { randomUUID } from "node:crypto";
 import { logInfo, logWarn } from "./logbuf.js";
 import { executeQuickTurn, DEFAULT_SURFACE_TYPE, WsTransportError } from "./amazonquick.js";
-import { collectQuickImages, uploadQuickImages } from "./amazonquick-attachments.js";
+import { collectQuickImages, leadingSystemMessageCount, uploadQuickImages } from "./amazonquick-attachments.js";
 import { loginFetchByRelayId } from "../net/login-scope.js";
 import {
   resolveAmazonQuickModel,
@@ -460,6 +460,10 @@ export function parseResponseFormatDirective(responseFormat) {
  * @param {string} [opts.forcedName] toolChoice 已经是 "function" 字符串时的工具名
  * @param {unknown} [opts.functionCall] 旧式 body.function_call（toolChoice 未给 mode 时生效）
  * @param {unknown} [opts.responseFormat] body.response_format 原值
+ * @param {boolean|undefined} [opts.hasImages] 本次请求是否带了图片（collectQuickImages 的结论）。
+ *   只在「单条 user 且文本为空」的回落判定里用：Go 是文本为空**且没有任何图片**
+ *   才填 "Continue."（convert.go:259-262），纯图消息的 text 保持空串。
+ *   不传时按「没有图片」处理（其它调用点行为不变）。
  * @returns {{customPrompt:string, compactCustomPrompt:string,
  *            toolInlineCustomPrompt:string, stageableSystemBody:string,
  *            stageableCustomBody:string, text:string, toolMode:boolean,
@@ -468,6 +472,7 @@ export function parseResponseFormatDirective(responseFormat) {
  */
 export function convertMessages(messages, {
   tools = [], toolChoice = null, forcedName = "", functionCall = null, responseFormat = null,
+  hasImages = undefined,
 } = {}) {
   if (!Array.isArray(messages) || messages.length === 0) {
     const err = new Error("messages 不能为空");
@@ -483,16 +488,15 @@ export function convertMessages(messages, {
     : parseToolChoice(toolChoice, functionCall);
 
   // ① 前导 system/developer 折进 custom_prompt（convert.go:179-195）
+  //   连续段长度的判定与 collectQuickImages 共用 leadingSystemMessageCount
+  //   （Go 对这段消息只取文本、丢弃图片，两处必须是同一套口径）。
   const leadingSystems = [];
-  let idx = 0;
-  while (idx < messages.length) {
-    const role = String(messages[idx]?.role || "").trim().toLowerCase();
-    if (role !== "system" && role !== "developer") break;
+  const leadingCount = leadingSystemMessageCount(messages);
+  for (let idx = 0; idx < leadingCount; idx += 1) {
     const { text } = extractMessageContent(messages[idx]?.content);
     if (text.trim()) leadingSystems.push(text);
-    idx += 1;
   }
-  const rest = repackMessagesForTranscript(messages.slice(idx));
+  const rest = repackMessagesForTranscript(messages.slice(leadingCount));
 
   // 图片不再在这里报错：调用方（callAmazonQuickChat）用 collectQuickImages
   // 单独收集并在开回合前完成三步附件投递（见文件头）。
@@ -576,7 +580,9 @@ export function convertMessages(messages, {
   const onlyHasToolCalls = Array.isArray(only?.tool_calls) && only.tool_calls.length > 0;
   if (only && String(only.role || "").toLowerCase() === "user" && !onlyHasToolCalls && only.function_call == null) {
     let { text } = extractMessageContent(only.content);
-    if (!text.trim()) text = "Continue.";
+    // Go 的回落条件：文本为空**且**这张消息没有任何图片（convert.go:259-262）。
+    // 纯图消息在 Go 里 text 保持空串（图片另行上传），不能填 "Continue."。
+    if (!text.trim() && hasImages !== true) text = "Continue.";
     return { ...result, text };
   }
 
@@ -876,7 +882,7 @@ function linkAbortSignal(external, controller) {
  *   剥离后被抹成 `{type:"enabled"}`。只用于 effort 解析。
  * @param {(args:object)=>Promise<object>} [p.openSocket] 单测注入的 WS 拨号实现
  * @param {Function} [p.attachmentFetch] 单测注入的附件 HTTP 通道（上传 / 扫描 / 投递）
- * @param {Function} [p.imageFetch] 单测注入的远程图片通道（默认 safeFetch）
+ * @param {Function} [p.imageFetch] 单测注入的远程图片通道（默认 safeFetchValidatedRedirects：逐跳校验）
  */
 export async function callAmazonQuickChat({
   token, bodyBuffer, modelId, meta = {}, account = null, signal, openSocket = null, rawBodyBuffer = null,
@@ -913,6 +919,19 @@ export async function callAmazonQuickChat({
     return jsonError(404, AMQ_ERROR_CODES.noModel, `Amazon Quick 不认识的模型：${modelId || body.model}`);
   }
 
+  // ── 图片（Q5）：先抽图再转文本——convertMessages 的单条 user 回落判定需要知道
+  //   「有没有图」（Go 是文本为空**且**没有图片才填 Continue.）。
+  //   抽图前置还有一层意义：32 张 / 单张 10MB 这类请求级上限在转换之前就拒绝。
+  let images = [];
+  try {
+    images = collectQuickImages(body.messages).images;
+  } catch (err) {
+    if (err?.code === "too_many_images" || err?.code === "image_too_large") {
+      return jsonError(413, err.code, err.message);
+    }
+    throw err;
+  }
+
   // ── 消息 → custom_prompt + text
   let converted;
   try {
@@ -921,6 +940,7 @@ export async function callAmazonQuickChat({
       toolChoice: body.tool_choice,
       functionCall: body.function_call,
       responseFormat: body.response_format,
+      hasImages: images.length > 0,
     });
   } catch (err) {
     return jsonError(400, err?.code || AMQ_ERROR_CODES.invalidJson, err?.message || "请求体不合法");
@@ -933,15 +953,6 @@ export async function callAmazonQuickChat({
   //   每条请求一个新的 threadId → 先传图（第 ③ 步的 files/upload/<threadId>）
   //   → 再开对话回合；附件作为 attachments 交给 executeQuickTurn 的分段规划。
   //   文本仍由 convertMessages 产出，图片在它之外单独收集（不改文本拼接口径）。
-  let images = [];
-  try {
-    images = collectQuickImages(body.messages).images;
-  } catch (err) {
-    if (err?.code === "too_many_images" || err?.code === "image_too_large") {
-      return jsonError(413, err.code, err.message);
-    }
-    throw err;
-  }
   let attachments = null;
   const threadId = randomUUID();
   if (images.length > 0) {
@@ -960,7 +971,7 @@ export async function callAmazonQuickChat({
         threadId,
         images,
         // 未注入时用 attachments.js 的默认实现：fetchFn = directFetch，
-        // fetchImage = safeFetch（本仓 SSRF 防线）。
+        // fetchImage = safeFetchValidatedRedirects（逐跳校验的 SSRF 防线）。
         ...(relayFetch ? { fetchFn: relayFetch } : {}),
         ...(imageFetch ? { fetchImage: imageFetch } : {}),
         signal: signal || null,
