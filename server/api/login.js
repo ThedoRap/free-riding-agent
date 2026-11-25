@@ -800,11 +800,12 @@ export async function musewebOtpVerifyHandler(body) {
     }
     const account = await importAccount({
       provider: "museweb",
-      accessToken: login.cookie,
-      refreshToken: login.cookie,
+      // 续签会轮换 Cookie；provision 失败（provisioned.error）时保持登录拿到的原值。
+      accessToken: provisioned?.cookie || login.cookie,
+      refreshToken: provisioned?.cookie || login.cookie,
       label: login.email || "MuseWeb",
       meta: {
-        cookie: login.cookie,
+        cookie: provisioned?.cookie || login.cookie,
         email: login.email || "",
         vmId: provisioned?.vmId || "",
         ...(provisioned?.error ? { lastProvisionError: provisioned.error } : {}),

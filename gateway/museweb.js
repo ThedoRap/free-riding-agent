@@ -1,6 +1,8 @@
+import { createHash, randomUUID } from "node:crypto";
 import { currentLoginFetch } from "../net/login-scope.js";
 import { currentUpstreamFetch } from "../net/relay-scope.js";
 import { directFetch } from "../net/direct-fetch.js";
+import { logWarn } from "./logbuf.js";
 
 /**
  * MuseWeb（muse.ai 网页端）登录与凭据。
@@ -122,6 +124,13 @@ const NATIVE_AUTH_FLOW_TTL_MS = 15 * 60 * 1000;
 const NATIVE_AUTH_FLOW_LIMIT = 50;
 const nativeAuthFlows = new Map();
 
+/** 续签复用窗口：10 分钟内成功续签过就不重复发 HTTP（参考实现 app.py:600s）。 */
+const RENEW_REUSE_MS = 600_000;
+/** 同账号进行中的续签：同一份输入 Cookie 的并发只跑一次。 */
+const renewInFlight = new Map();
+/** 成功续签结果：`{ at, source, result }`，source 是那次续签的输入 Cookie。 */
+const renewReuse = new Map();
+
 function responseSetCookies(response) {
   return typeof response.headers.getSetCookie === "function"
     ? response.headers.getSetCookie()
@@ -202,8 +211,13 @@ export async function restartMuseWebNativeAuth() {
   return { token, cookie, flowState };
 }
 
-/** 把 Set-Cookie 头拼成请求用的 Cookie 串（跳过已过期的）。 */
-export function cookieFromSetCookie(setCookieList) {
+/**
+ * 解析 Set-Cookie 列表 → 名字到值的 Map。
+ *
+ * 跳过「值为空」和「已过期 / 被删除」的项：这两类在下发里表示清理，不能当
+ * 成新值并入 Cookie 串（`Max-Age<=0` 与过去的 `Expires` 都算过期）。
+ */
+function setCookieDelta(setCookieList) {
   const jar = new Map();
   for (const raw of setCookieList || []) {
     const parts = String(raw).split(";");
@@ -220,7 +234,45 @@ export function cookieFromSetCookie(setCookieList) {
     if (expired || !value) jar.delete(name);
     else jar.set(name, value);
   }
-  return [...jar.entries()].map(([k, v]) => `${k}=${v}`).join("; ");
+  return jar;
+}
+
+/** 把 Set-Cookie 头拼成请求用的 Cookie 串（跳过已过期的）。 */
+export function cookieFromSetCookie(setCookieList) {
+  return [...setCookieDelta(setCookieList).entries()].map(([k, v]) => `${k}=${v}`).join("; ");
+}
+
+/** Cookie 串 → 名字到值的 Map（重复名以最后一次出现为准，与 mergeCookieStrings 一致）。 */
+function cookieMap(cookie) {
+  const jar = new Map();
+  for (const item of String(cookie || "").split(/;\s*/)) {
+    const idx = item.indexOf("=");
+    if (idx <= 0) continue;
+    jar.set(item.slice(0, idx).trim(), item.slice(idx + 1).trim());
+  }
+  return jar;
+}
+
+/**
+ * 把响应里的 Set-Cookie 并进 Cookie 串。
+ *
+ * ── 为什么必须「先收 Cookie、再判状态」────────────────────────
+ * muse.ai 会在 /api/session 这一跳轮换 hatch_sess / hatch_gw，旧值随即可能
+ * 失效。HTTP 401/403/非 200 的响应同样可能带 Set-Cookie，先判状态就会把
+ * 已经下发的新凭据丢掉，账号从此只能用旧值重试。
+ *
+ * `rotated` 口径照抄参考实现 renew_session_http：对每个值非空且未过期的
+ * 下发项，只要该名字的值与并入前不同（包括名字原来不存在），就算轮换。
+ */
+export function harvestMuseWebCookies(cookie, response) {
+  const setCookies = responseSetCookies(response);
+  const issued = setCookieDelta(setCookies);
+  const before = cookieMap(cookie);
+  let rotated = false;
+  for (const [name, value] of issued) {
+    if (before.get(name) !== value) rotated = true;
+  }
+  return { cookie: mergeCookieStrings(cookie, cookieFromSetCookie(setCookies)), rotated };
 }
 
 /**
@@ -293,7 +345,126 @@ export async function confirmMuseWebOtp(email, code, { rememberDevice = true, re
 }
 
 /**
- * ③ 用 Cookie 解析出可用 VM（vm_id + 运行状态）。
+ * ③ 续签会话：GET /api/session → 收 Set-Cookie → 判状态 →（按需）唤醒 VM。
+ *
+ * 逐段移植参考实现 `renew_session_http`（muse2api engine.py:549-662）：
+ *   ① 先收 Cookie 再判状态（401/403 的响应也可能带轮换后的 Cookie）；
+ *   ② 只有 401 判 Cookie 失效，403 是出口 / 地区受限；
+ *   ③ `status !== "assigned"`（未分配工作区）→ ok:false，不唤醒；
+ *   ④ VM 唤醒是尽力而为：wake HTTP 200 只算受理，必须再 GET 一次
+ *      /api/session 确认 vm_state；这一段的任何异常都吞掉。
+ *
+ * 所有抛错都带 `err.cookie`：调用方据此回写最新 Cookie（哪怕续签失败）。
+ */
+export async function renewMuseWebSession(cookie, { wakeVm = true, fetchFn = null, randomId = randomUUID } = {}) {
+  const stateOf = (value) => String(value || "").trim().toUpperCase();
+  let cur = String(cookie || "");
+  let r;
+  try {
+    r = await get("/api/session", cur, 12_000, fetchFn);
+  } catch (e) {
+    const err = new Error(`MuseWeb /api/session 网络请求失败（${e?.name || "Error"}）`);
+    err.code = "museweb_session_failed";
+    err.cause = e;
+    err.cookie = cur;
+    err.rotated = false;
+    throw err;
+  }
+  const harvested = harvestMuseWebCookies(cur, r);
+  cur = harvested.cookie;
+  const rotated = harvested.rotated;
+  if (r.status === 401) {
+    const err = new Error("MuseWeb 会话认证失败（/api/session HTTP 401），需重新登录");
+    err.code = "credential_invalid";
+    err.status = 401;
+    err.cookie = cur;
+    err.rotated = rotated;
+    throw err;
+  }
+  if (r.status === 403) {
+    const err = new Error("MuseWeb /api/session HTTP 403：访问被拒绝，请检查服务器出口/地区限制；不能据此判定 Cookie 失效");
+    err.code = "museweb_session_forbidden";
+    err.status = 403;
+    err.cookie = cur;
+    err.rotated = rotated;
+    throw err;
+  }
+  if (r.status !== 200) {
+    const err = new Error(`MuseWeb /api/session HTTP ${r.status}：上游请求未成功，请稍后重试并检查服务器网络`);
+    err.code = "museweb_session_failed";
+    err.status = r.status;
+    err.cookie = cur;
+    err.rotated = rotated;
+    throw err;
+  }
+  let session;
+  try {
+    session = JSON.parse(r.text);
+  } catch {
+    const err = new Error("MuseWeb /api/session HTTP 200 返回非 JSON；会话状态未确认");
+    err.code = "museweb_session_failed";
+    err.status = 200;
+    err.cookie = cur;
+    err.rotated = rotated;
+    throw err;
+  }
+  if (!session || typeof session !== "object" || Array.isArray(session)) {
+    const err = new Error("MuseWeb /api/session HTTP 200 未返回 assigned 会话；请在官网检查账号/工作区状态");
+    err.code = "museweb_session_failed";
+    err.status = 200;
+    err.cookie = cur;
+    err.rotated = rotated;
+    throw err;
+  }
+
+  // A genuine session answer may rotate credentials even when no workspace is
+  // assigned. Harvest Set-Cookie before evaluating the workspace status.
+  const vmId = String(session.vm_id || "").trim();
+  let vmState = String(session.vm_state || "");
+  const base = { status: session.status ?? null, vmId, wakeRequested: false, wakeOk: false, cookie: cur, rotated, session };
+  if (session.status !== "assigned") {
+    return { ok: false, ...base, vmState };
+  }
+
+  let wakeRequested = false;
+  let wakeOk = false;
+  if (wakeVm && vmId && stateOf(vmState) !== "DISABLED") {
+    try {
+      const w = await post("/api/hatch/vm/wake", {
+        vm_id: vmId,
+        retry_count: 0,
+        connect_attempt_id: String(randomId()),
+      }, cur, { timeoutMs: 8_000, fetchFn });
+      const wHarvested = harvestMuseWebCookies(cur, w);
+      cur = wHarvested.cookie;
+      wakeRequested = w.status === 200;
+      if (wakeRequested) {
+        // HTTP 200 acknowledges the request; only session state confirms the VM woke.
+        const verify = await get("/api/session", cur, 12_000, fetchFn);
+        cur = harvestMuseWebCookies(cur, verify).cookie;
+        if (verify.status === 200) {
+          let verified;
+          try { verified = JSON.parse(verify.text); } catch { verified = null; }
+          if (verified && typeof verified === "object" && verified.status === "assigned") {
+            vmState = String(verified.vm_state || vmState);
+            wakeOk = stateOf(vmState) === "RUNNING";
+          }
+        }
+      }
+    } catch {
+      // 尽力而为：唤醒段的任何异常都不影响续签结果（Cookie 已在上面收过）。
+    }
+  }
+  return { ok: true, ...base, vmState, wakeRequested, wakeOk, cookie: cur };
+}
+
+/**
+ * 手工诊断脚本专用（`scripts/museweb-probe.mjs`），**勿在账号判定路径使用**。
+ *
+ * 这里仍把 403 判成 credential_invalid，与 `renewMuseWebSession` 的口径
+ * （403 = 出口/地区受限，不能据此判定 Cookie 失效）不同：诊断脚本需要把
+ * 「拿不到会话」统一报成 cookie_invalid 方便人看，而账号判定若沿用这个口径
+ * 会把只是被地区限制的好账号判死。
  */
 export async function fetchMuseWebSession(cookie, { fetchFn = null } = {}) {
   const r = await get("/api/session", cookie, 30_000, fetchFn);
@@ -359,25 +530,120 @@ export async function fetchMuseWebNotaryToken(cookie, vmId, { fetchFn = null } =
 }
 
 /**
- * 一把梭：Cookie → vmId → token。登录后 / 续期时调用。
+ * 同账号续签互斥 + 10 分钟复用。
+ *
+ * ── 为什么需要（参考实现 app.py::_renew_and_persist）─────────────
+ * 每次请求都跑一遍 /api/session + /api/hatch/token 会白白多 2~3 秒往返。
+ *
+ * ── 复用 / 合并不只看账号，还必须校验调用方的 Cookie ─────────────
+ * 复用表存的是「某一对输入 / 输出 Cookie」的续签结果。用户在面板手工换了
+ * 新 Cookie B 之后 10 分钟内发起对话，若只按账号 id 命中旧结果，就会拿旧
+ * Cookie A′ 去 provision / 换 token → 上游 401 → 最坏把刚换好的健康账号钉成
+ * credential_invalid。因此命中条件额外要求：本次传入的 cookie 等于那次续签的
+ * 输入（调用方拿的是续签前快照）或等于那次结果的输出（调用方拿的是已落盘的
+ * 轮换值）。
+ *
+ * 并发合并同理：只有 Cookie 与进行中那次相同的后来者才并入同一个 promise；
+ * Cookie 不同则把旧那条标记为「已被取代」（它完成时不写复用表、不调
+ * onRotated），并为后来者新起一次续签。
+ *
+ * 键：有 accountId 用 `id:<accountId>`，否则用 `ck:<sha256(cookie)>`。
+ * 复用表里存的是**成功**结果（含轮换后的 cookie）；未分配工作区（ok:false）
+ * 与任何抛错都不写表，下一次仍会重试。
+ *
+ * @param {string} accountId
+ * @param {string} cookie
+ * @param {{ force?: boolean, wakeVm?: boolean, fetchFn?: Function, renewer?: Function,
+ *           now?: () => number, onRotated?: (cookie: string) => unknown }} [options]
  */
-export async function provisionMuseWebCredentials(cookie, { vmId = "", fetchFn = null } = {}) {
-  const session = await fetchMuseWebSession(cookie, { fetchFn });
-  if (session?.status === "unavailable") {
-    const retryable = session?.vm_resolution_issue?.kind === "retryable";
+export function renewMuseWebForAccount(accountId, cookie, {
+  force = false,
+  wakeVm = true,
+  fetchFn = null,
+  renewer = renewMuseWebSession,
+  now = Date.now,
+  onRotated = null,
+} = {}) {
+  const id = String(accountId || "").trim();
+  const cur = String(cookie || "");
+  const key = id
+    ? `id:${id}`
+    : `ck:${createHash("sha256").update(cur).digest("hex")}`;
+  // 先查复用表：命中时直接返回，不惊动正在进行的续签（否则会把与本次无关的
+  // in-flight 结果误标为「已被取代」）。
+  const cached = renewReuse.get(key);
+  if (!force && cached && now() - cached.at < RENEW_REUSE_MS
+    && (cached.source === cur || String(cached.result?.cookie || "") === cur)) {
+    return Promise.resolve(cached.result);
+  }
+  const running = renewInFlight.get(key);
+  if (running) {
+    if (running.source === cur) return running.promise;
+    // 不同 Cookie 的后来者：旧那次已基于过期的输入，不能再复用它的结果。
+    running.superseded = true;
+  }
+  const entry = { source: cur, superseded: false, promise: null };
+  const promise = (async () => {
+    const result = await renewer(cookie, { wakeVm, fetchFn });
+    if (entry.superseded) return result;
+    if (result?.ok === true) {
+      renewReuse.set(key, { at: now(), source: cur, result });
+      if (result.rotated && typeof onRotated === "function") {
+        try {
+          const committed = await onRotated(result.cookie);
+          if (committed === false) {
+            logWarn("gateway", "MuseWeb Cookie 轮换回写失败：账号不存在或未写入");
+          }
+        } catch (err) {
+          logWarn("gateway", `MuseWeb Cookie 轮换回写失败：${err?.message || err}`);
+        }
+      }
+    }
+    return result;
+  })();
+  entry.promise = promise;
+  renewInFlight.set(key, entry);
+  // 只清自己那条：后来者（不同 Cookie）可能已经替换了表项。
+  return promise.finally(() => {
+    if (renewInFlight.get(key) === entry) renewInFlight.delete(key);
+  });
+}
+
+/**
+ * 一把梭：Cookie → 续签 → vmId → token。登录后 / 续期时调用。
+ */
+export async function provisionMuseWebCredentials(cookie, { vmId = "", fetchFn = null, wakeVm = true, accountId = "" } = {}) {
+  const renewed = accountId
+    ? await renewMuseWebForAccount(accountId, cookie, { force: true, wakeVm, fetchFn })
+    : await renewMuseWebSession(cookie, { wakeVm, fetchFn });
+  if (renewed?.ok === false) {
+    const retryable = renewed.session?.vm_resolution_issue?.kind === "retryable";
     const err = new Error(retryable
       ? "MuseWeb 工作区暂不可用（上游标记 retryable），Cookie 未被判为失效；稍后重试即可"
       : "MuseWeb 工作区当前不可用，Cookie 未被判为失效；请在官方网页端检查工作区状态");
     err.code = "museweb_session_unavailable";
     err.retryable = retryable;
+    err.cookie = renewed.cookie;
+    err.rotated = renewed.rotated === true;
     throw err;
   }
+  const session = renewed.session;
   const vm = pickMuseWebVm(session);
   const targetVm = String(vmId || vm?.vmId || "").trim();
   if (!targetVm) throw new Error("该账号下没有可用 VM（先在网页端打开 Muse 让它创建一台）");
-  const token = await fetchMuseWebNoiseToken(cookie, targetVm, { fetchFn });
-  const notaryToken = await fetchMuseWebNotaryToken(cookie, targetVm, { fetchFn }).catch(() => "");
-  return { vmId: targetVm, token, notaryToken, vmState: vm?.state || "", session };
+  const activeCookie = renewed.cookie || cookie;
+  const token = await fetchMuseWebNoiseToken(activeCookie, targetVm, { fetchFn });
+  const notaryToken = await fetchMuseWebNotaryToken(activeCookie, targetVm, { fetchFn }).catch(() => "");
+  return {
+    vmId: targetVm,
+    token,
+    notaryToken,
+    vmState: String(renewed.vmState || vm?.state || ""),
+    session,
+    cookie: activeCookie,
+    rotated: renewed.rotated === true,
+    wakeOk: renewed.wakeOk === true,
+  };
 }
 
 export { ORIGIN as MUSE_WEB_ORIGIN };

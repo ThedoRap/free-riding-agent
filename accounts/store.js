@@ -156,6 +156,42 @@ export async function mergeAccountMetaFields(accountId, patch) {
   });
 }
 
+/**
+ * 锁内把一次续期结果写进指定账号（oauth + metaPatch 一起落）。
+ *
+ * `applyRefreshResult` 的「锁内读—改—写」版本：读最新账号、原地应用、整块写回。
+ * 用途是 MuseWeb 这类「聊天路径刚轮换了 Cookie，必须立刻落盘」的续签：调用方
+ * 手里没有最新账号快照，按 id 回写才不会把并发写覆盖掉。
+ *
+ * `keepExpiry = true`：只换凭据，不重置到期时间。MuseWeb 的 12 小时派生凭据
+ * 时钟由维护任务写入；聊天路径每次轮换 Cookie 都重置它会让维护任务永远排不到。
+ * expiresIn 取账号现有 expiresAt 的剩余秒数（不到 60 秒按 60 算）；到期缺失 /
+ * 已过则给 0，让它按 sealOAuth 的默认值走。
+ *
+ * @param {string} accountId
+ * @param {object} refreshed  续期结果（sealOAuth 认的形状，可带 metaPatch）
+ * @param {{ keepExpiry?: boolean }} [options]
+ * @returns {Promise<boolean>} 是否真的写入了（账号不存在 / 入参为空 → false）
+ */
+export async function commitRefreshedCredential(accountId, refreshed, { keepExpiry = false } = {}) {
+  const id = String(accountId || "").trim();
+  if (!id || !refreshed || typeof refreshed !== "object") return false;
+  return withLock("accounts.json", async () => {
+    const latest = await readAccounts();
+    const target = latest.find((a) => a.id === id);
+    if (!target) return false;
+    let payload = refreshed;
+    if (keepExpiry) {
+      const expiresAt = Date.parse(String(target?.oauth?.expiresAt || ""));
+      const remaining = Number.isFinite(expiresAt) ? Math.floor((expiresAt - Date.now()) / 1000) : 0;
+      payload = { ...refreshed, expiresIn: remaining > 0 ? Math.max(60, remaining) : 0 };
+    }
+    applyRefreshResult(target, payload);
+    await writeJsonAtomic(ACCOUNTS_FILE(), { version: STORAGE_VERSION, accounts: latest });
+    return true;
+  });
+}
+
 /** 明文 token → 加密 oauth 字段（落盘形态） */
 export function sealOAuth(key, { accessToken, refreshToken, expiresIn }) {
   const now = Date.now();

@@ -1,13 +1,39 @@
 import { randomUUID } from "node:crypto";
 import { connectMuseNoise, request } from "../net/muse-noise-client.js";
-import { fetchMuseWebNoiseToken, provisionMuseWebCredentials } from "./museweb.js";
+import { fetchMuseWebNoiseToken, provisionMuseWebCredentials, renewMuseWebForAccount, renewMuseWebSession } from "./museweb.js";
+import { logWarn } from "./logbuf.js";
 import { loginFetchByRelayId, runWithLoginFetch } from "../net/login-scope.js";
 
 const connectionCache = new Map();
 const connectionPending = new Map();
 const CHAT_CAPABILITIES = ["chat_cancel", "delta_stream", "custom_reactions", "custom_reactions_facebook_thumbs_up_v1"];
 
-export async function ensureMuseWebConnection(account, meta, { connect = connectMuseNoise, tokenFetcher = fetchMuseWebNoiseToken } = {}) {
+/**
+ * 默认的 Cookie 轮换落盘：只换凭据，不重置到期时间。
+ *
+ * 聊天路径拿到的是续签后的 Cookie，后台维护任务此刻可能也在写同一个账号，
+ * 所以必须按 id 走 `commitRefreshedCredential` 的锁内读—改—写，不能在调用方
+ * 手里拿旧快照 writeAccounts（会把并发写覆盖掉）。
+ */
+export async function persistMuseWebCookie(accountId, cookie) {
+  const value = String(cookie || "").trim();
+  const id = String(accountId || "").trim();
+  if (!id || !value) return false;
+  const { commitRefreshedCredential } = await import("../accounts/store.js");
+  return commitRefreshedCredential(
+    id,
+    { accessToken: value, refreshToken: value, metaPatch: { cookie: value } },
+    { keepExpiry: true },
+  );
+}
+
+export async function ensureMuseWebConnection(account, meta, {
+  connect = connectMuseNoise,
+  tokenFetcher = fetchMuseWebNoiseToken,
+  renewer = renewMuseWebSession,
+  persistCookie = persistMuseWebCookie,
+  forceRenew = false,
+} = {}) {
   const key = account?.id || meta?.vmId || "default";
   const cached = connectionCache.get(key);
   if (cached && cached.ws && !cached.ws.closed) return cached;
@@ -15,12 +41,47 @@ export async function ensureMuseWebConnection(account, meta, { connect = connect
   if (pending) return pending;
 
   const promise = (async () => {
-    const cookie = String(meta?.cookie || "").trim();
+    let cookie = String(meta?.cookie || "").trim();
     if (!cookie) throw new Error("MuseWeb 账号缺少 Cookie");
+    // 建连接前先续签：/api/session 会用 Set-Cookie 轮换 hatch_sess / hatch_gw，
+    // 旧值在下一次请求后可能已失效。同 Cookie 的并发合并 + 10 分钟复用，轮换后落盘。
+    //
+    // 失败处理照参考实现：只有 401（credential_invalid）把错误抛给上层走
+    // 重新登录流程；其余（403 出口受限、网络抖动、未分配工作区）只记日志并
+    // 沿用最新 Cookie 继续，因为对话本身可能仍然可用。
+    try {
+      const renewed = await renewMuseWebForAccount(account?.id, cookie, {
+        force: forceRenew,
+        renewer,
+        onRotated: (next) => persistCookie(account?.id, next),
+      });
+      if (renewed?.cookie) cookie = renewed.cookie;
+    } catch (err) {
+      // 401 响应也可能带 Set-Cookie（续签先收 Cookie 再判状态）。若下发了新值，
+      // 必须在上抛前回写：这可能是唯一能救回会话的凭据，丢了就只能重新登录。
+      const rotatedCookie = String(err?.cookie || "").trim();
+      if (err?.code === "credential_invalid") {
+        if (rotatedCookie && rotatedCookie !== cookie) {
+          try {
+            const committed = await persistCookie(account?.id, rotatedCookie);
+            if (committed === false) {
+              logWarn("gateway", "MuseWeb Cookie 轮换回写失败：账号不存在或未写入");
+            }
+          } catch (e) {
+            logWarn("gateway", `MuseWeb Cookie 轮换回写失败：${e?.message || e}`);
+          }
+        }
+        throw err;
+      }
+      // 其它失败：响应里的新 Cookie 优先，没有就沿用原值。
+      if (rotatedCookie) cookie = rotatedCookie;
+      logWarn("gateway", `MuseWeb 续签失败，沿用最新 Cookie 继续：${err?.message || err}`);
+    }
     let vmId = String(meta?.vmId || "").trim();
     if (!vmId) {
-      const p = await provisionMuseWebCredentials(cookie);
+      const p = await provisionMuseWebCredentials(cookie, { accountId: account?.id || "" });
       vmId = p.vmId;
+      if (p.cookie) cookie = p.cookie;
     }
     let socks = null;
     if (account?.relayId) {
@@ -243,7 +304,26 @@ export function eventsToOpenAIStream(events, model, { tools = [] } = {}) {
   return chunks;
 }
 
-async function callMuseWebChatScoped({ account, meta = {}, bodyBuffer, modelId }) {
+/**
+ * 会话编排：建连接 → 发消息 → SSE。
+ *
+ * `sleep` 可注入（默认 setTimeout）：502 重试的等待时长是冷 VM 启动的关键参数，
+ * 测试必须能断言实际等了多少毫秒，而不是真的等 3 秒 / 6 秒。
+ * 其余注入点（`ensureConnection` / `send`）用于测试重试次数与 `forceRenew` 透传。
+ */
+export async function callMuseWebChatScoped({
+  account,
+  meta = {},
+  bodyBuffer,
+  modelId,
+  ensureConnection = ensureMuseWebConnection,
+  connect = connectMuseNoise,
+  tokenFetcher = fetchMuseWebNoiseToken,
+  renewer = renewMuseWebSession,
+  persistCookie = persistMuseWebCookie,
+  send = sendMuseWebMessage,
+  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+} = {}) {
   let body;
   try { body = JSON.parse(bodyBuffer.toString("utf8")); } catch { throw new Error("请求体不是合法 JSON"); }
   const { text, hiddenPrompt, tools } = buildMuseWebPrompt(body);
@@ -251,12 +331,20 @@ async function callMuseWebChatScoped({ account, meta = {}, bodyBuffer, modelId }
   let conn;
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
-      conn = await ensureMuseWebConnection(account, meta);
+      // 重试时强制续签（= 重新唤醒一次 VM）：上一次失败很可能就是 VM 还没起来。
+      conn = await ensureConnection(account, meta, {
+        connect,
+        tokenFetcher,
+        renewer,
+        persistCookie,
+        forceRenew: attempt > 0,
+      });
       break;
     } catch (err) {
       dropMuseWebConnection(account?.id || meta?.vmId);
       if (attempt < 2 && (err?.status === 502 || /WS 升级失败（HTTP 502）/.test(String(err?.message || "")))) {
-        await new Promise((resolve) => setTimeout(resolve, 750 * (attempt + 1)));
+        // 冷 VM 启动需要几秒：0.75s / 1.5s 大概率在 VM 起来前就重试完了。
+        await sleep(attempt === 0 ? 3_000 : 6_000);
         continue;
       }
       return new Response(JSON.stringify({ error: { message: err.message } }), {
@@ -268,7 +356,7 @@ async function callMuseWebChatScoped({ account, meta = {}, bodyBuffer, modelId }
 
   let result;
   try {
-    result = await sendMuseWebMessage(conn, { text, hiddenPrompt });
+    result = await send(conn, { text, hiddenPrompt });
   } catch (err) {
     dropMuseWebConnection(conn.accountKey);
     return new Response(JSON.stringify({ error: { message: err.message } }), {
