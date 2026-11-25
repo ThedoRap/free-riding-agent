@@ -1,6 +1,6 @@
 import { directFetch, directFetchStrict } from "../net/direct-fetch.js";
 import { getProvider } from "./providers.js";
-import { migrateProviderId } from "./store.js";
+import { migrateProviderId, readAccounts } from "./store.js";
 
 /**
  * X-Refresh-Token 头式刷新（
@@ -150,6 +150,8 @@ export function refreshMeta(account, accessToken) {
     ...(account?.meta || {}),
     accessToken: accessToken ?? "",
     relayId: account?.relayId || null,
+    // 账号 id 让续期分支能按 id 回写 / 读最新凭据（MuseWeb 轮换 Cookie 时必须知道是哪条账号）。
+    accountId: account?.id || "",
   };
 }
 
@@ -500,7 +502,20 @@ async function doRefresh(providerId, refreshTokenValue, fetchFn, meta = null) {
     //   ① Noise 通道的 notary token 有有效期（前端按 JWT restrictions 判过期）
     //   ② vmId 可能因 VM 重建而变
     // Cookie 本身失效时上游 401/403，抛 credential_invalid 让账号进重新登录态。
-    const cookie = String(meta?.cookie || refreshTokenValue || "").trim();
+    //
+    // 维护任务手里的 meta 是本轮开头的快照；对话路径可能刚把轮换后的 Cookie
+    // 落盘。有 accountId 就重读库里的最新副本，优先用它 —— 拿旧 Cookie 去
+    // /api/session 会被上游按已轮换处理。
+    let metaSnapshot = meta || {};
+    if (meta?.accountId) {
+      try {
+        const latest = (await readAccounts()).find((a) => a.id === meta.accountId);
+        if (latest?.meta?.cookie) metaSnapshot = { ...metaSnapshot, cookie: latest.meta.cookie };
+      } catch {
+        // 读库失败（损坏 / 无权限）时按快照继续：续签可能仍成功，失败会被下面归类。
+      }
+    }
+    const cookie = String(metaSnapshot.cookie || refreshTokenValue || "").trim();
     if (!cookie) {
       const err = new Error("MuseWeb 缺少 Cookie，无法刷新 VM/Noise 派生凭据");
       err.code = "museweb_refresh_failed";
@@ -508,12 +523,17 @@ async function doRefresh(providerId, refreshTokenValue, fetchFn, meta = null) {
     }
     const { provisionMuseWebCredentials } = await import("../gateway/museweb.js");
     try {
-      const provisioned = await provisionMuseWebCredentials(cookie, { fetchFn: D });
+      const provisioned = await provisionMuseWebCredentials(cookie, {
+        fetchFn: D,
+        accountId: meta?.accountId || "",
+      });
+      // 三份副本一起换成**实际使用**的 Cookie（可能已被上游轮换）。
+      const activeCookie = provisioned.cookie || cookie;
       return {
-        accessToken: cookie, // chat 时 Cookie 就是凭据
-        refreshToken: cookie,
+        accessToken: activeCookie, // chat 时 Cookie 就是凭据
+        refreshToken: activeCookie,
         expiresIn: 12 * 3600,
-        metaPatch: { cookie, vmId: provisioned.vmId, notaryToken: provisioned.notaryToken || "", lastProvisionError: "" },
+        metaPatch: { cookie: activeCookie, vmId: provisioned.vmId, notaryToken: provisioned.notaryToken || "", lastProvisionError: "" },
       };
     } catch (err) {
       if (err?.status === 401 || err?.status === 403) {

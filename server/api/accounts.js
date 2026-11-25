@@ -106,13 +106,16 @@ export async function createHandler(body) {
         throw error;
       }
       const provisioned = await provisionMuseWebCredentials(cookie);
+      // 续签过程本身会轮换 Cookie（Set-Cookie）。落库的必须是**实际使用**的
+      // 那份，否则库里留的是续签前、上游可能已作废的旧值。
+      const activeCookie = provisioned?.cookie || cookie;
       body = {
         ...body,
-        accessToken: cookie,
-        refreshToken: cookie,
+        accessToken: activeCookie,
+        refreshToken: activeCookie,
         meta: {
           ...(body.meta || {}),
-          cookie,
+          cookie: activeCookie,
           vmId: provisioned.vmId,
           notaryToken: provisioned.notaryToken || "",
         },
