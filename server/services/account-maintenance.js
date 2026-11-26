@@ -4,6 +4,7 @@ import {
   openOAuth,
   applyRefreshResult,
   commitAccountPatches,
+  migrateProviderId,
 } from "../../accounts/store.js";
 import { refreshToken as doRefresh, refreshMeta, isReloginRenewableMeta } from "../../accounts/refresh.js";
 import { logInfo, logWarn } from "../../gateway/logbuf.js";
@@ -120,15 +121,22 @@ export function shouldThrottleAmazonQuickRefresh(account, now = Date.now()) {
  * |---|---|---|
  * | antigravity | Google access ~1h（expires_in 通常 3599） | 15 分钟（credentials.rs::REFRESH_SKEW_MS = 900s） |
  * | officeace | 控制面 AK/SK/STS 实测 ~2h（一次性 rt 轮换） | 30 分钟（credentials.rs::EXPIRY_MARGIN_MS） |
+ * | kimicode / kimiwork | access token 实测 ~0.3h（15~20 分钟，JWT exp） | 5 分钟 |
+ *
+ * Kimi 系的提前量只有 5 分钟，不是按比例取的 25%：它们的 token 寿命本来就只有
+ * 十几分钟，按寿命比例取会永远落在提前量里（等于不节流），一天仍会续上百次；
+ * 5 分钟与请求路径的临期判据（selection.js::isTokenExpiring 的 < 5 分钟）对齐，
+ * 意思是「维护任务只在请求路径也要动手的那一刻才续」，两边不会互相打架。
  *
  * 为什么必须单独节流：维护窗口 24h 对 1~2h 寿命的渠道**每一轮都成立**，
  * 不节流就是每 10 分钟刷一次（一天 144 次上游调用）；OfficeAce 的 refresh
  * token 还是一次性轮换，高频轮换放大「轮换丢窗口」与上游风控。
  *
- * 到期时刻取 `effectiveExpiryMs`：officeace 的 `oauth.expiresAt` 是网关 Basic
- * 的 365 天，真正先死的是 `meta.expiresAt` 控制面临时凭据 —— 只看 oauth 会
- * 得出「还剩一年」的假象，节流永不触发。antigravity 没有控制面材料，
- * effectiveExpiryMs 自然回落到 oauth.expiresAt。
+ * 到期时刻取 `effectiveExpiryMs` 与 `effectiveTokenExpiryMs` 的更早者：
+ * officeace 的 `oauth.expiresAt` 是网关 Basic 的 365 天，真正先死的是
+ * `meta.expiresAt` 控制面临时凭据；Kimicode / KimiWork 库里记的到期可能比
+ * JWT exp 晚得多（KimiWork 曾写死 24h，实测只有 0.3h），只看到期会得出
+ * 「还剩一天」的假象，节流永不触发。
  *
  * 边界：缺到期信息（NaN）→ 不节流（交给外层窗口判断）；已过期 / 恰在提前量内
  * → 不节流（该刷）；`credential_invalid` 由调用点放行（不在这里拦）。
@@ -138,13 +146,18 @@ export function shouldThrottleAmazonQuickRefresh(account, now = Date.now()) {
 const REFRESH_LEAD_MS = {
   antigravity: 15 * 60_000,
   officeace: 30 * 60_000,
+  // Kimi 系 token 寿命只有十几分钟（线上实测 life=0.3h），提前量不能按比例取
+  // 25%，与请求路径的临期判据（< 5 分钟）对齐。
+  kimicode: 5 * 60_000,
+  kimiwork: 5 * 60_000,
 };
 
 export function shouldThrottleRefreshLead(account, now = Date.now(), oauth = null) {
   const lead = REFRESH_LEAD_MS[account?.provider];
   if (!lead) return false;
   if (account?.status === "credential_invalid") return false;
-  const expiry = effectiveExpiryMs(account, oauth ?? account?.oauth);
+  const source = oauth ?? account?.oauth;
+  const expiry = earliestExpiry(effectiveExpiryMs(account, source), effectiveTokenExpiryMs(account, source));
   if (!Number.isFinite(expiry)) return false;
   return expiry - now > lead;
 }
@@ -209,6 +222,136 @@ export function effectiveTokenExpiryMs(account, oauth) {
 function earliestExpiry(...values) {
   const finite = values.filter((v) => Number.isFinite(v));
   return finite.length ? Math.min(...finite) : NaN;
+}
+
+/**
+ * 「到期时间靠本地估算」的渠道 → 该渠道的估算寿命（毫秒）。
+ *
+ * ── 为什么需要这张表（审计 F4 / 批 R2 的 N3）────────────────────
+ * 这些渠道上游**不返回任何到期时间**，登录时落库的 expiresAt 只是本仓拍出来的
+ * 常量（Loomy 14 天、CatPaw 72 小时、其余 30 天）。线上实测：Loomy 的库里到期
+ * 在 16~24 天前就过了，可 7 天内还有 68 次成功请求、最近一次成功就在几小时前
+ * （按入库时间倒推会话已活了 ≥ 37 天）；CatPaw 同理（会话 ≥ 25 天）。也就是说
+ * 估算值偏短，账号明明还在正常出请求，面板却把它算进「已过期 / 即将过期」。
+ *
+ * 处置（只在维护任务里做，**不碰请求热路径**）：这类账号如果有**最近的**成功
+ * 上游调用，就把 expiresAt 顺延到「最近成功时刻 + 该渠道估算寿命」。寿命未知
+ * 时只能沿用同一个估算常量 —— 至少口径与登录时一致，不会凭空造一个数。
+ *
+ * ★ 这张表同时是 `isEstimatedExpiryProvider` 的唯一来源（前端/面板接「估算」
+ *   标注时必须调这个函数，不要另写一份名单）。
+ */
+const ESTIMATED_TOKEN_LIFETIME_MS = {
+  loomy: 14 * 24 * 3600_000,
+  catpaw: 72 * 3600_000,
+  teleagent: 30 * 24 * 3600_000,
+  dumate: 30 * 24 * 3600_000,
+  "doubao-work": 30 * 24 * 3600_000,
+  kuku: 30 * 24 * 3600_000,
+  monkeycode: 30 * 24 * 3600_000,
+  "monkeycode-intl": 30 * 24 * 3600_000,
+  muse: 30 * 24 * 3600_000,
+};
+
+/**
+ * 该渠道的到期时间是否只是本地估算（上游不给真实到期）。
+ *
+ * 纯函数、无副作用；是本模块 `ESTIMATED_TOKEN_LIFETIME_MS` 的唯一出口，
+ * 页面美化批接「估算」标注时用这个，不要在前端另写渠道名单。
+ */
+export function isEstimatedExpiryProvider(providerId) {
+  const id = migrateProviderId(String(providerId || ""));
+  return Object.hasOwn(ESTIMATED_TOKEN_LIFETIME_MS, id);
+}
+
+/** 估算渠道的估算寿命（毫秒）；非估算渠道 / 未收录 → NaN。 */
+export function estimatedTokenLifetimeMs(providerId) {
+  const id = migrateProviderId(String(providerId || ""));
+  const value = ESTIMATED_TOKEN_LIFETIME_MS[id];
+  return Number.isFinite(value) ? value : NaN;
+}
+
+/**
+ * 顺延的判据窗口：只有「估算到期已经进入最后 24 小时（或早已过去）」的账号才做，
+ * 且必须有落在这个窗口内（或更晚）的成功调用。
+ *
+ * 作用是把「刚登录、估算还有十几天」的账号排除在外 —— 那种情况下顺延只是把
+ * 同一个常量平移一次，纯属无意义写盘。
+ */
+const ESTIMATED_EXPIRY_SLIDE_WINDOW_MS = 24 * 3600_000;
+/** 同一账号两次顺延之间的最小间隔（防每 10 分钟一轮都写盘）。 */
+const ESTIMATED_EXPIRY_SLIDE_INTERVAL_MS = 6 * 3600_000;
+
+/**
+ * 计算某估算渠道账号「应当顺延到的到期时刻」（纯函数，便于测试）。
+ *
+ * 返回 `{ expiresAt, reason }` 表示应当顺延；`null` 表示不动。
+ *
+ * 判据（全部满足才顺延）：
+ *   ① 渠道在估算名单里，且有已知估算寿命；
+ *   ② 有可用的「最近一次成功调用」时刻（调用方从请求日志读出，见
+ *      gateway/request-log.js::latestSuccessfulCallAt）；
+ *   ③ 现有估算到期距现在不足 24 小时（含已过去 —— 线上正是这种）；
+ *   ④ 成功调用发生在「现有到期 − 24h」之后（即它是这个临期窗口里的活证据，
+ *      而不是几个月前的老记录）；
+ *   ⑤ 距上次顺延已满 6 小时（`meta.estimatedExpirySlideAt`）；
+ *   ⑥ 顺延后的到期**更晚**，且不早于现在（否则写盘没有意义）。
+ *
+ * @param {object} account
+ * @param {{ now?: number, lastSuccessMs?: number }} [options]
+ */
+export function slideEstimatedExpiry(account, { now = Date.now(), lastSuccessMs = NaN } = {}) {
+  if (!isEstimatedExpiryProvider(account?.provider)) return null;
+  // 已判死的账号不顺延：判死是上游明确拒绝过的证据，不该被「历史上成功过」
+  // 推翻（顺延只修展示用的到期时刻，不改凭据）。不加这一条时只靠「窗口内无成功
+  // 调用」间接不触发，一旦窗口里恰好有成功记录就会给死账号续上假到期。
+  if (account?.status === "credential_invalid") return null;
+  const lifetime = estimatedTokenLifetimeMs(account?.provider);
+  if (!Number.isFinite(lifetime) || lifetime <= 0) return null;
+  const success = Number(lastSuccessMs);
+  if (!Number.isFinite(success) || success <= 0) return null;
+  const current = Date.parse(String(account?.oauth?.expiresAt || ""));
+  if (!Number.isFinite(current)) return null;
+  // ③ 只处理临期 / 已过期的账号
+  if (current - now >= ESTIMATED_EXPIRY_SLIDE_WINDOW_MS) return null;
+  // ④ 成功调用必须落在临期窗口内（或更晚）
+  if (success < current - ESTIMATED_EXPIRY_SLIDE_WINDOW_MS) return null;
+  // ⑤ 6 小时节流
+  const lastSlide = Date.parse(String(account?.meta?.estimatedExpirySlideAt || ""));
+  if (Number.isFinite(lastSlide) && now - lastSlide < ESTIMATED_EXPIRY_SLIDE_INTERVAL_MS) return null;
+  const next = success + lifetime;
+  // ⑥ 必须是「往后推」且仍是一个未来的到期
+  if (next <= current || next <= now) return null;
+  return { expiresAt: new Date(next).toISOString(), reason: "recent-success" };
+}
+
+/**
+ * 该账号是否**值得花一次日志扫描**去查「最近成功调用」（审查 P2-2）。
+ *
+ * 顺序：估算渠道名单 → 24 小时窗口 → 6 小时节流 → 判死。四条全过才去读日志。
+ *
+ * ── 为什么必须先判再扫 ──────────────────────────────────────
+ * 一次冷扫描要 ~600ms（几十个分片、几十万行 JSON.parse），而「估算到期还有十几天」
+ * 的账号（刚登录的 muse / loomy）本来就不可能顺延 —— 先扫后判等于每轮为一个
+ * 注定被丢弃的结果付一次全量解析。把纯判据前置后，稳态只剩真正临期的那几个账号。
+ *
+ * @param {object} account
+ * @param {{ now?: number }} [options]
+ * @returns {boolean} true = 需要读该账号的最近成功时刻
+ */
+export function needsSuccessLookupForSlide(account, { now = Date.now() } = {}) {
+  if (!isEstimatedExpiryProvider(account?.provider)) return false;
+  if (account?.status === "credential_invalid") return false;
+  const lifetime = estimatedTokenLifetimeMs(account?.provider);
+  if (!Number.isFinite(lifetime) || lifetime <= 0) return false;
+  const current = Date.parse(String(account?.oauth?.expiresAt || ""));
+  if (!Number.isFinite(current)) return false;
+  // 离到期还远：顺延无从谈起（这一条就是省掉那 ~600ms 的地方）
+  if (current - now >= ESTIMATED_EXPIRY_SLIDE_WINDOW_MS) return false;
+  // 6 小时内刚顺延过：结果一定一样，不必再扫
+  const lastSlide = Date.parse(String(account?.meta?.estimatedExpirySlideAt || ""));
+  if (Number.isFinite(lastSlide) && now - lastSlide < ESTIMATED_EXPIRY_SLIDE_INTERVAL_MS) return false;
+  return true;
 }
 
 /**
@@ -338,6 +481,48 @@ export async function refreshExpiringAccounts({ windowMs = DEFAULT_WINDOW_MS } =
         accioDevicePatches.set(account.id, accioDeviceId(account.meta || {}, seed));
         // 让本轮后续对 account.meta 的使用（续期成功分支的 metaPatch）也带上它
         account.meta = { ...(account.meta || {}), utdid: accioDevicePatches.get(account.id) };
+      }
+    }
+
+    // ── 本地估算到期的顺延（N3）─────────────────────────────────
+    // 这些渠道上游不给到期时间，库里的 expiresAt 只是常量估算；估算偏短时，
+    // 明明还在正常出请求的账号会被算进「已过期」。凡「估算已进最后 24 小时 /
+    // 早已过去」且**这段时间里确有成功上游调用**的，把到期顺延到
+    // 「最近成功时刻 + 估算寿命」。每账号 6 小时最多一次（防止每轮写盘）。
+    //
+    // 只在维护任务里做，**不在请求路径新增写库**；成功时刻取请求日志
+    // （gateway/request-log.js::latestSuccessfulCallAt，按 accountId + 2xx 判定，
+    // 是唯一按账号逐次记录「上游是否成功」的可靠来源）。
+    const estimatedExpiryPatches = new Map(); // 账号 id → { expiresAt, meta }
+    // ── 顺序很重要（审查 P2-2）─────────────────────────────
+    // 名单 → 24 小时窗口 → 6 小时节流 → **最后**才读请求日志。一次冷扫描约
+    // 600ms（几十个分片逐行 JSON.parse），“估算到期还有十几天”的账号根本不可能
+    // 顺延，先扫后判等于每轮为一个必然被丢弃的结果付一次全量解析。
+    const slideCandidates = accounts.filter(
+      (account) => account.enabled !== false && needsSuccessLookupForSlide(account, { now })
+    );
+    if (slideCandidates.length > 0) {
+      const { latestSuccessfulCallAt } = await import("../../gateway/request-log.js");
+      for (const account of slideCandidates) {
+        try {
+          const latest = await latestSuccessfulCallAt(account.id);
+          if (!latest) continue;
+          const slide = slideEstimatedExpiry(account, { now, lastSuccessMs: latest.atMs });
+          if (!slide) continue;
+          estimatedExpiryPatches.set(account.id, {
+            expiresAt: slide.expiresAt,
+            meta: { estimatedExpirySlideAt: new Date(now).toISOString() },
+          });
+          // 让本轮其它判断（窗口/排序）也看到新值，避免同一账号既被顺延又被排进续期
+          account.oauth = { ...(account.oauth || {}), expiresAt: slide.expiresAt };
+          account.meta = { ...(account.meta || {}), estimatedExpirySlideAt: new Date(now).toISOString() };
+          logInfo(
+            "oauth",
+            `账号到期时间按最近成功调用顺延：${account.provider}（${account.id.slice(0, 12)}）→ ${slide.expiresAt}`
+          );
+        } catch (err) {
+          logWarn("oauth", `估算到期顺延失败（不影响本轮续期）：${account.provider}（${err?.message || err}）`);
+        }
       }
     }
 
@@ -491,6 +676,20 @@ export async function refreshExpiringAccounts({ windowMs = DEFAULT_WINDOW_MS } =
     for (const [id, utdid] of accioDevicePatches) {
       const prev = patches.get(id);
       patches.set(id, { ...(prev || {}), metaPatch: { ...(prev?.metaPatch || {}), utdid } });
+    }
+
+    // 估算到期的顺延并入 patches（**在续期循环之后**）：只带到期时刻与节流戳，
+    // 不整份回写 oauth —— 落盘前锁内重读账号库，`oauthExpiresAt` 只改最新记录的
+    // 那一个字段，并发轮换出来的 token 不会被旧快照覆盖。
+    for (const [id, slide] of estimatedExpiryPatches) {
+      const prev = patches.get(id);
+      // 本轮真的续期成功就不再顺延（新到期本来就来自上游/新寿命，更权威）
+      if (prev?.oauth) continue;
+      patches.set(id, {
+        ...(prev || {}),
+        oauthExpiresAt: slide.expiresAt,
+        metaPatch: { ...(prev?.metaPatch || {}), ...slide.meta },
+      });
     }
 
     // 失败的账号也要落盘：lastRefreshError 不写进去，面板与下一次维护都看不到

@@ -89,13 +89,24 @@ const MAX_READ_LINES = (() => {
  *
  * ── 为什么按「行数预算」而不是「文件个数」────
  * 一开始按文件个数限制（8 个）。但一次查询（无日期筛选时）会**顺序读全部
- * 分片**，而 LRU 在顺序扫描下的行为是灾难：读完 20 个分片后，缓存里留下的
+ * 分片**，而只按文件个数限流在顺序扫描下是灾难：读完 20 个分片后，缓存里留下的
  * 是最旧的 8 个，最新的全被挤掉了；下一次查询又从最新开始，于是**全部未命中**、
  * 重新解析一遍。实测这会让「列表+统计」比改造前的单文件还慢（520ms vs 272ms）。
  *
  * 分片之后每个缓存单元本来就小得多（一天流量，而不是 30 天全量），所以
- * 按「总行数」限预算才合理：既能容纳一次完整扫描的工作集，又不会被
- * 单日暴涨的数据撑爆内存。超预算时从最旧的条目开始淘汰。
+ * 按「总行数 / 总字节」限预算才合理：既能容纳一次完整扫描的工作集，又不会被
+ * 单日暴涨的数据撑爆内存。
+ *
+ * ── 逐出顺序：**按分片日期从旧到新**，不是按插入顺序（审查 P2-3）────
+ * 这里踩过一个坑：早期实现是「Map 头 = 最久未访问」，看起来像标准 LRU。但
+ * 该类查询（`loadMatched` / `latestSuccessfulCallAt`）都是**从最新分片往旧扫**，
+ * 于是本次扫描里第一个被插入的恰恰是**最新、最该留在缓存里的那个分片** ——
+ * 预算一超，它第一个被逐出；下一轮又从它开始、又全量重解析，退化成「每轮
+ * 冷启动」。对滚动增长的当天分片更糟（它每写一行就失效一次）。
+ *
+ * 现在的口径：逐出时挑**日期最早**的条目（文件名里的 YYYY-MM-DD；旧单文件
+ * `request-log.jsonl` 视为最早）。这与「最新分片是热数据」的业务事实一致：
+ * 预算不够时宁可丢掉 30 天前的历史分片。
  */
 const SHARD_CACHE_MAX_ROWS = (() => {
   const raw = Number(process.env.REQUEST_LOG_CACHE_ROWS);
@@ -103,49 +114,256 @@ const SHARD_CACHE_MAX_ROWS = (() => {
   // 默认覆盖「一次完整扫描的工作集」：至少两倍读取上限，且不低于 20 万行。
   return Math.max(200_000, MAX_READ_LINES * 2);
 })();
+/**
+ * 缓存内存上限（按分片文件字节数近似；JSON 解析后的对象开销约为原文的 3–5 倍，
+ * 这里按原文计是因为它是唯一稳定可得的口径，倍数写进默认值里消化）。
+ *
+ * 默认 256MB 原文 ≈ 解析后数百 MB —— 超过它说明日志规模已经远超「一次扫描」
+ * 的合理工作集，此时应丢弃历史分片而不是继续吃内存。
+ */
+const SHARD_CACHE_MAX_BYTES = (() => {
+  const raw = Number(process.env.REQUEST_LOG_CACHE_BYTES);
+  if (Number.isFinite(raw) && raw > 0) return raw;
+  return 256 * 1024 * 1024;
+})();
 /** 文件个数上限（防御性兜底：极小分片也不至于堆积成千上万个条目）。 */
 const SHARD_CACHE_MAX_FILES = 256;
+/**
+ * 运行时预算（默认即上面三条；测试可临时收窄，见
+ * `setRequestLogCacheLimitsForTest`）。
+ */
+const cacheLimits = {
+  rows: SHARD_CACHE_MAX_ROWS,
+  bytes: SHARD_CACHE_MAX_BYTES,
+  files: SHARD_CACHE_MAX_FILES,
+};
 const shardCache = new Map(); // path → { mtimeMs, size, rows }
 let shardCacheRows = 0; // 当前缓存的总行数（与 Map 同步维护）
+let shardCacheBytes = 0; // 当前缓存的分片原文总字节（同上）
+// 分片**重解析**次数（缓存未命中的读）。测试用它证明「热分片不会每轮重解析」。
+let shardReadCount = 0;
+// 分片**读文件**次数（含被预筛提前跳过的那些）；热路径应恒为 0。
+let shardFileReadCount = 0;
+
+/**
+ * 分片 × 账号索引：回答「这一片里有没有这个 accountId」，用来**免掉读文件**。
+ *
+ * ── 为什么需要它（复审 P1 的第二层）────────────────────────
+ * 只做「先查 rows 缓存」还不够：**不含目标账号的分片永远不会进 rows 缓存**
+ * （预筛跳过解析），于是热重扫时这些分片仍要读一次文件做子串判断 —— 复审实测
+ * 8 个账号全 miss 每轮要读 8×N 次数 MB 的文件（2206ms）。
+ *
+ * 分两级记录（详见 `indexRecordMiss` 的注释）：
+ *   · `negative`：读过后确认**不含**某账号 → 同一账号下次零 I/O；
+ *   · `positive`：该片的 accountId 全集（子串命中时建，或被 ≥2 个账号问过时建）
+ *     → 此后**所有**账号对该片都零 I/O。
+ *
+ * 体量与 rows 缓存分开计（只存 id 串），按分片日期从旧到新淘汰。
+ */
+const shardIndex = new Map(); // path → { mtimeMs, size, positive: Set|null, negative: Set<string> }
+const SHARD_INDEX_MAX_FILES = SHARD_CACHE_MAX_FILES;
+const ACCOUNT_ID_KEY = '"accountId":"';
+
+/**
+ * 从分片原文里抽出出现过的 accountId；抽不准（截断 / 含转义）返回 null。
+ *
+ * 用 `indexOf` 而不是正则：这是对整片（MB 级）文本的扫描，正则引擎的逐字符
+ * 处理比纯 C++ 的 indexOf 慢得多。且它**只在子串命中、或该片已被 ≥2 个账号
+ * 问过时才调用**（见 `latestSuccessfulCallAt`），不在单账号冷扫的主成本路径上。
+ *
+ * 生产 accountId 是 24 位十六进制（randomUUID 去横线），不会出现引号/反斜杠。
+ */
+function accountIdsInRaw(raw) {
+  const ids = new Set();
+  let from = 0;
+  for (;;) {
+    const at = raw.indexOf(ACCOUNT_ID_KEY, from);
+    if (at < 0) return ids;
+    const start = at + ACCOUNT_ID_KEY.length;
+    const end = raw.indexOf('"', start);
+    if (end < 0) return null;
+    if (end > start && raw.charCodeAt(end - 1) === 92 /* backslash */) return null;
+    const value = raw.slice(start, end);
+    if (value) ids.add(value);
+    from = end + 1;
+  }
+}
+
+/**
+ * 分片 × 账号的**增量**索引。
+ *   · `positive`：该片出现过哪些 accountId（只在对该片做过一次子串命中后建立，是权威全集）；
+ *   · `negative`：已知**不**含哪些 accountId（一次子串判断就能记下，成本≈一次 includes）；
+ *   · `asked`：这一片被哪些 accountId 问过（≥2 个才值得建 positive 全集）。
+ *
+ * ── 为什么不做「每片一读就建全量索引」（同机 A/B 已否掉）───────
+ * 一上来就对每片提取全部 accountId 会让单账号冷扫多付约 20-25%
+ * （同机 185→227ms / 31 片）：那是在 includes 之外又扫一遍全文、为每行分配
+ * 一次子串。维护任务一轮通常只问 1 个账号，这笔投入纯亏。所以：
+ *   · 第 1 个账号：readFile + includes，不命中就记一条「这片不含我」（≈0 成本）；
+ *   · 第 2 个账号：仍需读一遍，但顺带建 positive 全集（一次性投入）；
+ *   · 第 3 个起：零 I/O。
+ * 复审 P1 的两个目标都达成：**热路径不读文件**、单账号冷扫不退化。
+ */
+function indexEntry(path, stat) {
+  const hit = shardIndex.get(path);
+  if (!hit) return null;
+  if (hit.mtimeMs !== stat.mtimeMs || hit.size !== stat.size) {
+    shardIndex.delete(path);
+    return null;
+  }
+  return hit;
+}
+
+/** 查询结果：true=确认含 / false=确认不含 / null=不知道（需读文件）。 */
+function indexHasAccount(path, stat, id) {
+  const hit = indexEntry(path, stat);
+  if (!hit) return null;
+  if (hit.positive) return hit.positive.has(id);
+  if (hit.negative.has(id)) return false;
+  return null;
+}
+
+/**
+ * 记一条「读过了、结果是不含」。
+ *
+ * 顺带累计**被问过的不同账号数**：当同一片被 2 个以上账号问过时，再提取该片的
+ * accountId 全集（一次性投入 ≈1.4ms/片），此后所有账号对该片零 I/O。
+ *
+ * ── 为什么不在第一次读就提取（复审 P1 的取舍）───────────────
+ * 提取要为每行分配一次子串，比 `includes` 贵约 20-25%（同机 185→227ms/31 片）。
+ * 维护任务一轮通常只问 1 个账号时这是纯亏；问 2 个以上时才回本。所以：
+ *   第 1 个账号：readFile + includes（冷扫保持上一轮改善后的量级）；
+ *   第 2 个账号：readFile + 提取全集（一次投入）；
+ *   第 3 个起：零 I/O。
+ */
+function indexRecordMiss(path, stat, id) {
+  const entry = indexTouch(path, stat);
+  entry.negative.add(id);
+  entry.asked.add(id);
+  return entry;
+}
+
+/** 该片已被 ≥2 个账号问过、且还没有全集 → true（调用方据此提取并回填）。 */
+function indexWantsFullSet(entry) {
+  return Boolean(entry) && !entry.positive && entry.asked.size >= 2;
+}
+
+function indexRecordPositive(path, stat, ids) {
+  const entry = indexTouch(path, stat);
+  entry.positive = ids;
+  entry.negative.clear(); // positive 是权威全集，否定记录全部作废
+  entry.asked.clear();
+}
+
+/** 取（必要时新建）索引条目，并按分片日期从旧到新做容量淘汰。 */
+function indexTouch(path, stat) {
+  const existing = indexEntry(path, stat);
+  if (existing) return existing;
+  const entry = { mtimeMs: stat.mtimeMs, size: stat.size, positive: null, negative: new Set(), asked: new Set() };
+  shardIndex.set(path, entry);
+  while (shardIndex.size > SHARD_INDEX_MAX_FILES && shardIndex.size > 1) {
+    let victim = null;
+    let victimKey = null;
+    for (const key of shardIndex.keys()) {
+      const orderKey = shardOrderKey(key);
+      if (victim === null || orderKey < victimKey) {
+        victim = key;
+        victimKey = orderKey;
+      }
+    }
+    if (victim === null) break;
+    shardIndex.delete(victim);
+  }
+  return entry;
+}
+
+/** 仅测试用：收窄/还原缓存预算，并清空缓存。 */
+export function setRequestLogCacheLimitsForTest({ rows, bytes, files } = {}) {
+  cacheLimits.rows = Number.isFinite(rows) && rows > 0 ? rows : SHARD_CACHE_MAX_ROWS;
+  cacheLimits.bytes = Number.isFinite(bytes) && bytes > 0 ? bytes : SHARD_CACHE_MAX_BYTES;
+  cacheLimits.files = Number.isFinite(files) && files > 0 ? files : SHARD_CACHE_MAX_FILES;
+  clearRequestLogCache();
+}
+
+/** 分片的排序键：文件名里的日期；旧单文件视为最早（`""`）。 */
+function shardOrderKey(path) {
+  const m = String(path).match(/request-log-(\d{4}-\d{2}-\d{2})\.jsonl$/);
+  return m ? m[1] : "";
+}
+
+/** 从缓存里移除一个条目，并同步扣减两个预算。 */
+function cacheRemove(path) {
+  const hit = shardCache.get(path);
+  if (!hit) return;
+  shardCacheRows -= hit.rows.length;
+  shardCacheBytes -= hit.size || 0;
+  shardCache.delete(path);
+}
 
 function cacheGet(path, stat) {
   const hit = shardCache.get(path);
   if (!hit) return null;
   if (hit.mtimeMs !== stat.mtimeMs || hit.size !== stat.size) {
-    // 文件变了：旧条目作废，先把它的行数从预算里扣掉
-    shardCacheRows -= hit.rows.length;
-    shardCache.delete(path);
+    // 文件变了：旧条目作废（行数与字节一起扣）
+    cacheRemove(path);
     return null;
   }
-  // LRU：命中后挪到末尾
+  // 访问序修正：命中后挪到末尾，保证「最久未访问」仍在 Map 头部
+  // （逐出优先用日期序，这一挪只服务于同日期条目之间的近似 LRU）。
   shardCache.delete(path);
   shardCache.set(path, hit);
   return hit.rows;
 }
 
 function cacheSet(path, stat, rows) {
-  const previous = shardCache.get(path);
-  if (previous) shardCacheRows -= previous.rows.length;
+  cacheRemove(path);
   shardCache.set(path, { mtimeMs: stat.mtimeMs, size: stat.size, rows });
   shardCacheRows += rows.length;
-  // 淘汰：优先丢最旧的，直到回到预算内。
+  shardCacheBytes += stat.size || 0;
+  // 淘汰：按**分片日期从旧到新**丢（同日期再按插入序），直到回到预算内。
+  // 这与「最新分片是热数据」的业务事实一致：预算不够时宁可丢掉 30 天前的历史。
   // 至少保留 1 个条目 —— 否则一个超过预算的巨大分片会「写进去就被自己挤掉」，
   // 导致每次查询都重解析，比不缓存还糟。
   while (
-    (shardCacheRows > SHARD_CACHE_MAX_ROWS || shardCache.size > SHARD_CACHE_MAX_FILES)
+    (shardCacheRows > cacheLimits.rows
+      || shardCacheBytes > cacheLimits.bytes
+      || shardCache.size > cacheLimits.files)
     && shardCache.size > 1
   ) {
-    const oldestKey = shardCache.keys().next().value;
-    const oldest = shardCache.get(oldestKey);
-    shardCacheRows -= oldest.rows.length;
-    shardCache.delete(oldestKey);
+    let victim = null;
+    let victimKey = null;
+    for (const key of shardCache.keys()) {
+      const orderKey = shardOrderKey(key);
+      if (victim === null || orderKey < victimKey) {
+        victim = key;
+        victimKey = orderKey;
+      }
+    }
+    if (victim === null) break;
+    cacheRemove(victim);
   }
 }
 
 /** 清缓存（测试与手动清理后调用）。 */
 export function clearRequestLogCache() {
   shardCache.clear();
+  shardIndex.clear();
   shardCacheRows = 0;
+  shardCacheBytes = 0;
+  shardReadCount = 0;
+  shardFileReadCount = 0;
+}
+
+/** 测试用：当前缓存里留下的分片路径与预算占用（不含行内容）。 */
+export function requestLogCacheStatsForTest() {
+  return {
+    paths: [...shardCache.keys()],
+    rows: shardCacheRows,
+    bytes: shardCacheBytes,
+    reads: shardReadCount,
+    fileReads: shardFileReadCount,
+    indexed: shardIndex.size,
+  };
 }
 
 /**
@@ -182,17 +400,13 @@ async function listShards({ from = null, to = null } = {}) {
   });
 }
 
-/** 从缓存里移除一个文件，并同步扣减行数预算。 */
+/** 从缓存里移除一个文件，并同步扣减行数与字节预算（别名保留给既有调用点）。 */
 function cacheDrop(path) {
-  const hit = shardCache.get(path);
-  if (hit) {
-    shardCacheRows -= hit.rows.length;
-    shardCache.delete(path);
-  }
+  cacheRemove(path);
 }
 
-/** 读一个分片并解析成行数组（带缓存）。 */
-async function readShard(path) {
+/** 读一个分片并解析成行数组（带缓存）。`preloadedText` 调用方已读过原文时传进来，省一次 I/O。 */
+async function readShard(path, preloadedText = null) {
   let stat;
   try {
     stat = await fs.stat(path);
@@ -202,11 +416,16 @@ async function readShard(path) {
   const cached = cacheGet(path, stat);
   if (cached) return cached;
   let text;
-  try {
-    text = await fs.readFile(path, "utf8");
-  } catch {
-    return [];
+  if (typeof preloadedText === "string") {
+    text = preloadedText;
+  } else {
+    try {
+      text = await fs.readFile(path, "utf8");
+    } catch {
+      return [];
+    }
   }
+  shardReadCount += 1; // 缓存未命中的真实重解析次数（测试用于证明热分片不被反复读）
   const rows = [];
   for (const line of text.split(/\r?\n/)) {
     if (!line) continue;
@@ -689,6 +908,104 @@ export async function readRequests({ limit = 100, offset = 0, family = null, sta
     rows: matched.slice(offset, offset + limit),
     total: matched.length,
   };
+}
+
+/**
+ * 某账号最近一次**成功**调用（2xx）的时刻 —— N3 顺延估算到期用。
+ *
+ * ── 数据来源核对的结论（N3 第 1 条要求）─────────────────────
+ * 账号上现成的「时间戳」都不够可靠：
+ *   · `lastUsage` 只在**额度查询成功**时写（accounts-service.js:568），
+ *     一周不查额度就一直是旧值；而且它记的是「查额度」不是「聊天成功」；
+ *   · `lastProbe` 是面板探针（拉 /models），同样不是「该账号真的出过请求」；
+ *   · `lastTasks` 是签到/任务，同理。
+ * 唯一**按账号**逐次记录「上游是否成功」的数据是请求日志（request-log-*.jsonl，
+ * `accountId` + `status` + `ts`）。因此以它为准。
+ *
+ * 只读最近 `days` 天的分片（默认 30 天，与日志保留期一致），从新往旧找第一条
+ * 命中的 2xx，找到即返回（不必读完整个文件）。日志不存在 / 读失败 → null。
+ *
+ * ── 扫描顺序：**先查缓存，再决定要不要读文件**（复审 P1）─────────
+ *   ① 分片级：按文件名日期跳过 `days` 天以前的分片（扫描顺序新→旧，遇到太旧的
+ *      直接 break，后面的只会更旧）；
+ *   ② rows 缓存命中 → 直接扫内存，**不读文件**；
+ *   ③ 账号索引已证明「这片不含该账号」→ 直接跳过，**不读文件**；
+ *   ④ 只有以上都不成立才 `readFile` 一次：那份文本同时用于子串判断与解析
+ *      （`readShard(path, text)`），不重复读。
+ *
+ * ★ ②③④ 的顺序踩过一次坑（复审 P1 实测）：早期实现是「无条件 readFile 做
+ *   子串预筛，然后交给 readShard」，于是**缓存命中也要重读整个分片文件** ——
+ *   热重扫从 15ms 退化到 286ms（约 20 倍），8 账号全 miss 从 694ms 到 2206ms。
+ *   冷扫的收益（600→255ms）掩盖不了热路径的退化。现在 stat + 两个缓存查在前：
+ *   热路径只在内存里查（不碰 I/O），冷路径仍保留子串预筛的收益。
+ *
+ * @param {string} accountId
+ * @param {{ days?: number }} [options]
+ * @returns {Promise<{ atMs: number, ts: string } | null>}
+ */
+export async function latestSuccessfulCallAt(accountId, { days = 30 } = {}) {
+  const id = String(accountId || "").trim();
+  if (!id) return null;
+  const all = await listShards();
+  // 从最新分片往旧读；days 天以前的分片不看（值一定更旧，不可能更近）
+  const cutoffDay = localDayKey(Date.now() - Math.max(1, Number(days) || 30) * 86_400_000);
+  // 行级子串预筛用的 needle：JSON 里 accountId 一定是 `"accountId":"<id>"` 形态，
+  // 直接匹配 `"<id>"` 即可（id 是账号主键，不会出现在别的字段里）。
+  const needle = `"${id}"`;
+  for (let s = all.length - 1; s >= 0; s--) {
+    const shard = all[s];
+    if (shard.day && shard.day < cutoffDay) break;
+    // ① 先 stat + 查两个缓存：
+    //    · rows 缓存命中 → 直接扫内存，**完全不读文件**
+    //    · 索引已证明「这片不含该账号」→ 直接跳过该片，同样不读文件
+    let stat;
+    try {
+      stat = await fs.stat(shard.path);
+    } catch {
+      continue;
+    }
+    let rows = cacheGet(shard.path, stat);
+    if (rows) {
+      // 已在行缓存：直接扫内存，不碰 I/O
+    } else {
+      // 索引先回答「这片里有没有我」：已确认不含 → 零 I/O 跳过（热路径的关键）
+      if (indexHasAccount(shard.path, stat, id) === false) continue;
+      // ② 未命中才读一次原文（子串预筛与解析共用这一份文本，只读一次文件）
+      let raw;
+      try {
+        raw = await fs.readFile(shard.path, "utf8");
+        shardFileReadCount += 1;
+      } catch {
+        continue;
+      }
+      const hasNeedle = raw.includes(needle);
+      if (hasNeedle) {
+        // 命中：顺手建该片的 accountId 全集（其它账号对本片也免读），再解析
+        const ids = accountIdsInRaw(raw);
+        if (ids) indexRecordPositive(shard.path, stat, ids);
+        rows = await readShard(shard.path, raw);
+      } else {
+        // 不含该账号：记一条「这片不含我」，同一账号下次零 I/O；
+        // 若同一片已被 ≥2 个账号问过，则建全集（此后所有账号都零 I/O）。
+        const entry = indexRecordMiss(shard.path, stat, id);
+        if (indexWantsFullSet(entry)) {
+          const ids = accountIdsInRaw(raw);
+          if (ids) indexRecordPositive(shard.path, stat, ids);
+        }
+        continue;
+      }
+    }
+    for (let i = rows.length - 1; i >= 0; i--) {
+      const row = rows[i];
+      if (String(row.accountId || "") !== id) continue;
+      const status = Number(row.status);
+      if (!Number.isFinite(status) || status < 200 || status >= 300) continue;
+      const atMs = Date.parse(String(row.ts || ""));
+      if (!Number.isFinite(atMs)) continue;
+      return { atMs, ts: String(row.ts) };
+    }
+  }
+  return null;
 }
 
 /**

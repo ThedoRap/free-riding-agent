@@ -1099,7 +1099,35 @@ export async function refreshAccio({ accessToken, refreshToken: rt, providerId }
       headers: apiHeaders(region),
       body: JSON.stringify({ accessToken, refreshToken: rt }),
     });
-    if (!res.ok) return null;
+    if (!res.ok) {
+      // ── 失败分类（审计 F13 / 批 R2 的 N5）─────────────────────────
+      // 原先一律 `return null`：refresh token 被上游吊销与网络抖动不可区分，
+      // 账号永远走「续期失败 → 重试 → 再失败」，既不进 6 小时退避也不提示重登
+      // （与批 R 修掉的 CodeBuddy 是同一类问题）。
+      // 判据照抄参考实现（accio/src/errors.rs::kind，不另创）：status 401 或文案
+      // 命中 "not logged in" / "invalid token" / "token expired" / "invalid_grant"
+      // / "invalid refresh token" / "refresh token has been used" 等 → Auth。
+      // 只认 4xx（不含 429）：5xx / 限流 / 网络错误是「现在换不出来」，
+      // 不是「凭据不认了」，判死会把一次抖动升级成停号。
+      if (accioRefreshAuthRejected(res.status, body)) {
+        // 文案里带上上游原文：N2 的统一判据要能识别「已被使用」这一族（并在库里
+        // rt 已换新时改判为并发轮换），把细节截掉会让它退化成一律判死。
+        // 原文**必须脱敏**（审查 P2-4）：参考实现 errors.rs::upstream 也做
+        // redact(message) 再截断；只截断不脱敏的话，上游一旦把 token / cookie
+        // 回显进错误文案，就会原样进面板与 lastRefreshError。
+        const detail = redactUpstreamDetail(
+          firstText(body || {}, ["errorMessage", "error_message", "message", "msg"])
+            || firstText(body?.error || {}, ["message", "msg"])
+        );
+        const err = new Error(
+          `Accio refresh_token 已失效（HTTP ${res.status}${detail ? `：${detail}` : ""}），需重新登录`
+        );
+        err.code = "credential_invalid";
+        err.upstreamDetail = detail;
+        throw err;
+      }
+      return null;
+    }
     const data = unwrapData(body) || {};
     const nextAccess = String(data.accessToken || data.access_token || data.token || "").trim();
     if (!nextAccess) return null; // 缺 accessToken 时旧凭证不能被覆盖
@@ -1114,9 +1142,80 @@ export async function refreshAccio({ accessToken, refreshToken: rt, providerId }
       expiresIn: expiresInSeconds(data.expiresAt ?? data.expires_at) ?? 3600,
       ...(cookie ? { metaPatch: { sgcookie: cookie } } : {}),
     };
-  } catch {
+  } catch (err) {
+    if (err?.code === "credential_invalid") throw err;
     return null;
   }
+}
+
+/**
+ * Accio 续期「凭据不认了」的判据（参考 accio/src/errors.rs::kind 逐条对齐）。
+ *
+ * 只认 4xx（429 是限流，不算）里的**认证类**信号：
+ *   · HTTP 401 —— 参考直接归 Auth；
+ *   · 文案命中参考的 12 条提示词：unauthorized / not logged in / not_login /
+ *     invalid token / token expired / invalid_token / invalid_grant /
+ *     invalid refresh token / refresh token has been used /
+ *     refresh_token has been used / refresh token expired / refresh_token expired。
+ * 其余（5xx / 429 / 400 的非认证文案）一律 false，保持瞬时失败。
+ *
+ * ★ `unauthorized` 是审查 P2-4 补上的第 12 条：参考表里有、本仓原先漏了。
+ *   影响 403/400 且文案只写 "Unauthorized" 的响应 —— 漏掉时本仓当成瞬时失败
+ *   每轮重试，而参考判 Auth（该重登）。
+ */
+export function accioRefreshAuthRejected(status, body) {
+  const code = Number(status);
+  if (code === 429) return false;
+  if (code === 401) return true;
+  if (!(code >= 400 && code < 500)) return false;
+  const text = `${firstText(body || {}, ["errorMessage", "error_message", "message", "msg"])} ${
+    firstText(body?.error || {}, ["message", "msg", "code"]) || ""
+  } ${firstText(body || {}, ["errorCode", "error_code", "code"])}`.toLowerCase();
+  return [
+    "unauthorized",
+    "not logged in",
+    "not_login",
+    "invalid token",
+    "token expired",
+    "invalid_token",
+    "invalid_grant",
+    "invalid refresh token",
+    "refresh token has been used",
+    "refresh_token has been used",
+    "refresh token expired",
+    "refresh_token expired",
+  ].some((hint) => text.includes(hint));
+}
+
+/**
+ * 上游错误原文的脱敏（审查 P2-4）。
+ *
+ * 参考实现（accio/src/errors.rs::upstream）在把上游 message 放进错误对象之前
+ * 先 `redact(message)` 再截断；本仓此前只 `slice(0,120)`。这里做三件事：
+ *   ① 去掉形似凭据的 k=v / JSON 键值片段（token / cookie / key / secret / password …）；
+ *   ② 去掉 HTML 标签（错误文案进面板，标签会破坏排版，也可能是注入面）；
+ *   ③ 去掉控制字符并截到 120 字。
+ *
+ * 只作用于**给人看的错误文案**，判据本身仍用原始 body（`accioRefreshAuthRejected`
+ * 在脱敏之前跑），所以脱敏不会影响分类结果。
+ */
+export function redactUpstreamDetail(raw, { max = 120 } = {}) {
+  let text = String(raw == null ? "" : raw);
+  if (!text) return "";
+  // ① 键值形态的凭据：name=value / "name": "value" / name: value
+  text = text.replace(
+    /((?:access[-_]?token|refresh[-_]?token|api[-_]?key|api[-_]?token|token|cookie|key|secret|password|passwd|authorization|bearer)\s*["']?\s*[:=]\s*["']?)[^\s,;"'&}]+/gi,
+    "$1****"
+  );
+  // 裸 Bearer/Basic 头形态
+  text = text.replace(/\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, "$1 ****");
+  // 形似 JWT 的三段串（xxx.yyy.zzz，每段 ≥8 位）
+  text = text.replace(/\b[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, "****");
+  // ② HTML 标签
+  text = text.replace(/<[^>]*>/g, " ");
+  // ③ 控制字符 + 折叠空白 + 截断
+  text = text.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim();
+  return text.slice(0, max);
 }
 
 function expiresInSeconds(value) {

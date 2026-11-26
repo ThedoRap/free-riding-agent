@@ -1,6 +1,6 @@
 import { directFetch, directFetchStrict } from "../net/direct-fetch.js";
 import { getProvider } from "./providers.js";
-import { migrateProviderId, readAccounts } from "./store.js";
+import { keyringKey, migrateProviderId, openOAuth, readAccounts } from "./store.js";
 
 /**
  * X-Refresh-Token 头式刷新（
@@ -184,15 +184,220 @@ export async function refreshToken(providerId, refreshTokenValue, fetchFn = dire
   //
   // 修正：用能唯一标识账号身份的信息参与组键。优先 loginid（密码重登型的天然主键），
   // 兜底用密码密文摘要；两者都没有时退回 provider 维度（此时本来就无从续期）。
+  //
+  // ── 对「每次续期都轮换 rt」的渠道够不够（N1 第 4 条核对）────────
+  // 够。轮换发生在**续期成功之后**：一次调用从拿到 rt 快照到结束，键都是同一个
+  // 值，因此同一账号的并发第二次续期必然命中同一个 in-flight promise（拿到同一
+  // 个结果），不会用同一枚一次性 rt 打两次上游。下次续期时 rt 已换成新值 ——
+  // 那本来就是一个新的「此刻有效的材料」，键换新正是期望行为（旧值已被消费，
+  // 再拿旧值去请求只会得到「已被使用」）。
   const identity = refreshTokenValue
     || (meta?.loginid ? String(meta.loginid) : "")
     || (meta?.accessToken ? `at:${String(meta.accessToken).slice(-24)}` : "")
     || (meta?.encPassword ? String(meta.encPassword).slice(-24) : "");
   const key = `${providerId}:${identity || "__nokey__"}`;
   if (inFlight.has(key)) return inFlight.get(key);
-  const promise = doRefresh(providerId, refreshTokenValue, fetchFn, meta).finally(() => inFlight.delete(key));
+  const promise = (async () => {
+    try {
+      return await doRefresh(providerId, refreshTokenValue, fetchFn, meta);
+    } catch (err) {
+      // ── 一次性 refresh token 的「已被使用」要区分两种成因（N2）────────
+      // ① 凭据真的死了；② 并发轮换 —— A、B 各拿一份 rt 快照，A 先换成功，
+      //    B 再拿旧的来换，上游就回「the refresh token has been used」/
+      //    CodeArts STS5.1806。② 现在会把健康账号判死 6 小时并要求重登。
+      // 处置：命中该文案时先重读库；库里的 rt 与本次用的不同 = ② → 直接采用
+      // 库里的新凭据，不记失败、不判死；相同 = ① → 保持原判。
+      if (err?.code === "credential_invalid") {
+        const adopted = await adoptStoredCredentialAfterOneshotReuse(providerId, refreshTokenValue, meta, err);
+        if (adopted) return adopted;
+      }
+      throw err;
+    }
+  })().finally(() => inFlight.delete(key));
   inFlight.set(key, promise);
   return promise;
+}
+
+/**
+ * 「一次性 refresh token 已被使用」类错误的纯判据（N2）。
+ *
+ * 输入：错误文案 / 上游错误码 / 本次使用的 rt / 库里的 rt。
+ * 输出三类：
+ *   · `other`         —— 不是「已被使用」类错误，调用方的既有判据不动；
+ *   · `adopt-stored`  —— 是「已被使用」类，但库里的 rt 已换成**另一个**值：
+ *                        说明有别的调用方先换成功了（并发轮换），本次应采用库里
+ *                        的新凭据，不记失败、不判死；
+ *   · `invalid`       —— 是「已被使用」类，且库里的 rt 与本次用的相同（或读不到
+ *                        库里的值）→ 凭据确实死了，保持 credential_invalid。
+ *
+ * ── 为什么「读不到库里的值」也算 invalid ──────────────────────
+ * 无账号上下文（手工单刷 / 测试）时无法证明是并发轮换。宁可保持旧判据（会要求
+ * 重登），也不要因为读不到库就把一个可能真的死了的凭据当成好账号反复用。
+ *
+ * ── 认的形态（**必须有 refresh token 语境**）─────────────────
+ *   · 上游专用错误码：`STS5.1806`（CodeArts「这个 rt 已被用过」）；
+ *   · 复用族错误码：`refresh_token_reused` / `token_reused`；
+ *   · 「refresh token（/refresh_token）… has been used / 已被使用」同现。
+ *
+ * ★ 不再用裸的「已被使用」子串（审查 P2-1）：「该邀请码已被使用」
+ *   「API key 已被使用」「兑换码已被使用」这类文案与 rt 复用无关，命中它们会
+ *   把一次真实的凭据失效误判成并发轮换、让账号带着死凭据继续跑。
+ *   同样 `refresh token ... used` 这种「used 前面什么都可以」的宽式也去掉了。
+ */
+export function classifyOneshotRefreshReuse({
+  message = "",
+  code = "",
+  usedRefreshToken = "",
+  storedRefreshToken = "",
+} = {}) {
+  const text = `${String(message || "")} ${String(code || "")}`.toLowerCase();
+  const hasRefreshTokenContext = /refresh[_ ]?token/.test(text);
+  // 「已被使用」的英文语序（复审 P2）：上游实际出现过多种时态/插入副词形态，
+  //   the refresh token has been used
+  //   the refresh token has already been used
+  //   the refresh token was used          ← 过去式
+  //   the refresh token was already used  ← 过去式 + 插入副词（复审点名的漏判处）
+  //   refresh_token already been used
+  // 早先的交替式 `(has been|has already been|was|already been)\s+used` 漏了
+  // `was already used`（was 后面跟的是 already 而不是 used）。这里把「助动词 /
+  // 系动词 + 可选 already / already been」显式列出，避免再靠脑补覆盖语序。
+  // 漏判方向是安全的（走既有判死），但既然点名了就补齐。
+  // **故意不收现在时 `is used`**：「refresh token is used for authentication」这类
+  // 描述性文案不是在说「已被用过」，收进来会把真实凭据失效误判成并发轮换。
+  const saysReused =
+    /(?:has|had|was|were|been)(?:\s+already)?(?:\s+been)?\s+used|already\s+been\s+used|已被使用|已经被使用/.test(text);
+  const reuse =
+    /sts5\.1806/.test(text)
+    || /refresh[_ ]?token[_ ]?reused|token[_ ]?reused/.test(text)
+    || (hasRefreshTokenContext && saysReused);
+  if (!reuse) return "other";
+  const used = String(usedRefreshToken || "");
+  const stored = String(storedRefreshToken || "");
+  if (!used || !stored) return "invalid";
+  return used === stored ? "invalid" : "adopt-stored";
+}
+
+/**
+ * CodeArts 凭据块的实际来源：**oauth.accessToken 载荷优先，其次 meta**。
+ *
+ * 必须与 `gateway/codearts.js::credentialFromMeta` 同一优先序 —— 那才是续期时
+ * 真正被消费的那份一次性 refresh token。写成两份不同的取法会让 N2 的比较对象
+ * 对不上（P0 的成因）。
+ */
+function codeartsCredentialOf({ accessToken = "", codeartsCredential = null } = {}) {
+  const payload = String(accessToken || "");
+  if (payload.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(payload);
+      if (parsed?.v === 1 && parsed.credential) return parsed.credential;
+      if (parsed && typeof parsed === "object" && parsed.accessKeyId) return parsed;
+    } catch {
+      // 落到 meta 回退
+    }
+  }
+  return codeartsCredential || null;
+}
+
+/**
+ * 本次续期**实际发出去**的一次性 refresh token（按渠道）。
+ *
+ * ── 为什么不能一律用形参 refreshTokenValue（P0）───────────────
+ * CodeArts 的 `oauth.refreshToken` 恒为常量 `"codearts-oauth"`（一个句柄占位，
+ * 全仓无写入点），真正的一次性 rt 在**凭据块**里（`meta.codeartsCredential`
+ * 或 `oauth.accessToken` 的 `{v:1,credential}` 载荷）。`refreshCodearts(meta)`
+ * 吃的就是凭据块。所以「本次用了哪枚 rt」必须按渠道取，取法与续期实现一致；
+ * 拿恒量去比对会永远「相同」→ 永远判死（线上 CodeArts STS5.1806 即此）。
+ */
+export function usedRefreshTokenOf(providerId, refreshTokenValue, meta = null) {
+  if (providerId === "codearts") {
+    const cred = codeartsCredentialOf({
+      accessToken: meta?.accessToken || "",
+      codeartsCredential: meta?.codeartsCredential || null,
+    });
+    return String(cred?.refreshToken || "");
+  }
+  return String(refreshTokenValue || "");
+}
+
+/**
+ * 库里**当前**的一次性 refresh token（按渠道），取法与 usedRefreshTokenOf 对称。
+ *
+ * | 渠道 | rt 实际存放位置 |
+ * |---|---|
+ * | codearts | `oauth.accessToken` 的 `{v:1,credential}.refreshToken`，回退 `meta.codeartsCredential.refreshToken` |
+ * | officeace | `oauth.refreshToken`（控制面一次性 rt，成功后轮换） |
+ * | 其余（minimax / xiaohuanxiong / lobsterai / cline / autoclaw / qoder / accio / codex / claude / grok / kimicode / kimiwork / muse / museweb / amazonquick / codebuddy / trae） | `oauth.refreshToken` |
+ * | orcaterm | 用 accessToken 换新（无独立 rt）：`oauth.refreshToken` 为空 → 判 invalid（该渠道不属「一次性复用」场景） |
+ */
+export function storedRefreshTokenOf(providerId, account, oauth) {
+  if (providerId === "codearts") {
+    const cred = codeartsCredentialOf({
+      accessToken: oauth?.accessToken || "",
+      codeartsCredential: account?.meta?.codeartsCredential || null,
+    });
+    return String(cred?.refreshToken || "");
+  }
+  return String(oauth?.refreshToken || "");
+}
+
+/**
+ * 命中「一次性 rt 已被使用」时重读账号库并按判据决定本次结果（N2）。
+ *
+ * 返回 `null` 表示「不是并发轮换」——调用方保持原错误（credential_invalid）。
+ * 返回值是 `sealOAuth` 认的续期结果形状：直接采用库里那份已由别的调用方换成的
+ * 凭据（不消耗任何上游令牌，因此不可能再失败）。
+ *
+ * 只读账号库（`readAccounts` 读的是原子写入的文件，快照一致），不在这里写盘：
+ * 落盘仍由调用方走锁内提交（维护任务 commitAccountPatches / 请求路径
+ * persistAccountPatch），不会把并发写入覆盖掉。
+ */
+async function adoptStoredCredentialAfterOneshotReuse(providerId, usedRefreshToken, meta, err) {
+  const accountId = String(meta?.accountId || "").trim();
+  if (!accountId) return null; // 无账号上下文：拿不到库里的 rt，按 invalid 走
+  if (classifyOneshotRefreshReuse({ message: err?.message, code: err?.upstreamCode }) === "other") {
+    // 已由 catch 门控（只有 credential_invalid 才进来），这里再兜一层防止将来
+    // 有人把判据挪走：非该类错误一律不拦截。
+    return null;
+  }
+  let stored = null;
+  try {
+    const accounts = await readAccounts();
+    stored = accounts.find((a) => a.id === accountId) || null;
+  } catch {
+    return null;
+  }
+  if (!stored) return null;
+  // 库里的凭据是密文：必须解密后才能与本次使用的 rt 比较，也才能回给调用方。
+  let oauth = null;
+  try {
+    oauth = openOAuth(keyringKey(), stored.oauth);
+  } catch {
+    return null;
+  }
+  // 两侧都按渠道取「真正的一次性 rt」：CodeArts 在凭据块里，其余在 oauth.refreshToken。
+  const used = usedRefreshTokenOf(providerId, usedRefreshToken, meta);
+  const storedRt = storedRefreshTokenOf(providerId, stored, oauth);
+  const verdict = classifyOneshotRefreshReuse({
+    message: err?.message,
+    code: err?.upstreamCode,
+    usedRefreshToken: used,
+    storedRefreshToken: storedRt,
+  });
+  if (verdict !== "adopt-stored") return null;
+  // 采用库里的凭据：到期时间继续用库里那个绝对时刻（sealOAuth 认 expiresAt），
+  // 不把一份刚被别人写好的到期时间重置成本地缺省 1 天。
+  return {
+    accessToken: oauth?.accessToken || "",
+    refreshToken: oauth?.refreshToken || usedRefreshToken,
+    ...(stored?.oauth?.expiresAt ? { expiresAt: stored.oauth.expiresAt } : {}),
+    // CodeArts 的凭据块在 meta 里（oauth 载荷只是镜像）：漏了它 oauth 是新的、
+    // meta 还是旧的一次性 rt → 下次续期照旧 STS5.1806（2026-10-27 线上实锤）。
+    ...(providerId === "codearts" && stored?.meta?.codeartsCredential
+      ? { metaPatch: { codeartsCredential: stored.meta.codeartsCredential } }
+      : {}),
+    // 供调用方/测试区分「本次没有真的打上游换到新凭据」
+    adoptedStored: true,
+  };
 }
 
 const REFRESH_VIA_RELAY_HOSTS = new Set([

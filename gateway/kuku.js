@@ -33,12 +33,23 @@ async function healKukuCookiePure(cookieHeader) {
 // 的 healKukuCookie；真实换发要本机官方客户端引擎（genflowengine.dll），
 // 单测不得依赖 DLL，故允许临时替换并还原（与 clearForTest 同一取舍）。
 let healKukuCookieImpl = healKukuCookie;
+// 纯 Node 换发路径同样留测试缝：ensureTokenTriple 先走它（真实实现要打上游
+// 通行证接口），单测不得联网。
+let healKukuCookiePureImpl = healKukuCookiePure;
 
 /** 仅测试用：临时替换换发实现（传空还原），返回还原函数。生产代码不得调用。 */
 export function setHealKukuCookieForTest(impl) {
   healKukuCookieImpl = typeof impl === "function" ? impl : healKukuCookie;
   return () => {
     healKukuCookieImpl = healKukuCookie;
+  };
+}
+
+/** 仅测试用：临时替换「纯 Node 换发」实现（传空还原），返回还原函数。 */
+export function setHealKukuCookiePureForTest(impl) {
+  healKukuCookiePureImpl = typeof impl === "function" ? impl : healKukuCookiePure;
+  return () => {
+    healKukuCookiePureImpl = healKukuCookiePure;
   };
 }
 
@@ -233,6 +244,51 @@ export function effectiveKukuCookie(cookieHeader) {
 }
 
 /**
+ * 自愈结果落库的默认实现：锁内读—改—写，只换凭据不重置到期时间。
+ *
+ * ── 为什么必须落库（审计 F11 / 批 R2 的 N4）────────────────────
+ * 自愈（通行证 STOKEN → genflowpro 业务 STOKEN）原先只写进模块级 Map
+ * `healedByOriginal`：进程重启后 `effectiveKukuCookie` 回落到盘上的旧 Cookie，
+ * 若业务 STOKEN 已轮换而旧值失效，每次请求都要重新换发一次（多余的上游调用 +
+ * 风控面）。唯一落库点此前只在扫码登录收尾，等于「治好了但不记病历」。
+ *
+ * 走 `commitRefreshedCredential` 的锁内读改写（与 MuseWeb 的 Cookie 轮换同一
+ * 做法）：聊天路径手里的是请求开始时的账号快照，按 id 回写才不会把并发写入
+ * （维护任务、额度刷新）覆盖掉。`keepExpiry`：换发只换 STOKEN，账号的 30 天
+ * 估算到期不该被重置。
+ */
+async function defaultPersistHealedKukuCookie(accountId, cookie) {
+  const { commitRefreshedCredential } = await import("../accounts/store.js");
+  return commitRefreshedCredential(accountId, { accessToken: cookie }, { keepExpiry: true });
+}
+
+/**
+ * 把一次自愈结果写回账号（best-effort）。
+ *
+ * 落盘失败只记日志、不影响本次请求：本次用的一定是内存里的新 Cookie，落盘
+ * 只是让**下一次进程启动**也能用上它。把失败抛出去会让一次成功的换发变成
+ * 用户可见的报错，得不偿失。
+ *
+ * @returns {Promise<boolean>} 是否真的写入（无 accountId / 落盘失败 → false）
+ */
+export async function persistHealedKukuCookie(accountId, cookie, { persistFn = defaultPersistHealedKukuCookie } = {}) {
+  const id = String(accountId || "").trim();
+  const value = String(cookie || "").trim();
+  if (!id || !value) return false;
+  try {
+    return Boolean(await persistFn(id, value));
+  } catch (err) {
+    try {
+      const { logWarn } = await import("./logbuf.js");
+      logWarn("oauth", `KukuAI 自愈 Cookie 落盘失败（本次请求仍用新 Cookie）：${err?.message || err}`);
+    } catch {
+      // 日志模块本身不可用时不阻断请求
+    }
+    return false;
+  }
+}
+
+/**
  * 取（必要时刷新）会话三件套 {bdstoken, uinfo, uk}。
  *
  * uk 可能是字符串也可能是数字（上游实测 ：as_str 拿不到数字，回落转成字符串；
@@ -243,7 +299,11 @@ export function effectiveKukuCookie(cookieHeader) {
  * 收到 errno=-6。Cookie 里只要有 PTOKEN，就先经官方客户端引擎
  * （kuku-engine.js）向通行证换发一次再重试；换发失败保持原错误路径。
  */
-export async function ensureTokenTriple(cookieHeader, { force = false } = {}) {
+export async function ensureTokenTriple(cookieHeader, {
+  force = false,
+  accountId = "",
+  persistFn = defaultPersistHealedKukuCookie,
+} = {}) {
   const now = Date.now();
   if (!force) {
     const slot = tripleSlots.get(cookieHeader);
@@ -259,14 +319,17 @@ export async function ensureTokenTriple(cookieHeader, { force = false } = {}) {
   let errno = Number(json?.errno);
   if (errno === -6) {
     // 通行证级 STOKEN 过不了业务校验：尝试换发（纯 Node 签名优先，DLL 兜底）
-    let healed = await healKukuCookiePure(effective);
+    let healed = await healKukuCookiePureImpl(effective);
     if (!healed.exchanged) {
-      healed = await healKukuCookie(effective);
+      healed = await healKukuCookieImpl(effective);
     }
     if (healed.exchanged) {
       const retry = await fetchUserreport(healed.cookie);
       if (retry.res.ok) {
         healedByOriginal.set(cookieHeader, healed.cookie);
+        // 内存 Map 只是同一进程内的缓存：把新 Cookie 写回账号，重启后不用重换
+        // （落盘失败只记日志，本次请求照常使用新 Cookie，见 persistHealedKukuCookie）。
+        if (accountId) persistHealedKukuCookie(accountId, healed.cookie, { persistFn }).catch(() => {});
         res = retry.res;
         json = retry.json;
         errno = Number(json?.errno);
@@ -379,7 +442,7 @@ function randomHex(length) {
  *   JSON Response（非 SSE），与编排层的非流式聚合语义一致。
  * · 纯聊天 → 网页形态三步走（本文件原有路径），上游 SSE 原样透传。
  */
-export async function callKukuChat({ token, bodyBuffer, modelId }) {
+export async function callKukuChat({ token, bodyBuffer, modelId, accountId = "", persistFn }) {
   let body;
   try {
     body = JSON.parse(bodyBuffer.toString("utf8"));
@@ -387,17 +450,17 @@ export async function callKukuChat({ token, bodyBuffer, modelId }) {
     throw new Error("请求体不是合法 JSON");
   }
   const cookie0 = requireCookie(token);
-  const knownIds = await kukuModelIds(cookie0).catch(() => FALLBACK_MODEL_IDS);
+  const knownIds = await kukuModelIds(cookie0, { accountId, persistFn }).catch(() => FALLBACK_MODEL_IDS);
   const model = resolveKukuModel(modelId || body?.model, knownIds);
 
   if (kukuNeedsAgentPath(body)) {
-    return callKukuAgentChat({ cookie: cookie0, body, model });
+    return callKukuAgentChat({ cookie: cookie0, body, model, accountId, persistFn });
   }
-  return callKukuPlainChat({ cookie: cookie0, body, model });
+  return callKukuPlainChat({ cookie: cookie0, body, model, accountId, persistFn });
 }
 
 /** agent 路径：网关内跑完一整轮 connector 桥，聚合为 OpenAI chat.completion。 */
-async function callKukuAgentChat({ cookie: cookie0, body, model }) {
+async function callKukuAgentChat({ cookie: cookie0, body, model, accountId = "", persistFn }) {
   const cookie = effectiveKukuCookie(cookie0);
   const result = await nativeAgentTurn({
     cookieHeader: cookie,
@@ -451,9 +514,9 @@ async function callKukuAgentChat({ cookie: cookie0, body, model }) {
  * 返回 fetch Response（上游 SSE 原样透传给编排层的聚合/转发层；
  * 上游流是普通 `data: {json}` 帧，OpenAI 转换见 kukuSseToOpenAI）。
  */
-async function callKukuPlainChat({ cookie: cookie0, body, model }) {
+async function callKukuPlainChat({ cookie: cookie0, body, model, accountId = "", persistFn }) {
   const prompt = buildKukuPrompt(body?.messages);
-  const triple = await ensureTokenTriple(cookie0);
+  const triple = await ensureTokenTriple(cookie0, { accountId, ...(persistFn ? { persistFn } : {}) });
   // 三件套获取过程中可能已换发业务 STOKEN：后续步骤一律用治愈后的 Cookie
   const cookie = effectiveKukuCookie(cookie0);
   const query = `${WEB_QUERY}${tokenQuery(triple)}`;
@@ -753,9 +816,9 @@ function collectModelNames(value, out) {
  * 实测：路径是 `model/list`（旧路径 `model_list` 已废弃返回 404）；
  * 响应是顶层 `{status, data}` 包络（判据在 status.code，不是 errno）。
  */
-export async function kukuModels(token) {
+export async function kukuModels(token, { accountId = "", persistFn } = {}) {
   const cookie0 = requireCookie(token);
-  const triple = await ensureTokenTriple(cookie0);
+  const triple = await ensureTokenTriple(cookie0, { accountId, ...(persistFn ? { persistFn } : {}) });
   const cookie = effectiveKukuCookie(cookie0);
   const query = `${WEB_QUERY}${tokenQuery(triple)}`;
   const url = `${BASE_URL}/wenchain/genflowpro/model/list?${query}`;
@@ -778,13 +841,13 @@ export async function kukuModels(token) {
 }
 
 /** 当前已知模型 id（远程优先、静态兜底），供 resolveKukuModel 用。 */
-async function kukuModelIds(cookie) {
+async function kukuModelIds(cookie, { accountId = "", persistFn } = {}) {
   const now = Date.now();
   if (remoteCatalog.models && now - remoteCatalog.fetchedAt < CATALOG_TTL_MS) {
     return remoteCatalog.models.map((m) => m.id);
   }
   try {
-    const triple = await ensureTokenTriple(cookie);
+    const triple = await ensureTokenTriple(cookie, { accountId, ...(persistFn ? { persistFn } : {}) });
     const query = `${WEB_QUERY}${tokenQuery(triple)}`;
     const { res, json } = await requestJson(`${BASE_URL}/wenchain/genflowpro/model/list?${query}`, {
       headers: requestHeaders(effectiveKukuCookie(cookie)),
@@ -881,13 +944,15 @@ const DAILY_TASKS = [
  * （best-effort，不阻断签到）。不调 ensureTokenTriple——上游实测 签到前只做
  * with_business_stoken，不取会话三件套。
  */
-export async function kukuCheckin(token) {
+export async function kukuCheckin(token, { accountId = "", persistFn = defaultPersistHealedKukuCookie } = {}) {
   try {
     const cookie0 = requireCookie(token);
     // ⓪ 换发业务 STOKEN（best-effort，镜像 credentials::with_business_stoken）
     const healed = await healKukuCookieImpl(cookie0);
     if (healed?.exchanged && healed.cookie && healed.cookie !== cookie0) {
       healedByOriginal.set(cookie0, healed.cookie);
+      // 与 ensureTokenTriple 的自愈同一落点：新 Cookie 也写回账号（落盘失败只记日志）
+      if (accountId) persistHealedKukuCookie(accountId, healed.cookie, { persistFn }).catch(() => {});
     }
     const cookie = healed?.cookie || cookie0;
     const headers = {

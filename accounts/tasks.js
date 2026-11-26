@@ -712,9 +712,10 @@ export async function doubaoWorkAutoTasksTask(cookie, meta = {}) {
 }
 
 /** KukuAI 每日签到（freepoint 每日任务领取：LOGIN / CHAT，接口幂等）。 */
-export async function kukuCheckinTask(token) {
+export async function kukuCheckinTask(token, { accountId = "" } = {}) {
   const { kukuCheckin } = await import("../gateway/kuku.js");
-  return kukuCheckin(token);
+  // accountId：签到前的 STOKEN 自愈结果要写回账号（否则重启后每次签到都重换）
+  return kukuCheckin(token, { accountId });
 }
 
 /**

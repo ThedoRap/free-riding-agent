@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { directFetch } from "../net/direct-fetch.js";
 import { openAIToAnthropicRequest, fillToolResultContent, stripOrphanToolResults } from "../protocol/anthropic.js";
 import { KIMIWORK_CAPTCHA_ID } from "./kimiwork-captcha.js";
+import { jwtExpSeconds } from "../util/token.js";
 
 /**
  * KimiWork（Kimi 桌面端账号体系）接入。
@@ -57,6 +58,31 @@ function mshPlatform() {
 /** 设备指纹：与桌面 webId 同形态（32 hex）。按手机号派生，保证同账号稳定。 */
 export function kimiworkDeviceId(seed) {
   return createHash("sha256").update(`kimiwork:${String(seed || "")}`).digest("hex").slice(0, 32);
+}
+
+/**
+ * KimiWork access_token 的寿命（秒）。
+ *
+ * ── 为什么不能写死 24 小时（2026-11-26 线上实测）─────────────
+ * 线上 `kimiwork 1196f4` 的 access token 是 **JWT**，`exp − iat` 只有约
+ * 0.3 小时（15~20 分钟）；而库里按 `expiresIn: 24 * 3600` 落盘，面板显示的
+ * 到期时间比真实情况晚 23.8 小时（`stored=-139.4h jwt=-163.2h d=23.8h`）。
+ * 上游确实不给 expires_in 字段（proto 里没有），但**JWT 自带的 exp 就是权威**。
+ *
+ * 口径与 AutoClaw / 小浣熊完全一致：`exp − now − 60`（60 秒余量，避免落库瞬间
+ * 就「已过期」）。解不出数值 exp（不透明串 / proto 字段缺失的老响应）才保留
+ * 24 小时的旧兜底 —— 那时没有任何比常量更好的依据。
+ *
+ * 下限 60 秒：exp 已过或剩余不足 1 分钟时仍要得到一个「马上过期」的正数，
+ * 让 sealOAuth 算出真实的到期时刻，而不是 0 / 负数。
+ *
+ * @param {string} accessToken
+ * @param {{ now?: number, fallbackSeconds?: number }} [options]
+ */
+export function kimiworkTokenLifetimeSeconds(accessToken, { now = Date.now(), fallbackSeconds = 24 * 3600 } = {}) {
+  const jwtExp = jwtExpSeconds(accessToken);
+  if (!jwtExp) return fallbackSeconds;
+  return Math.max(60, jwtExp - Math.floor(now / 1000) - 60);
 }
 
 /**
@@ -289,8 +315,9 @@ export async function kimiworkVerifySms(phone, code, countryCode) {
     provider: "kimiwork",
     accessToken,
     refreshToken: String(login?.refresh_token || login?.refreshToken || "") || null,
-    // access_token 的真实寿命未知（proto 无字段），按桌面 TokenStore 行为取日级。
-    expiresIn: 24 * 3600,
+    // access_token 的真实寿命：JWT 带数值 exp 时按 exp 算（线上实测只有 15~20 分钟），
+    // 解不出才保留日级兜底（见 kimiworkTokenLifetimeSeconds）。
+    expiresIn: kimiworkTokenLifetimeSeconds(accessToken),
     label: `KimiWork ${number.slice(-4)}`,
     meta,
   };
@@ -376,7 +403,7 @@ export async function kimiworkRefresh(refreshTokenValue, meta = {}) {
       return {
         accessToken,
         refreshToken: String(data?.refresh_token || data?.refreshToken || "") || refreshTokenValue,
-        expiresIn: 24 * 3600,
+        expiresIn: kimiworkTokenLifetimeSeconds(accessToken),
       };
     }
   } catch (err) {
@@ -412,7 +439,7 @@ export async function kimiworkRefresh(refreshTokenValue, meta = {}) {
   return {
     accessToken,
     refreshToken: String(data?.refresh_token || data?.refreshToken || "") || refreshTokenValue,
-    expiresIn: 24 * 3600,
+    expiresIn: kimiworkTokenLifetimeSeconds(accessToken),
   };
 }
 
@@ -649,7 +676,7 @@ export async function pollKimiworkQr(flowId) {
       provider: "kimiwork",
       accessToken,
       refreshToken: String(data?.refresh_token || data?.refreshToken || "") || null,
-      expiresIn: 24 * 3600,
+      expiresIn: kimiworkTokenLifetimeSeconds(accessToken),
       label: "KimiWork 扫码",
       meta: accountMeta,
     },

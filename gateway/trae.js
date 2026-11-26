@@ -682,51 +682,144 @@ export async function refreshTrae(refreshTokenValue, providerId = "trae", { auth
   if (!refreshTokenValue) return null;
   // token 交换按区域走：CN api.trae.com.cn / 国际 icube-normal.trae.ai
   const region = traeRegionConfig(providerId);
-  const clientId = String(authClientId || "").trim() || traeFallbackClientId(providerId);
-  try {
-    const { res, body } = await jsonRequest(`${region.oauthHost}${TRAE.exchangePath}`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "application/json",
-        "User-Agent": `Trae/${TRAE.ideVersion}`,
-      },
-      body: JSON.stringify({
-        ClientID: clientId,
-        RefreshToken: refreshTokenValue,
-        ClientSecret: "-",
-        UserID: "",
-      }),
-    });
-    const result = body?.Result || body?.result || {};
-    const accessToken = result.Token || result.token;
-    if (!res.ok || !accessToken) return null;
-    let expiresIn = 86400;
-    if (Number(result.TokenExpireAt) > 0) {
-      const seconds = Number(result.TokenExpireAt) > 1e12
-        ? Math.floor(Number(result.TokenExpireAt) / 1000)
-        : Number(result.TokenExpireAt);
-      expiresIn = Math.max(60, seconds - Math.floor(Date.now() / 1000));
-    } else if (Number(result.TokenExpireDuration) > 0) {
-      expiresIn = Number(result.TokenExpireDuration);
+  const ids = traeClientIdCandidates(providerId, authClientId);
+  // ── 归属不匹配时换 ClientID 再试（审查 P2-6 / 参考 refresh.rs::client_ids）──
+  // 存量账号可能是「在别的 OAuth 应用里 mint 的」：meta.authClientId 没记录时按
+  // 区域回退的那把仍可能不对，上游回 400 10101 "refresh token is not matched to
+  // the client"。参考实现按 [authClientId, 区域主 id, 另一把已知 id] 逐个试，
+  // **只在明确的归属拒绝时**换 id；5xx / 网络错误 / 其它 4xx 一律不重试（一次性
+  // refreshToken 发出后结果未知，重复消费只会把账号彻底废掉）。
+  // 归属拒绝不算「结果未知」—— 上游明确说这枚 rt 不属于这个 ClientID，
+  // 换 id 重试不会消耗它。
+  for (let i = 0; i < ids.length; i++) {
+    const candidate = ids[i];
+    let outcome;
+    try {
+      outcome = await exchangeTraeRefresh(region, candidate, refreshTokenValue);
+    } catch {
+      // 网络错误：不再换 id 重发（参考 ExchangeOutcome::Fatal 同口径）
+      return null;
     }
-    // 上游承认的归属：响应里没有就沿用本次用的那把（参考 refresh.rs 同款）。
-    // 大写 ClientID 优先，小写与下划线形态按参考 first_string 的候选表兜底。
-    const acknowledged = String(
-      result.ClientID || result.clientId || result.client_id || ""
-    ).trim();
-    const nextAuthClientId = acknowledged || clientId;
-    return {
-      accessToken,
-      refreshToken: result.RefreshToken || refreshTokenValue,
-      expiresIn,
-      // 只并这一个键：metaPatch 直接落进账号 meta（applyRefreshResult /
-      // applyRefreshedToken 都认），authClientId 从此与凭据同生共死。
-      metaPatch: { authClientId: nextAuthClientId },
-    };
-  } catch {
-    return null;
+    if (outcome.ok) {
+      const { result, accessToken } = outcome;
+      let expiresIn = 86400;
+      if (Number(result.TokenExpireAt) > 0) {
+        const seconds = Number(result.TokenExpireAt) > 1e12
+          ? Math.floor(Number(result.TokenExpireAt) / 1000)
+          : Number(result.TokenExpireAt);
+        expiresIn = Math.max(60, seconds - Math.floor(Date.now() / 1000));
+      } else if (Number(result.TokenExpireDuration) > 0) {
+        expiresIn = Number(result.TokenExpireDuration);
+      }
+      // 上游承认的归属：响应里没有就沿用本次用的那把（参考 refresh.rs 同款）。
+      // 大写 ClientID 优先，小写与下划线形态按参考 first_string 的候选表兜底。
+      const acknowledged = String(
+        result.ClientID || result.clientId || result.client_id || ""
+      ).trim();
+      const nextAuthClientId = acknowledged || candidate;
+      return {
+        accessToken,
+        refreshToken: result.RefreshToken || refreshTokenValue,
+        expiresIn,
+        // 只并这一个键：metaPatch 直接落进账号 meta（applyRefreshResult /
+        // applyRefreshedToken 都认），authClientId 从此与凭据同生共死。
+        metaPatch: { authClientId: nextAuthClientId },
+      };
+    }
+    // 只有「归属不匹配」才值得换另一把 id 再试
+    if (!outcome.mismatch) return null;
   }
+  // 所有候选 id 都被判归属不匹配：按既有分类返回（null = 续期失败，保留旧 token）
+  return null;
+}
+
+/**
+ * 该账号续期时要依次尝试的 ClientID（参考 trae/src/refresh.rs::client_ids 同序）。
+ *
+ *   ① meta.authClientId（凭据签发时上游回显的那把）—— 有就最优先；
+ *   ② 区域主 id（`traeFallbackClientId`：CN=solo / 国际=IDE）；
+ *   ③ **另一把**已知 id（主 id 是 solo 就给 IDE，反之给 solo）。
+ *
+ * 去重，空值不参与。没有 authClientId 时就是 [区域主 id, 另一把]。
+ */
+export function traeClientIdCandidates(providerId = "trae", authClientId = "") {
+  const primary = traeFallbackClientId(providerId);
+  const other = primary === TRAE.clientId ? TRAE_IDE_CLIENT_ID : TRAE.clientId;
+  const out = [];
+  for (const id of [String(authClientId || "").trim(), primary, other]) {
+    if (id && !out.includes(id)) out.push(id);
+  }
+  return out;
+}
+
+/**
+ * 判定响应是否「refresh token 与 ClientID 归属不匹配」（参考 errors.rs 的 10101 判据）。
+ *
+ * 判据与参考 errors::code / message 一致：错误信封里的 code == 10101（试图从
+ * /error/code、code、Code、ResponseMetadata/Error/Code 等处取，取到整数），
+ * 或 message 里含 "not matched to the client"。**必须同时是 400**：参考只在
+ * `reply.status == 400 && (code == 10101 || message 匹配)` 时换 id。
+ */
+export function traeClientMismatch(status, body) {
+  if (Number(status) !== 400) return false;
+  const code = pickTraeErrorCode(body);
+  if (code === 10101) return true;
+  return String(pickTraeErrorMessage(body) || "").toLowerCase().includes("not matched to the client");
+}
+
+/** 从错误信封里取数字 code（参考 errors.rs::code 的候选顺序）。 */
+function pickTraeErrorCode(body) {
+  const candidates = [
+    body?.error?.code,
+    body?.error?.upstream_code,
+    body?.code,
+    body?.Code,
+    body?.ResponseMetadata?.Error?.Code,
+    body?.ResponseMetadata?.Error?.CodeN,
+    body?.upstreamCode,
+  ];
+  for (const value of candidates) {
+    const n = typeof value === "number" ? value : Number(String(value ?? "").trim());
+    if (Number.isFinite(n) && String(value ?? "").trim() !== "") return n;
+  }
+  return null;
+}
+
+/** 从错误信封里取 message（参考 errors.rs::message 的候选顺序）。 */
+function pickTraeErrorMessage(body) {
+  const candidates = [
+    body?.error?.message,
+    body?.message,
+    body?.msg,
+    body?.Message,
+    body?.ResponseMetadata?.Error?.Message,
+  ];
+  for (const value of candidates) {
+    if (typeof value === "string" && value.trim()) return value;
+  }
+  return "";
+}
+
+/** 单次 ExchangeToken 调用。返回 {ok,result,accessToken} / {mismatch} / {} 表示普通失败。 */
+async function exchangeTraeRefresh(region, clientId, refreshTokenValue) {
+  const { res, body } = await jsonRequest(`${region.oauthHost}${TRAE.exchangePath}`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+      "User-Agent": `Trae/${TRAE.ideVersion}`,
+    },
+    body: JSON.stringify({
+      ClientID: clientId,
+      RefreshToken: refreshTokenValue,
+      ClientSecret: "-",
+      UserID: "",
+    }),
+  });
+  const result = body?.Result || body?.result || {};
+  const accessToken = result.Token || result.token;
+  if (res.ok && accessToken) return { ok: true, result, accessToken };
+  return { ok: false, mismatch: traeClientMismatch(res.status, body) };
 }
 
 export async function traeUserInfo(token, providerId = "trae") {

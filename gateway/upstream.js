@@ -918,7 +918,9 @@ async function callSpecialProvider({ provider, token, refreshToken, account, bod
     // agent 路径（带 tools/历史 tool_calls）在 kuku.js 内部已聚合为
     // chat.completion JSON（connector 桥无法流式——tool_calls 要收齐才交回），
     // content-type application/json 时原样返回即可。
-    const res = await callKukuChat({ token, bodyBuffer, modelId });
+    // accountId：STOKEN 自愈成功后把新 Cookie 写回该账号（重启后不必重换，
+    // 审计 F11 / 批 R2 的 N4）。persist 由 callSpecialProvider 的调用方给出。
+    const res = await callKukuChat({ token, bodyBuffer, modelId, accountId: account.id });
     const contentType = String(res.headers.get("content-type") || "");
     if (contentType.includes("application/json")) return res;
     if (!res.ok) return res;
