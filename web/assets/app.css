@@ -4535,3 +4535,23 @@ html[data-theme="light"] .native-login-notices p { color: #b91c1c; }
 
 /* L6：DuMate 粘贴 Cookie 的输入区 */
 [data-dumate-cookie-slot] { display: flex; flex-direction: column; gap: var(--space-2); }
+
+/* ═══════════════════════════════════════════════════════════════════
+   登录体验批 W —— DuMate 卡接入「网页内登录（远程浏览器）」
+   ═══════════════════════════════════════════════════════════════════
+   只新增规则，不改上面任何已有规则（页面美化批在并行改这个文件）。
+   只有三条选择器，且都用 data-* 锚定，不会被别的卡的样式波及。 */
+
+/* 能力不可用时那行原因（12px 灰字，任务书 W1-2 的要求）。
+   .muted.tiny 已经给出字号与颜色，这里只补「与标签页分开一点 + 不抢行」：
+   它紧跟在 mode-strip 下面，默认 margin 会让它贴着标签页。 */
+[data-remote-reason] { margin: 0 0 var(--space-1); }
+
+/* 面板打开中：卡片底部「登录进行中…」与「取消」并排，说明靠左、按钮靠右。
+   footer 默认 justify-content: flex-end（.card__foot--auth），
+   这里把说明文字推出去，避免它与取消按钮挤在右边。 */
+[data-remote-busy] { margin-right: auto; }
+
+/* 网页内登录那一页的说明是普通段落（不是 hint-box），
+   与其他页的 .muted.tiny 保持同样的行距节奏，不额外加下边距。 */
+.card--auth [data-dumate-mode="web"] .card__body > p { margin: 0; }

@@ -37,6 +37,10 @@ import { FLOW_STEPS } from "../flows/state.js";
 // （只取正文串，组件外壳仍由本文件的 loginCardShell 统一）。
 import { baiduQrBody } from "../components/baidu-qr.js";
 import { baiduSmsBody } from "../components/baidu-sms.js";
+// 登录体验批 W：DuMate 卡的「网页内登录」——能力判定 / 标签页 / 原因文案都来自这里
+// （纯函数，卡片渲染只读缓存，不发请求）。
+import { remoteReadinessOf } from "./remote-readiness.js";
+import { remoteReasonOf, remoteTabsOf, remoteEntryMode, remoteStatusOf } from "./dumate-remote.js";
 
 /** 「浏览器登录 + 粘贴」三步（LobsterAI 粘回调链接 / Capy 粘 cookie 共用）。
  *  ★ 从 FLOW_STEPS 取而不是在这里再写一份字面量：步骤文案是状态机的一部分，
@@ -577,52 +581,139 @@ function buildBaiduLogin({ provider, flow = {} }) {
 }
 
 /**
- * ㉓ dumate：服务器上的受控浏览器窗口（登录修复批 L6）
+ * ㉓ dumate：**网页内登录（远程浏览器）**为主路径（登录体验批 W，承接 L6）
  *
- * ── 修的线上缺陷
- *   点「浏览器登录」→ 卡上只剩一句「登录窗口已在服务器上打开。请用 SSH 隧道 +
- *   VNC…」，**没有任何取消 / 关闭按钮**：服务器上的浏览器要等 5 分钟超时才退出；
- *   没有 SSH + VNC 的用户连窗口都看不见，这条登录方式对他们等于不可用。
+ * ── L6 之后仍然错在哪（本批修的）
+ *   L6 把「服务器浏览器 + 粘贴 Cookie」做成两个标签页、并如实写了「大多数情况请
+ *   改用粘贴 Cookie」。但「服务器浏览器」这条路要有 SSH 隧道 + VNC 才能看、才能点
+ *   —— 面板用户里绝大多数没有；而「粘贴 Cookie」要求用户自己从浏览器里抠 Cookie。
+ *   仓库里其实**早就有**一套完整的网页内登录（components/remote-login.js +
+ *   gateway/remote-login.js 的 scanPanelScript：浏览器跑在服务器上，登录页被扫描成
+ *   结构化表单投影回面板），只是没有任何登录卡调用它。
  *
- * ── 现在
- *   · 发起后给一个明确的「关闭服务器上的登录窗口」（data-act="dumate-cancel"），
- *     点在服务端关掉浏览器 context + 清理临时 profile，然后卡片复位；
- *   · 文案如实：窗口开在服务器上、需要 SSH 隧道 + VNC，大多数情况请改用
- *     「粘贴 Cookie」；并把入口放在显眼位置（同卡内的切换）。
+ * ── 现在的三页（只有当服务器**真的能用**网页内登录时才有第一页）
+ *   ① 网页内登录 —— 主按钮「开始登录」→ 打开远程面板（data-act="remote-login-start"）；
+ *      面板开着时这一页变成「登录进行中…」+ 取消（防开出第二个会话）
+ *   ② 粘贴 Cookie —— 原样保留（服务器上永远可用的一条路）
+ *   ③ 高级方式（服务器浏览器）—— L6 那套内容与「关闭服务器上的登录窗口」原样搬进来
+ *
+ * ── 能力不可用时
+ *   不渲染第一页、默认选中「粘贴 Cookie」，并在卡里写一行 12px 灰字说明原因
+ *   （文案与判定在 ui/dumate-remote.js 里，测试直接断言那一份）。
  */
 function buildDumate({ provider, flow = {} }) {
   const name = displayName(provider);
+  /**
+   * 能力：卡片是同步纯函数，所以这里**只读缓存**（ui/remote-readiness.js）。
+   * 真正的请求由接入层在卡片打开时踢一次（wire 的 primeRemoteReadiness）；
+   * flow.remoteReadiness 是显式覆盖（护栏 / 测试用它逐种状态渲染）。
+   *
+   * ★ 三态而不是两态（审查 P1）：
+   *   "pending"     —— 还没查到 → 第一页渲染成**待定态**（主按钮禁用），用户不会被
+   *                    在查询途中从一页掀到另一页；结果到手只做「同页启用」。
+   *   "ready"       —— 可用 → 正常的「开始登录」。
+   *   "unavailable" —— 确定不可用 → 撤掉第一页、默认粘贴 Cookie、写原因。
+   */
+  const readiness = flow.remoteReadiness === undefined ? remoteReadinessOf() : flow.remoteReadiness;
+  const status = remoteStatusOf(readiness);
+  const available = status === "ready";
+  const mode = remoteEntryMode(flow, readiness);
+  const reason = remoteReasonOf(readiness);
+  // 「服务器上的旧登录窗口正开着」只属于第三页（高级方式）
   const pending = flow.status === "pending" || flow.serverWindow === true;
-  const mode = flow.mode === "cookie" ? "cookie" : "browser";
-  return loginCardShell({
-    title: `${name} · 登录`,
-    desc: "窗口开在服务器上：需要 SSH 隧道 + VNC 才能操作。大多数情况请用「粘贴 Cookie」",
-    kind: "login",
-    attrs: `data-provider="${esc(provider)}" data-dumate-mode="${esc(mode)}"`,
-    body: `<div class="mode-strip" role="tablist" aria-label="选择登录方式">
-      ${[["browser", "服务器浏览器"], ["cookie", "粘贴 Cookie"]].map(([id, label]) => `<button type="button"
+  const remoteOpen = flow.remoteOpen === true;
+
+  const tabs = `<div class="mode-strip" role="tablist" aria-label="选择登录方式">
+      ${remoteTabsOf(readiness).map(([id, label]) => `<button type="button"
         class="chip${id === mode ? " is-on" : ""}" role="tab" aria-selected="${id === mode ? "true" : "false"}"
         data-act="login-mode" data-mode="${esc(id)}">${esc(label)}</button>`).join("")}
     </div>
-    ${mode === "cookie"
-      ? `<p class="muted tiny">在本机浏览器登录 dumate.baidu.com 后，F12 → Network → 任一请求 → Request Headers，复制含 <code>BDUSS</code> 与 <code>bce-long-term-sessionid</code> 的整段 Cookie，粘到下方输入框并点「导入」。这是服务器部署下最省事的入池方式。</p>
+    ${status === "unavailable" && reason ? `<p class="muted tiny" data-remote-reason>${esc(reason)}</p>` : ""}`;
+
+  /**
+   * 第一页（网页内登录）。三种形态：
+   *   进行中 → 「登录进行中…」
+   *   待定   → 「正在确认服务器是否支持…」（按钮禁用，见 actions）
+   *   可用   → 正常说明
+   */
+  let webPane;
+  if (remoteOpen) {
+    webPane = `<p class="status-line status-line--pending" data-remote-status>登录进行中…（登录面板已打开，完成后账号会自动入池）</p>
+       <p class="muted tiny">要重新开始请先点下方「取消」——同一时刻只允许一个登录会话。</p>`;
+  } else if (status === "pending") {
+    webPane = `<p class="muted tiny" data-remote-checking>正在确认服务器是否支持网页内登录…（不阻塞：也可以直接用「粘贴 Cookie」）</p>`;
+  } else {
+    webPane = `<p class="muted tiny">登录窗口在服务器上打开，你直接在这个面板里扫码 / 操作（面板会把登录页扫成本地表单；遇到滑块或图形验证码可以切到完整浏览器画面自己点），不需要 SSH 隧道或 VNC。</p>`;
+  }
+
+  const cookiePane = `<p class="muted tiny">在本机浏览器登录 dumate.baidu.com 后，F12 → Network → 任一请求 → Request Headers，复制含 <code>BDUSS</code> 与 <code>bce-long-term-sessionid</code> 的整段 Cookie，粘到下方输入框并点「导入」。这是服务器部署下最省事的入池方式。</p>
         <div class="auth-slot" data-dumate-cookie-slot>
           <textarea class="textarea" id="dumate-cookie-${esc(provider)}" data-import-field="accessToken" rows="3" placeholder="BDUSS=…; bce-long-term-sessionid=…; （整段 Cookie）"></textarea>
-        </div>`
-      : `${pending
-        ? `<p class="status-line status-line--pending" data-dumate-status>登录窗口已在服务器上打开。请用 SSH 隧道 + VNC 查看并操作（ssh -L 5901:127.0.0.1:5901 root@服务器）；完成后会自动入池。</p>`
-        : `<p class="muted tiny">点下方「在服务器上打开登录窗口」后，需要在服务器上有一个可见的浏览器窗口（SSH 隧道 + VNC）。</p>`}
+        </div>`;
+
+  // ★ 第三页就是 L6 的整块内容，逐字搬过来（文案不变）
+  const advancedPane = `${pending
+    ? `<p class="status-line status-line--pending" data-dumate-status>登录窗口已在服务器上打开。请用 SSH 隧道 + VNC 查看并操作（ssh -L 5901:127.0.0.1:5901 root@服务器）；完成后会自动入池。</p>`
+    : `<p class="muted tiny">点下方「在服务器上打开登录窗口」后，需要在服务器上有一个可见的浏览器窗口（SSH 隧道 + VNC）。</p>`}
         ${hintBox({ lines: [
           "窗口开在服务器上：没有 SSH 隧道 + VNC 就看不见、也操作不了",
           "大多数情况请点上方「粘贴 Cookie」，那条路不需要服务器有图形界面",
           "关掉窗口用卡底的「关闭服务器上的登录窗口」（否则要等 5 分钟超时）",
-        ]})}`}
+        ]})}`;
+
+  const pane = mode === "web" ? webPane : mode === "advanced" ? advancedPane : cookiePane;
+
+  let actions;
+  /**
+   * 「登录进行中…」+ 取消（面板开着时）。
+   *
+   * ★ 不只挂在 web 页上：面板盖住卡片时用户点不到标签页，但只要状态与界面不同步
+   *   （例如重新打开卡片、卡片被重绘到另一页），就必须仍然有一个「取消」入口 ——
+   *   否则唯一能停掉服务器会话的东西消失了，用户只能等 TTL。
+   */
+  const busyBlock = remoteOpen
+    ? `<span class="muted tiny" data-remote-busy>登录进行中…</span>${ghostBtn("取消", "remote-login-cancel", `data-provider="${provider}"`)}`
+    : "";
+  if (mode === "web") {
+    if (remoteOpen) {
+      // 面板开着时这一页**只有**取消：不给第二个「开始登录」，服务端同一时刻只允许一个会话
+      actions = busyBlock;
+    } else if (status === "pending") {
+      // 待定态：主按钮在但禁用（用户看得见路、点不动），查询到手后同页启用
+      actions = `<button type="button" class="btn btn--lg btn--primary auth-action" data-act="remote-login-start" data-provider="${provider}" disabled aria-busy="true">正在确认…</button>`;
+    } else {
+      actions = primaryBtn("开始登录", "remote-login-start", `data-provider="${provider}"`);
+    }
+  } else if (mode === "advanced") {
+    /**
+     * ★ 面板开着时不再给「在服务器上打开登录窗口」（审查 P2-3）：
+     *   两条开窗路径并存，用户能在面板开着时又去开服务器浏览器窗口 → 两个会话。
+     *   这一页保留「关闭服务器上的登录窗口」（那是 L6 原有的关闭路径，与面板无关）
+     *   和「取消」。
+     */
+    const main = pending
+      ? ghostBtn("关闭服务器上的登录窗口", "dumate-cancel", `data-provider="${provider}"`)
+      : (remoteOpen
+        ? ""
+        : primaryBtn("在服务器上打开登录窗口", "login-start", `data-provider="${provider}"`));
+    actions = main + busyBlock;
+  } else {
+    actions = primaryBtn("导入 Cookie", "import-submit", `data-provider="${provider}" data-import-provider="${provider}"`) + busyBlock;
+  }
+
+  return loginCardShell({
+    title: `${name} · 登录`,
+    desc: available
+      ? "登录窗口开在服务器上，直接在面板里扫码 / 操作即可，不需要 SSH 隧道"
+      : status === "pending"
+        ? "登录窗口开在服务器上；正在确认服务器是否支持网页内登录"
+        : "窗口开在服务器上：需要 SSH 隧道 + VNC 才能操作。大多数情况请用「粘贴 Cookie」",
+    kind: "login",
+    attrs: `data-provider="${esc(provider)}" data-dumate-mode="${esc(mode)}"`,
+    body: `${tabs}
+      ${pane}
     `,
-    actions: mode === "cookie"
-      ? `${primaryBtn("导入 Cookie", "import-submit", `data-provider="${provider}" data-import-provider="${provider}"`)}`
-      : `${pending
-        ? ghostBtn("关闭服务器上的登录窗口", "dumate-cancel", `data-provider="${provider}"`)
-        : primaryBtn("在服务器上打开登录窗口", "login-start", `data-provider="${provider}"`)}`,
+    actions,
   });
 }
 
