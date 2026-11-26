@@ -1,6 +1,8 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { directFetch } from "../net/direct-fetch.js";
 import { markQuotaExhausted } from "./quota-marker.js";
+import { loginExchangeErrorText } from "./login-error-text.js";
+import { logWarn } from "./logbuf.js";
 
 /**
  * Accio（阿里 WorkBuddy 系 / phoenix 网关）上游适配器。
@@ -1337,7 +1339,7 @@ export async function exchangeAccioCode(state, code) {
   if (!pending) throw new Error("这次登录已取消或已过期，请重新发起");
   pendingLogins.delete(state);
   const region = regionOf(pending.providerId);
-  const { res, body } = await requestJson(`${GATEWAY_BASE}${OAUTH_TOKEN_PATH}`, {
+  const { res, body, text } = await requestJson(`${GATEWAY_BASE}${OAUTH_TOKEN_PATH}`, {
     method: "POST",
     headers: apiHeaders(region),
     body: JSON.stringify({
@@ -1350,7 +1352,15 @@ export async function exchangeAccioCode(state, code) {
   if (!res.ok) throw new Error(body?.message || `HTTP ${res.status}`);
   const data = unwrapData(body) || {};
   const accessToken = String(data.accessToken || data.access_token || data.token || "").trim();
-  if (!accessToken) throw new Error("Accio 换码响应缺少 accessToken");
+  // ★ 登录修复批 L7：不再把「换码响应缺少 accessToken」这种内部术语甩给用户。
+  //   假回调实测就是走到这里（上游 200 但没有 token），对用户唯一有意义的结论是
+  //   「授权码无效或已过期，请重新授权」。原始响应保留在日志里便于排查。
+  if (!accessToken) {
+    logWarn("login", `Accio 换码响应缺少 accessToken（原始响应：${String(text || "").slice(0, 400)}）`);
+    const err = new Error(loginExchangeErrorText("accio", "换码响应缺少 accessToken"));
+    err.code = "login_code_invalid";
+    throw err;
+  }
   const refreshTokenValue = String(data.refreshToken || data.refresh_token || "");
   // 上游给了合法设备标识就直接用（与参考 ensure_device 的「已有合法值保留」同一取向）；
   // 非法值丢弃，交给入库路径按新账号口径生成

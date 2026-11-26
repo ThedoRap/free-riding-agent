@@ -44,6 +44,7 @@ import { esc, copyText, safeOpenUrl } from "../dom.js";
 import { toast } from "../toast.js";
 import { icon } from "../icons.js";
 import { statusPill, mockBadge } from "../components/status-pill.js";
+import { summarizeRelayHealth } from "../components/relay-health.js";
 import { renderDeployModal, renderDeploySteps, renderDeployOutcome } from "../components/deploy-progress.js";
 import { confirmModal, openModal, closeModal } from "../components/modal.js";
 import { platformLogo, platformMeta, platformTag, emptyState, flagField } from "../ui.js";
@@ -350,9 +351,13 @@ function view() {
     </div>`;
   }
   const relays = state.relays || [];
-  const enabledN = relays.filter((r) => r.enabled !== false).length;
-  const okN = relays.filter((r) => r.lastTest?.ok).length;
-  const badN = relays.filter((r) => r.lastTest && !r.lastTest.ok).length;
+  // 汇总口径抽到 components/relay-health.js（唯一实现，且可被行为测试覆盖）：
+  // 只统计 lastTest 存在且 status 是已知三态的记录 —— 旧记录缺 status 时
+  // 把它算进「失败」会让数字与实际三态对不上（审查 P2-6）。
+  const summary = summarizeRelayHealth(relays);
+  const enabledN = summary.enabled;
+  const okN = summary.ok;
+  const badN = summary.bad;
   const ipTotal = relays.reduce((n, r) => n + (Array.isArray(r.ips) ? r.ips.length : 0), 0);
 
   const cell = (label, value, sub, tone = "") => `<div class="strip__cell" data-strip-label="${esc(label)}">
@@ -384,7 +389,7 @@ function view() {
   <div class="strip">
     ${cell("中继", String(relays.length), "出网通道", "is-primary")}
     ${cell("启用", String(enabledN), `已停用 ${relays.length - enabledN}`, "strip__value--secondary")}
-    ${cell("连通", String(okN), badN ? `${badN} 个失败` : (relays.some((r) => r.lastTest) ? "全部正常" : "未测试"), badN ? "strip__value--secondary is-warn" : "strip__value--secondary")}
+    ${cell("连通", String(okN), badN ? `${badN} 个失败` : (summary.tested ? "全部正常" : "未测试"), badN ? "strip__value--secondary is-warn" : "strip__value--secondary")}
     ${cell("出口 IP", String(ipTotal), "VPS 池合计", "strip__value--secondary")}
   </div>
 

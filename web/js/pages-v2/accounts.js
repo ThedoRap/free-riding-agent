@@ -43,7 +43,8 @@ import { channelLogo } from "../channel-logos.js";
 import { groupQuotaRows } from "../quota-group.js";
 import { quotaRemainPercent, fmtCredit, emptyState, flagField, requiredMark } from "../ui.js";
 import { loginStateOf } from "../accounts/login-actions.js";
-import { setLoginRelayOptions } from "../components/login-ui.js";
+import { setLoginRelayOptions, setLoginRelays } from "../components/login-ui.js";
+import { relayOptionsHtml as relayOptionsHtmlFrom } from "../components/relay-health.js";
 import { confirmModal, openModal } from "../components/modal.js";
 import { openCatalog, openAuthModalFor } from "../ui/auth-modal-wire.js";
 
@@ -128,19 +129,23 @@ function quotaForAccount(a, s) {
  */
 function relayOptionsHtml(selected = null) {
   const relays = (state.relays || []).filter((r) => r.enabled && !r.mock);
-  return [
-    `<option value="">全局中继 / 直连</option>`,
-    ...relays.map((r) => `<option value="${esc(r.id)}"${selected === r.id ? " selected" : ""}>${esc(r.name)}（${esc(r.type || "")}）</option>`),
-  ].join("");
+  // ★ 登录修复批 L3：选项里带可见标记（「（不通）」/「（未检测）」），
+  //   用户选之前就知道这条中继近期能不能用。不删除不可用的（可手动试）。
+  return relayOptionsHtmlFrom(relays, selected);
 }
 
 /**
  * 把中继选项推给 login-ui（登录卡渲染时读）。
  * 必须在每次「登录卡可能被打开」之前调用：页面首次渲染、以及每次 load() 之后
  * （中继可能刚被增删改）。
+ *
+ * ★ 登录修复批 L1：同时注入中继记录（不是只有 option 文本）——卡片打开时
+ *   要判「有没有新鲜健康的中继」来决定是否替需要出海的渠道自动选中一条。
  */
 function syncRelayOptions(selected = null) {
+  const relays = state.relays || [];
   setLoginRelayOptions(relayOptionsHtml(selected));
+  setLoginRelays(relays);
 }
 
 /**

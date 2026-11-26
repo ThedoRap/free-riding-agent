@@ -200,13 +200,17 @@ const REFRESH_VIA_RELAY_HOSTS = new Set([
   "auth.meta.com",      // Muse：同上
   "auth.kimi.com",      // Kimi 设备码
   "auth.openai.com",    // Codex SIWC
+  "oauth2.googleapis.com", // Antigravity：服务器直连 oauth2.googleapis.com 被墙（登录修复批 L2）
 ]);
 
 /**
  * 判断某个续期端点是否允许经中继。
  * 只有显式列入 REFRESH_VIA_RELAY_HOSTS 的 host 才返回 true。
+ *
+ * ★ 导出只为可测（行为测试直接断言 mayRelayRefresh(
+ *   "https://oauth2.googleapis.com/token") === true）。判定逻辑本身不外扩。
  */
-function mayRelayRefresh(rawUrl) {
+export function mayRelayRefresh(rawUrl) {
   try {
     return REFRESH_VIA_RELAY_HOSTS.has(new URL(rawUrl).hostname.toLowerCase());
   } catch {
@@ -393,8 +397,11 @@ async function doRefresh(providerId, refreshTokenValue, fetchFn, meta = null) {
     // Google OAuth 标准刷新：client_id/secret + refresh_token 换新 token。
     // 此前 gateway/antigravity.js 里已有 refreshAntigravity，但没接进本表，
     // 等于「有实现、永远不被调用」——token 一过期就只能重登。
+    // ★ 通道显式传 D（登录修复批 L2）：D 是按域白名单的 fetcher ——
+    //   oauth2.googleapis.com 在 REFRESH_VIA_RELAY_HOSTS 里，账号绑了中继才出海，
+    //   否则仍是严格直连（D === directFetchStrict）。
     const { refreshAntigravity } = await import("../gateway/antigravity.js");
-    return refreshAntigravity(refreshTokenValue);
+    return refreshAntigravity(refreshTokenValue, D);
   }
   if (providerId === "orcaterm") {
     // 特殊：上游按 **旧 accessToken** 换新 token，没有独立 refresh_token。

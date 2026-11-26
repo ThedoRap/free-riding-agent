@@ -298,8 +298,11 @@ const EXPECTED_KIND = {
   trae: "platform",
   "trae-intl": "platform",
   catpaw: "platform",
-  dumate: "platform",
-  kuku: "platform",
+  // ★ 登录修复批 L6：dumate 改用专用卡（服务器浏览器 + 粘贴 Cookie 切换 + 关闭窗口）
+  dumate: "dumate",
+  // ★ 登录修复批 L4：kuku 改用百度扫码卡（扫码 + 短信两个标签页）。
+  //   原先走 platform 卡，卡上没有 data-baidu-* 槽位 → 点了生成二维码也画不出来。
+  kuku: "baidu",
   // museweb：cardKindOf 返回 platform，但 loginCardFor 有**显式分支**把它渲染成
   // 邮箱 OTP 卡（#museweb-email / #museweb-code）。所以这里按 cardKindOf 的真实值断言，
   // 另外用内容断言确认它确实是 OTP 卡（见下方 ①b）。
@@ -406,6 +409,11 @@ function stripHiddenBlocks(html) {
 const STATE_DRIVEN_TAB_PROVIDERS = new Map([
   ["kimiwork", "setKimiworkMode"],
   ["loomy", "setLoomyMode"],
+  // ★ 登录修复批 L4：kuku 的「扫码 / 短信」也是按 mode 只渲染一块 pane，
+  //   点 tab = setKukuMode 落状态 + 整卡重渲染（与 kimiwork 同形）。
+  ["kuku", "setKukuMode"],
+  // ★ 登录修复批 L6：dumate 的「服务器浏览器 / 粘贴 Cookie」两模式也是状态驱动型
+  ["dumate", "patchLoginState"],
 ]);
 
 // ════════════════════════════════════════════════════════════

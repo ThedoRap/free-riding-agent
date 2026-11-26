@@ -503,10 +503,40 @@ function subscribeOauthFlow(provider, flowId) {
 // ════════════════════════════════════════════════════════════
 // B 类：独立组件型（组件已存在，只缺调用）
 // ════════════════════════════════════════════════════════════
-/** kuku / dumate 走百度扫码（旧 data-baidu-start → startBaiduQr） */
-export async function startBaiduLogin(provider, onSuccess) {
-  const mod = await import("../components/baidu-qr.js");
-  await mod.startBaiduQr(provider, () => { onSuccess?.(); onRefresh?.(); });
+/** kuku 走百度扫码（旧 data-baidu-start → startBaiduQr）
+ *
+ * ★ 登录修复批 L4：扫码卡改由 auth-builders 的 buildBaiduLogin 渲染（两个标签页）。
+ *   组件仍然自己画二维码到卡内槽位，同时把「有没有图 / 倒计时 / 状态」镜像进
+ *   登录状态（onUpdate）——否则卡片一旦因任何原因重渲染（切 tab、轮询状态推送），
+ *   二维码图就得靠组件再 repaint 一次才回来，中间会闪一帧空框。
+ *
+ * ★ 登录修复批 L6：**dumate 不再走这里**。它的卡改成「服务器浏览器 + 粘贴
+ *   Cookie」两形态（auth-builders.js::buildDumate），扫码入口已不存在；
+ *   本函数的 provider 参数仍保持通用（组件本身支持多 provider），
+ *   但不要再把 dumate 接回扫码。
+ */
+export async function startBaiduLogin(provider, onSuccess, deps = {}) {
+  // deps.mod 仅测试注入（默认就是真实的 baidu-qr 组件）：让「点 login-start 是否
+  // 真的把 provider 交给扫码组件」成为可断言的行为，而不是读 wire 源码（审查 P2-5）。
+  const mod = deps.mod || (await import("../components/baidu-qr.js"));
+  const mirror = (patch) => {
+    logins.set(provider, { ...(logins.get(provider) || {}), ...patch });
+    onStateChange?.(provider, logins.get(provider));
+  };
+  mirror({ status: "pending", message: "正在生成二维码…" });
+  await mod.startBaiduQr(provider, () => { onSuccess?.(); onRefresh?.(); }, {
+    ...(deps.startOptions || {}),
+    onUpdate: (state) => {
+      mirror({
+        qrActive: state.active,
+        qrHasImage: state.hasImage,
+        qrExpiresAt: state.expiresAt,
+        status: state.active ? "pending" : "",
+        message: state.message || "",
+        tone: state.tone === "warn" ? "danger" : null,
+      });
+    },
+  });
   return { ok: true };
 }
 
@@ -706,6 +736,21 @@ export function setKimiworkMode(provider = "kimiwork", mode = "qr") {
     // 有未过期的 qr 流程就恢复轮询，否则用户看到二维码但状态不再推进
     if (current.flowId && current.qrUrl) pollLogin(provider, current.flowId);
   }
+  onStateChange?.(provider, logins.get(provider));
+}
+
+/**
+ * kuku 的两模式（扫码 / 短信）切换（登录修复批 L4）。
+ *
+ * 与 setKimiworkMode 同一套语义：把 mode 落进登录状态 → 整卡按新 mode 重渲染。
+ * 与 kimiwork 不同的是，kuku 的扫码流程归 baidu-qr.js 自己的 flows Map 管，
+ * 所以这里**不碰它的定时器** —— 切到短信只是换一张 pane，回来时扫码流程还在。
+ */
+export function setKukuMode(provider = "kuku", mode = "qr") {
+  const next = mode === "sms" ? "sms" : "qr";
+  const current = logins.get(provider) || {};
+  if (current.mode === next) return;
+  logins.set(provider, { ...current, mode: next });
   onStateChange?.(provider, logins.get(provider));
 }
 
@@ -999,7 +1044,9 @@ export async function startProviderLogin(provider) {
         : {}),
       serverWindow: provider === "dumate",
       message: provider === "dumate"
-        ? "登录窗口已在服务器上打开。请用 SSH 隧道 + VNC 查看并操作（ssh -L 5901:127.0.0.1:5901 root@服务器），或改用「粘贴 Cookie」"
+        // ★ 登录修复批 L6：文案如实 —— 窗口在服务器上，没有 SSH+VNC 看不见；
+        //   并明确指向「粘贴 Cookie」。卡上还有「关闭服务器上的登录窗口」。
+        ? "登录窗口已在服务器上打开，需要 SSH 隧道 + VNC 才能操作；大多数情况请改用「粘贴 Cookie」导入。完成后会自动入池，也可点「关闭服务器上的登录窗口」结束。"
         : provider === "xiaohuanxiong"
           ? data.autoCallback
             ? "等待浏览器自动回调…"
@@ -1254,4 +1301,45 @@ export function stopProviderLogin(provider) {
 /** 该 provider 是否由本模块负责（供 acceptance 脚本查「登录可用」） */
 export function handlesProvider(provider) {
   return Boolean(START_ENDPOINTS[provider]);
+}
+
+/**
+ * 关闭「服务器上的登录窗口」（登录修复批 L6）。
+ *
+ * ── 为什么需要
+ *   DuMate 的「浏览器登录」把受控浏览器开在**服务器**上（Playwright）。
+ *   此前卡片发起后只留一句「请用 SSH 隧道 + VNC…」，没有任何取消入口 ——
+ *   服务器上的窗口要等 5 分钟超时才退出，没有 VNC 的用户连看都看不见。
+ *
+ * ── 做法
+ *   调 POST /api/accounts/dumate/cancel（服务端关浏览器 context + 清临时
+ *   profile，与轮询器同一清理函数），成功后把卡片复位回初始态。
+ *   flowId 从登录状态取；没有 flowId（页面刷新过）也照样请求一次服务端全量
+ *   清理没有意义，所以此时只复位卡片并提示重新发起。
+ *
+ * @returns {Promise<{ok:boolean, message:string}>}
+ */
+export async function cancelDumateWindow(provider = "dumate", deps = {}) {
+  // deps.apiPost 仅测试注入（默认就是真实的 apiPost）——这样「有没有真的请求服务端」
+  // 能被行为断言，而不是靠读源码字符串（审查 P2-5）。
+  const post = typeof deps.apiPost === "function" ? deps.apiPost : apiPost;
+  const state = logins.get(provider) || {};
+  const flowId = String(state.flowId || "").trim();
+  stopProviderLogin(provider);
+  if (flowId) {
+    try {
+      await post("/api/accounts/dumate/cancel", { flowId });
+    } catch (err) {
+      // 取消失败不把卡片卡在「进行中」：状态照样复位，但如实告诉用户可能仍开着
+      setLogin(provider, { status: "", message: "", authUrl: null, flowId: null, serverWindow: false });
+      onStateChange?.(provider, logins.get(provider));
+      (deps.toast?.error || toast.error)(err?.message || "关闭服务器上的登录窗口失败，可能仍开着");
+      return { ok: false, message: err?.message || "关闭服务器上的登录窗口失败" };
+    }
+  }
+  clearPersistedLoginFlow(provider);
+  setLogin(provider, { status: "", message: "", authUrl: null, flowId: null, serverWindow: false });
+  onStateChange?.(provider, logins.get(provider));
+  (deps.toast?.success || toast.success)("已关闭服务器上的登录窗口");
+  return { ok: true, message: "已关闭服务器上的登录窗口" };
 }

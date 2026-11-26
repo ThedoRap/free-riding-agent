@@ -33,6 +33,10 @@ import { FAMILIES, API_KEY_ONLY, CUSTOM_FAMILIES, providerMeta, needsLoginCard, 
 import { esc } from "../dom.js";
 import { channelLogo } from "../channel-logos.js";
 import { FLOW_STEPS } from "../flows/state.js";
+// 登录修复批 L4：KukuAI 的百度扫码卡直接复用两个已有组件的正文
+// （只取正文串，组件外壳仍由本文件的 loginCardShell 统一）。
+import { baiduQrBody } from "../components/baidu-qr.js";
+import { baiduSmsBody } from "../components/baidu-sms.js";
 
 /** 「浏览器登录 + 粘贴」三步（LobsterAI 粘回调链接 / Capy 粘 cookie 共用）。
  *  ★ 从 FLOW_STEPS 取而不是在这里再写一份字面量：步骤文案是状态机的一部分，
@@ -194,6 +198,32 @@ function authStatusLine(flow = {}) {
   return statusLine({ text, tone });
 }
 
+/**
+ * 从授权链接里解出设备码（`?user_code=XXXX-YYYY`）。
+ *
+ * ── 为什么需要（登录修复批 L1 第 4 条）
+ *   MiniMax 的 `/minimax/start` 只回 `authUrl`（=上游的 verification_uri_complete），
+ *   并不单独返回 userCode。设备码卡原先因此在 `codeDisplay` 里显示孤零零的
+ *   「设备码 —」——看起来像没取到码。实际上码就在链接的查询串里。
+ *   解出来就显示；解不出（上游改了参数名）时由卡片改成一句说明，同样不留破折号。
+ */
+export function userCodeFromUrl(url) {
+  const text = String(url || "").trim();
+  if (!text) return "";
+  try {
+    const parsed = new URL(text);
+    for (const key of ["user_code", "userCode", "usercode", "code"]) {
+      const value = String(parsed.searchParams.get(key) || "").trim();
+      if (value) return value;
+    }
+  } catch {
+    // 不是完整 URL：尝试用宽松正则从查询串里取（粘贴/截断的链接）
+    const m = /[?&](?:user_code|userCode|usercode)=([^&#\s]+)/.exec(text);
+    if (m) return decodeURIComponent(m[1]);
+  }
+  return "";
+}
+
 /** ② 设备码（cline / 类似 RFC 8628 的流程） */
 function buildDeviceCode({ provider, flow = {} }) {
   const name = displayName(provider);
@@ -201,25 +231,30 @@ function buildDeviceCode({ provider, flow = {} }) {
   //   把它写进状态了），所以必须双源兜底 —— 否则设备码卡只有一串码、没有可点的链接。
   //   用 authUrl 兜底不需要改后端（审计 P1-N1 方案②）。
   const verifyUrl = flow.verificationUri || flow.verificationUriComplete || flow.authUrl || "";
+  // ★ 登录修复批 L1：接口没单独给 userCode 时，从授权链接里解出来（MiniMax 就是这样）
+  const userCode = String(flow.userCode || "").trim() || userCodeFromUrl(verifyUrl);
   return loginCardShell({
     title: `${name} · 设备码登录`,
     // desc 分叉：已有设备码 → 讲「接下来做什么」；还没有码 → 讲「点按钮后会怎样」
     // （后者更准确：设备码就在授权页链接里，用户不需要自己抄码再输）
-    desc: flow.userCode
+    desc: userCode
       ? "点「获取设备码」→ 在打开的授权页输入设备码并确认 → 网关自动完成登录（无需回调端口，服务器部署可用）"
       : "开始后打开授权页即可完成确认，设备码已包含在链接中；网关自动完成登录（无需回调端口）",
     kind: "login",
-    body: `${codeDisplay({
-      label: "设备码",
-      code: flow.userCode,
-      copyAction: flow.userCode ? copyBtn("复制代码", "copy-device-code") : "",
-    })}
+    body: `${userCode
+      ? codeDisplay({
+        label: "设备码",
+        code: userCode,
+        copyAction: copyBtn("复制代码", "copy-device-code"),
+      })
+      // 解不出码时不显示「设备码 —」，改成一句说明（破折号看起来像取码失败）
+      : `<p class="code-display-note">设备码已含在授权链接里，无需手动输入：点下面「打开授权页」按页面提示确认即可。</p>`}
       ${stepList(["获取设备码", "浏览器授权", "等待入池"], flow.step ?? 0)}
       ${verifyUrl ? openLink("打开授权页", verifyUrl) : ""}
       ${authStatusLine(flow)}
       ${hintBox({ lines: ["代码 5 分钟内有效", "确认后网关自动轮询入池，无需回来点按钮"] })}`,
     actions: `${primaryBtn("获取设备码", "login-start", `data-provider="${provider}"`)}
-      ${flow.userCode ? ghostBtn("取消", "login-cancel", `data-provider="${provider}"`) : ""}`,
+      ${userCode ? ghostBtn("取消", "login-cancel", `data-provider="${provider}"`) : ""}`,
   });
 }
 
@@ -456,8 +491,8 @@ const PLATFORM_DESC = {
   "catpaw": "打开 CatPaw 授权页完成登录，网关自动接收回调；也可直接粘贴凭据",
   // dumate：登录窗口开在**服务器**上（受控浏览器），需 SSH 隧道 + VNC 或改用粘贴 Cookie
   "dumate": "登录窗口开在服务器上（需 SSH 隧道 + VNC 操作），或改用下方「粘贴 Cookie」导入",
-  // kuku：百度通行证扫码 / 短信（详见 buildPlatformChoice 上方的说明）
-  "kuku": "百度扫码登录 · 弹窗内出码，或短信验证码",
+  // kuku 已不走本卡（登录修复批 L4：改用 buildBaiduLogin 的扫码 + 短信双标签页）
+  "kuku": "百度扫码登录（用百度 App 扫码确认），或改用短信验证码",
 };
 
 function platformDescOf(provider) {
@@ -494,6 +529,100 @@ function buildPlatformChoice({ provider, flow = {} }) {
         "浏览器登录成功后会自动发现该账号持有的全部套餐",
       ] })}`,
     actions: `${primaryBtn("浏览器登录", "login-start", `data-provider="${provider}"`)}`,
+  });
+}
+
+/**
+ * ㉒ kuku：百度通行证「扫码 + 短信」两个标签页（登录修复批 L4）
+ *
+ * ── 修的线上缺陷
+ *   KukuAI 卡原先走 buildPlatformChoice：文案写「百度扫码登录 · 弹窗内出码」，
+ *   卡上却只有一个「浏览器登录」按钮，**没有 data-baidu-* 槽位**。用户点下去
+ *   `POST baidu/start → 200`（有 qrUrl）、`GET baidu/qr → 200` 都成功，页面上
+ *   却没有任何二维码 —— 等于这个渠道在面板上登不了。
+ *
+ * ── 做法（对齐 DuMate 的百度扫码卡）
+ *   两个标签页**按模式渲染当前那一块**（与 kimiwork / loomy 同一套状态驱动：
+ *   点 tab → setKukuMode 落状态 → 整卡重渲染，见 wire 的 login-mode 分支）：
+ *     · 扫码页 = baidu-qr.js 的槽位（二维码 / 倒计时 / 刷新 / 轮询状态）
+ *     · 短信页 = baidu-sms.js 的表单（不点发送，只保证表单与分派正确）
+ */
+function buildBaiduLogin({ provider, flow = {} }) {
+  const name = displayName(provider);
+  const mode = flow.mode === "sms" ? "sms" : "qr";
+  const on = (id) => (id === mode ? "true" : "false");
+  const tabs = `<div class="mode-strip" role="tablist" aria-label="选择登录方式">
+  ${[["qr", "扫码登录"], ["sms", "短信验证码"]].map(([id, label]) => `<button type="button"
+    class="chip${id === mode ? " is-on" : ""}" role="tab"
+    aria-selected="${on(id)}"
+    data-act="login-mode" data-mode="${id}">${esc(label)}</button>`).join("")}
+</div>`;
+  const pane = mode === "sms"
+    ? `<div class="baidu-pane" data-bdsms-provider="${esc(provider)}">${baiduSmsBody(provider)}</div>`
+    // active: true 时组件读取自己的 flows 状态：有流程 → 码/倒计时/状态；
+    // 没流程 → 占位 + 「生成二维码」。切到短信再切回来也能接上未结束的扫码流程。
+    : `<div class="baidu-pane">${baiduQrBody(provider, { active: true })}</div>`;
+  return loginCardShell({
+    title: `${name} · 登录`,
+    desc: "百度扫码登录（用百度 App 扫码确认），或改用短信验证码",
+    kind: "login",
+    attrs: `data-baidu-provider="${esc(provider)}" data-kuku-mode="${esc(mode)}"`,
+    body: `${tabs}
+      ${pane}
+      ${authStatusLine(flow)}`,
+    // 主动作在 pane 内（扫码页的「生成 / 刷新二维码」、短信页的「发送 / 登录」）。
+    // 底部只在登录进行中给一个「取消」——不重复主按钮。
+    actions: flow.status === "pending" ? ghostBtn("取消", "login-cancel", `data-provider="${provider}"`) : "",
+  });
+}
+
+/**
+ * ㉓ dumate：服务器上的受控浏览器窗口（登录修复批 L6）
+ *
+ * ── 修的线上缺陷
+ *   点「浏览器登录」→ 卡上只剩一句「登录窗口已在服务器上打开。请用 SSH 隧道 +
+ *   VNC…」，**没有任何取消 / 关闭按钮**：服务器上的浏览器要等 5 分钟超时才退出；
+ *   没有 SSH + VNC 的用户连窗口都看不见，这条登录方式对他们等于不可用。
+ *
+ * ── 现在
+ *   · 发起后给一个明确的「关闭服务器上的登录窗口」（data-act="dumate-cancel"），
+ *     点在服务端关掉浏览器 context + 清理临时 profile，然后卡片复位；
+ *   · 文案如实：窗口开在服务器上、需要 SSH 隧道 + VNC，大多数情况请改用
+ *     「粘贴 Cookie」；并把入口放在显眼位置（同卡内的切换）。
+ */
+function buildDumate({ provider, flow = {} }) {
+  const name = displayName(provider);
+  const pending = flow.status === "pending" || flow.serverWindow === true;
+  const mode = flow.mode === "cookie" ? "cookie" : "browser";
+  return loginCardShell({
+    title: `${name} · 登录`,
+    desc: "窗口开在服务器上：需要 SSH 隧道 + VNC 才能操作。大多数情况请用「粘贴 Cookie」",
+    kind: "login",
+    attrs: `data-provider="${esc(provider)}" data-dumate-mode="${esc(mode)}"`,
+    body: `<div class="mode-strip" role="tablist" aria-label="选择登录方式">
+      ${[["browser", "服务器浏览器"], ["cookie", "粘贴 Cookie"]].map(([id, label]) => `<button type="button"
+        class="chip${id === mode ? " is-on" : ""}" role="tab" aria-selected="${id === mode ? "true" : "false"}"
+        data-act="login-mode" data-mode="${esc(id)}">${esc(label)}</button>`).join("")}
+    </div>
+    ${mode === "cookie"
+      ? `<p class="muted tiny">在本机浏览器登录 dumate.baidu.com 后，F12 → Network → 任一请求 → Request Headers，复制含 <code>BDUSS</code> 与 <code>bce-long-term-sessionid</code> 的整段 Cookie，粘到下方输入框并点「导入」。这是服务器部署下最省事的入池方式。</p>
+        <div class="auth-slot" data-dumate-cookie-slot>
+          <textarea class="textarea" id="dumate-cookie-${esc(provider)}" data-import-field="accessToken" rows="3" placeholder="BDUSS=…; bce-long-term-sessionid=…; （整段 Cookie）"></textarea>
+        </div>`
+      : `${pending
+        ? `<p class="status-line status-line--pending" data-dumate-status>登录窗口已在服务器上打开。请用 SSH 隧道 + VNC 查看并操作（ssh -L 5901:127.0.0.1:5901 root@服务器）；完成后会自动入池。</p>`
+        : `<p class="muted tiny">点下方「在服务器上打开登录窗口」后，需要在服务器上有一个可见的浏览器窗口（SSH 隧道 + VNC）。</p>`}
+        ${hintBox({ lines: [
+          "窗口开在服务器上：没有 SSH 隧道 + VNC 就看不见、也操作不了",
+          "大多数情况请点上方「粘贴 Cookie」，那条路不需要服务器有图形界面",
+          "关掉窗口用卡底的「关闭服务器上的登录窗口」（否则要等 5 分钟超时）",
+        ]})}`}
+    `,
+    actions: mode === "cookie"
+      ? `${primaryBtn("导入 Cookie", "import-submit", `data-provider="${provider}" data-import-provider="${provider}"`)}`
+      : `${pending
+        ? ghostBtn("关闭服务器上的登录窗口", "dumate-cancel", `data-provider="${provider}"`)
+        : primaryBtn("在服务器上打开登录窗口", "login-start", `data-provider="${provider}"`)}`,
   });
 }
 
@@ -862,22 +991,68 @@ function buildAmazonquick({ provider, flow = {} }) {
   });
 }
 
-/** ⑭ officeace：补 slot 容器（旧组件 repaint 会重绘它） */
+/**
+ * ⑭ officeace：授权链接 + 粘贴回调链接（登录修复批 L5）
+ *
+ * ── 修的线上缺陷（run-officeace-1.png 实拍）
+ *   ① 点「发起登录」后卡里同时出现内层组件的「打开 / 用这条链接完成登录 / 取消」
+ *      和外层通用卡的「发起登录 / 用这条链接完成登录 / 取消」—— 同名动作各有 2 个；
+ *   ② 刚点完就红字「云端返回里没有授权码…」。
+ *
+ *   实际上自动回调在上游侧是坏的（gateway/officeace-login.js:189-232 有线上实测
+ *   记录：云端 /auth/callback 自己 500，码没进 state 表，轮询必然 404）。
+ *   **粘贴链接才是主路径**，而且它是通的。
+ *
+ * ── 现在
+ *   · 每个动作只保留一个入口，全部由本卡输出（组件只负责状态文本与 slot 重绘，
+ *     不再自己渲染按钮 —— 见 components/officeace-login.js）；
+ *   · 明确写成两步：① 打开授权页登录 → ② 把跳转后地址栏的整条链接粘到这里 → 完成；
+ *   · 「云端自动回调不可用」降为一句灰色说明（muted tiny），初始态不出现红色报错；
+ *   · 轮询拿到授权码自动完成的路径保留（后端 officeAcePollHandler → importOfficeAceAccount）。
+ */
 function buildOfficeAceV2({ provider, flow = {} }) {
   const name = displayName(provider);
+  const active = Boolean(flow.authUrl);
+  const authUrl = String(flow.authUrl || "");
   return loginCardShell({
     title: `${name} · 授权登录`,
-    desc: "打开授权链接登录华为云；云端回调异常时可把地址栏链接粘回来完成",
+    desc: "打开授权页登录华为云，然后把跳转后地址栏的整条链接粘回来完成",
     kind: "login",
     attrs: `data-oa-card`,
-    body: `${aBox({
-      anchor: "oa-slot", provider, cls: "auth-slot",
-      inner: `${aInput({ id: `oa-callback-${provider}`, anchor: "oa-callback", label: "回调链接", placeholder: "https://agentarts…/v1/claw/auth/callback?code=...&state=..." , type: "url", provider })}
-        ${aStatus({ anchor: "oa-status" })}`,
-    })}
-      ${hintBox({ lines: ["授权回调在云端，网关轮询取码，无需本机端口与浏览器", "若提示「云端未回传授权码」，把地址栏整条链接粘到上面"] })}`,
-    actions: `${aBtn("发起登录", ACT_LOGIN_START, { anchor: "oa-start", provider })}
-      ${aBtn("用这条链接完成登录", "login-complete", { anchor: "oa-complete", provider, tone: "ghost" })}
+    body: `${active
+      ? `<ol class="step-list" aria-label="登录步骤">
+          <li class="step-list__item is-done"><span class="step-list__idx">1</span><span class="step-list__text">在授权页完成登录</span></li>
+          <li class="step-list__item is-current"><span class="step-list__idx">2</span><span class="step-list__text">粘贴跳转后的整条链接</span></li>
+        </ol>
+        <div class="auth-url-row auth-url-row--inline">
+          <code class="auth-url" title="${esc(authUrl)}">${esc(authUrl)}</code>
+          ${aBtn("打开授权页", "login-start", { anchor: "oa-open", provider, tone: "ghost" })}
+        </div>`
+      : `<p class="muted tiny">第 1 步：点下方「发起登录」打开华为云授权页并完成登录。</p>`}
+      ${aBox({
+        anchor: "oa-slot", provider, cls: "auth-slot",
+        inner: `${aInput({
+          id: `oa-callback-${provider}`,
+          anchor: "oa-callback",
+          label: "第 2 步：回调链接（含 code= 与 state=）",
+          placeholder: "https://agentarts…/v1/claw/auth/callback?code=…&state=…",
+          type: "url",
+          provider,
+        })}
+        ${aStatus({
+          anchor: "oa-status",
+          text: String(flow.message || ""),
+          tone: flow.status === "failed" ? "danger" : flow.status === "success" ? "success" : "pending",
+        })}`,
+      })}
+      <p class="muted tiny" data-oa-auto-note>云端自动回调在上游侧不可用，请以粘贴链接为准（网关拿到链接后会自己换凭据）。</p>`,
+    // 动作唯一化：发起 / 完成 / 取消各一个，都只在本卡出现。
+    // 已发起时「打开授权页」在正文里（指向那条链接），底部不再重复一个「重新发起」——
+    // 否则同一个动作（login-start）会在底部和正文各出现一次（线上正是这么重复的）。
+    actions: `${active
+      ? ""
+      : aBtn("发起登录", ACT_LOGIN_START, { anchor: "oa-start", provider })}
+      ${aBtn("用这条链接完成登录", "login-complete", { anchor: "oa-complete", provider, tone: active ? "primary" : "ghost" })}
       ${aBtn("取消", "cancel", { anchor: "oa-cancel", provider, tone: "ghost" })}`,
   });
 }
@@ -1144,7 +1319,11 @@ const KIND_BY_PROVIDER = {
   "zcode-bigmodel": "platform", "zcode-zai": "platform",
   "qoder-cn": "platform", "qoder-intl": "platform",
   "trae": "platform", "trae-intl": "platform",
-  "catpaw": "platform", "dumate": "platform", "kuku": "platform",
+  "catpaw": "platform",
+  // 登录修复批 L6：dumate 走专用卡（服务器浏览器 + 粘贴 Cookie 切换 + 关闭窗口）
+  "dumate": "dumate",
+  // 登录修复批 L4：kuku 改用百度扫码卡（platform 卡没有二维码槽位，点了没码可扫）
+  "kuku": "baidu",
   "museweb": "platform",
 };
 
@@ -1156,6 +1335,9 @@ const BUILDERS = {
   "sms-otp": buildSmsOtp,
   "paste-oauth": buildPasteOAuth,
   "officeace-v2": buildOfficeAceV2,
+  // 登录修复批 L4：kuku 走百度扫码卡（原先 platform 那套没有二维码槽位）
+  baidu: buildBaiduLogin,
+  dumate: buildDumate,
   platform: buildPlatformChoice,
   generic: buildGeneric,
   // C2b-2：6 个专用 builder（元素齐 + 带旧锚点）

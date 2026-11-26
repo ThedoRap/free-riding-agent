@@ -12,9 +12,17 @@ import { relayFetch } from "../relays/client.js";
  */
 const flowRelays = new Map();
 
-/** 解析本次登录流程可用的出站 fetcher：绑了中继走 relayFetch，否则直连。 */
-async function flowFetcher(flowId) {
-  const relayId = flowRelays.get(String(flowId || ""));
+/**
+ * 解析本次登录流程可用的出站 fetcher：绑了中继走 relayFetch，否则直连。
+ *
+ * @param {string|null} flowId  已完成绑定时的 flowId
+ * @param {string} [explicitRelayId] start 阶段还没有 flowId 时直接给 relayId
+ *   （登录修复批 L2 审计：`startGrok/Kimi/MuseDeviceLogin` 原先在**设备码请求之后**
+ *   才 bindFlowRelay，于是那次请求只能靠外层登录作用域兜底。显式传下来更稳，
+ *   也让「选了中继 → 设备码请求经中继」成为本函数自己保证的不变式。）
+ */
+async function flowFetcher(flowId, explicitRelayId = "") {
+  const relayId = flowRelays.get(String(flowId || "")) || String(explicitRelayId || "").trim();
   if (!relayId) return directFetch;
   try {
     const relay = await getRelay(relayId);
@@ -325,7 +333,7 @@ const GROK_TOKEN_URL = "https://auth.x.ai/oauth2/token";
 
 export async function startGrokDeviceLogin({ relayId } = {}) {
   sweep();
-  const fetchFn = await flowFetcher(null); // start 阶段还没有 flowId：先用临时绑定
+  const fetchFn = await flowFetcher(null, relayId); // start 阶段还没有 flowId：直接用本次选的 relayId
   const data = await requestDeviceCode(GROK_DEVICE_URL, new URLSearchParams({ client_id: GROK_CLIENT_ID, scope: GROK_SCOPE }), {}, fetchFn);
   const flowId = newFlowId();
   bindFlowRelay(flowId, relayId);
@@ -404,7 +412,7 @@ function kimiHeaders(deviceId) {
 
 export async function startKimiDeviceLogin({ relayId } = {}) {
   sweep();
-  const fetchFn = await flowFetcher(null);
+  const fetchFn = await flowFetcher(null, relayId);
   const deviceId = randomUUID();
   const oauthHost = kimiCodeOAuthHost();
   const data = await requestDeviceCode(
@@ -470,7 +478,7 @@ const MUSE_DEVICE_UA = { "User-Agent": "muse-code/1.0.2" };
 
 export async function startMuseDeviceLogin({ relayId } = {}) {
   sweep();
-  const fetchFn = await flowFetcher(null);
+  const fetchFn = await flowFetcher(null, relayId);
   const data = await requestDeviceCode(
     MUSE_DEVICE_URL,
     new URLSearchParams({ client_id: MUSE_CLIENT_ID }),

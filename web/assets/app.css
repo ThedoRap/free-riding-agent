@@ -4082,3 +4082,37 @@ html[data-theme="light"] .native-login-notices p { color: #b91c1c; }
 .native-login-challenge .btn { margin-top: 2px; }
 /* 浏览器画面模式需要更宽的弹层（1180px 画面 + 操作栏） */
 .modal:has(.native-login [data-nl-pane="browser"]:not([hidden])) { width: min(1240px, 100%); }
+
+/* ════════════════════════════════════════════════════════════
+   登录修复批 L（2026-11-26）
+   ──────────────────────────────────────────────────────────
+   本段只**新增**规则，不改上面任何既有规则（页面美化批正在别处
+   大改样式，集中放在文件末尾便于并行合并）。
+   ════════════════════════════════════════════════════════════ */
+
+/* L1/L3：登录出网通道下拉下方的说明行（自动选中的理由 / 没有可用通道的提醒） */
+.relay-note { margin: var(--space-1) 0 0; font-size: var(--font-xs); line-height: 1.6; color: var(--color-ink-3); }
+.relay-note.is-info { color: var(--color-accent); }
+.relay-note.is-warn { color: var(--color-warning); }
+
+/* L3：中继页状态胶囊旁的检测时间（> 30 分钟标警告色） */
+.relay-test-age { margin-left: var(--space-2); font-size: var(--font-xs); color: var(--color-ink-3); }
+.relay-test-age.is-stale { color: var(--color-warning); }
+
+/* L1：设备码卡在「接口没单给 user_code」时的一句说明（替代孤零零的破折号） */
+.code-display-note { margin: var(--space-1) 0; font-size: var(--font-xs); line-height: 1.6; color: var(--color-ink-3); }
+
+/* L4/L6：百度扫码 / DuMate 两个标签页之间的内容块 */
+.baidu-pane { display: flex; flex-direction: column; gap: var(--space-2); }
+.baidu-qr-slot { display: flex; flex-direction: column; gap: var(--space-2); }
+.baidu-qr-image-wrap { display: flex; justify-content: center; }
+.baidu-qr-image-wrap img { width: 180px; height: 180px; object-fit: contain; image-rendering: pixelated; border-radius: var(--radius-md); background: #fff; }
+.baidu-qr-image-wrap img[hidden] { display: none; }
+.baidu-qr-countdown { margin: 0; font-size: var(--font-xs); color: var(--color-ink-3); text-align: center; font-variant-numeric: tabular-nums; }
+.baidu-qr-countdown[hidden] { display: none; }
+
+/* L5：OfficeAce 的「自动回调不可用」说明（灰色，不是报错） */
+[data-oa-auto-note] { margin-top: var(--space-2); }
+
+/* L6：DuMate 粘贴 Cookie 的输入区 */
+[data-dumate-cookie-slot] { display: flex; flex-direction: column; gap: var(--space-2); }

@@ -1,4 +1,5 @@
 import { esc } from "../dom.js";
+import { relayTestAgeLabel } from "./relay-health.js";
 
 /** token 尾号徽章：完整值永不出现在渲染输出。 */
 export function tokenBadge(tail) {
@@ -6,8 +7,15 @@ export function tokenBadge(tail) {
   return `<span class="token-badge" title="token 尾号">••••${esc(tail)}</span>`;
 }
 
-/** 中继三态胶囊（消费 lastTest.status）。 */
-export function statusPill(lastTest) {
+/**
+ * 中继三态胶囊（消费 lastTest.status）。
+ *
+ * ★ 2026-11-26（登录修复批 L3）：胶囊旁补检测时间。
+ *   此前只显示状态不显示时间，线上实测出现过「健康」实际是几天前的探测结果、
+ *   6 条里 5 条当时全不通的情况。超过 30 分钟的结果用警告色并标
+ *   「结果可能已过期」——让用户知道这个结论有多可信。
+ */
+export function statusPill(lastTest, now = Date.now()) {
   if (!lastTest) return `<span class="pill pill-unknown">未测试</span>`;
   const map = {
     healthy: ["pill-healthy", "健康"],
@@ -16,7 +24,11 @@ export function statusPill(lastTest) {
   };
   const [cls, text] = map[lastTest.status] || ["pill-unknown", lastTest.status || "未知"];
   const http = lastTest.httpStatus != null ? ` · HTTP ${esc(lastTest.httpStatus)}` : "";
-  return `<span class="pill ${cls}" title="最近测试：${esc(lastTest.testedAt || "未知")}">${text}${http}</span>`;
+  const age = relayTestAgeLabel(lastTest, now);
+  const ageHtml = age
+    ? `<span class="relay-test-age${age.stale ? " is-stale" : ""}" title="最近测试：${esc(lastTest.testedAt || "未知")}">${esc(age.text)}</span>`
+    : "";
+  return `<span class="pill ${cls}" title="最近测试：${esc(lastTest.testedAt || "未知")}">${text}${http}</span>${ageHtml}`;
 }
 
 export function mockBadge(mock) {

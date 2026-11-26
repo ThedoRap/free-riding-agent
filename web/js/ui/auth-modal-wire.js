@@ -35,7 +35,9 @@ import {
 import { API_KEY_ONLY, KEYLESS_PROVIDERS } from "../data/channels.js";
 import { COOKIE_IMPORT_PROVIDERS } from "./auth-modal.js";
 import { syncModeDom } from "./auth-mode-dom.js";
-import { currentLoginRelayId, IMPORT_RELAY_SELECT_ID } from "../components/login-ui.js";
+// 登录修复批 L1：需要出海的渠道在卡片打开时自动选一条可用中继
+import { resolveRelaySelection, applyRelaySelection, rememberManualPick, forgetManualPick } from "../components/relay-auto.js";
+import { currentLoginRelayId, IMPORT_RELAY_SELECT_ID, LOGIN_RELAY_SELECT_ID, getLoginRelays } from "../components/login-ui.js";
 // 组件级轮询的停止入口（stopActiveLogin 用）：
 // 静态 import 而不是靠函数内的动态 mod —— 动态 import 的 mod 只在 dispatch 内可见
 import { stopMonkeycodeWechat } from "../components/monkeycode-login.js";
@@ -257,6 +259,9 @@ function wireLoginState(onLogin, overlay, onListRefresh = null) {
       restoreInputs(body, snap);
       body.scrollTop = prevScroll;
       bindBodyHandlers(body, modalState.family, modalState.provider, onLogin);
+      // 重绘后补一次自动选中（restoreInputs 已保住用户/自动选的值；
+      // 这里只在「下拉仍是直连且用户没手动改过」时才动手，见 relay-auto.js）
+      autoSelectRelay(body, modalState.provider);
       // ★ 每次卡片进入 DOM 都要重新挂验证码：SDK 的监听绑在**元素实例**上，
       //   重绘会换掉元素 → 旧监听随旧元素一起消失。
       //   （定义在下面的 primeCaptchaIfNeeded 会被提升，此处可用。）
@@ -327,6 +332,8 @@ export function openCatalog({ onLogin = null, onListRefresh = null, accountsByFa
     onClose: () => {
       stopActiveLogin();
       detachLoginState(handle.overlay);
+      // 登录修复批 L1：手动改选标记只对「这一次打开」有效
+      forgetManualPick();
     },
     onBack: backToCatalog,
   });
@@ -442,6 +449,8 @@ export function openAuthModalFor(family, provider, { onLogin = null, onClose = n
     onClose: () => {
       stopActiveLogin();
       detachLoginState(handle.overlay);
+      // 登录修复批 L1：手动改选标记只对「这一次打开」有效
+      forgetManualPick();
       onClose?.();
     },
   });
@@ -481,6 +490,8 @@ function renderAuthBody(handle, family, provider, onLogin) {
   }
   body.innerHTML = html;
   bindBodyHandlers(body, family, provider, onLogin);
+  // 登录修复批 L1：需要出海的渠道在卡片出现时自动选一条可用中继（见 relay-auto.js）
+  autoSelectRelay(body, provider);
   /**
    * ★ 换视图后把焦点交给新内容（2026-11-24 截图实测）。
    *
@@ -537,6 +548,36 @@ function primeCaptchaIfNeeded(providerId, attempt = 0) {
 const bodyListeners = new WeakMap();
 
 /**
+ * 登录卡的「登录出网通道」自动选中（登录修复批 L1）。
+ *
+ * 只在需要出海的渠道上、下拉仍是「直连」、且用户没手动改过时，才替用户选一条
+ * 近期实测可用的中继，并在下拉下方给一行说明。规则本体在
+ * components/relay-auto.js（纯函数，有独立测试）；这里只负责读 DOM 并落结果。
+ *
+ * @param {Element|null} body     弹层 body（卡渲染完成后）
+ * @param {string} provider
+ * @returns {boolean} 是否真的改了下拉值
+ */
+function autoSelectRelay(body, provider) {
+  if (!body || !provider) return false;
+  const select = body.querySelector(`#${LOGIN_RELAY_SELECT_ID}`);
+  if (!select) return false; // 无中继可选（relayRowHtml 不渲染空下拉）
+  const resolved = resolveRelaySelection({
+    provider,
+    relays: getLoginRelays(),
+    current: select.value || "",
+  });
+  const changed = applyRelaySelection({
+    // ★ 查询根限定在**本弹层 body**：登录卡与导入卡并排时各自都有一个
+    //   [data-relay-note]，用 document 会命中外层那个，把说明写错卡。
+    dom: adapterDom({ root: body }),
+    selectId: LOGIN_RELAY_SELECT_ID,
+    resolved,
+  });
+  return changed;
+}
+
+/**
  * 给弹层 body 绑 handlers。
  * ★ 抽成独立函数是因为「登录状态变化 → 重渲染 body」时也要重新绑
  *   （innerHTML 替换会丢掉旧监听）。
@@ -559,6 +600,32 @@ function bindBodyHandlers(body, family, provider, onLogin) {
     stopActiveLogin();
     modalState.provider = nextProvider;
     renderAuthBody({ overlay: body.closest(".modal-overlay") }, family, nextProvider, onLogin);
+  }, { signal });
+
+  /**
+   * 登录修复批 L1：「登录出网通道」的手动改选要记下来。
+   *
+   * 需要出海的渠道（grok / muse / antigravity / claude / codex）在卡片打开时会
+   * 被**自动**选中一条可用中继。如果用户随后自己改了选择，我们就不能再替他改
+   * ——否则每 2 秒的轮询重渲染都会把他改回自动选的那条，看起来像「选择器坏了」。
+   * 这里在 change 时打标记；标记在弹层关闭 / 换渠道时清（见 forgetManualPick）。
+   */
+  body.addEventListener("change", (e) => {
+    const target = e.target;
+    if (!target || !target.id) return;
+    if (target.id !== LOGIN_RELAY_SELECT_ID && target.id !== IMPORT_RELAY_SELECT_ID) return;
+    const provider = modalState.provider;
+    if (!provider) return;
+    if (target.id === IMPORT_RELAY_SELECT_ID) return; // 导入卡不做自动选中，无需标记
+    rememberManualPick(provider);
+    // 用户已经自己做了决定，自动选中时那句「已为你选中 X」必须撤掉
+    // （否则下拉显示 A、说明还写着 B，比不提示更误导）
+    const note = body.querySelector("[data-relay-note]");
+    if (note) {
+      note.textContent = "";
+      note.hidden = true;
+      note.className = "relay-note";
+    }
   }, { signal });
 
   // 登录动作分发
@@ -590,7 +657,7 @@ function bindBodyHandlers(body, family, provider, onLogin) {
     //   login-start —— 后者在通用调度里会被当成「重开登录页」）。
     //   json-import：粘贴 quick2api accounts.json 导入（与通用 import-submit 不同，
     //   后者的字段是 accessToken/refreshToken 表单，本渠道要整段 JSON）。
-    if (!["login-start", "sms-send", "login-complete", "sms-submit", "wechat-start", "qr-start", "cancel", "login-cancel", "copy-device-code", "import-submit", "login-mode", "open-auth", "start-manual", "keyless-relay-save", "discovery-submit", "json-import"].includes(act)) return;
+    if (!["login-start", "sms-send", "login-complete", "sms-submit", "wechat-start", "qr-start", "cancel", "login-cancel", "copy-device-code", "import-submit", "login-mode", "open-auth", "start-manual", "keyless-relay-save", "discovery-submit", "json-import", "dumate-cancel"].includes(act)) return;
 
     e.preventDefault();
     await dispatch(act, btn, onLogin);
@@ -637,6 +704,7 @@ async function dispatch(act, btn, onLogin) {
     restoreInputs(body, snap);
     body.scrollTop = prevScroll;
     bindBodyHandlers(body, modalState.family, modalState.provider, onLogin);
+    autoSelectRelay(body, modalState.provider);
     primeCaptchaIfNeeded(modalState.provider);
     restoreFocus(body, focusKey);
   };
@@ -721,6 +789,21 @@ async function dispatch(act, btn, onLogin) {
     if (provider === "loomy") {
       const { setLoomyMode } = await import("../accounts/login-actions.js");
       setLoomyMode(provider, mode);
+      return;
+    }
+
+    // ★ 登录修复批 L4：kuku 的两模式（扫码 / 短信）也是状态驱动型
+    //   （按 mode 只渲染当前那一块 pane），同样走落状态 + 整卡重渲染。
+    if (provider === "kuku") {
+      const { setKukuMode } = await import("../accounts/login-actions.js");
+      setKukuMode(provider, mode);
+      return;
+    }
+
+    // ★ 登录修复批 L6：dumate 的「服务器浏览器 / 粘贴 Cookie」两模式同样状态驱动
+    if (provider === "dumate") {
+      const { patchLoginState } = await import("../accounts/login-actions.js");
+      patchLoginState(provider, { mode: mode === "cookie" ? "cookie" : "browser" });
       return;
     }
 
@@ -868,7 +951,18 @@ async function dispatch(act, btn, onLogin) {
   // B 类：独立组件（组件已存在，只缺调用）
   // ══════════════════════════════════════════════════════
   if (provider === "kuku") {
+    // ★ 登录修复批 L4：卡改成「扫码 + 短信」两个标签页，三类锚点各自有落点。
+    //   扫码：login-start → startBaiduLogin（画到卡内 data-baidu-* 槽位）
+    //   短信：sms-send / sms-submit → baidu-sms.js 的发码 / 验证
     if (act === "login-start") return void (await startBaiduLogin(provider, () => onLogin?.()));
+    if (act === "sms-send") {
+      const mod = await import("../components/baidu-sms.js");
+      return void (await mod.sendBaiduSms(provider));
+    }
+    if (act === "sms-submit" || act === "login-complete") {
+      const mod = await import("../components/baidu-sms.js");
+      return void (await mod.verifyBaiduSms(provider, (account) => { onLogin?.(account, provider); closeModal(); }));
+    }
     return;
   }
   if (provider === "cline-free" || provider === "cline-pass") {
@@ -914,6 +1008,26 @@ async function dispatch(act, btn, onLogin) {
     }
     // 免密钥渠道没有登录动作，其它 act 一律不处理
     return;
+  }
+
+  // ★ 登录修复批 L6：DuMate 专用分支（在通用调度之前）
+  //   · login-start：开服务器上的受控浏览器（沿用 startProviderLogin）
+  //   · dumate-cancel：关掉那个浏览器窗口 + 清临时 profile，卡片复位
+  //   （login-mode 在 dispatch 顶部的通用分支里处理，那里已按 provider 落地状态）
+  if (provider === "dumate") {
+    if (act === "dumate-cancel") {
+      const { cancelDumateWindow } = await import("../accounts/login-actions.js");
+      await cancelDumateWindow(provider);
+      return;
+    }
+    if (act === "login-start") {
+      if (startProviderLogin && typeof startProviderLogin === "function") {
+        await startProviderLogin(provider);
+        return;
+      }
+    }
+    // 粘贴 Cookie 走通用 import-submit 分支（表单字段用 data-import-field 协议）
+    if (act !== "import-submit") return;
   }
 
   const loader = FLOW_MODULES[provider];
@@ -975,9 +1089,20 @@ async function dispatch(act, btn, onLogin) {
     }
     // officeace
     if (provider === "officeace") {
-      if (act === "login-start") return void (await mod.startOfficeAceFlow(onSuccess, ctx));
+      // ★ 登录修复批 L5：拿到 authUrl 后由**卡片模板**重渲染（露出第 2 步），
+      //   组件自己不再往 slot 里画按钮 → 每个动作只有一个入口。
+      //   取消：既停轮询，也要把卡片复位回初始态。
+      if (act === "login-start") {
+        const { patchLoginState } = await import("../accounts/login-actions.js");
+        return void (await mod.startOfficeAceFlow(onSuccess, ctx, (patch) => patchLoginState(provider, patch)));
+      }
       if (act === "login-complete") return void (await mod.completeOfficeAceWithCallback(ctx));
-      if (act === "cancel") { mod.stopOfficeAceLogin(); return; }
+      if (act === "cancel" || act === "login-cancel") {
+        mod.stopOfficeAceLogin();
+        const { patchLoginState } = await import("../accounts/login-actions.js");
+        patchLoginState(provider, { status: "", message: "", authUrl: null, flowId: null });
+        return;
+      }
       return;
     }
     // orcaterm
