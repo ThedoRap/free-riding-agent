@@ -114,6 +114,42 @@ export function shouldThrottleAmazonQuickRefresh(account, now = Date.now()) {
 }
 
 /**
+ * 按参考实现的「续期提前量」节流：距**真正会先死的凭据**到期还早 → 本轮跳过。
+ *
+ * | 渠道 | 寿命 | 参考提前量 |
+ * |---|---|---|
+ * | antigravity | Google access ~1h（expires_in 通常 3599） | 15 分钟（credentials.rs::REFRESH_SKEW_MS = 900s） |
+ * | officeace | 控制面 AK/SK/STS 实测 ~2h（一次性 rt 轮换） | 30 分钟（credentials.rs::EXPIRY_MARGIN_MS） |
+ *
+ * 为什么必须单独节流：维护窗口 24h 对 1~2h 寿命的渠道**每一轮都成立**，
+ * 不节流就是每 10 分钟刷一次（一天 144 次上游调用）；OfficeAce 的 refresh
+ * token 还是一次性轮换，高频轮换放大「轮换丢窗口」与上游风控。
+ *
+ * 到期时刻取 `effectiveExpiryMs`：officeace 的 `oauth.expiresAt` 是网关 Basic
+ * 的 365 天，真正先死的是 `meta.expiresAt` 控制面临时凭据 —— 只看 oauth 会
+ * 得出「还剩一年」的假象，节流永不触发。antigravity 没有控制面材料，
+ * effectiveExpiryMs 自然回落到 oauth.expiresAt。
+ *
+ * 边界：缺到期信息（NaN）→ 不节流（交给外层窗口判断）；已过期 / 恰在提前量内
+ * → 不节流（该刷）；`credential_invalid` 由调用点放行（不在这里拦）。
+ *
+ * @returns {boolean} true = 距到期还早，本轮不要刷
+ */
+const REFRESH_LEAD_MS = {
+  antigravity: 15 * 60_000,
+  officeace: 30 * 60_000,
+};
+
+export function shouldThrottleRefreshLead(account, now = Date.now(), oauth = null) {
+  const lead = REFRESH_LEAD_MS[account?.provider];
+  if (!lead) return false;
+  if (account?.status === "credential_invalid") return false;
+  const expiry = effectiveExpiryMs(account, oauth ?? account?.oauth);
+  if (!Number.isFinite(expiry)) return false;
+  return expiry - now > lead;
+}
+
+/**
  * 该账号「真正决定能否干活」的到期时刻（毫秒），拿不到就 NaN。
  *
  * ── 为什么不能一律用 oauth.expiresAt ───────────────────────
@@ -210,6 +246,46 @@ export function shouldThrottleShortLivedTokenRefresh(account, now = Date.now(), 
 }
 
 /**
+ * 小浣熊：**按上次续期时刻**节流，两次续期至少隔 30 分钟；上一次续期拿回来的
+ * access token 与旧的一样（上游没延长）时隔 60 分钟。
+ *
+ * ── 为什么必须节流（2026-11 线上实锤）────────────────────────
+ * 小浣熊 access token 寿命 720 小时，而维护窗口是 24 小时 —— 只要库里记的
+ * 到期时刻在 24 小时内，**每一轮（10 分钟）都会命中**。旧实现又把寿命恒记成
+ * 1 小时（上游不给 expires_in），于是每轮都拿 refresh token 去换一次；上游
+ * 一旦对 refresh_token 做一次性轮换，这等于每 10 分钟轮换一次（风控 + 丢窗口）。
+ * 目的就是在「到期前 24 小时」这段窗口里把续期压到 30/60 分钟一次。
+ *
+ * ── 判据用 oauth.obtainedAt，不是 expiresAt ────────────────────
+ * `obtainedAt` 由 sealOAuth 在**每次成功落盘**时刷新，正好是「上次续期/登录」
+ * 的时刻；`expiresAt` 是 token 自己的到期（JWT exp 减余量），拿它算间隔会得
+ * 到「离到期还有多久」，不是「上次什么时候刷的」。
+ *
+ * 60 分钟档的判据是上次续期返回的 `metaPatch.xiaohuanxiongRefreshUnchanged`
+ * （refreshXiaohuanxiong 在拿到旧 token 时写入）：上游回同一枚 token 说明
+ * 它没有真正延长，下一发多半也一样，拉长间隔省一次轮换。
+ *
+ * 边界：没有 obtainedAt（手工构造 / 老数据）→ 不节流（交给窗口判断）；
+ * 已标记 credential_invalid → 不节流（要能重试）；凭据已经过期 → 不节流
+ * （过期账号每轮必须重新尝试，否则 401 后永远恢复不了）。
+ */
+const XIAOHUANXIONG_REFRESH_MIN_INTERVAL_MS = 30 * 60_000;
+const XIAOHUANXIONG_REFRESH_UNCHANGED_INTERVAL_MS = 60 * 60_000;
+
+export function shouldThrottleXiaohuanxiongRefresh(account, now = Date.now(), oauth = null) {
+  if (account?.provider !== "xiaohuanxiong") return false;
+  if (account?.status === "credential_invalid") return false;
+  const expiry = effectiveTokenExpiryMs(account, oauth ?? account?.oauth);
+  if (Number.isFinite(expiry) && expiry <= now) return false;
+  const obtainedAt = Date.parse(account?.oauth?.obtainedAt || "");
+  if (!Number.isFinite(obtainedAt)) return false;
+  const interval = account?.meta?.xiaohuanxiongRefreshUnchanged === true
+    ? XIAOHUANXIONG_REFRESH_UNCHANGED_INTERVAL_MS
+    : XIAOHUANXIONG_REFRESH_MIN_INTERVAL_MS;
+  return now - obtainedAt < interval;
+}
+
+/**
  * 单轮最多尝试的账号数：避免一次维护把上游打爆。
  *
  * 说明：这是**每轮的截断**，不是总量限制。被截掉的账号下一轮（10 分钟后）继续，
@@ -292,6 +368,14 @@ export async function refreshExpiringAccounts({ windowMs = DEFAULT_WINDOW_MS } =
       if (!invalid && shouldThrottleMuseWebRefresh(account, now)) continue;
       if (!invalid && shouldThrottleAmazonQuickRefresh(account, now)) continue;
       if (!invalid && shouldThrottleShortLivedTokenRefresh(account, now, oauth)) continue;
+      // 小浣熊：寿命 720h 但窗口 24h，不节流就是每轮轮换一次 refresh token。
+      // 判据是「距上次成功续期多久」，与上面三家按 expiresAt 判提前量的写法不同
+      // （见 shouldThrottleXiaohuanxiongRefresh 的注释）。
+      if (!invalid && shouldThrottleXiaohuanxiongRefresh(account, now, oauth)) continue;
+      // Antigravity（access ~1h，参考提前量 15 分钟）/ OfficeAce 控制面
+      // （~2h，参考提前量 30 分钟）：窗口 24h 对它们每轮都成立，没有提前量
+      // 就是一天 144 次上游调用（OfficeAce 的 rt 还是一次性轮换）。
+      if (!invalid && shouldThrottleRefreshLead(account, now, oauth)) continue;
       // 用「真正会先死的那个凭据」的到期时刻排队与判定窗口：OfficeAce 的
       // oauth 写了 365 天，但控制面临时凭据 ~2 小时就没了 —— 只看 oauth 会
       // 永不续期（见 effectiveExpiryMs 注释）。AutoClaw 则反过来：库里记的
