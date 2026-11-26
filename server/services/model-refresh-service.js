@@ -605,7 +605,8 @@ export async function refreshProviderModels(providerId, { forceRates = false } =
       models = await autoclawModels(providerId, token);
     } else if (providerId === "kuku") {
       const { kukuModels } = await import("../../gateway/kuku.js");
-      models = await kukuModels(token);
+      // accountId：目录刷新同样会触发 STOKEN 自愈，结果要写回账号（N4）
+      models = await kukuModels(token, { accountId: account?.id || "" });
     } else if (providerId === "monkeycode" || providerId === "monkeycode-intl") {
       const { monkeycodeModels } = await import("../../gateway/monkeycode.js");
       models = await monkeycodeModels(providerId, token, account.meta || {});

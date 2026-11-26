@@ -706,13 +706,17 @@ export function summarizeQuota(quotas, family = null, totalsOverride = null) {
 /**
  * 额度查询前先续期的渠道（access_token 是短命 JWT，过期后查询必失败）。
  *
- * kimiwork：1 小时 JWT（历史上已有这条）；autoclaw-cn / autoclaw-global：
- * 24 小时 JWT，过期后余额接口回「用户未登录，请重新登录」。
+ * kimiwork / kimicode：access token 是**十几分钟寿命**的 JWT（线上实测
+ *   `life=0.3h`）。过期后查额度只会得到「套餐显示 0 / 报错」（0365 账号的表象），
+ *   查询前先用 refresh_token 续一把。kimicode 是审查 P2-7 补上的：它与 kimiwork
+ *   是同一套短命 JWT，维护任务的提前量节流（5 分钟）可能刚好跳过它，此时额度页
+ *   就会带着一枚已死的 token 打一次上游。
+ * autoclaw-cn / autoclaw-global：24 小时 JWT，过期后余额接口回「用户未登录，请重新登录」。
  *
- * 只收这三个：其余渠道的「查询前刷新」会带来未评估的副作用（一次性
+ * 只收这四个：其余渠道的「查询前刷新」会带来未评估的副作用（一次性
  * refresh_token 被提前消费、上游炸药桶），本批不做扩大。
  */
-export const PRE_REFRESH_QUOTA_PROVIDERS = new Set(["kimiwork", "autoclaw-cn", "autoclaw-global"]);
+export const PRE_REFRESH_QUOTA_PROVIDERS = new Set(["kimiwork", "kimicode", "autoclaw-cn", "autoclaw-global"]);
 
 /**
  * 判据里「库中 expiresAt 之外还要看 JWT exp」的渠道。
@@ -721,8 +725,12 @@ export const PRE_REFRESH_QUOTA_PROVIDERS = new Set(["kimiwork", "autoclaw-cn", "
  * （24h）晚得多 —— 只看它就不会续期，额度查询必然撞「用户未登录」。
  * kimiwork 不在此列：它的判据必须与改动前逐字一致（只看库中 expiresAt），
  * 本批不改变它的触发时机。
+ *
+ * kimicode（P2-7 一并加入）：它与 kimiwork 同为短命 JWT，而**存量账号**库里
+ * 记的到期可能是旧版本按更长寿命写的；只看库里值会让「token 已死、库里还没到」
+ * 的账号跳过预续期。新续期落库的值本身已是 JWT 口径，所以这一条只影响存量。
  */
-const JWT_EXPIRY_GATED_PROVIDERS = new Set(["autoclaw-cn", "autoclaw-global"]);
+const JWT_EXPIRY_GATED_PROVIDERS = new Set(["autoclaw-cn", "autoclaw-global", "kimicode"]);
 
 /** 该账号的 access token 在额度查询前是否已过期（按渠道口径判定）。 */
 function quotaTokenExpired(provider, oauth) {
@@ -735,19 +743,30 @@ function quotaTokenExpired(provider, oauth) {
   return jwtExp > 0 && jwtExp * 1000 <= now;
 }
 
+/**
+ * 纯判据：这次查额度之前是否该先续期（`getToken` 的决策点，导出供测试）。
+ *
+ * 三个条件同时成立：渠道在 `PRE_REFRESH_QUOTA_PROVIDERS`、token 已过期
+ * （库中 expiresAt，或该渠道额外认的 JWT exp）、手里有 refresh token。
+ */
+export function shouldPreRefreshQuotaToken(provider, oauth) {
+  if (!PRE_REFRESH_QUOTA_PROVIDERS.has(provider)) return false;
+  if (!oauth?.refreshToken) return false;
+  return quotaTokenExpired(provider, oauth);
+}
+
 async function getToken(account) {
   const oauth = openOAuth(keyringKey(), account.oauth);
   let token = oauth.accessToken || null;
   // ── 查询前续期：这些渠道的 access_token 是短命 JWT ─────────────
-  // kimiwork：1 小时 JWT；过期后查额度只会得到「套餐显示 0/报错」（0365 账号
-  //   的表象），查询前先用 refresh_token 续一把。
+  // kimiwork / kimicode：十几分钟寿命的 JWT（线上实测 life=0.3h）；过期后查额度
+  //   只会得到「套餐显示 0 / 报错」（0365 账号的表象），查询前先用 refresh_token 续一把。
   // autoclaw-cn / autoclaw-global：24 小时 JWT；过期后上游直接回
   //   「用户未登录，请重新登录」——额度页整块报错，但聊天路径有 401 强刷兜底，
   //   所以只有额度页中招（2026-11 用户报的就是这个）。
   // 判据用 quotaTokenExpired：kimiwork 维持原口径（只看库中 expiresAt），
-  // AutoClaw 额外认 JWT exp（库里记的 28 天不可信）。
-  if (PRE_REFRESH_QUOTA_PROVIDERS.has(account.provider)
-    && quotaTokenExpired(account.provider, oauth) && oauth.refreshToken) {
+  // AutoClaw / kimicode 额外认 JWT exp（库里记的值可能比 token 真实寿命长）。
+  if (shouldPreRefreshQuotaToken(account.provider, oauth)) {
     const { refreshToken: doRefresh, refreshMeta } = await import("../../accounts/refresh.js");
     try {
       const refreshed = await doRefresh(account.provider, oauth.refreshToken, undefined, refreshMeta(account, oauth.accessToken));

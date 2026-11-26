@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { gatewayDir } from "../store/fs-common.js";
+import { kimiworkTokenLifetimeSeconds } from "./kimiwork.js";
 
 /**
  * KimiWork 浏览器辅助短信登录。
@@ -254,7 +255,8 @@ export async function startKimiworkBrowserLogin() {
       provider: "kimiwork",
       accessToken: flow.captured.accessToken,
       refreshToken: flow.captured.refreshToken,
-      expiresIn: 24 * 3600,
+      // 与 kimiwork.js 同口径：access token 是 JWT 时按 exp 算寿命（不是写死 24h）
+      expiresIn: kimiworkTokenLifetimeSeconds(flow.captured.accessToken),
       label: "KimiWork 短信",
       meta: modelApiKey ? { ...meta, modelApiKey } : meta,
     };

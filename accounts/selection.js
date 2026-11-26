@@ -1,4 +1,5 @@
 import { openOAuth } from "./store.js";
+import { jwtExpSeconds } from "../util/token.js";
 
 /**
  * serve 时账号选择（设计 §2 accounts/selection.js）：
@@ -47,6 +48,31 @@ export function isTokenExpiring(oauth) {
   const t = new Date(oauth.expiresAt).getTime();
   if (!Number.isFinite(t)) return false;
   return t - Date.now() < 5 * 60_000 && t - Date.now() > -60_000;
+}
+
+/**
+ * 请求路径「临期该先续期」判定（needsRefresh 的实现）。
+ *
+ * ── 为什么 Kimi 系还要看 JWT exp（批 R2 的 N1 第 3 条）──────────
+ * 这两个渠道的 access token 是**十几分钟寿命的 JWT**，而存量账号库里的
+ * expiresAt 是历史版本按 24 小时写死的（线上 `kimiwork 1196f4` 的
+ * stored 比 jwt 晚 23.8 小时）。只看库里那个值，token 只剩 3 分钟时仍显示
+ * 「还有一天」，请求会带着一枚快死的 token 出去；维护任务这边的提前量节流
+ * 又可能刚好跳过它 —— 两边都不动手，第一次请求必然 401。
+ *
+ * 所以对 Kimi 系额外认 **JWT 自带的 exp**，判据与库里那条对齐（< 5 分钟）。
+ * 只对这两个渠道生效：其它渠道的 access token 不是 JWT，或库里值本来就可信，
+ * 不做这层兜底以免改变既有行为。
+ */
+const JWT_EXPIRY_WATCH_PROVIDERS = new Set(["kimicode", "kimiwork"]);
+const EXPIRING_WINDOW_MS = 5 * 60_000;
+
+function needsRefreshFor(account, oauth) {
+  if (isTokenExpiring(oauth) || isTokenExpired(oauth)) return true;
+  if (!JWT_EXPIRY_WATCH_PROVIDERS.has(account?.provider)) return false;
+  const exp = jwtExpSeconds(oauth?.accessToken);
+  if (!exp) return false;
+  return exp * 1000 - Date.now() < EXPIRING_WINDOW_MS;
 }
 
 const DAILY_QUOTA_NAME_RE = /今日|每日|当天|日结|daily/i;
@@ -512,7 +538,7 @@ function withCredentials(account, keyringKeyFn) {
     account,
     accessToken: oauth.accessToken,
     refreshToken: oauth.refreshToken,
-    needsRefresh: isTokenExpiring(account.oauth) || isTokenExpired(account.oauth),
+    needsRefresh: needsRefreshFor(account, oauth),
   };
 }
 

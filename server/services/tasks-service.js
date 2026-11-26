@@ -379,7 +379,10 @@ async function runTasksForAccountScoped(account, { tasks = null, trigger = "manu
     }
   } else if (family === "kuku") {
     if (!wanted || wanted.has("kukuCheckin")) {
-      result.tasks.kukuCheckin = await runTask("kukuCheckin", () => kukuCheckinTask(token));
+      // accountId：签到前的 STOKEN 自愈结果要写回账号（否则重启后每次签到都重换）
+      result.tasks.kukuCheckin = await runTask("kukuCheckin", () =>
+        kukuCheckinTask(token, { accountId: target.id })
+      );
     }
   } else if (family === "lobsterai") {
     // ★ 2026-11-22 新增：LobsterAI 每日签到（三步链 slot → context → check_in）。

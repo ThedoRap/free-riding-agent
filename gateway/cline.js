@@ -142,14 +142,35 @@ export async function clineRecommendedModels() {
 }
 
 export async function refreshCline(refreshTokenValue) {
-  const res = await directFetch(`${BASE}/auth/refresh`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", Accept: "application/json" },
-    body: JSON.stringify({ refreshToken: refreshTokenValue, grantType: "refresh_token" }),
-    signal: AbortSignal.timeout(30_000),
-  });
+  let res;
+  try {
+    res = await directFetch(`${BASE}/auth/refresh`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({ refreshToken: refreshTokenValue, grantType: "refresh_token" }),
+      signal: AbortSignal.timeout(30_000),
+    });
+  } catch {
+    // 网络错误 / 超时：保持瞬时失败（返回 null，旧 token 继续用，下一轮再试），
+    // 不能因为一次抖动抛出未归类异常。
+    return null;
+  }
   const json = await res.json().catch(() => null);
-  if (!res.ok) return null;
+  if (!res.ok) {
+    // ── 失败分类（审计 F13 / 批 R2 的 N5）─────────────────────────
+    // 原先 `return null`：上游吊销 refresh token 与网络抖动不可区分，账号永远走
+    // 「续期失败 → 重试 → 再失败」，既不进 6 小时退避也不提示重登（与批 R 修掉的
+    // CodeBuddy 同类）。判据逐条照抄参考实现 cline-common/refresh.rs::refresh_denied
+    // （不另创）：401/403 直接算拒绝；400 时看错误体里是否出现
+    // invalid_grant / invalid refresh / refresh token / revoked / expired /
+    // session not found / token not found。其余（5xx / 429 / 网络错误）保持瞬时失败。
+    if (clineRefreshDenied(res.status, json)) {
+      const err = new Error(`Cline refresh_token 已被拒绝（HTTP ${res.status}），需重新登录`);
+      err.code = "credential_invalid";
+      throw err;
+    }
+    return null;
+  }
   const data = json?.data || json;
   let accessToken = String(data?.accessToken || data?.access_token || "");
   if (!accessToken) return null;
@@ -165,6 +186,43 @@ export async function refreshCline(refreshTokenValue) {
     refreshToken: String(data?.refreshToken || data?.refresh_token || refreshTokenValue),
     expiresIn,
   };
+}
+
+/**
+ * Cline 续期「凭据已被拒绝」的判据（逐条照抄 cline-common/refresh.rs::refresh_denied）。
+ *
+ *   · HTTP 401 / 403 → 拒绝；
+ *   · HTTP 400 → 错误体里出现 invalid_grant / invalid refresh / refresh token /
+ *     revoked / expired / session not found / token not found 之一才拒绝；
+ *   · 其余状态（含 429 / 5xx）一律 false，保持瞬时失败。
+ *
+ * 注意 403 在参考里算拒绝而 429 不算：前者是「这枚令牌不被接受」，后者是
+ * 「现在不让刷」。照抄，不自行放宽。
+ */
+export function clineRefreshDenied(status, json) {
+  const code = Number(status);
+  if (code === 401 || code === 403) return true;
+  if (code !== 400) return false;
+  const error = json?.error;
+  const text = [
+    typeof error === "object" && error ? error.code : null,
+    typeof error === "object" && error ? error.message : null,
+    typeof error === "string" ? error : null,
+    json?.code,
+    json?.message,
+  ]
+    .filter((value) => typeof value === "string")
+    .join(" ")
+    .toLowerCase();
+  return [
+    "invalid_grant",
+    "invalid refresh",
+    "refresh token",
+    "revoked",
+    "expired",
+    "session not found",
+    "token not found",
+  ].some((marker) => text.includes(marker));
 }
 
 export async function clineBalance(token, providerId) {

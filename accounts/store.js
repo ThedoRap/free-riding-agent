@@ -222,6 +222,10 @@ export async function commitRefreshedCredential(accountId, refreshed, { keepExpi
  * 循环运行期间被并发写入的新 oauth、lastTasks）原样保留，防止旧快照整体回写
  * 把并发更新冲掉。账号若在循环期间被删除，自然跳过。
  *
+ * `oauthExpiresAt`：**只改到期时刻、不动 token**（本地估算到期的顺延用，见
+ * account-maintenance.js::slideEstimatedExpiry）。整份 `oauth` 补丁会拿旧快照
+ * 覆盖并发轮换出来的新密文，而这里只覆盖那一个明文字段。
+ *
  * ── 为什么补丁字段叫 metaPatch 而不是 meta ─────────────────────
  * 旧版调用方把**轮初的整份 account.meta 快照**放进补丁，这里再
  * `{...fresh.meta, ...patch.meta}` —— 等于用轮初快照把循环期间别的写入
@@ -239,6 +243,10 @@ export function applyMaintenancePatches(latestAccounts, patches) {
     const patch = patches.get(fresh.id);
     if (!patch) continue;
     if (patch.oauth) fresh.oauth = patch.oauth;
+    // 只改到期时刻（本地估算顺延）：保留最新记录里的 token 密文，别的字段不动。
+    if (patch.oauthExpiresAt) {
+      fresh.oauth = { ...(fresh.oauth || {}), expiresAt: String(patch.oauthExpiresAt) };
+    }
     // meta 只合入本次续期返回的键（CodeArts/Accio 的凭据块在 metaPatch 里；
     // 漏了它 oauth 是新的、meta 还是旧的，两条读取路径会分叉）。
     if (patch.metaPatch && typeof patch.metaPatch === "object") {

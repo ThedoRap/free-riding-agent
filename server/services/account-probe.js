@@ -198,7 +198,8 @@ async function callModelList(providerId, token, account) {
   }
   if (providerId === "kuku") {
     const { kukuModels } = await p("kuku.js");
-    const list = await kukuModels(token);
+    // accountId：模型目录同样会触发 STOKEN 自愈，自愈结果要写回账号（N4）
+    const list = await kukuModels(token, { accountId: account?.id || "" });
     return { ok: Array.isArray(list) && list.length > 0 ? true : null, httpStatus: 200, models: list?.length || 0 };
   }
   if (providerId.startsWith("monkeycode")) {
