@@ -161,6 +161,20 @@ export function fmtToken(value) {
 }
 
 /**
+ * 全角数字 → 半角（**只动数字**，其它字符原样）。
+ *
+ * ★ 2026-11-26（UI-2 E1）：`maskIdentifier("１３８００１３８０００")` 之前原样返回。
+ *   原因：脱敏的所有正则都只认 ASCII `0-9`，而线上确实有账号备注名是中文输入法
+ *   打出来的全角数字（手机号 / 账号 ID）。这些标签此前**没有任何掩码**，
+ *   整串号码直接印在账号页与额度卡上。
+ *   只在脱敏入口做归一（输出用半角），不改上游数据本身，也不碰其它字符
+ *   （中文、全角字母、全角标点都保持原样）。
+ */
+function foldFullWidthDigits(text) {
+  return text.replace(/[\uFF10-\uFF19]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xFF10 + 48));
+}
+
+/**
  * 账号标识脱敏（**全站唯一实现**）。
  *
  * 规则（UI-1 任务书第三节 + 返工 P0-1）：
@@ -175,11 +189,12 @@ export function fmtToken(value) {
  *     手机号规则只是更早命中、给出更精确的掩码形状。
  *     数字之间单个 `-` / 空格视为同一串（`852-62015393` → `852****9393`）。
  *   · 没有长数字串的备注名（含中文 / 普通词语 / ≤6 位短号）原样显示。
+ *   · 全角数字先归一成半角再匹配（UI-2 E1），输出按归一后的半角写。
  *
  * 只做展示，不改变原值；空值回退到占位名。
  */
 export function maskIdentifier(value, { empty = "未命名账号" } = {}) {
-  const raw = String(value ?? "").trim();
+  const raw = foldFullWidthDigits(String(value ?? "").trim());
   if (!raw) return empty;
   const email = /^([^\s@]+)@([^\s@]+(?:\.[^\s@]+)+)$/.exec(raw);
   if (email) {

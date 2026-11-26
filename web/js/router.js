@@ -75,7 +75,15 @@ const STYLE_OLD = "/assets/styles.css?v=20261109-ds1";
 //     · 数据带主值允许换行（不再 ellipsis 截断）、副行换 ink-2
 //     · 新增额度页组件组：.qmeter / .qgroup__* / .qsum / .qcard / .qgrid /
 //       .use-* / .qnote
-const STYLE_NEW = "/assets/app.css?v=20261126-1";
+// ★ 本次（-20261127-1，UI-2 账号 / 模型 / 分组三页 + 审查 P1/P2 返工）：
+//     · 组件 23 整块：.acc-group* / .mdl-preview* / .mdl-toolbar / .tagbar /
+//       .mdl-tbl / .gpsum* / .gcard* / .gform* / .test-row* / .badge.is-quiet
+//     · 成员标签 .gcard__member 显式正文字体（不变 .tag 的全局等宽）
+//     · .mdl-preview__chip[hidden] 显式 display:none（隐藏驱动裁剪）
+//   ★ 与 web/index.html 的 main.js?v= 同步提到同一串 —— 两个入口戳必须一起走，
+//     否则会出现「新 JS + 旧 CSS」或反之（server/static.js 的 no-cache 只兜网关这一层，
+//     反代忽略 no-cache 时仍会拿到旧样式）。
+const STYLE_NEW = "/assets/app.css?v=20261127-1";
 
 const ROUTES = {
   overview: {

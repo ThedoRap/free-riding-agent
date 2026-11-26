@@ -459,6 +459,9 @@ export function pieChart(items, nameOf, {
   const inner = r - thickness;
   // ★ 返工 P1-2：色板扩到 10 档（与 app.css 的 .tone-0 … .tone-9 对应）。
   //   调用记录页不传 colorOf → 仍按扇区顺序 0..9 轮转（与旧版前 8 个完全一致）。
+  // ★ UI-2 E4：本常量必须等于 ui.js 的 FAMILY_TONE_COUNT（= 色板档数）。
+  //   两处各写一个数字，色板扩档时必然漏掉一处 → 第 11 个渠道拿到不存在的 .tone-10。
+  //   tests/ui2-misc.test.js 有一条断言把两者钉在一起。
   const TONES = 10;
   /** 扇区档位：调用方给了 colorOf 就用它（同一渠道固定色），否则按顺序。 */
   const toneOf = (entry, index) => (colorOf && entry.item ? Number(colorOf(entry.item)) % TONES : index % TONES);
