@@ -69,7 +69,13 @@ const STYLE_OLD = "/assets/styles.css?v=20261109-ds1";
 //     · 新增 .auth-json-import / .auth-json-import > summary（及 hover /
 //       ::-webkit-details-marker / 内含 .textarea 的间距）；按 details 不变量
 //       带 `:not([open]) > *:not(summary)` 收起规则
-const STYLE_NEW = "/assets/app.css?v=20261125-1";
+// ★ 本次（-20261126-1）对应「UI-1 设计基座 + 额度页重做」：
+//     · 字号档位重排（正文 13 / 说明下限 12 / 11px 只给大写微标签）
+//     · .num 与 .mono 拆开（数值用 sans + tabular-nums，等宽只给技术串）
+//     · 数据带主值允许换行（不再 ellipsis 截断）、副行换 ink-2
+//     · 新增额度页组件组：.qmeter / .qgroup__* / .qsum / .qcard / .qgrid /
+//       .use-* / .qnote
+const STYLE_NEW = "/assets/app.css?v=20261126-1";
 
 const ROUTES = {
   overview: {

@@ -419,11 +419,22 @@ function providerNameOf(item) {
  * @param {object} [opts.unit] 单位标签，默认 tokens（调用记录页）。
  *   额度页的积分饼图传 { center: "总积分", suffix: " 积分" } ——
  *   否则圆环中心会写「总 tokens」而数字其实是积分。标签说谎比没标签更糟。
+ *
+ * ★ 2026-11-26（UI-1）：新增三项可选参数，全部有默认值 → 调用记录页行为不变：
+ *   · `colorOf(item)`  分类色档位（默认按扇区顺序 0..7）。额度页必须传
+ *                      familyColorIndex，否则同一个渠道「今天」与「近 7 天」
+ *                      会因为排序变化而换色，用户无法把图例与明细对上。
+ *   · `legend`         是否渲染图例。额度页的圆环只是总览，明细由下面的
+ *                      排行行承担，图例在这里是重复信息（也正是旧版把卡片
+ *                      挤成 300px 竖条的原因之一）。
+ *   · `centerTop` / `centerBottom`  圆环中心显示什么（默认「总量 + 数字」）。
+ *                      额度页写占比最大的渠道名 + 占比。
  */
 export function pieChart(items, nameOf, {
   size = 168, thickness = 30, field = "totalTokens", clickable = false,
   kind = "provider", filterOf = (item) => item?.provider,
   unit = { center: "总 tokens", suffix: " tokens" },
+  colorOf = null, legend = true, centerTop = "", centerBottom = "",
 } = {}) {
   const values = items
     .map((item) => ({ item, label: nameOf(item), value: Number(item[field]) || 0 }))
@@ -446,7 +457,11 @@ export function pieChart(items, nameOf, {
   const cy = size / 2;
   const r = size / 2 - 2;
   const inner = r - thickness;
-  const TONES = 8;
+  // ★ 返工 P1-2：色板扩到 10 档（与 app.css 的 .tone-0 … .tone-9 对应）。
+  //   调用记录页不传 colorOf → 仍按扇区顺序 0..9 轮转（与旧版前 8 个完全一致）。
+  const TONES = 10;
+  /** 扇区档位：调用方给了 colorOf 就用它（同一渠道固定色），否则按顺序。 */
+  const toneOf = (entry, index) => (colorOf && entry.item ? Number(colorOf(entry.item)) % TONES : index % TONES);
 
   let angle = -Math.PI / 2;
   const slices = shown.map((entry, index) => {
@@ -470,31 +485,38 @@ export function pieChart(items, nameOf, {
         + ` L ${ix1.toFixed(2)} ${iy1.toFixed(2)} A ${inner} ${inner} 0 ${large} 0 ${ix2.toFixed(2)} ${iy2.toFixed(2)} Z`;
     const pct = ((entry.value / total) * 100).toFixed(1);
     const filterKey = clickable && entry.item ? String(filterOf(entry.item) ?? "") : "";
-    return `<path d="${path}" class="pie-slice tone-${index % TONES}" fill-rule="evenodd"
+    return `<path d="${path}" class="pie-slice tone-${toneOf(entry, index)}" fill-rule="evenodd"
         ${filterKey ? `data-pie-filter="${esc(filterKey)}" data-pie-kind="${esc(kind)}"` : ""}
         data-pie-hit="${esc(entry.label)}|${fmtNum(entry.value)}|${pct}">
         <title>${esc(entry.label)}：${fmtNum(entry.value)}${esc(unit.suffix)}（${pct}%）</title>
       </path>`;
   }).join("");
 
-  const legend = shown.map((entry, index) => {
+  const legendHtml = shown.map((entry, index) => {
     const pct = ((entry.value / total) * 100).toFixed(1);
     const filterKey = clickable && entry.item ? String(filterOf(entry.item) ?? "") : "";
     return `<div class="pie-legend-row"${filterKey ? ` data-pie-filter="${esc(filterKey)}" data-pie-kind="${esc(kind)}"` : ""}>
-      <span class="pie-dot tone-${index % TONES}"></span>
+      <span class="pie-dot tone-${toneOf(entry, index)}"></span>
       <span class="pie-legend-name" title="${esc(entry.label)}">${esc(entry.label)}</span>
       <span class="pie-legend-pct">${pct}%</span>
-      <span class="pie-legend-val mono">${fmtNum(entry.value)}</span>
+      <span class="pie-legend-val num">${fmtNum(entry.value)}</span>
     </div>`;
   }).join("");
 
+  // 中心文字：默认沿用旧行为（单位名 + 总量数字，基线 cy-4 / cy+14）。
+  // 额度页的小圆环传了 centerTop/centerBottom，字号更大，需要拉开基线间距
+  // （实测 12px + 20px 两行在 128px 里按旧基线会重叠 5px）。
+  const topText = centerTop || unit.center;
+  const bottomText = centerBottom || fmtNum(total);
+  const topDy = centerTop ? 10 : 4;
+  const bottomDy = centerBottom ? 16 : 14;
   return `<div class="pie-wrap">
     <svg class="pie" viewBox="0 0 ${size} ${size}" width="${size}" height="${size}" role="img" aria-label="用量占比">
       ${slices}
-      <text x="${cx}" y="${cy - 4}" text-anchor="middle" class="tiny muted">${esc(unit.center)}</text>
-      <text x="${cx}" y="${cy + 14}" text-anchor="middle" class="field-row__text">${fmtNum(total)}</text>
+      ${topText ? `<text x="${cx}" y="${cy - topDy}" text-anchor="middle" class="pie-center-top">${esc(topText)}</text>` : ""}
+      ${bottomText ? `<text x="${cx}" y="${cy + bottomDy}" text-anchor="middle" class="pie-center-bottom">${esc(bottomText)}</text>` : ""}
     </svg>
-    <div class="pie-legend">${legend}</div>
+    ${legend ? `<div class="pie-legend">${legendHtml}</div>` : ""}
   </div>`;
 }
 

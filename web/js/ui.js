@@ -107,21 +107,192 @@ export function percent(used, total) {
  * creditSummary；前端只做展示，不再自己推导，保证两个页面数字必然一致。
  */
 
-/** 数字展示：去掉浮点尾巴，最多两位小数。 */
-export function fmtCredit(value) {
+/**
+ * 数字展示（**唯一实现**）：千分位 + 最多两位小数（末尾 0 去掉）。
+ *
+ * ★ 2026-11-26（UI-1 设计基座）：全站数字只有这一种写法。
+ *   旧实现 `String(292663.62)` / `292.7k` 两种写法并存，同一个数在页面上
+ *   出现两次却长得不一样 —— 用户会以为它们是不同的数。
+ *   规则：整数部分千分位；小数最多两位、去掉末尾 0；非有限值回退 "—"。
+ */
+export function fmtNumber(value) {
   const n = Number(value);
   if (!Number.isFinite(n)) return "—";
+  // ★ 2026-11-26（返工 P2）：|n| ≥ 1e15 时 `Math.round(n*100)/100` 与 toFixed 都会
+  //   丢精度（1e21 → "999,999,999,999,999,868,928"）。那种量级页面用不到，
+  //   宁可原样给科学计数法，也不要给出一个**错的**千分位串。
+  if (Math.abs(n) >= 1e15) return String(n);
   const rounded = Math.round(n * 100) / 100;
-  return String(rounded);
+  // -0 → 0（否则会渲染成 "-0"）
+  const fixed = (Object.is(rounded, -0) ? 0 : rounded)
+    .toFixed(2)
+    .replace(/\.00$/, "")
+    .replace(/\.(\d)0$/, ".$1");
+  const negative = fixed.startsWith("-");
+  const body = negative ? fixed.slice(1) : fixed;
+  const [integer, fraction] = body.split(".");
+  const grouped = integer.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  return `${negative ? "-" : ""}${grouped}${fraction ? `.${fraction}` : ""}`;
 }
 
+/** 积分：与 fmtNumber 同源（保留名字是因为调用方多）。 */
+export function fmtCredit(value) {
+  return fmtNumber(value);
+}
+
+/** 百分比：一律取整（同一页面里不再出现 12.4% / 12% 混写）。 */
+export function fmtPercent(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return "—";
+  return `${Math.round(n)}%`;
+}
+
+/**
+ * Token 量级：大数用中文单位（2.26 亿 / 3,850 万），其余走 fmtNumber。
+ * 只允许用在 token 这类量级；积分不缩写（积分要能对上上游面板）。
+ */
 export function fmtToken(value) {
   const n = Number(value);
   if (!Number.isFinite(n)) return "—";
   const abs = Math.abs(n);
-  if (abs >= 100_000_000) return `${fmtCredit(n / 100_000_000)}亿`;
-  if (abs >= 10_000) return `${fmtCredit(n / 10_000)}万`;
-  return fmtCredit(n);
+  if (abs >= 100_000_000) return `${fmtNumber(n / 100_000_000)} 亿`;
+  if (abs >= 10_000) return `${fmtNumber(n / 10_000)} 万`;
+  return fmtNumber(n);
+}
+
+/**
+ * 账号标识脱敏（**全站唯一实现**）。
+ *
+ * 规则（UI-1 任务书第三节 + 返工 P0-1）：
+ *   · 邮箱            qy@ooo.ren      → qy***@ooo.ren
+ *   · 纯手机号        15718253365     → 157****3365（+86 / 86 前缀一并吃掉）
+ *   · ≥12 位字母数字串 eBt503821613    → eBt5…3613
+ *   · **兜底：任何 ≥7 位的连续数字串** → 前 3 + **** + 后 4
+ *     —— 不管前后缀、不管是否夹在中文里、不管国别区号。
+ *     这一条是返工 P0-1 的修复：线上真实标签 `用户42535307773`、
+ *     `85262015393`（+852 香港号）、`用户85262015393` 之前全部原样裸露，
+ *     因为手机号正则只认「大陆 1 开头 11 位」。现在长数字串一律脱敏，
+ *     手机号规则只是更早命中、给出更精确的掩码形状。
+ *     数字之间单个 `-` / 空格视为同一串（`852-62015393` → `852****9393`）。
+ *   · 没有长数字串的备注名（含中文 / 普通词语 / ≤6 位短号）原样显示。
+ *
+ * 只做展示，不改变原值；空值回退到占位名。
+ */
+export function maskIdentifier(value, { empty = "未命名账号" } = {}) {
+  const raw = String(value ?? "").trim();
+  if (!raw) return empty;
+  const email = /^([^\s@]+)@([^\s@]+(?:\.[^\s@]+)+)$/.exec(raw);
+  if (email) {
+    const local = email[1];
+    const keep = local.length <= 1 ? local : local.slice(0, 2);
+    return `${keep}***@${email[2]}`;
+  }
+  const phone = /^(?:\+?86)?(1\d{10})$/.exec(raw);
+  if (phone) return `${phone[1].slice(0, 3)}****${phone[1].slice(7)}`;
+  // 纯数字（允许夹单个 - / 空格 / 开头 +）：先走数字串脱敏，别掉进下面的
+  // 「≥12 位字母数字串」分支 —— 那个分支会把 `852-62015393` 变成 `852-…5393`
+  // （保留了一个分隔符、丢掉了号码主体）。
+  if (/^\+?\d[\d\s-]*$/.test(raw)) return maskLongDigitRun(raw);
+  // 纯字母数字 / 下划线 / 连字符且 ≥12 位：视为系统生成的账号标识
+  if (/^[A-Za-z0-9_-]{12,}$/.test(raw)) {
+    return `${raw.slice(0, 4)}…${raw.slice(-4)}`;
+  }
+  return maskLongDigitRun(raw);
+}
+
+/**
+ * 兜底：把标识里**每一段 ≥7 位的连续数字**（允许数字间出现单个 `-` / 空格）
+ * 换成 `前3****后4`，保留前后缀原样。
+ *
+ * 为什么是「每一段」而不是「整个字符串」：`用户42535307773` 必须保留「用户」这个
+ * 上下文（否则卡片名全变成 `425****7773`，同渠道多个号分不出来）。
+ * 为什么阈值是 7：真实备注名里出现 7 位以上的纯数字基本都是手机号 / 账号 ID；
+ * 而「工作号 1」「第 3 批」这类短号不会被误伤。
+ */
+function maskLongDigitRun(text) {
+  // 数字串允许中间夹单个 - 或空格（852-62015393 / 852 6201 5393），
+  // 但不允许跨过其它字符（否则「1 个 2 个 3」会被当成一串）。
+  // 开头的 `+` 也算这一串的一部分（`+85262015393` 不能留下孤零零的 `+`）。
+  return text.replace(/\+?\d(?:[-\s]?\d){6,}/g, (whole) => {
+    let digits = whole.replace(/[^0-9]/g, "");
+    // `86` 国别码 + 11 位大陆号 → 去掉国别码，掩码形状与纯手机号一致
+    if (digits.length === 13 && digits.startsWith("86")) digits = digits.slice(2);
+    if (digits.length < 7) return whole;
+    return `${digits.slice(0, 3)}****${digits.slice(-4)}`;
+  });
+}
+
+/**
+ * 渠道分类色的**起点档位**（0..9）。
+ *
+ * 同一个渠道在积分排行、token 排行、圆环图里必须同色，否则用户无法把图例
+ * 和明细对应起来。常见渠道给固定锚点，其余用稳定哈希兜底（不依赖数组顺序）。
+ *
+ * ★ 2026-11-26（返工 P1-2）：色板从 8 档扩到 10 档，且**同图内不再直接用这个值
+ *   上色** —— 22 个渠道对 10 档仍然会撞（鸽笼原理）。真正上色走
+ *   `allocateFamilyTones()`：以这里的值作起点，在同一张图内按出现顺序消撞。
+ */
+const FAMILY_COLOR_ANCHORS = {
+  codebuddy: 0,
+  zcode: 1,
+  trae: 2,
+  qoder: 3,
+  catpaw: 4,
+  xiaohuanxiong: 5,
+  loomy: 6,
+  minimax: 7,
+  autoclaw: 8,
+  opendesign: 9,
+};
+
+/** 色板档数（与 app.css 的 .tone-0 … .tone-9 一一对应）。 */
+export const FAMILY_TONE_COUNT = 10;
+
+export function familyColorIndex(family) {
+  const key = String(family ?? "");
+  if (Object.prototype.hasOwnProperty.call(FAMILY_COLOR_ANCHORS, key)) return FAMILY_COLOR_ANCHORS[key];
+  // FNV-1a 的简化版：只求稳定、分布均匀，不需要密码学强度
+  let hash = 2166136261;
+  for (let i = 0; i < key.length; i += 1) {
+    hash ^= key.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0) % FAMILY_TONE_COUNT;
+}
+
+/**
+ * 给「一张图里的若干渠道」分配色档：**图内唯一性优先**。
+ *
+ * 规则：
+ *   1. 按传入顺序（= 渠道在这张图里的首次出现顺序）逐个别分配；
+ *   2. 起点是 `familyColorIndex(family)`；
+ *   3. 该档已被这张图里更早的渠道占用 → 顺延到下一个未占用档位（环形）；
+ *   4. 因此**无撞车时**同一个渠道在任何图、任何区间都是同一个颜色
+ *      （起点链上它总是第一个到）。
+ *
+ * 一张图超过 10 个渠道时必然复用（鸽笼原理，10 档色板）。线上实测一栏最多
+ * 6 个渠道，所以实际不会耗到复用；这条注释是为了别把「图内唯一」当成
+ * 无条件的承诺。
+ *
+ * @param {string[]} families 渠道 id（含重复也行，重复只占一次位）
+ * @returns {Map<string, number>} family → 色档（0..9）
+ */
+export function allocateFamilyTones(families) {
+  const used = new Set();
+  const out = new Map();
+  for (const family of families || []) {
+    const key = String(family ?? "");
+    if (out.has(key)) continue;
+    const start = familyColorIndex(key);
+    let tone = start;
+    for (let step = 0; step < FAMILY_TONE_COUNT; step += 1) {
+      tone = (start + step) % FAMILY_TONE_COUNT;
+      if (!used.has(tone)) break;
+    }
+    used.add(tone);
+    out.set(key, tone);
+  }
+  return out;
 }
 
 /**
@@ -349,33 +520,30 @@ export function quotaRemainPercent(item) {
   return Math.max(0, Math.min(100, Math.round(pct)));
 }
 
-export function quotaBars(item, { maxVisible = 6, groupBatches = false } = {}) {
+/** 窗口名归一（前端侧的等价物，与后端 canonicalWindowLabel 同规则）。 */
+function canonicalWindow(name) {
+  const key = String(name || "").trim();
+  if (/^session$/i.test(key) || /^5\s*小时窗口$/.test(key)) return "5 小时窗口";
+  if (/^weekly$/i.test(key) || /^周限额$|^周窗口$|^7\s*天窗口$/.test(key)) return "周窗口";
+  if (/^monthly$/i.test(key) || /^月限额$|^月窗口$/.test(key)) return "月窗口";
+  return key;
+}
+
+/**
+ * 一个账号的**额度行**（归一后），供进度条文法渲染。
+ *
+ * ★ 2026-11-26（UI-1）：从 quotaBars 里抽出来的纯函数 —— 额度页的新账号卡
+ *   需要「一行一个窗口，标签左 / 数值右 / 条在下」，而 quotaBars 输出的是
+ *   旧的多行 HTML。如果账号卡自己再遍历一次 `item.quotas`，就会出现
+ *   「同一份窗口数据两套过滤/排序规则」——那正是本仓反复踩过的坑。
+ *   所以归一（过滤聚合行 / 归一名 / 主口径优先 / 窗口永不隐藏）只在这里做一次。
+ *
+ * @returns {Array<{name, displayName, q, resetAt, expired, rank, lifetime, isPrimary}>}
+ */
+export function quotaRows(item) {
   const now = Date.now();
-  // ★ 2026-11-17：窗口型渠道把「主口径」那一条排到最前并标出来。
-  //   后端在 creditSummary 里给了 primaryWindow（周窗口优先）。
-  //   原来这里按 resetAt 排序，Ollama 的 5 小时窗口因为先到期排第一，
-  //   而主数字其实取的是周窗口 —— 第一条和主数字对不上，读起来像两个口径。
-  const primaryWindow = item?.creditSummary?.primaryWindow || "";
-  /**
-   * 窗口名归一（前端侧的等价物，与后端 canonicalWindowLabel 同规则）。
-   *
-   * ── 为什么必须归一后再比（2026-11-17 实测踩到）
-   *   后端把 creditSummary.windows[].name 归一成「周窗口」，
-   *   但 `item.quotas` 的**键仍是原始名**「周限额」（解析器写的字面量）——
-   *   直接 `name === primaryWindow` 永远不相等，于是：
-   *     · 主口径标记（.tag-primary）不出现；
-   *     · 主口径那条还会被「剩余>0」过滤掉（ZCode 周窗口正好在用）。
-   *   ZCode 因此只显示了一条 5 小时窗口，用户看到的又是「跟别的渠道不一样」。
-   */
-  const canonical = (name) => {
-    const key = String(name || "").trim();
-    if (/^session$/i.test(key) || /^5\s*小时窗口$/.test(key)) return "5 小时窗口";
-    if (/^weekly$/i.test(key) || /^周限额$|^周窗口$|^7\s*天窗口$/.test(key)) return "周窗口";
-    if (/^monthly$/i.test(key) || /^月限额$|^月窗口$/.test(key)) return "月窗口";
-    return key;
-  };
-  const primaryCanonical = canonical(primaryWindow);
-  const rows = Object.entries(item?.quotas || {})
+  const primaryCanonical = canonicalWindow(item?.creditSummary?.primaryWindow || "");
+  return Object.entries(item?.quotas || {})
     .filter(([name, q]) => name !== "Total Points" && name !== "累计消耗" && q && (Number(q.total) > 0 || q.balance != null || q.percent))
     .map(([name, q]) => {
       const raw = q.resetAt;
@@ -392,7 +560,7 @@ export function quotaBars(item, { maxVisible = 6, groupBatches = false } = {}) {
       else if (/每周|周限额|周窗口|weekly/i.test(name)) lifetime = "每周";
       else if (/每月|每月限额|月窗口|月限额|monthly/i.test(name)) lifetime = "每月";
       // 展示名统一（原来的「周限额」在页面上显示成「周窗口」，与其它渠道一致）
-      const displayName = canonical(name);
+      const displayName = canonicalWindow(name);
       return {
         name,
         displayName,
@@ -431,6 +599,51 @@ export function quotaBars(item, { maxVisible = 6, groupBatches = false } = {}) {
     })
     // 主口径优先，其次按到期时间
     .sort((a, b) => (Number(b.isPrimary) - Number(a.isPrimary)) || a.rank - b.rank || a.resetAt - b.resetAt || a.name.localeCompare(b.name));
+}
+
+/**
+ * 一行额度 → 「标签 / 数值 / 条」三件套的数据（不生成 HTML）。
+ *
+ * 额度页账号卡用这个再包自己的 DOM 结构；quotaBars 用 creditBar 渲染旧样式。
+ * 口径（条长 = 剩余比例、threshold 10/30、纯余额不画条）两处必须同源。
+ */
+export function quotaRowView(row) {
+  const q = row?.q || {};
+  const total = Number(q.total) || 0;
+  const used = Math.min(Math.max(0, Number(q.used) || 0), total > 0 ? total : Number.MAX_SAFE_INTEGER);
+  const balanceOnly = q.balance != null && !q.percent && !Number(q.used);
+  const unknownPercent = Boolean(q.percent) && q.used == null;
+  const pct = total > 0 ? percent(Math.max(0, total - used), total) : 0;
+  const pctRounded = Math.max(0, Math.min(100, Math.round(pct)));
+  const tone = pctRounded <= 10 ? "danger" : pctRounded <= 30 ? "warn" : "";
+  const isToken = q.unit === "词元";
+  const fmt = isToken ? fmtToken : fmtCredit;
+  let value;
+  if (balanceOnly) {
+    value = `余额 ${fmt(q.balance ?? total)}${q.unit ? ` ${q.unit}` : ""}`;
+  } else if (unknownPercent) {
+    value = "占比未知";
+  } else if (q.percent) {
+    value = `${pctRounded}%`;
+  } else {
+    value = `剩余 ${fmt(Math.max(0, total - used))} / ${fmt(total)}${q.unit ? ` ${q.unit}` : ""}`;
+  }
+  return {
+    label: row?.displayName || row?.name || "",
+    value,
+    // ★ 返工 P1-1：余额型 / 占比未知的行**没有比例可算**，返回 null 而不是 0。
+    //   返回 0 会让调用方把它当成「剩余 0%」→ 判 danger → 画一条红色细条。
+    pct: balanceOnly || unknownPercent ? null : pctRounded,
+    tone: balanceOnly || unknownPercent ? "" : tone,
+    bar: !(balanceOnly || unknownPercent),
+    note: q.note || "",
+    isPrimary: Boolean(row?.isPrimary),
+    lifetime: row?.lifetime || "",
+  };
+}
+
+export function quotaBars(item, { maxVisible = 6, groupBatches = false } = {}) {
+  const rows = quotaRows(item);
   const render = ({ name, displayName, q, resetAt, lifetime, isPrimary }) => creditBar(displayName || name, {
     ...q,
     resetAt: resetAt || q.resetAt,
