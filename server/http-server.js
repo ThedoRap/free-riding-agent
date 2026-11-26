@@ -33,6 +33,7 @@ import { verifySessionCookie } from "./services/panel-auth-service.js";
 import { verifyKey, modelAllowed } from "./services/api-key-service.js";
 import { startTaskScheduler } from "./services/tasks-service.js";
 import { startAccountMaintenance } from "./services/account-maintenance.js";
+import { startRelayProbeScheduler } from "../relays/probe-scheduler.js";
 import { statusHandler } from "./api/status.js";
 import { openSse } from "./sse.js";
 import * as remoteLoginApi from "./api/remote-login.js";
@@ -249,6 +250,8 @@ export function registerApiRoutes(router) {
   router.addRoute("GET", "/api/accounts/cpa/:flowId", (p) => remoteLoginApi.cpaPollResultHandler(p));
   router.addRoute("POST", "/api/accounts/dumate/start", () => loginApi.dumateStartHandler());
   router.addRoute("GET", "/api/accounts/dumate/:flowId", (p) => loginApi.dumatePollHandler(p));
+  // 登录修复批 L6：关闭服务器上的 DuMate 登录窗口（关浏览器 + 清临时 profile）
+  router.addRoute("POST", "/api/accounts/dumate/cancel", (p, ctx, body) => loginApi.dumateCancelHandler(p, ctx, body));
   router.addRoute("POST", "/api/accounts/teleagent/start", (p, ctx, body, req) =>
     loginApi.teleagentStartHandler(p, ctx, body, req)
   );
@@ -786,6 +789,13 @@ export function createHttpServer({ port, host }) {
 
   startTaskScheduler();
   startAccountMaintenance();
+  // 中继健康周期复检（登录修复批 L3）：启动后 1 分钟先跑一轮，之后每 10 分钟。
+  // 中继页显示的「健康／不可达」必须来自近期实测；登录卡的自动选中（L1）
+  // 只认 10 分钟内且 healthy 的结果。单条探测失败只影响该条。
+  startRelayProbeScheduler({
+    readRelays,
+    onError: (message, err) => logWarn("probe", `${message}：${err?.message || err}`),
+  }).start();
   restoreManagedMihomo();
   // Capy 设备守护进程：对已启用的 capy 账号拉起隧道（后台跑，不阻塞启动；
   // 某个账号失败只记到它的 meta.daemonState，不影响其它账号与整个网关）。

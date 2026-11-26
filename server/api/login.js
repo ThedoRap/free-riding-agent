@@ -186,6 +186,36 @@ export async function dumatePollHandler(params) {
   return pollResultHandler(params.flowId, "dumate_login_failed", "DuMate 登录失败");
 }
 
+/**
+ * POST /api/accounts/dumate/cancel { flowId }
+ *
+ * 登录修复批 L6：DuMate 的「浏览器登录」会把一个受控浏览器窗口开在**服务器**
+ * 上（gateway/dumate-login.js 的 playwright 持久化 context）。此前卡上没有任何
+ * 取消入口：用户不操作就只能等 5 分钟超时窗口才自己退出；没有 SSH + VNC 的用户
+ * 更是完全无法关闭它（甚至看不见）。
+ *
+ * 这条路由复用 gateway/dumate-login.js 早已实现、但**没有暴露给前端**的
+ * cancelDumateWebLogin —— 它关掉浏览器 context 并清掉临时 profile 目录，
+ * 与服务端轮询器里的清理是同一个函数（唯一清理口径）。
+ * 同时停掉服务端轮询，避免取消后状态又被轮询改回 pending。
+ */
+export async function dumateCancelHandler(params, ctx, body) {
+  const flowId = String(body?.flowId || params?.flowId || "").trim();
+  if (!flowId) return err(422, "validation_failed", "flowId 必填");
+  try {
+    const { cancelDumateWebLogin } = await import("../../gateway/dumate-login.js");
+    const { cancelLoginPolling } = await import("../services/login-poller.js");
+    cancelLoginPolling(flowId);
+    const cancelled = await cancelDumateWebLogin(flowId);
+    logWarn("login", `DuMate 登录已取消（flowId=${flowId}，browser=${cancelled ? "closed" : "not-found"}）`);
+    // cancelled=false 说明流程已结束（成功 / 超时 / 窗口早被关）：对用户同样是
+    // 「已关闭」，不报错，只如实告诉前端状态。
+    return { ok: true, data: { cancelled, flowId } };
+  } catch (e) {
+    return err(502, "dumate_cancel_failed", e.message || "关闭服务器上的登录窗口失败");
+  }
+}
+
 /** POST /api/accounts/teleagent/start（天翼 AI 网页授权，回调到网关对外地址） */
 export async function teleagentStartHandler(params, ctx, body, req) {
   try {

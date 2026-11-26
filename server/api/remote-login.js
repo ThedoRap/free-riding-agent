@@ -454,19 +454,53 @@ export async function officeAcePollHandler(params, ctx, body) {
  * `…/v1/claw/auth/callback?code=…&state=…` 粘回来，服务端用发起时保存的
  * PKCE verifier 换 token（不依赖云端存码）。
  */
-export async function officeAceCompleteHandler(params, ctx, body) {
+export async function officeAceCompleteHandler(params, ctx, body, deps = {}) {
   const flowId = String(body?.flowId || "").trim();
   const callbackUrl = String(body?.callbackUrl || "").trim();
   if (!flowId) return err(422, "validation_failed", "flowId 必填");
   if (!callbackUrl) return err(422, "validation_failed", "请粘贴授权后浏览器地址栏里的整条链接");
+  // deps.complete / deps.importAccount / deps.logger 仅测试注入（默认真实实现）：
+  // 「上游 400 invalid authorization code → 用户看到人话」必须是行为断言，
+  // 而不是 grep handler 源码里有没有 loginExchangeErrorText（审查 P1-2 / P2-5）。
+  const complete = typeof deps.complete === "function"
+    ? deps.complete
+    : async (fid, cb) => (await import("../../gateway/officeace-login.js")).completeOfficeAceLoginWithCallbackUrl(fid, cb);
+  const importAccount = typeof deps.importAccount === "function"
+    ? deps.importAccount
+    : (fid, cred) => importOfficeAceAccount(fid, cred);
+  const logger = typeof deps.logger === "function" ? deps.logger : undefined;
   try {
-    const { completeOfficeAceLoginWithCallbackUrl } = await import("../../gateway/officeace-login.js");
-    const result = await completeOfficeAceLoginWithCallbackUrl(flowId, callbackUrl);
-    return { ok: true, data: await importOfficeAceAccount(flowId, result.credential) };
+    const result = await complete(flowId, callbackUrl);
+    return { ok: true, data: await importAccount(flowId, result.credential) };
   } catch (e) {
     if (e?.code === "no_flow") return err(404, "login_flow_expired", e.message);
     if (e?.code === "expired") return err(400, "login_expired", e.message);
-    return err(400, "officeace_login_failed", e.message || "OfficeAce 登录失败");
+    // ★ 审查 P1-2：这里此前直接把 e.message 原样返回，线上形态是
+    //   「换取临时凭据失败（HTTP 400）：invalid authorization code」——
+    //   loginExchangeErrorText 里预留的 officeace 分支成了死代码。
+    //   现在与其它 complete handler 同口径：
+    //     · 终态输入错误（这条链接不是授权结果 / 没有 code / state 不匹配）原样放行
+    //       —— 那些话本身就是用户下一步该做什么；
+    //     · 其余（上游拒绝换码 / 字段缺失）翻成「授权码无效或已过期（上游 …），请重新授权」。
+    //   两条分支都落脱敏日志（审查 P0-1）。
+    const message = String(e?.message || "");
+    const { logAndDescribeExchangeError, logLoginFailure, isNetworkFailure } =
+      await import("../../gateway/login-error-text.js");
+    const { describeLoginFailure, statusFromError } = await import("../services/login-error.js");
+    const relayId = String(body?.relayId || "");
+    const host = "sts.cn-north-4.myhuaweicloud.com";
+    if (/已取消|已过期|链接里|请粘贴|请确认复制|不是授权|不会走完|还没走完|没有 code|无法解析|不匹配|会话不存在|请重新发起/i.test(message)) {
+      logLoginFailure({
+        scope: "login", provider: "officeace", stage: "complete", host,
+        relayName: await relayNameOfForLog(relayId), error: e, status: statusFromError(e),
+        ...(logger ? { logger } : {}),
+      });
+      return err(400, "officeace_login_failed", message || "OfficeAce 登录失败");
+    }
+    const friendly = isNetworkFailure(e, { status: statusFromError(e) })
+      ? await describeLoginFailure(e, { relayId, host, provider: "officeace", stage: "complete", ...(logger ? { logger } : {}) })
+      : logAndDescribeExchangeError("officeace", message, "login", logger);
+    return err(400, "officeace_login_failed", friendly);
   }
 }
 
@@ -681,22 +715,41 @@ export async function baiduSecondCardChooseHandler(params, ctx, body) {
  * 这里把 relayId 绑到本次登录流程，由 gateway/paste-oauth.js 内部用
  * runWithLoginFetch 包住整个换取凭证过程。
  */
-export async function pasteOAuthStartHandler(params, ctx, body) {
+export async function pasteOAuthStartHandler(params, ctx, body, deps = {}) {
   const provider = String(body?.provider || "").trim();
   if (!["accio", "accio-cn", "codearts", "antigravity"].includes(provider)) {
     return err(422, "unsupported_provider", "该渠道不支持粘贴式 OAuth 登录");
   }
   const relayId = String(body?.relayId || "").trim();
+  // deps.start / deps.logger 仅测试注入（默认真实实现）：
+  // 「start 失败是否说人话 + 是否落日志」必须是行为断言。
+  const start = typeof deps.start === "function"
+    ? deps.start
+    : async (p) => {
+      const mod = await import("../../gateway/paste-oauth.js");
+      return p === "codearts"
+        ? mod.startCodeartsPasteLogin({ relayId })
+        : p === "antigravity"
+          ? mod.startAntigravityPasteLogin({ relayId })
+          : mod.startAccioPasteLogin(p, { relayId });
+    };
+  const logger = typeof deps.logger === "function" ? deps.logger : undefined;
   try {
-    const mod = await import("../../gateway/paste-oauth.js");
-    const data = provider === "codearts"
-      ? await mod.startCodeartsPasteLogin({ relayId })
-      : provider === "antigravity"
-        ? await mod.startAntigravityPasteLogin({ relayId })
-        : await mod.startAccioPasteLogin(provider, { relayId });
+    const data = await start(provider);
     return { ok: true, data };
   } catch (e) {
-    return err(502, "paste_oauth_failed", e.message || "无法发起登录");
+    // ★ 登录修复批 L1 + 审查 P0-1：网络层失败说人话（中继前 / 中继后两句不同），
+    //   同时把原始错误（脱敏后）落进日志 —— 用户只看到一句话，
+    //   排障时要能在「系统日志」里看到渠道 / 出口 / host / errno / 上游报文。
+    const { loginFailure, loginHostOf } = await import("../services/login-error.js");
+    return await loginFailure(e, {
+      code: "paste_oauth_failed",
+      relayId,
+      host: loginHostOf(provider),
+      provider,
+      stage: "start",
+      ...(logger ? { logger } : {}),
+    });
   }
 }
 
@@ -709,14 +762,19 @@ export async function pasteOAuthStartHandler(params, ctx, body) {
  * 不一致（Antigravity 的 redirect_uri 与中继出口绑定，混用会换码失败）。
  * 前端即便多传一个 relayId 也一律忽略。
  */
-export async function pasteOAuthCompleteHandler(params, ctx, body) {
+export async function pasteOAuthCompleteHandler(params, ctx, body, deps = {}) {
   const provider = String(body?.provider || "").trim();
   const flowId = String(body?.flowId || "").trim();
   const callbackUrl = String(body?.callbackUrl || "").trim();
   if (!callbackUrl) return err(422, "validation_failed", "请粘贴回调链接");
+  const logger = typeof deps.logger === "function" ? deps.logger : undefined;
+  // deps.complete（complete / importAccount）仅测试注入：complete 的网络失败分支
+  // 也要有行为断言（审查 P0-1 的四处入口之一）。
+  const injectComplete = typeof deps.complete === "function" ? deps.complete : null;
   try {
     const mod = await import("../../gateway/paste-oauth.js");
     const { importAccount } = await import("../services/accounts-service.js");
+    if (injectComplete) return await injectComplete(provider);
 
     if (provider === "codearts") {
       const result = await mod.completeCodeartsPasteLogin(flowId, callbackUrl);
@@ -785,7 +843,42 @@ export async function pasteOAuthCompleteHandler(params, ctx, body) {
     });
     return { ok: true, data: { account } };
   } catch (e) {
-    return err(400, "paste_oauth_failed", e.message || "登录失败");
+    // ★ 登录修复批 L7 + L1，审查 P0-1 补齐日志：先辨「用户可自行修正的输入问题」
+    //   （原样给用户），再辨网络层失败（说连不到哪个 host），最后才按渠道翻译换码拒绝。
+    //   三条分支都要落一条脱敏日志 —— 否则线上只剩「授权码无效」这种结论，
+    //   看不到上游到底回了什么。
+    const { logAndDescribeExchangeError, logLoginFailure } = await import("../../gateway/login-error-text.js");
+    const message = String(e?.message || "");
+    const { describeLoginFailure, loginHostOf, statusFromError } = await import("../services/login-error.js");
+    const relayId = (await import("../../gateway/paste-oauth.js")).relayIdOfPasteLogin(flowId);
+    const host = loginHostOf(provider);
+    if (/已取消|已过期|链接里|请粘贴|请确认复制|不属于|被拒绝|没有 code|没有授权码|无法解析|不匹配|会话不存在|超时/i.test(message)) {
+      // 终态输入错误：文案本身就是给用户的行动指引，原样返回；但仍留日志
+      logLoginFailure({
+        scope: "login", provider, stage: "complete", host, relayName: await relayNameOfForLog(relayId),
+        error: e, status: statusFromError(e), ...(logger ? { logger } : {}),
+      });
+      return err(400, "paste_oauth_failed", message || "登录失败");
+    }
+    // 网络层失败（按 errno / code 判定，不用关键词猜；见 isNetworkFailure）
+    const { isNetworkFailure } = await import("../../gateway/login-error-text.js");
+    const friendly = isNetworkFailure(e, { status: statusFromError(e) })
+      // 出网通道以 start 阶段为准（本接口不收 relayId），从 pending 表里取，
+      // 这样「经中继「X」连不到」那半句能说出真实的中继名。
+      ? await describeLoginFailure(e, { host, relayId, provider, stage: "complete", ...(logger ? { logger } : {}) })
+      : logAndDescribeExchangeError(provider, message, "login", logger);
+    return err(400, "paste_oauth_failed", friendly);
+  }
+}
+
+/** 日志用：relayId → 中继名（拿不到就不写名字，不编造）。 */
+async function relayNameOfForLog(relayId) {
+  if (!relayId) return "";
+  try {
+    const { relayNameOf } = await import("../services/login-error.js");
+    return await relayNameOf(relayId);
+  } catch {
+    return "";
   }
 }
 
@@ -1174,12 +1267,13 @@ const CPA_PASTE_PROVIDERS = ["codex", "claude", "devin"];
 const CPA_DEVICE_PROVIDERS = ["grok", "kimicode", "muse"];
 
 /** POST /api/accounts/cpa/start { provider, relayId? } —— relayId 绑定到本次登录流程（被墙的 OAuth 端点经中继出海） */
-export async function cpaStartHandler(params, ctx, body) {
+export async function cpaStartHandler(params, ctx, body, deps = {}) {
   const provider = String(body?.provider || "").trim();
   const relayId = String(body?.relayId || "").trim();
   if (![...CPA_PASTE_PROVIDERS, ...CPA_DEVICE_PROVIDERS].includes(provider)) {
     return err(422, "unsupported_provider", "该渠道不支持 CPA 登录");
   }
+  const logger = typeof deps.logger === "function" ? deps.logger : undefined;
   try {
     const mod = await import("../../accounts/cpa-login.js");
     const starters = {
@@ -1190,7 +1284,9 @@ export async function cpaStartHandler(params, ctx, body) {
       kimicode: mod.startKimiDeviceLogin,
       muse: mod.startMuseDeviceLogin,
     };
-    const data = await starters[provider]({ relayId });
+    const data = await (typeof deps.start === "function"
+      ? deps.start(provider)
+      : starters[provider]({ relayId }));
     // 设备码渠道由**服务端**后台轮询（浏览器标签页休眠会停摆，服务器定时器不受限）；
     // 前端只通过 GET /api/accounts/cpa/:flowId 读结果。
     if (CPA_DEVICE_PROVIDERS.includes(provider)) {
@@ -1209,7 +1305,18 @@ export async function cpaStartHandler(params, ctx, body) {
     }
     return { ok: true, data: { ...data, provider } };
   } catch (e) {
-    return err(502, "cpa_login_failed", e.message || "无法发起登录");
+    // ★ 登录修复批 L1：网络层失败 / 上游 403+HTML 要说人话（「直连连不到 auth.x.ai，
+    //   请在『登录出网通道』选一条中继」），而不是把 `fetch failed` 或整页 Cloudflare
+    //   拦截页塞给用户。原始报文保留在日志里（见 login-error.js）。
+    const { loginFailure, loginHostOf } = await import("../services/login-error.js");
+    return await loginFailure(e, {
+      code: "cpa_login_failed",
+      relayId,
+      host: loginHostOf(provider),
+      provider,
+      stage: "start",
+      ...(logger ? { logger } : {}),
+    });
   }
 }
 
@@ -1224,7 +1331,7 @@ export async function cpaPollResultHandler(params) {
 }
 
 /** POST /api/accounts/cpa/complete { provider, flowId, callbackUrl } —— 粘贴形态（codex/claude/devin） */
-export async function cpaCompleteHandler(params, ctx, body) {
+export async function cpaCompleteHandler(params, ctx, body, deps = {}) {
   const provider = String(body?.provider || "").trim();
   const flowId = String(body?.flowId || "").trim();
   const callbackUrl = String(body?.callbackUrl || "").trim();
@@ -1232,6 +1339,7 @@ export async function cpaCompleteHandler(params, ctx, body) {
   if (!CPA_PASTE_PROVIDERS.includes(provider)) {
     return err(422, "unsupported_provider", "该渠道不走粘贴式登录");
   }
+  const logger = typeof deps.logger === "function" ? deps.logger : undefined;
   try {
     const mod = await import("../../accounts/cpa-login.js");
     const completers = {
@@ -1239,7 +1347,11 @@ export async function cpaCompleteHandler(params, ctx, body) {
       claude: mod.completeClaudePasteLogin,
       devin: mod.completeDevinLogin,
     };
-    const result = await completers[provider](flowId, callbackUrl);
+    // deps.complete 仅测试注入：complete 的三条失败分支（输入错误 / 网络 / 换码拒绝）
+    // 要有行为断言（审查 P0-1 的第四处入口）。
+    const result = await (typeof deps.complete === "function"
+      ? deps.complete(provider)
+      : completers[provider](flowId, callbackUrl));
     const { importAccount } = await import("../services/accounts-service.js");
     const account = await importAccount({
       provider: result.providerId,
@@ -1251,7 +1363,29 @@ export async function cpaCompleteHandler(params, ctx, body) {
     });
     return { ok: true, data: { account } };
   } catch (e) {
-    return err(400, "cpa_login_failed", e.message || "登录失败");
+    // ★ 登录修复批 L7 + 审查 P0-1：换码失败的文案统一走纯函数（不把上游 JSON /
+    //   内部术语原样甩给用户）。区间判断：终态语义类（「已取消 / 已过期 / 链接里没有」）
+    //   原样保留 —— 那些本身就是给用户看的行动指引；只有上游拒绝 / 字段缺失
+    //   才翻成「授权码无效或已过期」。三条分支都落脱敏日志。
+    const message = String(e?.message || "");
+    const { logAndDescribeExchangeError, logLoginFailure, isNetworkFailure } =
+      await import("../../gateway/login-error-text.js");
+    const { describeLoginFailure, loginHostOf, statusFromError } = await import("../services/login-error.js");
+    const host = loginHostOf(provider);
+    const relayId = String(body?.relayId || "");
+    if (/已取消|已过期|链接里|请粘贴|请确认复制|不属于|被拒绝/.test(message)) {
+      logLoginFailure({
+        scope: "login", provider, stage: "complete", host,
+        relayName: await relayNameOfForLog(relayId), error: e, status: statusFromError(e),
+        ...(logger ? { logger } : {}),
+      });
+      return err(400, "cpa_login_failed", message || "登录失败");
+    }
+    // 网络层失败按 errno / code 判定（不用关键词猜，见 isNetworkFailure）
+    const friendly = isNetworkFailure(e, { status: statusFromError(e) })
+      ? await describeLoginFailure(e, { relayId, host, provider, stage: "complete", ...(logger ? { logger } : {}) })
+      : logAndDescribeExchangeError(provider, message, "login", logger);
+    return err(400, "cpa_login_failed", friendly);
   }
 }
 

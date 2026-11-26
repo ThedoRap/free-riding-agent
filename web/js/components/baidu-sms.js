@@ -218,13 +218,13 @@ export function baiduSmsBody(provider) {
           </div>
         </div>
       </div>
-      <button type="button" class="btn btn-secondary btn-block" data-bdsms-send>
+      <button type="button" class="btn btn-secondary btn-block" data-act="sms-send" data-provider="${esc(provider)}" data-bdsms-send>
         ${icon("link", 14)} ${state?.sent ? "重新发送验证码" : "发送验证码"}
       </button>
       <div class="form-row" style="margin-top:10px"><label>短信验证码</label>
         <input type="text" inputmode="numeric" data-bdsms-code placeholder="短信验证码" autocomplete="one-time-code">
       </div>
-      <button type="button" class="btn btn-primary btn-block" data-bdsms-verify>${icon("check", 14)} 登录并加入账号池</button>
+      <button type="button" class="btn btn-primary btn-block" data-act="sms-submit" data-provider="${esc(provider)}" data-bdsms-verify>${icon("check", 14)} 登录并加入账号池</button>
       <div data-bdsms-accounts hidden style="display:flex;flex-direction:column;gap:8px"></div>
       ${loginStatus("", "", "data-bdsms-status")}`;
 }

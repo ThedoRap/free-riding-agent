@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { directFetch } from "../net/direct-fetch.js";
 import { logWarn } from "./logbuf.js";
-import { loginFetchByRelayId, runWithLoginFetch } from "../net/login-scope.js";
+import { loginFetchByRelayId, runWithLoginFetch, currentLoginFetch } from "../net/login-scope.js";
 
 /**
  * 粘贴式 OAuth 登录（Accio / CodeArts / Antigravity）—— 照 Trae 的做法。
@@ -301,7 +301,15 @@ export async function completeAntigravityPasteLogin(flowId, callbackUrl) {
     throw new Error("这次登录已取消或已过期（超过 10 分钟），请重新发起");
   }
   const { exchangeAntigravityCode } = await import("./antigravity.js");
-  const result = await withLoginRelay(item.relayId, () => exchangeAntigravityCode(parsed.code, item.redirectUri));
+  // ★ 把本次登录流程的出网通道显式传下去（登录修复批 L2）。
+  //   `exchangeAntigravityCode` 内部默认严格直连 —— 那样在国内服务器上永远
+  //   连不到 oauth2.googleapis.com。这里在 withLoginRelay 建立的登录作用域**内**
+  //   读当前 fetcher（就是刚设好的 relayFetch）交给它；作用域里没有通道时传
+  //   undefined，函数自己回落到严格直连（行为与从前一致）。
+  //   注意：本文件代码层**不出现** directFetchStrict —— strict 是给续期用的，
+  //   换授权码必须能走中继（tests/ui-endpoint-relay.test.js 钉住这条）。
+  const result = await withLoginRelay(item.relayId, () =>
+    exchangeAntigravityCode(parsed.code, item.redirectUri, currentLoginFetch() || undefined));
   pending.delete(state);
   if (!result?.refreshToken) {
     // Google 只在首次授权下发 refresh_token；只拿到 access 的情况照实报错，
@@ -319,4 +327,19 @@ export async function completeAntigravityPasteLogin(flowId, callbackUrl) {
 
 export function forgetPasteLogin(flowId) {
   pending.delete(String(flowId || ""));
+}
+
+/**
+ * 本次粘贴式登录在 start 阶段选定的中继 id（找不到 → 空串）。
+ *
+ * 登录修复批 L1：complete 接口本身**不收** relayId（出网通道以 start 时为准，
+ * 见 remote-login.js 的注释），但失败时要告诉用户「经中继「X」连不到 …」，
+ * 所以错误文案层需要一个只读查询入口。
+ */
+export function relayIdOfPasteLogin(flowId) {
+  const text = String(flowId || "").trim();
+  if (!text) return "";
+  // flowId 在 Accio/CodeArts/Antigravity 里分别对应 state / ticketId / state，
+  // 都直接作为 pending 表的键；调用方也可能传的是回调链接里的 state。
+  return String(pending.get(text)?.relayId || "");
 }

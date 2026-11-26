@@ -56,6 +56,19 @@ export function setLoginRelayOptions(html) {
   relaySelectHtml = html || "";
 }
 
+/**
+ * 中继记录列表（登录修复批 L1）：卡片打开时要判「有没有新鲜健康的中继」，
+ * 光有 <option> 文本不够（拿不到 lastTest / enabled / mock）。
+ * 与 relaySelectHtml 同源注入（同一处调用同步两者，避免分叉）。
+ */
+let loginRelays = [];
+export function setLoginRelays(list) {
+  loginRelays = Array.isArray(list) ? list : [];
+}
+export function getLoginRelays() {
+  return loginRelays;
+}
+
 /** 登录卡上「出网通道」选择器的 id（全页唯一，导入卡用另一个）。 */
 export const LOGIN_RELAY_SELECT_ID = "login-relay-select";
 
@@ -86,6 +99,7 @@ export function relayRowHtml(selectId = LOGIN_RELAY_SELECT_ID) {
   return `<div class="form-row">
     <label for="${esc(selectId)}">登录出网通道</label>
     <select class="select" id="${esc(selectId)}">${relaySelectHtml}</select>
+    <p class="relay-note" data-relay-note hidden></p>
   </div>`;
 }
 

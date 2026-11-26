@@ -197,7 +197,7 @@ export function buildAntigravityAuthUrl(redirectUri, state) {
 }
 
 /** 用 refresh_token 换 access_token（Google 标准 token 端点，form 表单）。 */
-export async function refreshAntigravity(refreshTokenValue) {
+export async function refreshAntigravity(refreshTokenValue, fetchFn = directFetchStrict) {
   if (!OAUTH_CLIENT_SECRET) {
     throw new Error(
       "Antigravity 刷新需要 Google OAuth client_secret（部署环境变量 ANTIGRAVITY_CLIENT_SECRET），请确认部署配置已加载"
@@ -209,9 +209,11 @@ export async function refreshAntigravity(refreshTokenValue) {
     refresh_token: refreshTokenValue,
     grant_type: "refresh_token",
   });
-  // OAuth token 端点严格直连：refresh_token 是长期主凭证（Google 只下发一次），
+  // OAuth token 端点默认严格直连：refresh_token 是长期主凭证（Google 只下发一次），
   // 绝不能经中继——中继机器看得到请求体就等于拿到账号。见 net/direct-fetch.js。
-  const res = await directFetchStrict(OAUTH_TOKEN_URL, {
+  // ★ 调用方可注入 fetchFn（accounts/refresh.js 的按域白名单中继：
+  //   仅当 oauth2.googleapis.com 在白名单内、且账号显式绑了中继时才换成 relayFetch）。
+  const res = await fetchFn(OAUTH_TOKEN_URL, {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
     body: body.toString(),
@@ -232,8 +234,22 @@ export async function refreshAntigravity(refreshTokenValue) {
   };
 }
 
-/** 用授权码换 token（网页登录回调）。 */
-export async function exchangeAntigravityCode(code, redirectUri) {
+/**
+ * 用授权码换 token（网页登录回调）。
+ *
+ * ── 出网通道（登录修复批 L2）
+ *   服务器直连 oauth2.googleapis.com 在国内是被墙的，所以「用户在卡上选了
+ *   出网通道」时必须经那条通道发这次请求。实现上不写死通道：
+ *     · 调用方传 fetchFn（gateway/paste-oauth.js 的 withLoginRelay 注入的
+ *       中继 fetcher）→ 走中继；
+ *     · 不传 → 保持严格直连（directFetchStrict，行为与从前完全一致）。
+ *
+ * ── 安全取舍
+ *   换的是**一次性授权码**（不是长期 refresh_token），经中继的安全性代价
+ *   与 Claude / Codex 的换票一致：用户自己选中继，那份 client_secret 本来就
+ *   随授权码一起发往上游。续期（refresh）仍然默认严格直连，见 refreshAntigravity。
+ */
+export async function exchangeAntigravityCode(code, redirectUri, fetchFn = directFetchStrict) {
   const body = new URLSearchParams({
     client_id: OAUTH_CLIENT_ID,
     client_secret: OAUTH_CLIENT_SECRET,
@@ -241,8 +257,8 @@ export async function exchangeAntigravityCode(code, redirectUri) {
     redirect_uri: redirectUri,
     grant_type: "authorization_code",
   });
-  // 授权码换 token：同 refresh，严格直连（授权码一次性，但 client_secret 在体里）。
-  const res = await directFetchStrict(OAUTH_TOKEN_URL, {
+  // 授权码一次性；通道由调用方决定（见上方注释）。默认严格直连 = 行为不变。
+  const res = await fetchFn(OAUTH_TOKEN_URL, {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
     body: body.toString(),

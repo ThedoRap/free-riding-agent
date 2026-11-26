@@ -353,3 +353,38 @@ export async function cancelDumateWebLogin(flowId) {
   await cleanupFlow(flow);
   return true;
 }
+
+/**
+ * 测试钩子：往 flows 表里放一条假流程（不启动浏览器）。
+ *
+ * ── 为什么需要（审查 P2-5）
+ *   取消路径的行为断言必须验证「服务端流程真的被清掉」。生产代码里 flows 只由
+ *   startDumateWebLogin 写入（要真起 Playwright），测试里造不出来。这里提供一个
+ *   只写内存表、不碰浏览器的登记入口，让 `dumateCancelHandler` 可以用真实副作用
+ *   断言 —— 比 grep handler 源码里有没有 cancelDumateWebLogin 字样硬。
+ *
+ * 只在 NODE_ENV=test 下可用（生产误调会抛错，避免被当成功能入口）。
+ */
+export function __testSeedDumateFlow(flowId) {
+  if (process.env.NODE_ENV !== "test") {
+    throw new Error("__testSeedDumateFlow 仅在 NODE_ENV=test 下可用");
+  }
+  flows.set(String(flowId), {
+    id: String(flowId),
+    context: null,
+    profileDir: null,
+    createdAt: Date.now(),
+    status: "pending",
+    message: "测试流程",
+    timer: null,
+    navigated: false,
+  });
+}
+
+/** 测试钩子：当前 flows 表里的流程数。 */
+export function __testDumateFlowCount() {
+  if (process.env.NODE_ENV !== "test") {
+    throw new Error("__testDumateFlowCount 仅在 NODE_ENV=test 下可用");
+  }
+  return flows.size;
+}

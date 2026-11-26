@@ -193,6 +193,54 @@ export function providersOf(family) {
 }
 
 /**
+ * 登录服务在墙外、服务器必须经中继才能完成登录的渠道（登录修复批 L1）。
+ *
+ * ── 为什么用前端常量而不是后端下发
+ *   仓库里没有「渠道元数据」的公开 API（`/api/settings` 只下发任务目录；
+ *   providerMeta 的隐私/额度提示是随各接口零散带的）。为这一个布尔值新增端点
+ *   并把卡片渲染变成异步不值得：登录卡是**同步渲染**的，多一次往返会让卡片先
+ *   闪一帧「直连」再跳成中继，比直接内置更差。
+ *
+ *   证据（主代理对线上面板实点，服务器在国内）：
+ *     · grok        直连 auth.x.ai → fetch failed；经中继上游回 403（Cloudflare）
+ *     · muse        直连 auth.meta.com → fetch failed；经中继拿到设备码
+ *     · claude      第二步换票直连 platform.claude.com → fetch failed
+ *     · codex       auth.openai.com 能到但地区 403
+ *     · antigravity 直连 oauth2.googleapis.com → fetch failed
+ *     · museweb     直连 muse.ai 拿不到 CSRF（`/` 只回 307、auth.muse.ai 直接 400），
+ *                   只有经中继出海才是完整可用的链路 —— 仓库内实测注释见
+ *                   gateway/museweb.js:36-37；线上实点报告的 museweb 行也是挂
+ *                   中继（clash-hklite · socks）才通的，直连第一步
+ *                   POST /api/auth/native/restart 必失败（审查 P1-1）。
+ *   这六个渠道的登录卡「默认直连」等于必失败，所以打开卡片时要主动替用户选
+ *   一条可用中继（见 components/relay-auto.js）。
+ *
+ *   ★ 审查逐个复核过的「不进名单」渠道（有证据，不是漏）：capy（第一步只返
+ *   signInUrl，无服务端出网）、amazonquick / cline（第一步直连 200；轮询端点
+ *   无实测，见 report 第 1 条 P2-9）、devin（假回调直连到换票端点）、lobsterai /
+ *   kimicode / kimiwork（国内域）、monkeycode-intl（倾向直连可达）、
+ *   accio（直连换票通）、trae-intl / qoder-intl / autoclaw-global（实点直连 200）。
+ *
+ *   后端 `accounts/providers.js` 的渠道常量不重复登记这份清单：它只服务渲染
+ *   （自动选中 / 提示文案）。后端对应的判据是「错误里连不到哪个 host」
+ *   （gateway/login-error-text.js + server/services/login-error.js 的 host 映射），
+ *   两处职责不同，不是两份真相。
+ */
+export const LOGIN_OFFSHORE_PROVIDERS = new Set([
+  "grok",
+  "muse",
+  "antigravity",
+  "claude",
+  "codex",
+  "museweb",
+]);
+
+/** 该渠道的登录是否需要经中继出海。 */
+export function loginNeedsOffshore(provider) {
+  return LOGIN_OFFSHORE_PROVIDERS.has(String(provider || ""));
+}
+
+/**
  * 某 provider 是否需要登录卡。
  * 与其在渲染时到处判断 `if (family !== "custom" && !apiKeyOnly)`，
  * 不如集中一处 —— 漏判会静默少一张卡。

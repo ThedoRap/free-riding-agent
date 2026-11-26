@@ -1,5 +1,7 @@
 import { createHash, createHmac, randomBytes, randomUUID, webcrypto } from "node:crypto";
 import { directFetch } from "../net/direct-fetch.js";
+import { loginExchangeErrorText } from "./login-error-text.js";
+import { logWarn } from "./logbuf.js";
 
 /**
  * CodeArts（华为云 AI 代码助手 / snap-access）上游适配器。
@@ -311,6 +313,15 @@ async function tokenRequest(form, context) {
       detail = json?.error_description || json?.error || json?.message || detail;
     } catch {
       // 保留截断原文
+    }
+    // ★ 登录修复批 L7：换码失败给用户一句人话，而不是把上游 JSON 原样拼进 toast
+    //   （线上假回调实测就是「CodeArts 令牌请求被拒（HTTP 400）：{"error_code":"STS5.1805",…}」）。
+    //   换码（authorization_code）与续期（refresh_token）分开措辞：续期被拒是
+    //   「refresh_token 失效需重登」，换码被拒才是「授权码无效或已过期」。
+    const grantType = (form || []).find(([k]) => k === "grant_type")?.[1] || "";
+    if (grantType === "authorization_code") {
+      logWarn("login", `CodeArts 换码被拒（原始报文：${text.slice(0, 400)}）`);
+      throw new Error(loginExchangeErrorText("codearts", text));
     }
     throw new Error(`CodeArts 令牌请求被拒（HTTP ${res.status}）：${detail}`);
   }
