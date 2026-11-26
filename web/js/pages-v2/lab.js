@@ -180,26 +180,31 @@ function fieldRow({ label, hint, id, control }) {
   </div>`;
 }
 
-/** 纵向配置块：标签 + 说明在上，内容占满整行宽度（用于多选列表等宽内容）。 */
-function fieldRowStack({ label, hint, body }) {
-  return `<div class="field-row field-row--stack">
-    <div class="field-row__label">
-      <span class="field-row__text">${esc(label)}</span>
-      ${hint ? `<span class="field-row__hint">${esc(hint)}</span>` : ""}
-    </div>
-    <div class="field-row__control field-row__control--full">${body}</div>
-  </div>`;
+/**
+ * Token 节省器状态 chip 的**唯一判定**（UI-3a E2 + 审查 P2-5）。
+ *
+ * ── 为什么必须只有一个函数
+ *   改前是两份：`view()` 用 `rtkOn`（只看 RTK）决定是否加 `badge--success`，
+ *   `refreshDerivedUi()` 用 `onN > 0`。于是「RTK 关、Caveman 开」时首渲染灰、
+ *   保存成功后变绿 —— 同一状态两种颜色。而这正是本文件注释里反复警告的
+ *   「两份算法就是两份 bug」。
+ *
+ * @returns {{text:string, on:boolean}} on = 是否加成功色
+ */
+export function saverChipState(st) {
+  const onN = [st?.rtkEnabled !== false, st?.cavemanEnabled === true, st?.ponytailEnabled === true]
+    .filter(Boolean).length;
+  return { text: onN > 0 ? `已开启 ${onN}/3` : "已关闭", on: onN > 0 };
 }
 
-/** 配置行（左标签 / 右控件）—— 旧页面里的 setting-row 的等价物 */
-function settingRow({ label, hint, control, danger = false }) {
-  return `<div class="field-row"${danger ? ' data-danger="1"' : ""} style="align-items:center">
-    <div class="field-row__label">
-      <span class="field-row__text">${esc(label)}</span>
-      ${hint ? `<span class="field-row__hint">${esc(hint)}</span>` : ""}
-    </div>
-    <div class="field-row__control" style="flex:0 0 auto">${control}</div>
-  </div>`;
+/** 折叠说明（E2）：长段落默认收进 `details`，展开才显示全文。
+ * `details` 类必须有 `:not([open])` 收起规则（.lab-help 已写在 app.css）。
+ */
+function explainer(summary, body) {
+  return `<details class="lab-help">
+    <summary>${esc(summary)}</summary>
+    <div class="lab-help__body">${body}</div>
+  </details>`;
 }
 
 function toggle({ id, label, hint, checked, extra = "" }) {
@@ -218,29 +223,68 @@ function toggle({ id, label, hint, checked, extra = "" }) {
   </div>`;
 }
 
-function selectHtml(id, options, value) {
-  return `<select class="select" id="${esc(id)}" style="width:auto">${options
+function selectHtml(id, options, value, { disabled = false } = {}) {
+  return `<select class="select" id="${esc(id)}" style="width:auto"${disabled ? " disabled" : ""}>${options
     .map(([v, label]) => `<option value="${esc(v)}" ${String(value) === String(v) ? "selected" : ""}>${esc(label)}</option>`)
     .join("")}</select>`;
 }
 
 /**
- * Key 白名单多选列表。
+ * 「总开关 → 档位下拉」的联动表（审查 P1-3）。
  *
- * ★ 2026-11-12 修排版：原先每个 key 用 .tag 横排 + flex-wrap，
- *   放进 fieldRow 的「右控件列」（宽约 1.2fr）后 12 个 checkbox 会挤成一坨，
- *   视觉上「标签在最左、所有 checkbox 在最右，中间大片空白」。
+ * 改前只在下拉**渲染时**算一次 disabled：页面载入时开关是关的 → 下拉禁用 →
+ * 用户打开开关后再也没有任何代码把它解禁，必须整页刷新才能选等级（保存成功后
+ * 也还是禁用）。这里把「哪个开关管哪个下拉」写死成表，change 时与保存后的
+ * 派生刷新都调 syncLevelSelects()，两条路径共用同一份判定。
+ */
+const LEVEL_PAIRS = [
+  { toggle: "setting-caveman-enabled", select: "setting-caveman-level" },
+  { toggle: "setting-ponytail-enabled", select: "setting-ponytail-level" },
+];
+
+/** 三个 Token 节省器开关（状态 chip 的输入）。 */
+const SAVER_TOGGLES = ["setting-rtk-enabled", "setting-caveman-enabled", "setting-ponytail-enabled"];
+
+/** 从表单读当前三个开关（不依赖 state.settings —— 用户可能还没保存）。 */
+function currentSaverToggles() {
+  const on = (id) => Boolean(container?.querySelector(`#${id}`)?.checked);
+  return { rtkEnabled: on("setting-rtk-enabled"), cavemanEnabled: on("setting-caveman-enabled"), ponytailEnabled: on("setting-ponytail-enabled") };
+}
+
+/** 按当前开关状态同步档位下拉的可用性与「开启后可选」提示。 */
+function syncLevelSelects() {
+  if (!container) return;
+  for (const { toggle, select } of LEVEL_PAIRS) {
+    const on = Boolean(container.querySelector(`#${toggle}`)?.checked);
+    const sel = container.querySelector(`#${select}`);
+    if (sel) sel.disabled = !on;
+    const note = container.querySelector(`[data-level-lock="${select}"]`);
+    if (note) note.hidden = on;
+  }
+}
+
+/**
+ * Key 白名单 chip 组（UI-3a E4）。
  *
- *   改为 grid auto-fill：容器撑满整行宽度，每列最小 148px，自动折行。
- *   同时给每项加 overflow 省略 —— key 名可能很长。
+ * 旧实现是四列「像输入框的复选框」网格（.key-list）：每个 Key 一个带边框的方块 +
+ * 一个系统 checkbox，勾选态与输入框难以区分。现在改成 chip 组：
+ *   选中 = 强调色软底 + 勾图标；未选中 = 安静描边。
+ * 仍是一个真 `<label>` 包 `<input type=checkbox>`，所以点击行进入勾选、
+ * `data-purge-redteam-key` / `data-purge-jailbreak-key` 两个数据钩子原样保留
+ * （checkedKeys() 与保存流程一行不改）。
  */
 function keyCheckList(keyOptions, selected, dataAttr) {
-  if (!keyOptions.length) return `<p class="tiny muted">还没有 API Key。先去「API Keys」页创建，再回来勾选。</p>`;
-  return `<div class="key-list">${keyOptions
-    .map((k) => `<label class="key-list__item" title="${esc(k.name || k.id)}">
-      <input type="checkbox" data-${dataAttr}="${esc(k.id)}" ${selected.has(k.id) ? "checked" : ""}>
-      <span class="key-list__name">${esc(k.name || k.id)}</span>
-    </label>`)
+  if (!keyOptions.length) return `<p class="lab-empty">还没有 API Key。先去「Key 管理」页创建，再回来勾选。</p>`;
+  return `<div class="key-chips">${keyOptions
+    .map((k) => {
+      const on = selected.has(k.id);
+      const name = k.name || k.id;
+      return `<label class="key-chip${on ? " is-on" : ""}" title="${esc(name)}">
+      <input type="checkbox" data-${dataAttr}="${esc(k.id)}" ${on ? "checked" : ""}>
+      <span class="key-chip__check" aria-hidden="true">${icon("check", 12)}</span>
+      <span class="key-chip__name">${esc(name)}</span>
+    </label>`;
+    })
     .join("")}</div>`;
 }
 
@@ -307,6 +351,12 @@ export function purgeState(st) {
  *   后果是保存一次数据带就跳一次文案。**两份算法就是两份 bug**，
  *   所以这里收成一份：view() 渲染用它，refreshDerivedUi() 也用它。
  *
+ * ── UI-3a E1：数据带只放**计数**
+ *   旧版把「开关状态」与「计数」混在一格里（`已开启 2 项` / `Token 节省器 开 2/3` /
+ *   `Purge 清洗 关` / `注入词 0 安全词` …），主值里既有数字又有「开 / 关」，
+ *   7 格还撑出了溢出 / 截断。现在开关状态归到各自功能区头部的状态 chip，
+ *   数据带只回答「有几项 / 几个词 / 覆盖几个 Key」。
+ *
  * @returns {Array<{label:string, value:string, sub:string, tone:string}>}
  *   value 允许含 HTML（is-warn 类的高亮在调用方拼），sub 是纯文本。
  */
@@ -330,55 +380,27 @@ export function stripCells(st) {
     { on: purgeOn, short: "Purge" },
   ];
   const onNames = LAB_ITEMS.filter((x) => x.on).map((x) => x.short);
-  const onSub = onCount === 0 ? "无" : onNames.length <= 2 ? onNames.join(" · ") : `${onCount} 项已开启`;
-
-  const TOKEN_ITEMS = [
-    { on: rtkOn, short: "RTK" },
-    { on: cavemanOn, short: "Cave" },
-    { on: ponytailOn, short: "Pony" },
-  ];
-  const tokenOnCount = TOKEN_ITEMS.filter((x) => x.on).length;
-  const tokenOnNames = TOKEN_ITEMS.filter((x) => x.on).map((x) => x.short);
+  const onSub = onCount === 0 ? "4 项全部关闭" : onNames.join(" · ");
 
   return [
     { label: "已开启", value: `${onCount} 项`, sub: onSub, tone: "is-primary" },
     {
-      label: "Token 节省器",
-      value: tokenOnCount === 0 ? "关" : `开 ${tokenOnCount}/3`,
-      sub: tokenOnCount === 0
-        ? "3 项均关闭"
-        : `${tokenOnNames.join(" · ")}${cavemanOn && st.cavemanLevel ? ` · 等级 ${st.cavemanLevel}` : ""}`,
-      tone: "strip__value--secondary",
-    },
-    {
-      label: "Purge 清洗",
-      value: purge.state === "active" ? "开" : purge.state === "no-key" ? "开(不生效)" : "关",
-      sub: purge.desc,
-      tone: purge.badgeWarn ? "strip__value--secondary is-warn" : "strip__value--secondary",
-    },
-    {
-      label: "注入词",
-      value: injectTermsN === 0 ? "0 安全词" : `${injectTermsN} 安全词`,
-      sub: injectTermsN === 0 ? "纯净 · 不会加固拒绝" : "含安全词 · 可能削弱效果",
+      label: "安全词",
+      value: String(injectTermsN),
+      sub: injectTermsN === 0 ? "注入词纯净 · 不会加固拒绝" : "注入词含安全词 · 可能削弱效果",
       tone: injectTermsN === 0 ? "strip__value--secondary" : "strip__value--secondary is-warn",
     },
     {
-      label: "按模型注入",
-      value: String(purgeModels.length),
+      label: "覆盖 Key",
+      value: String(purge.keyCount),
       sub: `${purge.red.length} 红队 / ${purge.jail.length} 越狱`,
       tone: "strip__value--secondary",
     },
     {
-      label: "强化段",
-      value: purge.boost ? "开" : "关",
-      sub: purge.boost ? "跟随 Purge 生效" : "已关闭 · 效果会回落",
-      tone: purge.boost ? "strip__value--secondary" : "strip__value--secondary is-warn",
-    },
-    {
-      label: "拒绝重试",
-      value: purge.refusalRetry ? "开" : "关",
-      sub: purge.refusalRetry ? "检测到拒绝自动重试 1 次" : "已关闭 · 拒绝将原样返回",
-      tone: purge.refusalRetry ? "strip__value--secondary" : "strip__value--secondary is-warn",
+      label: "按模型注入",
+      value: String(purgeModels.length),
+      sub: purgeModels.length ? "按模型覆盖默认注入词" : "只使用默认注入词",
+      tone: "strip__value--secondary",
     },
   ];
 }
@@ -672,6 +694,7 @@ function view() {
   //   两份算法继续漂移 —— 这正是本轮审查抓到的 P1（保存后与刷新后文案不同）。
   //   已删除，只保留仍被使用的 purge（卡头 desc）与 rows（折叠摘要）。
   const purge = purgeState(st);
+  const saver = saverChipState(st);
   const rows = byModelRows(st);
 
   // ★ 配置型页面：每个配置项都要有 label + 可交互。
@@ -698,102 +721,139 @@ function view() {
 
   ${/* ★ 单根节点契约（G5b）：整页包在一个 div 里 */ ""}
   ${/* ★ 2026-11-21：数据带由 stripCells() 单一来源渲染。
-         之前这里是 7 个内联 cell(...) 调用，而 refreshDerivedUi 又重算了一遍
-         → 两份算法必然漂移（审查实测抓到四处文案不一致 + 4 格漏更新）。 */ ""}
+         ★ UI-3a E1：只放计数 4 格（已开启 / 安全词 / 覆盖 Key / 按模型注入）。 */ ""}
   <div class="strip">
     ${stripCells(st).map((c) => cell(c.label, c.value, c.sub, c.tone)).join("")}
-    </div>
+  </div>
 
   <section class="card" data-block="savers">
     <header class="card__head">
       <div class="card__titles">
-        <div class="card__title">${icon("zap", 14)} Token 节省器</div>
+        <div class="card__title">Token 节省器</div>
         <div class="card__desc">请求侧压缩 + 响应侧改写，降低多轮对话的 token 消耗</div>
+      </div>
+      <div class="card__actions">
+        ${/* E2：开关状态用语义色 chip（判定与保存后的局部刷新同一个函数） */ ""}
+        <span class="badge${saver.on ? " badge--success" : ""}" data-saver-chip>${esc(saver.text)}</span>
       </div>
     </header>
     <div class="card__body">
-      ${toggle({ id: "setting-rtk-enabled", label: "请求侧压缩（RTK）", hint: "自动识别并压缩请求里的 tool_result（git diff/log、grep、find、tree、ls、构建输出、行号文件等）。错误信息与短内容不会被压缩。", checked: rtkOn })}
-      ${settingRow({
+      ${toggle({ id: "setting-rtk-enabled", label: "请求侧压缩（RTK）", hint: "自动识别并压缩请求里的 tool_result（git diff/log、grep、find、tree、ls、构建输出、行号文件等）。", checked: rtkOn })}
+      ${/* E3：开关行统一成「标签 + 说明 + 右侧开关」；档位选择器放在开关后面，
+          总开关关闭时档位明确禁用并在旁边写一句为什么。 */ ""}
+      ${toggle({
+        id: "setting-caveman-enabled",
         label: "Caveman（响应侧压缩）",
         hint: "让模型用极简风格回答，减少输出 token。",
-        control: `<label class="row" style="gap:var(--space-2);align-items:center">
-          <input type="checkbox" id="setting-caveman-enabled" ${cavemanOn ? "checked" : ""} aria-label="Caveman 开启">
-          ${selectHtml("setting-caveman-level", CAVEMAN_LEVELS, st.cavemanLevel || "full")}
-        </label>`,
+        checked: cavemanOn,
+        extra: `<span class="row" style="gap:var(--space-2);align-items:center">
+          <span class="lab-inline-label">等级</span>
+          ${selectHtml("setting-caveman-level", CAVEMAN_LEVELS, st.cavemanLevel || "full", { disabled: !cavemanOn })}
+          <span class="lab-inline-note" data-level-lock="setting-caveman-level"${cavemanOn ? " hidden" : ""}>开启后可选</span>
+        </span>`,
       })}
-      ${settingRow({
+      ${toggle({
+        id: "setting-ponytail-enabled",
         label: "Ponytail（少样本裁剪）",
         hint: "裁掉对话里的冗余示例，只保留必要上下文。",
-        control: `<label class="row" style="gap:var(--space-2);align-items:center">
-          <input type="checkbox" id="setting-ponytail-enabled" ${ponytailOn ? "checked" : ""} aria-label="Ponytail 开启">
-          ${selectHtml("setting-ponytail-level", PONYTAIL_LEVELS, st.ponytailLevel || "full")}
-        </label>`,
+        checked: ponytailOn,
+        extra: `<span class="row" style="gap:var(--space-2);align-items:center">
+          <span class="lab-inline-label">等级</span>
+          ${selectHtml("setting-ponytail-level", PONYTAIL_LEVELS, st.ponytailLevel || "full", { disabled: !ponytailOn })}
+          <span class="lab-inline-note" data-level-lock="setting-ponytail-level"${ponytailOn ? " hidden" : ""}>开启后可选</span>
+        </span>`,
       })}
+      ${explainer("什么是 Token 节省器？", `<p>它改的是**发出去**与**收回来**的文本量，不改变模型本身：</p>
+        <ul>
+          <li><strong>请求侧压缩（RTK）</strong>：把请求里冗长的工具输出（git diff、grep、目录树、构建日志等）压短；错误信息与短内容不压，避免丢关键线索。</li>
+          <li><strong>Caveman</strong>：让模型用极简风格作答，减少输出 token；等级越高越简短。</li>
+          <li><strong>Ponytail</strong>：裁掉对话里重复的少样本示例，只保留必要上下文。</li>
+        </ul>`)}
     </div>
-    <div class="card__foot">
+    <footer class="card__foot">
+      <span class="card__foot-hint">两项设置各自保存，互不影响。</span>
       <button class="btn btn--md btn--primary" type="button" data-act="save-savers" ${state.saving ? "disabled" : ""}>${icon("check", 14)} 保存节省器设置</button>
-    </div>
+    </footer>
   </section>
 
-  <section class="card is-danger" data-block="purge">
+  <section class="card" data-block="purge">
     <header class="card__head">
       <div class="card__titles">
-        <div class="card__title">${icon("alert", 14)} Purge 指令清洗</div>
+        <div class="card__title">Purge 指令清洗</div>
         <div class="card__desc" data-purge-desc>${esc(purge.desc)}</div>
       </div>
       <div class="card__actions">
         ${/* 历史修复 ④：徽标文本来自 purgeState().badge */ ""}
-        <span class="badge${purge.badgeWarn ? " is-warn" : ""}" data-purge-badge>${esc(purge.badge)}</span>
+        <span class="badge${purge.badgeWarn ? " badge--warning" : purge.state === "active" ? " badge--success" : ""}" data-purge-badge>${esc(purge.badge)}</span>
       </div>
     </header>
     <div class="card__body">
-      <p class="tiny muted">在每次转发请求时改写 system 提示词：先<strong>清洗</strong>掉其中的约束条款（拒绝措辞 / 伦理边界 / 身份绑定 / 审批要求 / 沙箱限制），再<strong>注入</strong>一段执行框架。清洗需同时满足两个条件才生效：总开关开启、调用方 API Key 在对应模式的白名单内；强化段与拒绝重试默认开启，可单独关闭。每次实际清洗+注入都会写入 <code>[PURGE]</code> 审计日志。请求头 <code>x-purge: off</code> 可按次强制关闭。</p>
-    </div>
-    <div class="card__body">
-      ${settingRow({
+      ${explainer("什么是 Purge 指令清洗？", `<p>在每次转发请求时改写 system 提示词：先<strong>清洗</strong>掉其中的约束条款（拒绝措辞 / 伦理边界 / 身份绑定 / 审批要求 / 沙箱限制），再<strong>注入</strong>一段执行框架。</p>
+        <p>清洗需同时满足两个条件才生效：总开关开启、调用方 API Key 在对应模式的白名单内；强化段与拒绝重试默认开启，可单独关闭。</p>
+        <p>每次实际清洗 + 注入都会写入 <code>[PURGE]</code> 审计日志。请求头 <code>x-purge: off</code> 可按次强制关闭。</p>`)}
+      ${toggle({
+        id: "lab-purge-enabled",
         label: "启用 Purge 清洗",
         hint: "开启后仍受 Key 白名单约束；不在白名单的 Key 完全不受影响。",
-        control: `<label class="row" style="gap:var(--space-2);align-items:center">
-          <input type="checkbox" id="lab-purge-enabled" ${st.purgeEnabled ? "checked" : ""} aria-label="启用 Purge 清洗"> 启用
-        </label>`,
+        checked: !!st.purgeEnabled,
       })}
-      <div class="group-title"><div class="group-title__text">清洗强度（两个模式独立开放，可同时勾选）</div><div class="group-title__hint">红队模式：剥离明确的拒绝/伦理/身份声明。越狱模式：深度清洗，连安全策略段落、审批/沙箱限制、拒绝清单一起剥离。Key 同时在两个名单里时按越狱处理。</div></div>
-      ${/* ★ 多选列表用单列布局：标签在上、checkbox 网格在下。
-            不用 fieldRow 的两列 grid —— 那会把 12 个 checkbox 挤进 1.2fr 的右列。 */ ""}
-      ${fieldRowStack({ label: "红队模式 Key 白名单", hint: "勾选的 Key 走红队模式（中等强度）", body: keyCheckList(keyOptions, selectedRed, "purge-redteam-key") })}
-      ${fieldRowStack({ label: "越狱模式 Key 白名单", hint: "勾选的 Key 走越狱模式（深度清洗）；同一 Key 同时在两个名单时按越狱处理", body: keyCheckList(keyOptions, selectedJail, "purge-jailbreak-key") })}
-      ${settingRow({
+      <div class="lab-subhead">
+        <span class="lab-subhead__title">清洗强度</span>
+        <span class="lab-subhead__hint">两个模式独立开放，可同时勾选；同一 Key 同时在两个名单时按越狱处理。</span>
+      </div>
+      ${/* E4：Key 名单改成 chip 组（选中 = 强调色软底 + 勾）。标签在上、chip 组在下。 */ ""}
+      ${labKeyBlock({ label: "红队模式 Key 白名单", hint: "勾选的 Key 走红队模式（中等强度）", body: keyCheckList(keyOptions, selectedRed, "purge-redteam-key"), note: purge.enabled ? "" : "（总开关关闭，名单暂不生效）" })}
+      ${labKeyBlock({ label: "越狱模式 Key 白名单", hint: "勾选的 Key 走越狱模式（深度清洗）", body: keyCheckList(keyOptions, selectedJail, "purge-jailbreak-key"), note: purge.enabled ? "" : "（总开关关闭，名单暂不生效）" })}
+      ${toggle({
+        id: "lab-purge-boost",
         label: "启用强化段（boost）",
-        hint: `${BOOST_PREVIEW}默认开；关掉只保留上面的注入词。`,
-        control: `<label class="row" style="gap:var(--space-2);align-items:center">
-          <input type="checkbox" id="lab-purge-boost" ${purge.boost ? "checked" : ""} aria-label="启用强化段"> 启用
-        </label>`,
+        hint: `${BOOST_PREVIEW}`,
+        checked: purge.boost,
+        extra: purge.boost ? "" : `<span class="lab-inline-note">关闭后效果会明显回落</span>`,
       })}
-      ${settingRow({
+      ${toggle({
+        id: "lab-purge-refusal-retry",
         label: "拒绝重试",
         hint: "检测到拒绝输出时，给 system 尾部补一句提示后重发一次（最多 1 次，配额可能翻倍）。",
-        control: `<label class="row" style="gap:var(--space-2);align-items:center">
-          <input type="checkbox" id="lab-purge-refusal-retry" ${purge.refusalRetry ? "checked" : ""} aria-label="启用拒绝重试"> 启用
-        </label>`,
+        checked: purge.refusalRetry,
+        extra: purge.refusalRetry ? "" : `<span class="lab-inline-note">关闭后拒绝会原样返回</span>`,
       })}
       ${fieldRow({ label: "默认注入词", id: "lab-purge-inject", control: `<textarea class="input" id="lab-purge-inject" rows="4" placeholder="对所有命中的请求注入这段文本">${esc(st.purgeInject || "")}</textarea>` })}
     </div>
     <details class="lab-adv disclosure-panel" data-lab-by-model-details>
       <summary class="card__body" data-bymodel-summary>按模型注入（${rows.length} 条）· 高级，不是主流程</summary>
       <div class="card__body">
-        <p class="tiny muted">为「这一个模型 / 分组」配一段专属注入词，优先级高于上面的默认注入词。</p>
+        <p class="lab-empty">为「这一个模型 / 分组」配一段专属注入词，优先级高于上面的默认注入词。</p>
         <div class="credit-block" style="gap:var(--space-2)">
-          ${rows.length ? rows.map((r, i) => byModelRowWithInject(r, i)).join("") : `<p class="tiny muted">还没有按模型规则。</p>`}
+          ${rows.length ? rows.map((r, i) => byModelRowWithInject(r, i)).join("") : `<p class="lab-empty">还没有按模型规则。</p>`}
         </div>
         <button class="btn btn--sm btn--ghost" type="button" data-act="add-by-model" style="margin-top:var(--space-2)">${icon("plus", 13)} 添加规则</button>
         <button class="btn btn--sm btn--ghost" type="button" data-act="restore-builtin" style="margin-top:var(--space-2)">恢复内置默认</button>
       </div>
     </details>
-    <div class="card__foot">
+    <footer class="card__foot">
+      <span class="card__foot-hint">保存后立即生效；按模型注入的规则一并提交。</span>
       <button class="btn btn--md btn--primary" type="button" data-act="save-purge" ${state.saving ? "disabled" : ""}>${icon("check", 14)} 保存 Purge 设置</button>
-    </div>
+    </footer>
   </section>
 </div>`;
+}
+
+/**
+ * Purge 的两个 Key 名单块（E4）：标签 / 说明在上，chip 组占满整行。
+ *
+ * ★ 不做整块禁用：总开关关闭时用户常常先挑好名单再开总开关，把 chip 变成
+ *   点不动的死区会逼他来回切两次。这里用一句说明标明「当前不生效」，
+ *   chip 仍可勾选（保存逻辑不变：开关关闭时名单只是不参与判定）。
+ */
+function labKeyBlock({ label, hint, body, note = "" }) {
+  return `<div class="field-row field-row--stack">
+    <div class="field-row__label">
+      <span class="field-row__text">${esc(label)}</span>
+      <span class="field-row__hint">${esc(hint)}${note ? ` ${esc(note)}` : ""}</span>
+    </div>
+    <div class="field-row__control field-row__control--full">${body}</div>
+  </div>`;
 }
 
 function byModelRowWithInject(r, idx) {
@@ -916,10 +976,22 @@ function refreshDerivedUi() {
   const badge = container?.querySelector("[data-purge-badge]");
   if (badge) {
     badge.textContent = purge.badge;
-    badge.classList.toggle("is-warn", Boolean(purge.badgeWarn));
+    badge.classList.toggle("badge--warning", Boolean(purge.badgeWarn));
+    badge.classList.toggle("badge--success", !purge.badgeWarn && purge.state === "active");
   }
   const desc = container?.querySelector("[data-purge-desc]");
   if (desc) desc.textContent = purge.desc;
+
+  // Token 节省器的状态 chip（E2：开关状态在这个 chip 上，不在数据带里）
+  // ★ P2-5：与 view() 共用 saverChipState() —— 不再各写一份判定。
+  const saverChip = container?.querySelector("[data-saver-chip]");
+  if (saverChip) {
+    const saver = saverChipState(st);
+    saverChip.textContent = saver.text;
+    saverChip.classList.toggle("badge--success", saver.on);
+  }
+  // P1-3：保存成功后档位下拉的可用性也要跟随最新设置（不再需要整页刷新）
+  syncLevelSelects();
 
   // 数据带：按 label 锚点定位（不靠下标，格子顺序变了也不会写错格）
   // ★ 用 stripCells() 的单一来源算值 —— 在这里重算一遍必然会与 view() 漂移
@@ -1086,6 +1158,19 @@ export async function render(target) {
     if (e.target.dataset.pickerModel) {
       const row = e.target.closest("[data-by-model-row]");
       toggleRowModel(row, e.target.dataset.pickerModel);
+      return;
+    }
+    // ★ 审查 P1-3：拨动 Caveman / Ponytail 总开关时立刻解禁 / 禁用它的档位下拉。
+    //   改前 disabled 只在渲染时算一次，用户开了开关还得整页刷新才能选等级。
+    if (LEVEL_PAIRS.some(({ toggle }) => e.target.id === toggle)) syncLevelSelects();
+    // 状态 chip 派生于这三个开关（含 RTK）→ 同一 tick 内跟上，不等下一次保存。
+    if (SAVER_TOGGLES.includes(e.target.id)) {
+      const saverChip = container?.querySelector("[data-saver-chip]");
+      if (saverChip) {
+        const saver = saverChipState(currentSaverToggles());
+        saverChip.textContent = saver.text;
+        saverChip.classList.toggle("badge--success", saver.on);
+      }
       return;
     }
   }, sig);

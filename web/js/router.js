@@ -83,7 +83,15 @@ const STYLE_OLD = "/assets/styles.css?v=20261109-ds1";
 //   ★ 与 web/index.html 的 main.js?v= 同步提到同一串 —— 两个入口戳必须一起走，
 //     否则会出现「新 JS + 旧 CSS」或反之（server/static.js 的 no-cache 只兜网关这一层，
 //     反代忽略 no-cache 时仍会拿到旧样式）。
-const STYLE_NEW = "/assets/app.css?v=20261127-1";
+// ★ 本次（-20261127-2，UI-3a 总览 / 中继 / 设置 / Key 管理 / 实验室五页）：
+//     · 组件 24 整块：.endpoint-* / .strip__status / .strip__dot / .relays-tbl* /
+//       .relay-* / .clash-* / .settings-two 改 auto-fit / .kv__row / .apikeys-tbl /
+//       .key-tail / .lab-help / .key-chips / .key-chip*
+//     · 对比度校正：.badge--success 浅色文字、chip 选中态文字
+//     · .field-row--stack 修成真正的单列栅格（原 flex-direction 对 grid 无效）
+//     · .field-required 星号改伪元素（消除 6px 过小元素）
+//   ★ 与 index.html 的 main.js?v=20261127-2 同戳。
+const STYLE_NEW = "/assets/app.css?v=20261127-2";
 
 const ROUTES = {
   overview: {

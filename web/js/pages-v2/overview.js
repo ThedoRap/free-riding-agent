@@ -24,7 +24,8 @@
 import { apiGet, errorMessage } from "../core/api.js";
 import { esc } from "../dom.js";
 import { toast } from "../toast.js";
-import { gatewayOpenAIBaseUrl } from "../endpoint-url.js";
+import { gatewayBaseUrl, gatewayOpenAIBaseUrl } from "../endpoint-url.js";
+import { urlBreakHtml } from "../ui.js";
 import { icon } from "../icons.js";
 // 不 import 旧 ui.js 的 emptyState / formatUptime：
 //   ① emptyState 吐的是 .empty-icon（单连字符），app.css 定义的是 .empty__icon（双下划线）
@@ -77,17 +78,31 @@ function serviceHealth(d, now = Date.now()) {
  *   首页就误报「未启用 / /v1/* 不校验 Key」——实际上鉴权是开着的。
  */
 function authState(settings) {
-  if (!settings) return { text: "读取失败", cls: "badge--danger", hint: "" };
+  // 渲染成 chip（不是 badge）：这里只回文本 / 是否启用 / 尾部计数，
+  // 语义色由 .chip--auth 承担 —— 不再返回一个没人用的 class 名。
+  //
+  // `note` 与 `keyText` 分工（审查 P2-1）：
+  //   keyText = chip 尾部的计数，永远显示；
+  //   note    = 卡片底部那句补充说明，**只在环境变量也参与鉴权时**才有独立价值
+  //             （「环境变量 + N 个 Key」解释了为什么 Key 列表里的数量对不上）；
+  //             只有 N 个 Key 时它与 chip 纯重复 → 不再渲染。
+  //   legacy（没有 authKeyCount 的旧接口）回退到 gatewayApiKeyHint，那时仍显示。
+  if (!settings) return { text: "读取失败", note: "", on: false, keyText: "—" };
+  const stored = Number(settings.authKeyCount) || 0;
   if (settings.gatewayApiKeySet) {
-    // hint 说清是哪些来源生效：环境变量不显示在 API Keys 页，
-    // 只报「N 个 Key」会让用户去 Key 列表里找不到对应的那条。
-    const parts = [];
-    if (settings.gatewayEnvKeySet) parts.push("环境变量");
-    const stored = Number(settings.authKeyCount) || 0;
-    if (stored > 0) parts.push(`${stored} 个 Key`);
-    return { text: "已启用", cls: "badge--success", hint: parts.join(" + ") || settings.gatewayApiKeyHint || "" };
+    const keyText = stored > 0 ? `${stored} Key` : settings.gatewayEnvKeySet ? "环境变量" : "—";
+    let note = "";
+    if (settings.gatewayEnvKeySet) {
+      note = stored > 0 ? `环境变量 + ${stored} 个 Key` : "环境变量";
+    } else if (settings.gatewayApiKeyHint && !stored) {
+      // 旧接口没有 authKeyCount：hint 是唯一线索，保留
+      note = String(settings.gatewayApiKeyHint);
+    } else if (!stored) {
+      note = "/v1/* 不校验 Key";
+    }
+    return { text: "已启用", note, on: true, keyText };
   }
-  return { text: "未启用", cls: "badge--danger", hint: "/v1/* 不校验 Key" };
+  return { text: "未启用", note: "/v1/* 不校验 Key", on: false, keyText: "0 Key" };
 }
 
 // ════════════════════════════════════════════════════════════
@@ -127,22 +142,48 @@ function clockTime(ts) {
 }
 
 /**
- * 空态（成功态语义）：三件套 = 图标 + 主文案 + 副文案。
+ * 空态（成功态语义）：**一行**。UI-3a A3 把它从 200px 的三行空盒子收成一行。
  * 用 check 图标而不是「空盒子」——「没有错误」是好消息，不是「没东西」。
  */
-function emptyOk({ title, text }) {
-  return `<div class="empty">
-    <div class="empty__icon" aria-hidden="true">${icon("check", 22)}</div>
-    <div class="empty__title">${esc(title)}</div>
-    <div class="empty__text">${esc(text)}</div>
+function emptyOk(text) {
+  return `<div class="empty-inline">
+    <span class="empty-inline__icon" aria-hidden="true">${icon("check", 16)}</span>
+    <span class="empty-inline__text">${esc(text)}</span>
   </div>`;
 }
 
-function stripCell({ label, value, sub, tone = "", subTone = "" }) {
+/**
+ * 数据带格。
+ *
+ * value 允许是 HTML（状态点这类内联标记由调用方拼），与中继 / 实验室页
+ * 的同类 helper 口径一致；label / sub 一律纯文本 + esc。
+ */
+function stripCell({ label, value, sub, tone = "", subTone = "", valueHtml = "" }) {
+  const body = valueHtml || esc(String(value ?? "—"));
   return `<div class="strip__cell">
     <div class="strip__label">${esc(label)}</div>
-    <div class="strip__value ${tone}">${esc(String(value ?? "—"))}</div>
+    <div class="strip__value ${tone}">${body}</div>
     <div class="strip__sub ${subTone}" title="${esc(sub || "")}">${esc(sub || "")}</div>
+  </div>`;
+}
+
+/** 「服务 在线」格：状态点 + 文案（A1）。在线 = 成功色点，有错误 = 警告色，未知 = 中性。 */
+function serviceValue(health) {
+  const dotTone = health.label === "在线" ? "is-success" : health.label === "有错误" ? "is-warn" : "is-idle";
+  return `<span class="strip__status"><span class="strip__dot ${dotTone}" aria-hidden="true"></span>${esc(health.label)}</span>`;
+}
+
+/**
+ * 接入信息的一行：左侧标签 + 右侧值 + 行尾复制按钮（A2）。
+ * `primary` 的那行（Base URL）字号放大一档 —— 它是用户最常抄的一条。
+ * `method` 是可选的 HTTP 方法标签：地址给全量 URL（能直接粘贴到客户端），
+ * 方法单独用 tag 标出来，避免「复制的内容和看到的文字对不上」。
+ */
+function endpointRow({ label, value, copyLabel, method = "", primary = false }) {
+  return `<div class="endpoint-row">
+    <div class="endpoint-row__label">${esc(label)}</div>
+    <div class="endpoint-row__value mono${primary ? " endpoint-row__value--primary" : ""}" title="${esc(value)}">${method ? `<span class="tag endpoint-row__method">${esc(method)}</span>` : ""}${urlBreakHtml(value)}</div>
+    <button type="button" class="btn btn--sm btn--ghost endpoint-row__copy" data-copy-text="${esc(value)}" data-copy-label="${esc(copyLabel)}" title="复制${esc(copyLabel)}" aria-label="复制${esc(copyLabel)}">${icon("copy", 14)}</button>
   </div>`;
 }
 
@@ -167,6 +208,7 @@ function view() {
   const d = state.status;
   if (!d) return "";
 
+  const base = gatewayBaseUrl(d.service?.port);
   const openaiBase = gatewayOpenAIBaseUrl(d.service?.port);
   const relay = d.relay || {};
   const activeRelay = relay.activeRelay;
@@ -176,6 +218,7 @@ function view() {
   const familyCount = Object.keys(d.accounts?.byFamily || {}).length;
   const modelProviderCount = Object.keys(d.models?.byProvider || {}).length;
   const relayCount = (state.relays || []).length;
+  const keyCount = Number(state.settings?.authKeyCount) || 0;
 
   return `<div class="page">
   <header class="page-head">
@@ -183,16 +226,16 @@ function view() {
       <h1 class="page-head__title">总览</h1>
       <p class="page-head__desc">${esc(health.label)} · ${d.accounts?.total ?? "—"} 个账号 · ${familyCount} 个渠道</p>
     </div>
-    <div class="page-head__actions">
-      <button type="button" class="btn btn--md btn--ghost" data-act="retry">刷新</button>
-    </div>
+    ${/* A4：原来这里有一个「刷新」文字按钮，顶栏刷新图标（#global-refresh）派发的
+         app:refresh 走的是同一个 refresh()，同一个动作两个入口 → 去掉。
+         错误态需要重试时由错误框里的「重试」按钮承担。 */ ""}
   </header>
 
-  <!-- 数据带：主指标 2 个（账号 = 有多少资源 / 服务 = 是否正常）
-       主指标 value 28px ink-1 700 + accent 副行；其余 28px ink-2 600 —— 形成层次 -->
+  <!-- 数据带：主指标 2 个（账号 = 有多少资源 / 服务 = 是否正常）。
+       A1：服务格改为「状态点 + 文案」，与「在线」这一结论的语义一致。 -->
   <div class="strip">
     ${stripCell({ label: "账号", value: d.accounts?.total ?? "—", sub: `覆盖 ${familyCount} 个渠道`, tone: "is-primary", subTone: "is-accent" })}
-    ${stripCell({ label: "服务", value: health.label, sub: health.detail, tone: health.primaryTone })}
+    ${stripCell({ label: "服务", valueHtml: serviceValue(health), sub: health.detail, tone: health.primaryTone })}
     ${stripCell({ label: "模型", value: d.models?.total ?? "—", sub: `来自 ${modelProviderCount} 个渠道`, tone: "strip__value--secondary" })}
     ${stripCell({ label: "中继", value: relayCount, sub: activeRelay ? activeRelay.name : "默认直连", tone: "strip__value--secondary" })}
     ${stripCell({ label: "端口", value: d.service?.port ?? "—", sub: d.service?.version ? `v${d.service.version}` : "—", tone: "strip__value--secondary" })}
@@ -205,25 +248,23 @@ function view() {
         <div class="card__desc">客户端用 OpenAI 兼容协议连接本网关</div>
       </div>
       <div class="card__actions">
-        <button type="button" class="btn btn--sm btn--ghost" data-copy-text="${esc(openaiBase)}">复制端点</button>
+        ${/* A2：鉴权状态与 Key 数量都收进一个 chip，点了去 Key 管理页（原先是只读 badge）。 */ ""}
+        <a class="chip chip--auth ${auth.on ? "is-on" : ""}" href="#/apikeys" title="管理 API Key 与鉴权">
+          <span>鉴权 ${esc(auth.text)}</span>
+          <span class="chip__count">${esc(auth.keyText)}</span>
+        </a>
       </div>
     </header>
-    <div class="card__body">
-      <div class="kv">
-        <div class="kv__k">OpenAI Base URL</div>
-        <div class="kv__v mono">${esc(openaiBase)}</div>
-        <div class="kv__k">OpenAI Chat</div>
-        <div class="kv__v mono">POST /v1/chat/completions</div>
-        <div class="kv__k">Anthropic Messages</div>
-        <div class="kv__v mono">POST /v1/messages</div>
-        <div class="kv__k">Models</div>
-        <div class="kv__v mono">GET /v1/models</div>
-        <div class="kv__k">鉴权</div>
-        <div class="kv__v">
-          <span class="badge ${auth.cls}">${esc(auth.text)}</span>
-          ${auth.hint ? `<span class="tiny muted" style="margin-left:var(--space-2)">${esc(auth.hint)}</span>` : ""}
-        </div>
+    <div class="card__body card__body--tight">
+      <div class="endpoint-list">
+        ${endpointRow({ label: "OpenAI Base URL", value: openaiBase, copyLabel: "Base URL", primary: true })}
+        ${endpointRow({ label: "OpenAI Chat", value: `${base}/v1/chat/completions`, copyLabel: "Chat 端点", method: "POST" })}
+        ${endpointRow({ label: "Anthropic Messages", value: `${base}/v1/messages`, copyLabel: "Messages 端点", method: "POST" })}
+        ${endpointRow({ label: "Models", value: `${base}/v1/models`, copyLabel: "Models 端点", method: "GET" })}
       </div>
+      ${/* P2-1（审查）：envKeySet=false 时 hint 就是「N 个 Key」，与右上 chip 纯重复，
+             所以只在「环境变量 + N 个 Key」这种有独立含义的组合下才渲染。 */ ""}
+      ${auth.note ? `<p class="endpoint-note">${esc(auth.note)}</p>` : ""}
     </div>
   </section>
 
@@ -233,18 +274,15 @@ function view() {
         <div class="card__title">最近错误</div>
         <div class="card__desc">网关环形日志（最近 10 条）</div>
       </div>
-      <div class="card__actions"><span class="badge">${errors.length ? `${errors.length} 条` : "无"}</span></div>
+      <div class="card__actions"><span class="badge${errors.length ? " badge--warning" : ""}">${errors.length ? `${errors.length} 条` : "无"}</span></div>
     </header>
-    <div class="card__body">
+    <div class="card__body card__body--tight">
       ${errors.length === 0
-        ? emptyOk({
-            title: "最近没有错误",
-            text: "过去一段时间的所有请求都成功，网关没有记录到失败。",
-          })
+        ? emptyOk("最近没有错误：过去一段时间的所有请求都成功。")
         : `<div class="err-list">${errors.map((e) => `<div class="err-row">
             <span class="err-time num">${esc(clockTime(e.ts))}</span>
             <span class="badge">${esc(e.source || "api")}</span>
-            <span class="err-msg">${esc(e.message || "")}</span>
+            <span class="err-msg" title="${esc(e.message || "")}">${esc(e.message || "")}</span>
           </div>`).join("")}</div>`}
     </div>
   </section>
@@ -322,7 +360,8 @@ export async function render(target) {
     const copyEl = e.target.closest("[data-copy-text]");
     if (copyEl) {
       const { copyText } = await import("../dom.js");
-      if (await copyText(copyEl.dataset.copyText)) toast.success("已复制端点");
+      const label = copyEl.dataset.copyLabel || "端点";
+      if (await copyText(copyEl.dataset.copyText)) toast.success(`已复制${label}`);
     }
   }, sig);
 
