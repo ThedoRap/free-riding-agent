@@ -216,7 +216,7 @@ function codebuddyUidFromToken(token) {
   }
 }
 
-export async function importAccount({ provider, accessToken, refreshToken: rt, label, relayId, relayIp, expiresIn, meta }, { replaceId = null } = {}) {
+export async function importAccount({ provider, accessToken, refreshToken: rt, label, relayId, relayIp, expiresIn, expiresAt, meta }, { replaceId = null } = {}) {
   if (!getProvider(provider)) {
     const err = new Error("provider 不受支持");
     err.code = "validation_failed";
@@ -331,14 +331,22 @@ export async function importAccount({ provider, accessToken, refreshToken: rt, l
     oauth: sealOAuth(keyringKey(), {
       accessToken: token,
       refreshToken: rtClean,
-      // 显式 expiresIn 优先；API Key（x-api-key）**不会过期**——此前按默认 1 天
-      // 写假过期时间，一天后面板标 expired，用户重登/重导 Key 也"还是过期"
-      // （BigModel/ZCode Key 账号实测踩坑），这里给 10 年。
-      expiresIn: Number(expiresIn) > 0
-        ? Number(expiresIn)
-        : baseMeta.authStyle === "x-api-key"
-          ? 10 * 365 * 24 * 3600
-          : provider.startsWith("autoclaw-") ? 28 * 24 * 3600 : 86400,
+      // 到期时刻优先级（审计 F18）：
+      //   ① expiresIn 与 expiresAt 都给 → sealOAuth 取更早的那个；
+      //   ② 只给其中一个 → 用那个（**不再被下面的缺省冒充覆盖**）；
+      //   ③ 两个都没给 → 渠道缺省：API Key（x-api-key）**不会过期**（此前按默认
+      //      1 天写假过期时间，一天后面板标 expired，用户重登/重导 Key 也"还是
+      //      过期"，BigModel/ZCode Key 账号实测踩坑，这里给 10 年）；autoclaw 28 天；
+      //      其余 86400。
+      ...(Number(expiresIn) > 0 ? { expiresIn: Number(expiresIn) } : {}),
+      ...(expiresAt != null && String(expiresAt).trim() !== "" ? { expiresAt } : {}),
+      ...(Number(expiresIn) > 0 || (expiresAt != null && String(expiresAt).trim() !== "")
+        ? {}
+        : {
+            expiresIn: baseMeta.authStyle === "x-api-key"
+              ? 10 * 365 * 24 * 3600
+              : provider.startsWith("autoclaw-") ? 28 * 24 * 3600 : 86400,
+          }),
     }),
     enabled: true,
     relayId: boundRelayId ? String(boundRelayId) : null,
@@ -446,12 +454,23 @@ export async function updateAccount(id, patch = {}) {
         throw err;
       }
       const current = openOAuth(keyringKey(), account.oauth);
+      // 到期时刻怎么处理（审查 P2-5）：
+      // R2 之前 `expiresAt` 参数被 sealOAuth 忽略，这条路径实际落的是缺省 now+1 天；
+      // R2 生效后「原样带旧 expiresAt」就会在旧值已过时落一个**过去的时刻**，
+      // 面板立刻把这条账号标成已过期（探针实测）。取舍：
+      //   · 旧到期仍在未来 → 沿用（换 token 不改变到期估算，这是 R2 的方向）；
+      //   · 旧到期已过去 / 解析不出 → 不带，让 sealOAuth 回落渠道缺省（now+1 天，
+      //     与这条路径改动前的行为一致，不回退）。
+      const previousExpiry = Date.parse(String(current.expiresAt || ""));
+      const keepExpiry = Number.isFinite(previousExpiry) && previousExpiry > Date.now()
+        ? current.expiresAt
+        : "";
       account.oauth = sealOAuth(keyringKey(), {
         accessToken: token,
         // 手填 API Key 不继承旧 refresh_token：两者是不同凭据体系，
         // 留着会让后续自动续期拿 API Key 去走 OAuth 刷新而被上游拒绝。
         refreshToken: patch.authStyle === "x-api-key" ? null : current.refreshToken,
-        expiresAt: current.expiresAt,
+        ...(keepExpiry ? { expiresAt: keepExpiry } : {}),
         obtainedAt: current.obtainedAt,
       });
       if (account.provider === "museweb") {

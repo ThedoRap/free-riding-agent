@@ -100,24 +100,152 @@ export async function callXiaohuanxiongChat({ token, bodyBuffer, modelId }) {
   });
 }
 
-export async function refreshXiaohuanxiong(refreshTokenValue) {
-  if (!refreshTokenValue) return null;
+/**
+ * 小浣熊 access token 的寿命（秒）。
+ *
+ * ── 为什么必须读 JWT exp（2026-11 线上实锤）────────────────────────
+ * 上游刷新响应里**没有可用的 `expires_in`**（实测缺字段 / 不是秒数），旧实现
+ * 恒落 3600 兜底，于是每轮维护（10 分钟）都命中小浣熊，并把 refresh token
+ * 轮换一次；库里的 `oauth.expiresAt` 只剩 0.8 小时，而 token 实际寿命是
+ * 720 小时（`exp − iat`，还剩 81.9 / 13.3 小时）。参考实现
+ * （raccoon/refresh.rs::expiry）同样只用 access token 的 JWT `exp`，
+ * 完全不用 `expires_in`。
+ *
+ * 余量取 60 秒，与 AutoClaw 的 `autoclawTokenLifetimeSeconds` 同一口径
+ * （那边也是 `exp − now − 60`，并把下限钳到 60 秒）。与那边有一处差异（审查 P2-3）：
+ * `util/token.js::jwtExpSeconds` 只认**整数** exp，而参考实现的 `expiry()`
+ * （raccoon/refresh.rs:95）对 `exp` 是 `as_f64().or_else(as_str().parse::<f64>())`
+ * —— 数字与**字符串数字**都认。本函数照参考放宽到字符串形态（见 `jwtExpLoose`），
+ * 不改 util 的公共语义（那边被维护任务/额度判据共用，收紧的口径有它自己的理由）。
+ * 两种形态都解不出才回落到 `expires_in` / 3600。
+ */
+export function xiaohuanxiongTokenLifetimeSeconds(accessToken, { now = Date.now(), fallbackSeconds = null } = {}) {
+  const jwtExp = jwtExpLoose(accessToken);
+  if (jwtExp) return Math.max(60, jwtExp - Math.floor(now / 1000) - 60);
+  return fallbackSeconds;
+}
+
+/**
+ * JWT payload 里的 `exp`（秒）；数字与字符串数字都认，解不出返回 0。
+ *
+ * 口径照参考 `raccoon/refresh.rs::expiry`：`exp` 是 number → 取 f64；是 string →
+ * `parse::<f64>()`；其它（缺失 / NaN / Infinity / 非数字串 / <= 0）一律解不出。
+ * 允许小数与指数形态（参考同样按 f64 处理），但返回值必须是有限正数并取整——
+ * 返回的是「秒」，下游按 `exp − now − 60` 算出寿命。
+ */
+function jwtExpLoose(token) {
+  const payload = jwtPayloadObject(token);
+  if (!payload) return 0;
+  const raw = payload.exp;
+  const value = typeof raw === "number"
+    ? raw
+    : typeof raw === "string" ? Number(raw.trim()) : NaN;
+  return Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
+}
+
+/**
+ * 三段式 JWT 的 payload 对象（不验签）。不是 JWT / payload 不是对象 → null。
+ *
+ * 参考实现用 `claims()`（payload 是 JSON 对象）判定「上游回的是不是一枚 token」；
+ * `util/token.js::jwtExpSeconds` 更严（还要求整数 exp），不能拿来当这个判据 ——
+ * 否则 exp 是字符串形态的合法 token 会被误判成「上游没给 token」。寿命计算
+ * 由上面的 `jwtExpLoose` 单独读 exp（数字/字符串都认，照参考 expiry()）。
+ */
+function jwtPayloadObject(token) {
+  const parts = String(token || "").split(".");
+  if (parts.length !== 3) return null;
   try {
-    const { res, body } = await requestJson(REFRESH_URL, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Accept: "application/json" },
-      body: JSON.stringify({ refresh_token: refreshTokenValue }),
-    });
-    const data = body?.data || {};
-    if (!res.ok || !data.access_token) return null;
-    return {
-      accessToken: data.access_token,
-      refreshToken: data.refresh_token || refreshTokenValue,
-      expiresIn: Number(data.expires_in) > 0 ? Number(data.expires_in) : 3600,
-    };
+    const b64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+    const pad = b64 + "=".repeat((4 - (b64.length % 4)) % 4);
+    const payload = JSON.parse(Buffer.from(pad, "base64").toString("utf8"));
+    return payload && typeof payload === "object" && !Array.isArray(payload) ? payload : null;
   } catch {
     return null;
   }
+}
+
+/** 响应 `code`：数字或字符串数字两种形态都认（参考 raccoon/refresh.rs::code 同款）。 */
+function responseCode(body) {
+  const raw = body?.code;
+  if (typeof raw === "number") return Number.isInteger(raw) ? raw : null;
+  if (typeof raw === "string") {
+    const text = raw.trim();
+    return /^[+-]?\d+$/.test(text) ? Number(text) : null;
+  }
+  return null;
+}
+
+/**
+ * 刷新：POST /api/web/auth/v1/refresh。
+ *
+ * 协议逐字对齐参考实现（raccoon/refresh.rs::request / run）：
+ *   · 头：`Authorization: Bearer <当前 access token>`、`User-Agent: raccoon-work`、
+ *     `X-Client-Name: raccoon-work`、`Content-Type/Accept: application/json`；
+ *   · 体：`{refresh_token}`；
+ *   · 响应 `code` 可能是数字或字符串（`code()` 两种都认）；
+ *   · HTTP 非 2xx 或 `code != 0` 判失败，其中 **HTTP 401 或
+ *     `code ∈ {200033,200034,200035}`** 是「需重新登录」（参考把它映射成 401）；
+ *   · 成功要求 `data.access_token` 是三段式 JWT；`data.refresh_token` 缺失时沿用旧的。
+ *
+ * 与参考的一处差异：没有当前 access token 时不发 `Authorization` 头（参考的调用
+ * 上下文里 access token 恒存在，硬发一个 `Bearer `（空）只是谎报身份；本仓还有
+ * 401 强刷等入口可能只拿到 refresh_token）。其余头照参考带。
+ *
+ * 失败分类（供维护任务使用）：
+ *   · 401 / 200033-200035 → 抛 `credential_invalid`（进 6 小时退避，面板提示重登）；
+ *   · 网络错误 / 5xx / 其它 code → 返回 null（瞬时失败，下一轮重试）。
+ */
+export async function refreshXiaohuanxiong(refreshTokenValue, meta = {}) {
+  if (!refreshTokenValue) return null;
+  const previousAccess = String(meta?.accessToken || "").trim();
+  const headers = {
+    "Content-Type": "application/json",
+    Accept: "application/json",
+    // 参考实现写死这两样（user_agent 的默认值就是 "raccoon-work"）
+    "User-Agent": "raccoon-work",
+    "X-Client-Name": "raccoon-work",
+  };
+  if (previousAccess) headers.Authorization = `Bearer ${previousAccess}`;
+  let res;
+  let body;
+  try {
+    ({ res, body } = await requestJson(REFRESH_URL, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ refresh_token: refreshTokenValue }),
+    }));
+  } catch {
+    // 网络错误 / 超时：瞬时失败，保留旧 token，下一轮重试
+    return null;
+  }
+  // code 数字或字符串两种形态（参考 raccoon/refresh.rs::code 逐字）
+  const code = responseCode(body);
+  const relogin = res.status === 401
+    || code === 200033 || code === 200034 || code === 200035;
+  if (relogin) {
+    const err = new Error(`小浣熊 refresh_token 已失效（HTTP ${res.status}，code ${String(body?.code ?? "-")}），需重新登录`);
+    err.code = "credential_invalid";
+    throw err;
+  }
+  // 参考：非 2xx 或 code != 0（含 code 缺失但 HTTP 非 2xx）都判失败
+  if (!res.ok || (Number.isFinite(code) && code !== 0)) return null;
+  const data = body?.data && typeof body.data === "object" ? body.data : (body || {});
+  const accessToken = String(data.access_token || "").trim();
+  // 成功响应必须给一枚 JWT（参考用 claims(token) 判 payload 是对象；不是就判失败）
+  if (!accessToken || !jwtPayloadObject(accessToken)) return null;
+  const nextRefresh = String(data.refresh_token || "").trim() || refreshTokenValue;
+  const expiresIn = xiaohuanxiongTokenLifetimeSeconds(accessToken, {
+    fallbackSeconds: Number(data.expires_in) > 0 ? Number(data.expires_in) : 3600,
+  });
+  return {
+    accessToken,
+    refreshToken: nextRefresh,
+    expiresIn,
+    // 「这次续期有没有把 token 换新」要留证：维护任务的节流对「没被延长」的
+    // 情况按 60 分钟间隔（见 account-maintenance.js::shouldThrottleXiaohuanxiongRefresh）。
+    // 只有手里有旧 token 才判得出来；没有就不断言。
+    ...(previousAccess ? { metaPatch: { xiaohuanxiongRefreshUnchanged: accessToken === previousAccess } } : {}),
+  };
 }
 
 function todayString() {
@@ -625,7 +753,11 @@ export async function exchangeXiaohuanxiongCode(code) {
   return {
     accessToken,
     refreshToken,
-    expiresIn: Number(data.expires_in) > 0 ? Number(data.expires_in) : 3600,
+    // 寿命口径与续期一致：JWT exp 优先（上游 expires_in 不可用），详见
+    // xiaohuanxiongTokenLifetimeSeconds 的文件头注释。
+    expiresIn: xiaohuanxiongTokenLifetimeSeconds(accessToken, {
+      fallbackSeconds: Number(data.expires_in) > 0 ? Number(data.expires_in) : 3600,
+    }),
     userId: data.user_id != null ? String(data.user_id) : null,
   };
 }

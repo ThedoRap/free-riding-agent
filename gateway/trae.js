@@ -66,6 +66,24 @@ export function traeRegionOf(providerId) {
   return /intl|global/i.test(String(providerId || "")) ? "intl" : "cn";
 }
 
+/**
+ * 非 SOLO（IDE）谱系的 ClientID：`ono9krqynydwx5`。
+ *
+ * 参考实现 `_ref-agent2providers/.../trae/oauth.rs`：
+ *   `SOLO_CLIENT_ID = "en1oxy7wnw8j9n"`、`IDE_CLIENT_ID = "ono9krqynydwx5"`，
+ *   `client_id_for(variant)` 只在 `"solo" | "solo-intl"` 返回 SOLO，其余
+ *   （`"cn"` / `"intl"` / 未知值兜到 DEFAULT_VARIANT=solo 之外的值）返回 IDE。
+ * 所以「按 variant 推」的国际版默认值是 IDE 这把；本仓 provider 没有 variant
+ * 字段，按区域取：国内沿用 SOLO（本仓授权页 auth_from=solo），国际回退 IDE（审查 P2-6）。
+ * 只在账号**没有** meta.authClientId（存量迁移 / 手工粘贴）时用到。
+ */
+export const TRAE_IDE_CLIENT_ID = "ono9krqynydwx5";
+
+/** 该区域的兜底 ClientID（没有 authClientId 时用）。 */
+export function traeFallbackClientId(providerId = "trae") {
+  return traeRegionOf(providerId) === "intl" ? TRAE_IDE_CLIENT_ID : TRAE.clientId;
+}
+
 /** 取某区域的端点集合（默认 CN，保持既有调用方行为不变）。 */
 export function traeRegionConfig(providerId = "trae") {
   return TRAE_REGIONS[traeRegionOf(providerId)] || TRAE_REGIONS.cn;
@@ -77,6 +95,9 @@ export const TRAE = {
   ugHost: "https://api.trae.cn",
   oauthHost: "https://api.trae.com.cn",
   consoleHost: "https://www.trae.cn",
+  // SOLO 谱系的 ClientID（本仓国内授权页自始至终用这一把，见 buildTraeLoginUrl：
+  // auth_from=solo）。参考实现里它对应 variant=solo / solo-intl
+  // （_ref-agent2providers/.../trae/oauth.rs::client_id_for）。
   clientId: "en1oxy7wnw8j9n",
   appId: "6eefa01c-1036-4c7e-9ca5-d891f63bfcd8",
   // 版本码决定 get_detail_param 返回哪张模型表：20260811 拿到的是旧表（无 glm-5.3），
@@ -634,10 +655,34 @@ async function jsonRequest(url, init) {
   return { res, body, text };
 }
 
-export async function refreshTrae(refreshTokenValue, providerId = "trae") {
+/**
+ * 续期（ExchangeToken 的 refreshToken 路径）。
+ *
+ * `ClientID` 必须优先用**凭据签发时上游回显的那把**（`authClientId`，参数由
+ * 调用方从 meta 取），没有才按区域退回兜底常量。参考实现
+ * （_ref-agent2providers/.../trae/refresh.rs::refresh_client_ids 与
+ * credentials.rs 的 auth_client_id 注释）记录了生产事故：按 variant 现推
+ * ClientID，而凭据当年是在别的 OAuth 应用 mint 的 → 上游回
+ * `400 10101 "refresh token is not matched to the client"`，三条从 CPA 迁来的
+ * 账号从第一次进入续期窗口起就续不上（假令牌对照回的是 `401 20101`，两种失败
+ * 不同形）。所以「令牌归属」只认签发时回显值，区域兜底常量只给老数据用。
+ *
+ * 兜底按区域取（审查 P2-6）：参考 `client_id_for` 里国际谱系（非 solo 的
+ * `intl`）默认是 IDE 那把 `ono9krqynydwx5`；国内本仓授权页是 SOLO
+ * （auth_from=solo），沿用 `en1oxy7wnw8j9n`。见 `traeFallbackClientId`。
+ *
+ * 成功响应里的 `Result.ClientID` 是上游承认的归属，一并记进 `metaPatch.authClientId`
+ * （字段名照参考实现/CPA 落盘），下次续期直接命中，不再靠常量猜。
+ *
+ * @param {string} refreshTokenValue
+ * @param {string} [providerId] 决定区域端点（trae → CN / trae-intl → 国际）
+ * @param {{authClientId?: string}} [options]
+ */
+export async function refreshTrae(refreshTokenValue, providerId = "trae", { authClientId = "" } = {}) {
   if (!refreshTokenValue) return null;
   // token 交换按区域走：CN api.trae.com.cn / 国际 icube-normal.trae.ai
   const region = traeRegionConfig(providerId);
+  const clientId = String(authClientId || "").trim() || traeFallbackClientId(providerId);
   try {
     const { res, body } = await jsonRequest(`${region.oauthHost}${TRAE.exchangePath}`, {
       method: "POST",
@@ -647,7 +692,7 @@ export async function refreshTrae(refreshTokenValue, providerId = "trae") {
         "User-Agent": `Trae/${TRAE.ideVersion}`,
       },
       body: JSON.stringify({
-        ClientID: TRAE.clientId,
+        ClientID: clientId,
         RefreshToken: refreshTokenValue,
         ClientSecret: "-",
         UserID: "",
@@ -665,11 +710,19 @@ export async function refreshTrae(refreshTokenValue, providerId = "trae") {
     } else if (Number(result.TokenExpireDuration) > 0) {
       expiresIn = Number(result.TokenExpireDuration);
     }
+    // 上游承认的归属：响应里没有就沿用本次用的那把（参考 refresh.rs 同款）。
+    // 大写 ClientID 优先，小写与下划线形态按参考 first_string 的候选表兜底。
+    const acknowledged = String(
+      result.ClientID || result.clientId || result.client_id || ""
+    ).trim();
+    const nextAuthClientId = acknowledged || clientId;
     return {
       accessToken,
       refreshToken: result.RefreshToken || refreshTokenValue,
       expiresIn,
-      meta: {},
+      // 只并这一个键：metaPatch 直接落进账号 meta（applyRefreshResult /
+      // applyRefreshedToken 都认），authClientId 从此与凭据同生共死。
+      metaPatch: { authClientId: nextAuthClientId },
     };
   } catch {
     return null;
@@ -1013,12 +1066,24 @@ export async function exchangeTraeFromCallback(callback, meta = {}) {
   let accessToken = callback.accessToken;
   let refreshToken = callback.refreshToken;
   let expiresIn = 86400;
+  let authClientId = "";
   if (refreshToken) {
-    const refreshed = await refreshTrae(refreshToken);
+    // 区域沿用发起时的 providerId（登录路径本来就传了，见 accounts/login-flows.js）。
+    // 归属显式传本仓授权页用的那把 SOLO ClientID（buildTraeLoginUrl 的
+    // `client_id` 恒为 TRAE.clientId）：这枚 rt 就是本仓授权页刚换出来的，
+    // 用别的归属去 ExchangeToken 会 10101。**不**按区域兜底 —— 区域兜底只服务
+    // 续期路径里没有 authClientId 的存量/迁移账号（见 traeFallbackClientId）。
+    // 回调本身不带 authClientId（参考 Callback 的字段表里没有它）。
+    const refreshed = await refreshTrae(refreshToken, meta.providerId || "trae", {
+      authClientId: TRAE.clientId,
+    });
     if (!refreshed) throw new Error("Trae ExchangeToken 失败，请重新登录");
     accessToken = refreshed.accessToken;
     refreshToken = refreshed.refreshToken;
     expiresIn = refreshed.expiresIn;
+    // 签发方回显的归属：落进 meta.authClientId（字段名照参考实现/CPA 落盘），
+    // 下次续期直接用它，不再靠常量猜。
+    authClientId = String(refreshed.metaPatch?.authClientId || "").trim();
   }
   let uid = callback.uid;
   let nickname = callback.nickname;
@@ -1053,6 +1118,8 @@ export async function exchangeTraeFromCallback(callback, meta = {}) {
       machineId: meta.machineId || "",
       deviceId: meta.deviceId || "",
       enterpriseId: callback.enterpriseId,
+      // 只在知道时写：空串落盘会把 CPA 迁来的 authClientId 抹掉
+      ...(authClientId ? { authClientId } : {}),
     },
   };
 }

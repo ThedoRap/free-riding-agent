@@ -296,8 +296,15 @@ async function doRefresh(providerId, refreshTokenValue, fetchFn, meta = null) {
   }
 
   if (providerId === "xiaohuanxiong") {
+    // 续期请求按参考实现（raccoon/refresh.rs::request）带上
+    // `Authorization: Bearer <当前 access token>` —— 参考里调用上下文恒定有
+    // access token，所以它恒发这个头；**上游是否强制要求未验证**，这里没有
+    // 反证也没有正证。本仓在拿不到旧 access token 的入口（如只有 refresh_token
+    // 的 401 强刷）不发该头，避免谎报一个空的 Bearer 身份。
+    // meta 由 refreshMeta() 拼好，accessToken 通常已在里面。
+    // 失败分类（credential_invalid）由 refreshXiaohuanxiong 自己抛，这里不吞。
     const { refreshXiaohuanxiong } = await import("../gateway/xiaohuanxiong.js");
-    return refreshXiaohuanxiong(refreshTokenValue);
+    return refreshXiaohuanxiong(refreshTokenValue, meta || {});
   }
   if (providerId === "lobsterai") {
     // ★ 必须把 meta 传进去：refresh 请求体要带 uuid / firstKeyfrom / latestKeyfrom
@@ -340,8 +347,16 @@ async function doRefresh(providerId, refreshTokenValue, fetchFn, meta = null) {
     }
   }
   if (providerId === "trae" || providerId === "trae-intl") {
+    // 区域必须传下去（审计 F7）：国际账号的 refresh token 是在国际体系签发的，
+    // 落到 CN 端点（api.trae.com.cn）续期必败；登录路径 exchangeTraeFromCallback
+    // 一直传 providerId，只有这里漏了。
+    // authClientId 是「这张 refreshToken 当初在哪个 OAuth 应用 mint 的」（上游
+    // ExchangeToken 响应回显、登录/续期时落进 meta）。续期必须优先用它，否则
+    // 上游回 400 10101 refresh token is not matched to the client（审计 F6）。
     const { refreshTrae } = await import("../gateway/trae.js");
-    return refreshTrae(refreshTokenValue);
+    return refreshTrae(refreshTokenValue, providerId, {
+      authClientId: String(meta?.authClientId || "").trim(),
+    });
   }
   if (providerId === "qoder-cn" || providerId === "qoder-intl") {
     const { refreshQoder } = await import("../gateway/qoder.js");
@@ -612,7 +627,22 @@ async function doRefresh(providerId, refreshTokenValue, fetchFn, meta = null) {
       },
       body: "{}",
     });
-    if (!res.ok) return null;
+    // ── 失败分类（审计 F2）──────────────────────────────────────
+    // 通用分支（codebuddy-cn / codebuddy-intl 唯一走这里）此前 `if (!res.ok)
+    // return null;`：refresh_token 被吊销时也只是一句「续期失败」，维护任务每
+    // 10 分钟拿死令牌打一次上游，永不进 6 小时退避、面板也没有「需重新登录」。
+    // 判死口径**只认上游明确说令牌不认了**的形态（invalid_grant 一族），不扩大到
+    // 401/403 本身：上游 endpoint 指错站点、临时风控、代理层 401 都可能回 401，
+    // 把它们判死会重演「一次抖动批量杀号」。5xx / 429 / 网络错误一律瞬时失败。
+    if (!res.ok) {
+      const detail = await res.text().catch(() => "");
+      if (genericOAuthDeadGrant(res.status, detail)) {
+        const err = new Error(`${provider.id} refresh_token 已失效（HTTP ${res.status}），需重新登录`);
+        err.code = "credential_invalid";
+        throw err;
+      }
+      return null;
+    }
     const data = await res.json();
     if (data.code !== 0 || !data.data?.accessToken) return null;
     return {
@@ -620,9 +650,33 @@ async function doRefresh(providerId, refreshTokenValue, fetchFn, meta = null) {
       refreshToken: data.data.refreshToken || refreshTokenValue, // 响应给新值则替换，否则保留旧值
       expiresIn: data.data.expiresIn,
     };
-  } catch {
+  } catch (err) {
+    if (err?.code === "credential_invalid") throw err;
     return null;
   }
+}
+
+/**
+ * 通用 OAuth 分支（codebuddy 系）的「refresh_token 真的死了」判据。
+ *
+ * 只认「明确的 invalid_grant 族错误码」，不看 HTTP 状态码本身
+ * （401/403 也可能来自端点指错站点 / 风控 / 代理，判死会误杀健康账号）。
+ * 参考实现（_ref-agent2providers/.../workbuddy/auth.rs::refresh_session）对这个
+ * 端点没有做 invalid_grant 细分，只回 4xx 原文；本仓比它多这一层分类是为了让
+ * 死令牌进 6 小时退避（见 account-maintenance.js::shouldBackOffRefreshRetry）。
+ *
+ * ★ 429 一律不算（审查 P1-2）：限流是「现在不让刷」，不是「令牌不认了」；
+ *   上游限流时若复用同一份错误体（例如带 invalid_grant 文案），判死会让账号
+ *   进 6 小时退避并被面板标「需重新登录」。测试实证 429 + invalid_grant 判死过。
+ *   只保留其它 4xx（400/401/403…）：401 本身不判死，但 body 明确说令牌无效时判。
+ *
+ * 认的形态（大小写无关）：invalid_grant / invalid_refresh_token /
+ * refresh_token_reused / refresh_token_expired / token_revoked。
+ */
+function genericOAuthDeadGrant(status, detail) {
+  if (status === 429) return false;
+  if (!(status >= 400 && status < 500)) return false;
+  return /invalid_grant|invalid_refresh_token|refresh_token_reused|refresh_token_expired|token_revoked/i.test(String(detail || ""));
 }
 
 /**

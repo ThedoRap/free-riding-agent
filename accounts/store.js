@@ -273,13 +273,60 @@ export async function commitAccountPatches(patches) {
   });
 }
 
-/** 明文 token → 加密 oauth 字段（落盘形态） */
-export function sealOAuth(key, { accessToken, refreshToken, expiresIn }) {
+/**
+ * 解析绝对到期时刻（毫秒）。认三种形态：数字毫秒、数字秒（< 1e11 当秒）、
+ * 以及 ISO / 上游日期字符串。解析不出返回 NaN。
+ *
+ * 为什么秒/毫秒要按量级判：本仓与上游在两种单位之间漂过（CPA auth 文件与手工
+ * 粘贴是秒 `1791009732`，LobsterAI / Trae 刷新响应是毫秒 `1791009732000`），
+ * 1e11 秒 ≈ 公元 5138 年，真毫秒值不可能小于它，所以这是可靠分界
+ * （参考实现 credentials.rs::expires_at_ms 同一判据）。
+ */
+function absoluteExpiryMs(value) {
+  if (value == null || value === "") return NaN;
+  if (typeof value === "number") {
+    if (!Number.isFinite(value) || value <= 0) return NaN;
+    return value < 100_000_000_000 ? value * 1000 : value;
+  }
+  const text = String(value).trim();
+  if (!text) return NaN;
+  // 纯数字字符串：上面的量级规则同样适用（Date.parse 对纯数字串只认毫秒）
+  if (/^\d+(?:\.\d+)?$/.test(text)) return absoluteExpiryMs(Number(text));
+  const parsed = Date.parse(text.replace(" ", "T"));
+  return Number.isFinite(parsed) ? parsed : NaN;
+}
+
+/**
+ * 明文 token → 加密 oauth 字段（落盘形态）。
+ *
+ * ── expiresAt 与 expiresIn 并存时取**更早**的那个（R2）────────────
+ * 上游有些渠道只回绝对时刻（LobsterAI 登录/续期回 `expiresAt`，字符串或毫秒）；
+ * 旧实现只认 `expiresIn`，那个绝对时刻被静默丢弃 → 账号按缺省 86400 落库，
+ * 每轮维护都会命中（审计 F18）。现在两条来源都在这里统一折算成绝对时刻，
+ * 取更早的一个：谁先到期谁决定「这账号还能不能干活」，与
+ * account-maintenance.js::effectiveExpiryMs 的口径一致。
+ * 两者都没有才用缺省（仍保持 86400，与历史行为相同）。
+ */
+export function sealOAuth(key, { accessToken, refreshToken, expiresIn, expiresAt }) {
   const now = Date.now();
+  // 候选到期时刻：只收「真的算得出来」的，最后取最早；一个都没有才用缺省 86400。
+  // · expiresIn 缺失 / 0 / NaN → 不算给了（与历史 `expiresIn || 86400` 同口径）；
+  //   负数保留（测试与内部调用用负 expiresIn 表示「已过期」）。
+  // · expiresAt 是绝对时刻（字符串或毫秒；秒级数字按量级归一），解析不出不算给了。
+  // 两者并存取更早（与 account-maintenance.js::effectiveExpiryMs 同一口径：谁先
+  // 到期谁决定「这账号还能不能干活」）。
+  const candidates = [];
+  const fromExpiresIn = Number(expiresIn);
+  if (Number.isFinite(fromExpiresIn) && fromExpiresIn !== 0) {
+    candidates.push(now + fromExpiresIn * 1000);
+  }
+  const absolute = absoluteExpiryMs(expiresAt);
+  if (Number.isFinite(absolute)) candidates.push(absolute);
+  const effectiveMs = candidates.length ? Math.min(...candidates) : now + 86400 * 1000;
   return {
     accessToken: encryptField(key, accessToken),
     refreshToken: refreshToken ? encryptField(key, refreshToken) : null,
-    expiresAt: new Date(now + Number(expiresIn || 86400) * 1000).toISOString(),
+    expiresAt: new Date(effectiveMs).toISOString(),
     obtainedAt: new Date(now).toISOString(),
   };
 }
