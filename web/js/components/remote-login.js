@@ -43,7 +43,23 @@ export function closeRemotePanel({ cancel = false } = {}) {
   if (cancel && current.flowId) {
     apiPost("/api/accounts/remote/cancel", { flowId: current.flowId }).catch(() => {});
   }
-  closeModal();
+  /**
+   * ★ 登录体验批 W：关「自己这一层」，不能用全局 closeModal()。
+   *
+   * ── 修的缺陷（叠层后才暴露）
+   *   本面板现在会叠在「添加账号」登录弹层**之上**。原来这里调 closeModal()
+   *   （= 关栈顶）——而关闭动作如果是用户点了面板的 × / 遮罩触发的，
+   *   modal.js 的 close() **已经**把本层从栈里摘掉了，此刻的栈顶就是下面那个
+   *   登录弹层 → 一次 × 把两层一起关掉，用户刚配好的渠道也丢了。
+   *   改成关 openModal 返回给自己那个 handle，只关这一层，与栈里位置无关。
+   */
+  if (current.modal && typeof current.modal.close === "function") current.modal.close();
+  else closeModal();
+  // 通知接入方（DuMate 卡据此把「登录进行中…」复位，并把焦点还给「开始登录」）。
+  // 成功退出走 onSuccess（见 handleState 的 finished 标记），不重复触发 onClosed。
+  if (!current.finished) {
+    try { current.onClosed?.(); } catch { /* 回调异常不能挡住关闭 */ }
+  }
 }
 
 /**
@@ -53,8 +69,10 @@ export function closeRemotePanel({ cancel = false } = {}) {
  *   label     —— 展示名
  *   mode      —— "form"（原生表单，默认）| "browser"（完整画面）
  *   onSuccess —— 入池成功回调
+ *   onClosed  —— 面板退出回调（用户取消 / × / 失败退出都会调；成功时不调 ——
+ *                走 onSuccess，避免「成功」与「什么都没发生」两条路混在一起）
  */
-export async function openRemoteLogin({ provider, label, mode = "form", onSuccess }) {
+export async function openRemoteLogin({ provider, label, mode = "form", onSuccess, onClosed }) {
   closeRemotePanel();
 
   const state = {
@@ -76,6 +94,7 @@ export async function openRemoteLogin({ provider, label, mode = "form", onSucces
     height: 760,
     panel: null,
     onSuccess,
+    onClosed,
     lastMessage: "",
   };
   session = state;
@@ -83,8 +102,21 @@ export async function openRemoteLogin({ provider, label, mode = "form", onSucces
   const modal = openModal(renderShell(state), {
     title: `${label} · 登录`,
     subtitle: "在面板里扫码或填表即可；识别不到的控件可切换到完整浏览器画面",
-    onClose: () => closeRemotePanel({ cancel: true }),
+    onClose: () => {
+      /**
+       * 面板被关掉（× / 遮罩 / Esc）→ 统一走 closeRemotePanel({ cancel: true })：
+       * 停轮询、撤销二维码 objectURL、通知服务端取消会话、复位卡片。
+       *
+       * 两个来源都会到这里，且都是幂等的：
+       *   · 用户在面板里点 × / 遮罩 / Esc —— modal.js 关这一层后调本回调；
+       *   · 我们自己调 closeRemotePanel()（卡上的「取消」、父弹层被关掉）——
+       *     那条路先清 session 再调 modal.close()，本回调进来时 session 已是 null，
+       *     函数第一行就返回，不会重复通知服务端。
+       */
+      closeRemotePanel({ cancel: true });
+    },
   });
+  state.modal = modal;
   state.overlay = modal.overlay;
   wire(state);
 
@@ -563,6 +595,8 @@ function handleState(state, data) {
   if (data.status === "success") {
     setStatus(state, data.message || "登录成功，账号已入池", "success");
     state.stopped = true;
+    // 成功退出：closeRemotePanel 不再回调 onClosed（那条路是「没登成功就关掉了」）
+    state.finished = true;
     toast.success(`${state.label} 账号已加入账号池`);
     const done = state.onSuccess;
     setTimeout(() => {

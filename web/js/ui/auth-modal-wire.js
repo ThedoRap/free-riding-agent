@@ -45,6 +45,13 @@ import { stopBaiduQr } from "../components/baidu-qr.js";
 // 静态 import 与上面两家同款：桥模块求值零副作用（shim / DOM 都在 ensureKimiworkCaptcha()
 // 调用后才创建），其它渠道不付任何代价。abortKimiworkCaptcha 在桥未初始化时是 no-op。
 import { abortKimiworkCaptcha } from "../components/kimiwork-captcha.js";
+// 登录体验批 W：DuMate 卡的「网页内登录（远程浏览器）」
+//   · remote-readiness.js —— 能力缓存（卡片同步渲染只读它，请求在这里踢一次）
+//   · dumate-remote.js    —— 开 / 关远程面板、统一成功收尾、弹层关闭时的孤儿会话清理
+import { ensureRemoteReadiness, remoteReadinessOf } from "./remote-readiness.js";
+import {
+  startDumateRemoteLogin, cancelDumateRemoteLogin, disposeRemotePanelOnModalClose,
+} from "./dumate-remote.js";
 
 // 7 个有真实流程的 provider 的流程函数（动态 import 避免循环依赖）
 const FLOW_MODULES = {
@@ -304,6 +311,12 @@ export function openCatalog({ onLogin = null, onListRefresh = null, accountsByFa
    */
   const backToCatalog = () => {
     stopActiveLogin();
+    /**
+     * ★ 登录体验批 W：回目录前先收掉可能开着的远程登录面板。
+     *   面板是叠在登录弹层之上的另一层，用户如果能点到 ←（窄屏 / 键盘），
+     *   登录卡一换掉，「取消」入口就没了 —— 服务器上的浏览器会话会变孤儿。
+     */
+    void disposeRemotePanelOnModalClose({ provider: modalState.provider });
     modalState.family = null;
     modalState.provider = null;
     const body = handle.overlay.querySelector(".modal-body");
@@ -331,6 +344,12 @@ export function openCatalog({ onLogin = null, onListRefresh = null, accountsByFa
     //   扫码/短轮询会在后台继续每 2 秒打接口，最长跑到 10 分钟）
     onClose: () => {
       stopActiveLogin();
+      /**
+       * ★ 登录体验批 W：远程登录面板开着时关掉登录弹层 → 必须同时停掉服务器上的
+       *   浏览器会话（closeRemotePanel({ cancel: true })），否则它变成一个没人管
+       *   的会话，要等 TTL 才自己退出。这里 fire-and-forget（关闭是同步路径）。
+       */
+      void disposeRemotePanelOnModalClose({ provider: modalState.provider });
       detachLoginState(handle.overlay);
       // 登录修复批 L1：手动改选标记只对「这一次打开」有效
       forgetManualPick();
@@ -448,6 +467,8 @@ export function openAuthModalFor(family, provider, { onLogin = null, onClose = n
     size: `auth-${cardTier}`,
     onClose: () => {
       stopActiveLogin();
+      // 同 openCatalog：远程面板开着时关登录弹层，先把服务器上的会话收掉（W1-4）
+      void disposeRemotePanelOnModalClose({ provider: modalState.provider });
       detachLoginState(handle.overlay);
       // 登录修复批 L1：手动改选标记只对「这一次打开」有效
       forgetManualPick();
@@ -490,6 +511,8 @@ function renderAuthBody(handle, family, provider, onLogin) {
   }
   body.innerHTML = html;
   bindBodyHandlers(body, family, provider, onLogin);
+  // 登录体验批 W：DuMate 卡要按「服务器能不能跑网页内登录」决定标签页
+  primeRemoteReadiness(handle, family, provider, onLogin);
   // 登录修复批 L1：需要出海的渠道在卡片出现时自动选一条可用中继（见 relay-auto.js）
   autoSelectRelay(body, provider);
   /**
@@ -506,6 +529,67 @@ function renderAuthBody(handle, family, provider, onLogin) {
    */
   focusFirstIn(body);
   primeCaptchaIfNeeded(provider);
+}
+
+/**
+ * DuMate 卡：查一次「网页内登录」能力，拿到后按主路径重绘一次（登录体验批 W）。
+ *
+ * ── 为什么要在这里踢请求，而不是让卡片自己 fetch
+ *   卡片渲染是同步纯函数，且每次登录状态推送都会整卡重渲染 —— 在渲染里发请求
+ *   等于一次登录打几十次 `GET /api/accounts/remote/capabilities`。
+ *   所以请求只在这里发一次（缓存 + 单飞在 ui/remote-readiness.js），
+ *   卡片只读缓存。
+ *
+ * ── 为什么这次重绘不会把用户从正在填的那一页掀下去（审查 P1）
+ *   候选方案二选一：让翻转成为「真正的同视图刷新」，或让首帧就三页/待定态。
+ *   这里**两条一起做**，因为单独任何一条都不够稳：
+ *
+ *   ① 首帧就三页（auth-builders 的 buildDumate 对 readiness===null 渲染待定态）：
+ *      没查到 ≠ 不可用，用户从一开始就在「网页内登录」这一页上（按钮禁用）。
+ *      结果到手只做「同页启用」，绝不会发生「cookie → web」的换页。
+ *   ② 结果到手后的这次重绘仍按**同视图刷新**办：快照输入值（按 id）→ 重建 →
+ *      回填 → 恢复滚动 → 按稳定锚点恢复焦点。因为用户完全可能在查询那几毫秒里
+ *      先切到「粘贴 Cookie」开始粘 —— 那时 cookie 输入框此刻在 DOM 里，快照能保住它。
+ *      唯一保不住的是「重绘后该输入框不在 DOM 里」的情况（用户在待定页上，
+ *      不存在这种输入），所以这条路径不会丢用户数据。
+ *
+ * ── 重绘前必须确认的三件事（否则会串台）
+ *   ① 只有 dumate 需要它（别的渠道一个字节都不多发）；
+ *   ② 能力已经有了（重绘后卡片自己会读到，不需要再来一轮）；
+ *   ③ 弹层还在、还是同一个 provider（用户可能已经切走 / 关掉了弹层），
+ *      且用户没手动切过 provider（modalState 没变）。
+ *
+ * 失败路径：ensureRemoteReadiness 内部把失败归一成 `{ ok:false, code:"unknown" }`
+ * 并**进缓存**（不发第二次），卡片据此显示「服务器暂不支持网页内登录」，
+ * 且**绝不报错** —— 用户至少要能继续用「粘贴 Cookie」。
+ */
+function primeRemoteReadiness(handle, family, provider, onLogin) {
+  if (provider !== "dumate") return;
+  // 已经有了（本次打开已经查过 / 测试预置）→ 卡片这次渲染就已读到，无需重绘
+  if (remoteReadinessOf()) return;
+  const overlay = handle?.overlay;
+  ensureRemoteReadiness().then(() => {
+    if (!overlay || !overlay.isConnected) return;
+    if (modalState.provider !== provider || modalState.family !== family) return;
+    const body = overlay.querySelector(".modal-body");
+    if (!body) return;
+    /**
+     * 同视图刷新（与 onState 逐字同一套快照口径，见 wireLoginState）。
+     * ★ 输入快照是「按 id 全量抓 + 按 id 回填」，所以只要那个输入框在新产物里
+     *   仍然存在（粘贴 Cookie 页的用户输入就属于这种），值一定还在。
+     *   焦点键优先 data-*；这里用户很可能正停在 #dumate-cookie-dumate 上——
+     *   focusKeyOf 会先取 id，所以能精确回到同一个 textarea。
+     */
+    const prevScroll = body.scrollTop;
+    const snap = snapshotInputs(body);
+    const focusKey = focusKeyOf(body.ownerDocument.activeElement, body);
+    body.innerHTML = authModalHtml(modalState.family, modalState.provider, loginStateOf(modalState.provider) || {}, { purpose: modalState.purpose });
+    restoreInputs(body, snap);
+    body.scrollTop = prevScroll;
+    bindBodyHandlers(body, modalState.family, modalState.provider, onLogin);
+    autoSelectRelay(body, modalState.provider);
+    restoreFocus(body, focusKey);
+  }).catch(() => { /* ensureRemoteReadiness 自己兜住，这里只防御 then 里抛错 */ });
 }
 
 /**
@@ -657,7 +741,7 @@ function bindBodyHandlers(body, family, provider, onLogin) {
     //   login-start —— 后者在通用调度里会被当成「重开登录页」）。
     //   json-import：粘贴 quick2api accounts.json 导入（与通用 import-submit 不同，
     //   后者的字段是 accessToken/refreshToken 表单，本渠道要整段 JSON）。
-    if (!["login-start", "sms-send", "login-complete", "sms-submit", "wechat-start", "qr-start", "cancel", "login-cancel", "copy-device-code", "import-submit", "login-mode", "open-auth", "start-manual", "keyless-relay-save", "discovery-submit", "json-import", "dumate-cancel"].includes(act)) return;
+    if (!["login-start", "sms-send", "login-complete", "sms-submit", "wechat-start", "qr-start", "cancel", "login-cancel", "copy-device-code", "import-submit", "login-mode", "open-auth", "start-manual", "keyless-relay-save", "discovery-submit", "json-import", "dumate-cancel", "remote-login-start", "remote-login-cancel"].includes(act)) return;
 
     e.preventDefault();
     await dispatch(act, btn, onLogin);
@@ -801,9 +885,13 @@ async function dispatch(act, btn, onLogin) {
     }
 
     // ★ 登录修复批 L6：dumate 的「服务器浏览器 / 粘贴 Cookie」两模式同样状态驱动
+    // ★ 登录体验批 W：现在是三页（网页内登录 / 粘贴 Cookie / 高级方式）。
+    //   落状态的合法值必须与 auth-builders 的 remoteEntryMode 同一组枚举，
+    //   否则用户点「网页内登录」会被归一回去、点了没反应。
     if (provider === "dumate") {
       const { patchLoginState } = await import("../accounts/login-actions.js");
-      patchLoginState(provider, { mode: mode === "cookie" ? "cookie" : "browser" });
+      const next = ["web", "cookie", "advanced"].includes(mode) ? mode : "cookie";
+      patchLoginState(provider, { mode: next });
       return;
     }
 
@@ -1014,7 +1102,29 @@ async function dispatch(act, btn, onLogin) {
   //   · login-start：开服务器上的受控浏览器（沿用 startProviderLogin）
   //   · dumate-cancel：关掉那个浏览器窗口 + 清临时 profile，卡片复位
   //   （login-mode 在 dispatch 顶部的通用分支里处理，那里已按 provider 落地状态）
+  //
+  // ★ 登录体验批 W：主路径换成「网页内登录」（远程浏览器面板）
+  //   · remote-login-start  → openRemoteLogin（面板叠在登录弹层之上）
+  //   · remote-login-cancel → closeRemotePanel({ cancel: true })（停服务器会话 + 清 profile）
+  //   两个 act 必须先于通用调度处理：它们不是「重开登录页」，掉进通用调度会
+  //   对 dumate 又发一次 /dumate/start（旧缺陷的翻版）。
   if (provider === "dumate") {
+    if (act === "remote-login-start") {
+      const label = providerMeta(provider)?.familyLabel || provider;
+      await startDumateRemoteLogin({
+        provider,
+        label,
+        // ★ 与 FLOW_MODULES 的 onSuccess 同一收尾：onLogin（刷新列表 / 写回重登标记）
+        //   + closeModal（关登录弹层）。dumate-remote.js 内部已按这个语义实现，
+        //   这里只把 onLogin 传进去，不另写一套。
+        onLogin: onLogin || null,
+      });
+      return;
+    }
+    if (act === "remote-login-cancel") {
+      await cancelDumateRemoteLogin({ provider });
+      return;
+    }
     if (act === "dumate-cancel") {
       const { cancelDumateWindow } = await import("../accounts/login-actions.js");
       await cancelDumateWindow(provider);

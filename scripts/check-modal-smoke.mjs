@@ -359,6 +359,20 @@ function statesFor(provider) {
     extra.push({ label: `mode=${m}`, flow: { mode: m } });
     extra.push({ label: `mode=${m}+sent`, flow: { mode: m, sent: true } });
   }
+  /**
+   * ★ 登录体验批 W：DuMate 卡的形态由「网页内登录能力」决定（三页 / 两页），
+   *   而能力默认是 null（没查过）→ 上面的 probe 只覆盖到两页形态。
+   *   这里把三种能力状态（可用 / 三种不可用 code / 查询失败）各渲染一遍，
+   *   让 ②⑤⑦ 这些通用规则也吃到第一页（「开始登录」主按钮、取消 ghost）。
+   *   形态本身的断言在 ⑬。
+   */
+  if (provider === "dumate") {
+    extra.push({ label: "remote=ok", flow: { remoteReadiness: { ok: true, code: null } } });
+    extra.push({ label: "remote=ok+open", flow: { remoteReadiness: { ok: true, code: null }, remoteOpen: true } });
+    for (const code of ["disabled_by_admin", "browser_missing", "no_display", "unknown"]) {
+      extra.push({ label: `remote=${code}`, flow: { remoteReadiness: { ok: false, code } } });
+    }
+  }
   return { states: [...BASE_STATES, ...extra], modeList };
 }
 
@@ -791,6 +805,106 @@ try {
     console.log(`⑫ KimiWork 易盾契约：${checks.length} 项全部成立（桥在、verify 显式触发、请求带 validate）`);
   } else {
     fail("kimiwork", "⑫ 易盾契约", `缺 ${bad.length} 项：${bad.join(" · ")} —— 短信登录会恒回 20101 REASON_ACCOUNT_CAPTCHA_VERIFY_FAILED`);
+  }
+}
+
+// ════════════════════════════════════════════════════════════
+// ⑬ DuMate 卡 × 「网页内登录」能力状态（登录体验批 W，审查 P1/P2 后更新）
+//
+// ── 为什么护栏要管这个
+//   这张卡的形态**由服务端能力决定**：能力可用时第一页是「网页内登录」+「开始登录」，
+//   不可用时这一页消失、默认落到「粘贴 Cookie」并写一行原因。任何一态退化，用户就会
+//   看到「点登录没反应」或者「主路径不见了」—— 而 ②⑤⑦ 那些通用规则只看得到其中一种。
+//
+// ── 断言口径（对真实渲染产物，不 grep 源码）
+//   · ok:true  → 三页、默认「网页内登录」、唯一主按钮是 remote-login-start，
+//                且**没有**「在服务器上打开登录窗口」这个旧主按钮（避免两条主路径打架）；
+//   · 还没查到（readiness=null）→ 也必须是三页且默认 web，主按钮存在但 **disabled**
+//                （审查 P1：首帧就在 web 待定态，结果到手只启用不换页）；
+//   · 每种不可用 code → 没有 web 页、默认 cookie、原因文案逐字正确（字面量，见下）；
+//   · 查询失败（unknown）→ 同「不支持」，且卡片仍是一张合法登录卡（有 data-card-kind）；
+//   · remoteOpen → 唯一动作是 remote-login-cancel（防开第二个会话），且没有
+//                remote-login-start；**高级方式页也不许再给 login-start**（审查 P2-3）。
+// ════════════════════════════════════════════════════════════
+{
+  const { remoteTabsOf } = await import("../web/js/ui/dumate-remote.js");
+  const webCard = loginCardFor("dumate", { remoteReadiness: { ok: true, code: null } });
+  const tabsOf = (html) => [...html.matchAll(/data-act="login-mode"[^>]*data-mode="([^"]+)"/g)].map((m) => m[1]);
+  const onTabOf = (html) => (html.match(/class="chip is-on"[^>]*data-mode="([^"]+)"/) || [])[1];
+
+  // (a) 可用
+  const webTabs = tabsOf(webCard);
+  if (webTabs.join(",") !== remoteTabsOf({ ok: true }).map(([id]) => id).join(",")) {
+    fail("dumate", "⑬ 网页内登录形态", `ok:true 时标签页应为「网页内登录/粘贴 Cookie/高级方式」，实际 ${JSON.stringify(webTabs)}`);
+  }
+  if (onTabOf(webCard) !== "web") fail("dumate", "⑬ 网页内登录形态", `ok:true 时默认标签页应为 web，实际 ${onTabOf(webCard)}`);
+  if (!/data-act="remote-login-start"/.test(webCard)) fail("dumate", "⑬ 网页内登录形态", "ok:true 时缺少「开始登录」（data-act=remote-login-start）");
+  if (/data-act="login-start"/.test(webCard)) fail("dumate", "⑬ 网页内登录形态", "ok:true 时仍渲染旧的「在服务器上打开登录窗口」主按钮 —— 两条主路径打架");
+  if (!/class="[^"]*btn--primary[^"]*"[^>]*data-act="remote-login-start"|data-act="remote-login-start"[^>]*class="[^"]*btn--primary/.test(webCard)) {
+    fail("dumate", "⑬ 网页内登录形态", "「开始登录」不是主按钮（用户找不到主路径）");
+  }
+  if (/data-act="remote-login-start"[^>]*\bdisabled\b/.test(webCard)) fail("dumate", "⑬ 网页内登录形态", "ok:true 时「开始登录」不该是禁用的");
+
+  // (a2) 还没查到（首帧）：三页 + 默认 web + 主按钮禁用（审查 P1 的机制）
+  //      ★ 这条钉住「首帧不按 cookie 渲染」——否则能力到手那次重绘就是一次换视图，
+  //        用户在查询途中切到 cookie 页粘的内容会被掀掉。
+  const pendingCard = loginCardFor("dumate", {});
+  if (tabsOf(pendingCard).join(",") !== "web,cookie,advanced") {
+    fail("dumate", "⑬ 网页内登录形态", `能力未查到时也应是三页（待定态），实际 ${JSON.stringify(tabsOf(pendingCard))}`);
+  }
+  if (onTabOf(pendingCard) !== "web") fail("dumate", "⑬ 网页内登录形态", `能力未查到时默认页应为 web（待定），实际 ${onTabOf(pendingCard)}`);
+  if (!/data-act="remote-login-start"[^>]*\bdisabled\b/.test(pendingCard)) {
+    fail("dumate", "⑬ 网页内登录形态", "能力未查到时「开始登录」必须禁用（否则点了会打一个注定失败的 start）");
+  }
+  if (!/data-remote-checking/.test(pendingCard)) fail("dumate", "⑬ 网页内登录形态", "能力未查到时缺少「正在确认…」说明");
+  if (/data-remote-reason/.test(pendingCard)) fail("dumate", "⑬ 网页内登录形态", "能力未查到时不该先写「不支持」（那是污名化）");
+
+  // (b) 四种不可用 code：各自那行原因（**字面量**，不吃常量）+ 没有 web 页 + 默认 cookie
+  //      ★ 审查 P2-2：上一版用 REMOTE_REASON_TEXT[code] 去断言渲染产物 = 自证
+  //        （文案写错时两边一起错、照样绿）。这里改用独立字面量，文案一改就红。
+  const EXPECTED_REASON = {
+    disabled_by_admin: "管理员已关闭网页内登录",
+    browser_missing: "服务器上没有安装浏览器",
+    no_display: "服务器上没有虚拟显示",
+    unknown: "服务器暂不支持网页内登录",
+  };
+  for (const [code, wanted] of Object.entries(EXPECTED_REASON)) {
+    const html = loginCardFor("dumate", { remoteReadiness: { ok: false, code } });
+    const tabs = tabsOf(html);
+    if (tabs.includes("web")) fail("dumate", "⑬ 网页内登录形态", `code=${code} 时不应显示「网页内登录」标签页`);
+    if (onTabOf(html) !== "cookie") fail("dumate", "⑬ 网页内登录形态", `code=${code} 时默认标签页应为 cookie，实际 ${onTabOf(html)}`);
+    if (!html.includes(wanted)) fail("dumate", "⑬ 网页内登录形态", `code=${code} 时应写清原因「${wanted}」`);
+    if (!/class="[^"]*muted tiny[^"]*"[^>]*data-remote-reason|data-remote-reason[^>]*class="[^"]*muted/.test(html)) {
+      fail("dumate", "⑬ 网页内登录形态", `code=${code} 的原因行应带 data-remote-reason（12px 灰字）`);
+    }
+    if (!/data-act="import-submit"/.test(html)) fail("dumate", "⑬ 网页内登录形态", `code=${code} 时「粘贴 Cookie」的导入按钮不见了`);
+  }
+
+  // (c) 面板打开中：只有取消，没有第二个「开始登录」
+  const openCard = loginCardFor("dumate", { remoteReadiness: { ok: true, code: null }, remoteOpen: true });
+  if (!/data-act="remote-login-cancel"/.test(openCard)) fail("dumate", "⑬ 网页内登录形态", "面板打开中应给「取消」（data-act=remote-login-cancel）");
+  if (/data-act="remote-login-start"/.test(openCard)) fail("dumate", "⑬ 网页内登录形态", "面板打开中仍给「开始登录」—— 用户会开出第二个会话");
+  if (!/登录进行中/.test(openCard)) fail("dumate", "⑬ 网页内登录形态", "面板打开中应显示「登录进行中…」");
+
+  // (c2) 面板打开中的「高级方式」页：不许再给「在服务器上打开登录窗口」（审查 P2-3）
+  //      两条开窗路径并存 → 用户在面板开着时又开一个服务器浏览器窗口 = 两个会话。
+  const advOpen = loginCardFor("dumate", { remoteReadiness: { ok: true, code: null }, remoteOpen: true, mode: "advanced" });
+  if (/data-act="login-start"/.test(advOpen)) {
+    fail("dumate", "⑬ 网页内登录形态", "面板打开中「高级方式」页仍给「在服务器上打开登录窗口」—— 会开出第二个会话");
+  }
+  if (!/data-act="remote-login-cancel"/.test(advOpen)) fail("dumate", "⑬ 网页内登录形态", "面板打开中「高级方式」页必须保留取消入口");
+  // 面板没开时这一页的主按钮必须还在（不能为了这条把它整体删掉）
+  const advIdle = loginCardFor("dumate", { remoteReadiness: { ok: true, code: null }, mode: "advanced" });
+  if (!/data-act="login-start"/.test(advIdle)) {
+    fail("dumate", "⑬ 网页内登录形态", "面板没开时「高级方式」页应保留「在服务器上打开登录窗口」");
+  }
+
+  // (d) 两个新 act 必须在 wire 的 act 白名单里（否则点了连 dispatch 都进不来）
+  for (const act of ["remote-login-start", "remote-login-cancel"]) {
+    if (!ACT_WHITELIST || !ACT_WHITELIST.includes(act)) fail("dumate", "⑬ act 白名单", `data-act="${act}" 不在 wire 白名单里 → 按钮是死的`);
+  }
+  if (fails.filter((f) => f.rule === "⑬ 网页内登录形态" || f.rule === "⑬ act 白名单").length === 0) {
+    console.log("⑬ DuMate 网页内登录：可用/待定/四种不可用/打开中（含高级页无第二开窗）—— 全部成立");
   }
 }
 
