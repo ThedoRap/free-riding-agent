@@ -34,7 +34,7 @@ import { toast } from "../toast.js";
 import { icon } from "../icons.js";
 import { openModal, confirmModal } from "../components/modal.js";
 import { copyText } from "../dom.js";
-import { flagField, requiredMark } from "../ui.js";
+import { flagField, requiredMark, formatDateTime } from "../ui.js";
 
 const state = {
   apiKeys: [],
@@ -148,29 +148,41 @@ function keysTable(keys) {
     const modelsCell = (key.models || []).includes("*")
       ? `<span class="badge">全部模型</span>`
       : (key.models || []).map((m) => `<span class="tag">${esc(m)}</span>`).join(" ");
+    // UI-3a D2：Key 值默认只显示尾 4 位；「显示」「复制」就放在旁边。
+    //   legacy key 没有明文（key.key 为空）→ 用「重置」代替（原有行为）。
+    const tail = key.tail ? `••••${esc(key.tail)}` : "••••";
+    const keyActions = key.key
+      ? `<button class="btn btn--sm btn--ghost" type="button" data-key-reveal="${esc(key.id)}" title="查看完整 Key" aria-label="查看 ${esc(key.name)} 的完整 Key">${icon("eye", 14)}</button>
+         <button class="btn btn--sm btn--ghost" type="button" data-key-copy="${esc(key.id)}" title="复制完整 Key" aria-label="复制 ${esc(key.name)} 的完整 Key">${icon("copy", 14)}</button>`
+      : `<button class="btn btn--sm btn--ghost" type="button" data-key-rotate="${esc(key.id)}" title="旧 Key 无明文留存，重置生成新密钥" aria-label="重置 ${esc(key.name)} 的 Key">${icon("refresh", 14)}</button>`;
+    const created = key.createdAt ? formatDateTime(key.createdAt) : "—";
     return `<tr>
-      <td>${esc(key.name)}</td>
-      <td class="mono">••••${esc(key.tail)}</td>
-      <td>${modelsCell}</td>
-      <td>
+      <td class="key-name-cell">
+        <div class="key-name" title="${esc(key.name)}">${esc(key.name)}</div>
+        <div class="cell-sub" title="${esc(key.createdAt || "")}">创建于 ${esc(created)}</div>
+      </td>
+      <td class="key-value-cell">
+        <span class="mono key-tail">${tail}</span>
+        <span class="key-value-actions">${keyActions}</span>
+      </td>
+      <td class="key-models-cell">${modelsCell}</td>
+      <td class="key-status-cell">
         <label class="switch" title="${key.enabled ? "已启用" : "已停用"}">
           <input type="checkbox" data-key-toggle="${esc(key.id)}" ${key.enabled ? "checked" : ""} aria-label="启用或停用 ${esc(key.name)}">
           <span class="switch__track"></span>
         </label>
       </td>
-      <td class="col-num"><div class="row" style="gap:var(--space-2);justify-content:flex-end">
-        ${key.key
-          ? `<button class="btn btn--sm btn--ghost" type="button" data-key-reveal="${esc(key.id)}" title="查看完整 Key" aria-label="查看 ${esc(key.name)} 的完整 Key">${icon("search", 13)}</button>`
-          : `<button class="btn btn--sm btn--ghost" type="button" data-key-rotate="${esc(key.id)}" title="旧 Key 无明文留存，重置生成新密钥" aria-label="重置 ${esc(key.name)} 的 Key">${icon("refresh", 13)}</button>`}
-        <button class="btn btn--sm btn--ghost" type="button" data-key-edit="${esc(key.id)}" title="编辑名称与模型限制" aria-label="编辑 ${esc(key.name)}">${icon("edit", 13)}</button>
-        <button class="btn btn--sm btn--danger" type="button" data-key-delete="${esc(key.id)}" ${busy === "delete" ? "disabled" : ""} aria-label="删除 ${esc(key.name)}">${icon("trash", 13)}</button>
+      <td class="col-num key-actions-cell"><div class="row" style="gap:var(--space-1);justify-content:flex-end">
+        <button class="btn btn--sm btn--ghost" type="button" data-key-edit="${esc(key.id)}" title="编辑名称与模型限制" aria-label="编辑 ${esc(key.name)}">${icon("edit", 14)}</button>
+        ${/* UI-3a D2：危险动作放行尾，平时是 ghost，悬停才变危险色（不排一列红框）。 */ ""}
+        <button class="btn btn--sm btn--ghost is-danger-hover" type="button" data-key-delete="${esc(key.id)}" ${busy === "delete" ? "disabled" : ""} title="删除" aria-label="删除 ${esc(key.name)}">${icon("trash", 14)}</button>
       </div></td>
     </tr>`;
   }).join("");
   return `<div class="card__body--table">
     <div class="dt-wrap" style="border:0;border-radius:0">
-      <table class="dt">
-        <thead><tr><th>名称</th><th>Key</th><th>模型范围</th><th>状态</th><th class="col-num"></th></tr></thead>
+      <table class="dt dt--fixed apikeys-tbl">
+        <thead><tr><th class="col-name">名称</th><th class="col-key">Key</th><th class="col-models">模型范围</th><th class="col-status">状态</th><th class="col-num col-actions"></th></tr></thead>
         <tbody>${rows}</tbody>
       </table>
     </div>
@@ -599,6 +611,21 @@ function revealApiKey(id) {
   }, bindSig || undefined);
 }
 
+/**
+ * 复制 Key 明文（UI-3a D2：列表行内直接复制，不打开弹层）。
+ * legacy key 没有明文 → 与 reveal 同一句提示，不假装复制成功。
+ */
+async function copyApiKey(id) {
+  const key = state.apiKeys.find((k) => k.id === id);
+  if (!key) return;
+  if (!key.key) {
+    toast.error("该 Key 创建于明文留存功能之前，无法复制，请删除后重建");
+    return;
+  }
+  if (await copyText(key.key)) toast.success("已复制 API Key");
+  else toast.error("浏览器拒绝了剪贴板写入，请点「查看」手动复制");
+}
+
 async function deleteApiKey(id) {
   const ok = await confirmModal({ title: "删除 API Key", message: "使用该 Key 的客户端将立即失效。", confirmText: "删除", danger: true });
   if (!ok) return;
@@ -677,7 +704,7 @@ export async function render(target) {
 
   target.addEventListener("click", async (e) => {
     const el = e.target.closest(
-      "[data-act], [data-key-reveal], [data-key-rotate], [data-key-edit], [data-key-delete]"
+      "[data-act], [data-key-reveal], [data-key-copy], [data-key-rotate], [data-key-edit], [data-key-delete]"
     );
     if (!el) return;
     if (el.dataset.act === "reload") { await load(); paint(); return; }
@@ -695,6 +722,7 @@ export async function render(target) {
     }
     if (el.dataset.act === "create-api-key") { await createApiKey(); return; }
     if (el.dataset.keyReveal) { revealApiKey(el.dataset.keyReveal); return; }
+    if (el.dataset.keyCopy) { await copyApiKey(el.dataset.keyCopy); return; }
     if (el.dataset.keyRotate) { await rotateApiKey(el.dataset.keyRotate); return; }
     if (el.dataset.keyEdit) { editApiKey(el.dataset.keyEdit); return; }
     if (el.dataset.keyDelete) { await deleteApiKey(el.dataset.keyDelete); return; }

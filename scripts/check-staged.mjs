@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { checkEntryStampBump } from "./lib/entry-stamp.mjs";
 
 /**
  * 提交前硬检查。
@@ -8,6 +9,8 @@ import { readFileSync } from "node:fs";
  *   ① 暂存文件的**路径**（工程产物 / 测试 / 凭据文件）
  *   ② 暂存内容的**新增行**（私钥 / JWT / API Key / 明文口令）
  *   ③ 提交信息 + 新增行的**基础设施信息**（公网 IP / 内网段 / 部署路径 / 主机名）
+ *   ④ 改了前端就必须提**入口版本戳**（UI-3a 审查 P2-7：同一天改第二次忘了提 -N，
+ *      `check-regression` 的 entry-stamp 只比日期，抓不到；那个坑实测发生过）
  *
  * ── 为什么要有第 ③ 关（2026-11-04 事故）──────────────────────────
  * 此前只有 ①②。结果我在 commit message 里写了「已部署到 <公网IP>:/www/...」，
@@ -241,4 +244,52 @@ if (violations.length) {
   console.error("请移出暂存区或清理敏感内容；不要绕过检查。");
   process.exit(1);
 }
+// ── 第 ④ 关：改了前端就必须提入口版本戳 ─────────────────────────────
+//
+// 判据（纯函数在 scripts/lib/entry-stamp.mjs，可单测）：
+//   · 暂存区里有 web/js/**、web/assets/** 或 web/index.html 的改动 →
+//     暂存的 index.html 里 main.js?v= 的戳必须**严格大于** HEAD 里的戳
+//     （先比日期、再比 -N 序号）。app.css?v= 的同戳断言在 tests/ui2-pages.test.js。
+//   · 没有暂存前端改动 → 不要求提戳（改文档/后端/测试不会逼人动戳）。
+//   · 拿不到 HEAD 版本（首提交 / HEAD 里没有 index.html）→ 只校验戳格式，不拦。
+//   · 合并提交：暂存内容就是合并结果，HEAD 是当前分支旧值 —— 判据同样成立
+//     （合并进来的那侧如果提过戳，结果戳自然更大；没提就说明确实没提）。
+const readIndexHtml = (rev) => {
+  try {
+    return execFileSync("git", ["show", `${rev}:web/index.html`], {
+      encoding: "utf8", maxBuffer: 20 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"],
+    });
+  } catch {
+    return "";
+  }
+};
+
+// 用**暂存区**版本，不是工作区 —— 用户可能 `git add` 之后又改了工作区文件。
+// 只暂存了 js 却没 `git add web/index.html` 时，这里拿到的是 HEAD 的旧戳，
+// 判定会明确失败（正确行为：提了戳就得一起 add）。
+let stagedIndexHtml = "";
+try {
+  stagedIndexHtml = execFileSync("git", ["show", ":web/index.html"], {
+    encoding: "utf8", maxBuffer: 20 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"],
+  });
+} catch {
+  stagedIndexHtml = "";
+}
+
+const stampResult = checkEntryStampBump({
+  stagedFiles: staged,
+  headHtml: readIndexHtml("HEAD"),
+  stagedHtml: stagedIndexHtml,
+});
+
+if (!stampResult.ok) {
+  console.error("提交前检查未通过：");
+  console.error(`  - ${stampResult.message}`);
+  console.error("");
+  console.error("入口戳不提，已访问过的浏览器会继续用缓存的旧脚本 / 旧样式（改了前端却看不到变化）。");
+  console.error("请把 web/index.html 的 main.js?v= 与 web/js/router.js 的 app.css?v= 一起提升到同一串。");
+  process.exit(1);
+}
+
 console.log(`提交前检查通过：${staged.length} 个暂存文件，无工程/测试/敏感文件，提交信息与新增内容无基础设施泄露。`);
+if (!stampResult.skip) console.log(`入口戳：${stampResult.message}`);

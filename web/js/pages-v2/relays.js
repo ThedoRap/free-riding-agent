@@ -48,12 +48,14 @@ import { summarizeRelayHealth } from "../components/relay-health.js";
 import { renderDeployModal, renderDeploySteps, renderDeployOutcome } from "../components/deploy-progress.js";
 import { confirmModal, openModal, closeModal } from "../components/modal.js";
 import { platformLogo, platformMeta, platformTag, emptyState, flagField } from "../ui.js";
-import { clashPanelHtml, handleClashClick } from "../components/clash-panel.js";
+import { clashPanelHtml, clashPanelCurrentHtml, handleClashClick, resetReveals } from "../components/clash-panel.js";
 
 const state = {
   relays: [],
   loading: true,
   clashHtml: "",
+  /** 面板数据是否已到手（到手后 paint 用实时 HTML，而不是首次那份字符串） */
+  clashLive: false,
   error: null,
   addMenuOpen: false,
 };
@@ -304,32 +306,34 @@ function openAddRelayModal(type) {
 function relayRow(r) {
   const socks = isSocksDisplay(r);
   const ips = Array.isArray(r.ips) ? r.ips : [];
+  const address = socks ? maskSocks(r.url) : r.url;
   return `<tr data-relay-row="${esc(r.id)}">
-    <td>
-      <div class="field-row__text">${esc(r.name)}${mockBadge(r.mock)}</div>
-      <div class="tiny muted mono" title="${esc(socks ? maskSocks(r.url) : r.url)}">${esc(socks ? maskSocks(r.url) : r.url)}</div>
+    <td class="relay-name-cell">
+      <div class="relay-name" title="${esc(r.name)}">${esc(r.name)}${mockBadge(r.mock)}</div>
+      <div class="relay-url mono" title="${esc(address || "")}">${esc(address || "—")}</div>
     </td>
-    <td>${platformTag(r.type)}</td>
-    <td>${statusPill(r.lastTest)}${r.enabled ? "" : ` <span class="badge">已停用</span>`}</td>
-    <td class="col-num">${r.type === "vps" ? `<span class="num">${ips.length}</span>` : `<span class="tiny muted">—</span>`}</td>
-    <td class="col-num">
-      <div class="row" style="gap:var(--space-2);justify-content:flex-end">
-        ${!socks ? `<button class="btn btn--sm btn--ghost" type="button" data-copy-url="${esc(r.url)}" title="复制 URL" aria-label="复制中继 ${esc(r.name || r.id)} 的 URL">${icon("copy", 13)}</button>` : ""}
-        <button class="btn btn--sm btn--ghost" type="button" data-test="${esc(r.id)}">${icon("activity", 12)} 测试</button>
+    <td class="relay-type-cell">${platformTag(r.type)}</td>
+    <td class="relay-status-cell"><div class="relay-status">${statusPill(r.lastTest)}${r.enabled ? "" : `<span class="badge">已停用</span>`}</div></td>
+    <td class="col-num relay-ip-cell">${r.type === "vps" ? `<span class="num">${ips.length}</span>` : `<span class="relay-ip-empty">—</span>`}</td>
+    <td class="col-num relay-actions-cell">
+      <div class="row" style="gap:var(--space-1);justify-content:flex-end">
+        ${!socks ? `<button class="btn btn--sm btn--ghost" type="button" data-copy-url="${esc(r.url)}" title="复制 URL" aria-label="复制中继 ${esc(r.name || r.id)} 的 URL">${icon("copy", 14)}</button>` : ""}
+        <button class="btn btn--sm btn--ghost" type="button" data-test="${esc(r.id)}" title="测试连通性">${icon("activity", 13)} 测试</button>
         <label class="switch" title="${r.enabled ? "已启用" : "已停用"}">
           <input type="checkbox" data-enabled-toggle="${esc(r.id)}" ${r.enabled ? "checked" : ""} aria-label="${r.enabled ? "停用" : "启用"}中继 ${esc(r.name || r.id)}">
           <span class="switch__track"></span>
         </label>
-        <button class="btn btn--sm btn--ghost" type="button" data-relay-edit="${esc(r.id)}" title="编辑" aria-label="编辑中继 ${esc(r.name || r.id)}">${icon("edit", 13)}</button>
-        <button class="btn btn--sm btn--danger" type="button" data-relay-delete="${esc(r.id)}" title="删除" aria-label="删除中继 ${esc(r.name || r.id)}">${icon("trash", 13)}</button>
+        <button class="btn btn--sm btn--ghost" type="button" data-relay-edit="${esc(r.id)}" title="编辑" aria-label="编辑中继 ${esc(r.name || r.id)}">${icon("edit", 14)}</button>
+        ${/* UI-3a B2：危险按钮统一 ghost，悬停才变危险色（不排一列红框）。 */ ""}
+        <button class="btn btn--sm btn--ghost is-danger-hover" type="button" data-relay-delete="${esc(r.id)}" title="删除" aria-label="删除中继 ${esc(r.name || r.id)}">${icon("trash", 14)}</button>
       </div>
     </td>
   </tr>
-  ${r.type === "vps" ? `<tr><td colspan="5" style="background:var(--color-bg-soft)">
+  ${r.type === "vps" ? `<tr class="relay-ip-row"><td colspan="5" class="relay-ip-row__cell">
     <div class="row" style="gap:var(--space-2);flex-wrap:wrap;align-items:center">
-      <span class="tiny muted">出口 IP 池</span>
+      <span class="relay-url-label">出口 IP 池</span>
       ${ips.map((ip) => `<span class="badge">${esc(ip)}<button type="button" class="btn btn--sm btn--ghost" data-vps-ip-remove="${esc(r.id)}" data-ip="${esc(ip)}" title="删除此 IP" aria-label="删除出口 IP ${esc(ip)}">×</button></span>`).join("")}
-      ${ips.length === 0 ? `<span class="tiny muted">暂无</span>` : ""}
+      ${ips.length === 0 ? `<span class="relay-url-label">暂无</span>` : ""}
       <input class="input" style="width:180px" data-vps-ip-input="${esc(r.id)}" placeholder="203.0.113.10/32" aria-label="新增出口 IP">
       <button type="button" class="btn btn--sm btn--ghost" data-vps-ip-add="${esc(r.id)}">${icon("plus", 12)} 添加 IP</button>
     </div>
@@ -412,9 +416,11 @@ function view() {
           </div>`
         : `<div class="card__body--table">
             <div class="dt-wrap" style="border:0;border-radius:0">
-              <table class="dt">
+              ${/* UI-3a B1：出口 IP 列在「一个 IP 都没有」时收窄。
+                     fixed 布局下所有行必须共用列宽，所以按整表判断而不是按行。 */ ""}
+              <table class="dt dt--fixed relays-tbl${ipTotal === 0 ? " relays-tbl--no-ip" : ""}">
                 <thead><tr>
-                  <th>名称 / 地址</th><th>类型</th><th>状态</th><th class="col-num">出口 IP</th><th class="col-num">操作</th>
+                  <th class="col-name">名称 / 地址</th><th class="col-type">类型</th><th class="col-status">状态</th><th class="col-num col-ip">出口 IP</th><th class="col-num col-actions">操作</th>
                 </tr></thead>
                 <tbody>${relays.map(relayRow).join("")}</tbody>
               </table>
@@ -422,7 +428,7 @@ function view() {
           </div>`}
   </section>
 
-  ${state.clashHtml || ""}
+  ${state.clashHtml ? (state.clashLive ? clashPanelCurrentHtml() : state.clashHtml) : ""}
 </div>`;
 }
 
@@ -458,7 +464,10 @@ async function load() {
 async function loadClashPanel() {
   try {
     state.clashHtml = await clashPanelHtml();
+    // 数据到手 → 之后每次 paint() 都按 store 现算（保住「显示订阅地址」这类前端态）
+    state.clashLive = true;
   } catch (err) {
+    state.clashLive = false;
     state.clashHtml = `<section class="card"><header class="card__head"><div class="card__titles">
       <div class="card__title">Clash 订阅 → 中继</div>
       <div class="card__desc">加载失败：${esc(errorMessage(err))}</div>
@@ -806,5 +815,8 @@ export function destroy() {
   deploySubscription = null;
   if (bindAbort) { bindAbort.abort(); bindAbort = null; }
   state.addMenuOpen = false;
+  // ★ 审查 P1-2：离开本页即恢复订阅地址脱敏（停留期间的列表刷新不收起，
+  //   见 clash-panel.js::resetReveals 的说明）。
+  resetReveals();
   container = null;
 }

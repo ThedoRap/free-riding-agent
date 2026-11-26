@@ -60,7 +60,11 @@ export function flagField(target) {
  *   现在统一：所有页面从这里取。
  */
 export function requiredMark() {
-  return `<span class="field-required" title="必填" aria-hidden="true">*</span>`;
+  // ★ UI-3a：星号改为 CSS 伪元素（`.field-required::before`），span 本身不带文本节点。
+  //   原因：布局体检把「宽度 < 24px 的文本叶子」记为过小元素，一个 `*` 只有 6px，
+  //   三个调用页（账号 / Key 管理 / 分组）每页都因此挂一条。伪元素不产生元素节点，
+  //   视觉与语义（title="必填"、aria-hidden）完全不变。
+  return `<span class="field-required" title="必填" aria-hidden="true"></span>`;
 }
 
 
@@ -234,6 +238,79 @@ function maskLongDigitRun(text) {
     if (digits.length === 13 && digits.startsWith("86")) digits = digits.slice(2);
     if (digits.length < 7) return whole;
     return `${digits.slice(0, 3)}****${digits.slice(-4)}`;
+  });
+}
+
+/**
+ * 订阅地址脱敏（UI-3a B4）。
+ *
+ * Clash 订阅地址里通常带 token（`?token=…` 或 `/sub/<token>`），而中继页会在
+ * 屏幕上直接渲染整条地址 —— 用户分享截图 / 录屏时就把自己的机场凭据送出去了。
+ * 这里只做**展示层**脱敏：保留前 4 位 + `…`，让用户还能认出是哪一条订阅。
+ *
+ * 覆盖两种形态（任务书点名的两种）：
+ *   · 查询参数：`?token=abcd1234`、`&access_token=…`、`?key=…` 等敏感键
+ *     → 值显示成 `abcd…`
+ *   · 路径段：`/sub/<token>`、`/subscribe/<token>`、`/clash/<token>`
+ *     → 该段显示成前 4 位 + `…`
+ *
+ * 不认识的一律原样返回（不做模糊猜测）：脱敏只针对**命名明确**的凭据位。
+ * 纯函数，不读全局，不做网络请求。
+ *
+ * @param {string} url
+ * @returns {string}
+ */
+export function maskSubscriptionUrl(url) {
+  const raw = String(url ?? "");
+  if (!raw) return "";
+  const SENSITIVE_KEYS = /^(?:token|access_token|auth|authorization|key|apikey|api_key|ticket|secret|password|passwd|pwd|uuid|sid)$/i;
+  const maskValue = (value) => {
+    const v = String(value ?? "");
+    if (!v) return v;
+    if (v.length <= 4) return "••••";
+    return `${v.slice(0, 4)}…`;
+  };
+  // ① userinfo：`https://user:pass@host/…`。用户名保留（它常是订阅站给的账号名，
+  //    能帮用户认出是哪条订阅，本身不是凭据），密码整段 `••••`
+  //    （凭据本体，任何长度都不显示）。只处理 scheme 之后的 userinfo，
+  //    避免误伤路径里出现的 `@`。
+  let out = raw.replace(/^([a-z][a-z0-9+.-]*:\/\/)([^/?#@]*)@/i, (whole, scheme, userinfo) => {
+    const at = userinfo.lastIndexOf(":");
+    if (at < 0) return whole;              // 只有用户名、没有密码 → 不是凭据对，原样
+    return `${scheme}${userinfo.slice(0, at)}:**••••@`;
+  });
+  // ② 查询参数（含 fragment 里的 query，按 ? & 分隔统一处理）
+  out = out.replace(/([?&])([^=&#]+)=([^&#]*)/g, (whole, sep, name, value) => {
+    let decoded = name;
+    try { decoded = decodeURIComponent(name); } catch { /* 编码异常时按原文判断 */ }
+    if (!SENSITIVE_KEYS.test(decoded)) return whole;
+    return `${sep}${name}=${maskValue(value)}`;
+  });
+  // ③ 路径段：/sub/<token>、/subscribe/<token>、/clash/<token>
+  out = out.replace(/\/(sub(?:scribe)?|clash)\/([^/?#]+)/gi, (whole, seg, token) => {
+    // 已经脱敏过的段（不带 … 时是原始 token）不重复处理；`…` 是幂等标记
+    if (token.includes("…") || token === "••••") return whole;
+    return `/${seg}/${maskValue(token)}`;
+  });
+  return out;
+}
+
+/**
+ * URL 折行（UI-3a C3）：转义后只在 `/` 之后插 `<wbr>`。
+ *
+ * 设置页的 Base URL 此前用 `word-break: break-all`，于是 `…:8790/v1` 被拆成
+ * `…:879` / `0/v1` —— 数字中间断开，复制/核对都容易错。这里只给斜杠处一个
+ * 可选断点，**不在数字或单词内部断**（CSS 侧配 `word-break: normal`）。
+ *
+ * @param {string} value
+ * @returns {string} 已转义并带 `<wbr>` 的 HTML 片段
+ */
+export function urlBreakHtml(value) {
+  // 不在协议头 `://` 内部插断点（`http:/` / `/` 断成两行读起来像打错了），
+  // 只在真正的路径分隔处给可选断点。
+  return esc(String(value ?? "")).replace(/\//g, (slash, offset, whole) => {
+    const prev = whole[offset - 1];
+    return prev === "/" || prev === ":" ? slash : "/<wbr>";
   });
 }
 

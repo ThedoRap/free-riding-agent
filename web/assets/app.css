@@ -438,6 +438,22 @@ button, input, select, textarea {
 }
 .btn--primary:hover { background: var(--color-accent-hover); border-color: var(--color-accent-hover); }
 
+/* ★ 2026-11-27（UI-3a 审查 P1-1）：主按钮的禁用态必须**盖住 accent 底**。
+   原来只有 `.btn:disabled { color: ink-4 }` —— 背景仍是 `.btn--primary` 的 accent 蓝，
+   于是「无改动时可保存」的实心蓝按钮看起来完全可点，而文字（ink-4 落在蓝底上）
+   对比度只有 2.14:1（浅色）/ 2.10:1（深色），既看不出禁用也读不清字。
+   现在：中性底 + 承载信息的灰字（浅色 #5a6475 on #f1f4f8 = 5.42:1；
+   深色 #b6bfcd on #1a212a = 8.74:1），与可点主按钮一眼可分。
+   放在 `.btn--primary:hover` 之后定义，且 `:disabled:hover` 的优先级更高 ——
+   鼠标停在禁用按钮上时底色不会被 hover 改回 accent-hover。 */
+.btn--primary:disabled,
+.btn--primary:disabled:hover {
+  background: var(--color-bg-soft);
+  border-color: var(--color-line);
+  color: var(--color-ink-2);
+  cursor: not-allowed;
+}
+
 .btn--ghost {
   background: transparent;
   border-color: transparent;
@@ -542,6 +558,23 @@ button, input, select, textarea {
   line-height: var(--lh-normal);
   resize: vertical;
 }
+
+/* ★ 2026-11-27（UI-3a 审查 P1-3）：控件的禁用态要看得出来。
+   改前只有 `opacity: .7` 之类的弱化（.select 甚至没有），白底 + 淡字看着仍像可操作。
+   现在：灰底 + 禁用色文字 + not-allowed 光标。全站共用（任何被禁用的控件都受益）。 */
+.input:disabled,
+.select:disabled,
+.textarea:disabled {
+  background: var(--color-bg-soft);
+  border-color: var(--color-line);
+  color: var(--color-ink-4);
+  cursor: not-allowed;
+  opacity: 1;
+}
+.input:disabled::placeholder,
+.textarea:disabled::placeholder { color: var(--color-ink-4); }
+/* 禁用的下拉不该在 hover 时还亮边框（看起来像可点） */
+.select:disabled:hover { border-color: var(--color-line); }
 
 /* 复选框 / 单选：视觉 18px，命中区由 label 包住撑到 ≥32px */
 .check {
@@ -768,6 +801,8 @@ button, input, select, textarea {
   font-weight: var(--weight-medium);
   line-height: 1;
 }
+/* ★ UI-3a：星号由伪元素画（文字节点会让布局体检把 6px 宽的空 star 记成过小元素）。 */
+.field-required::before { content: "*"; }
 
 /* 校验失败：红色描边 + 同色聚焦环。
    描边颜色与聚焦环分开写 —— 只改 border-color 时，聚焦态的高亮环仍是主题色，
@@ -1838,19 +1873,22 @@ body.nav-open { overflow: hidden; }
      没搬进 app.css —— 真实页面第一屏就缺件（坑 ㉝ 的第二次复现）。
      凡是「组件级」样式必须进 app.css，不能留在 demo 页里。
 
-   左列「访问与日志」（1.45fr） / 右列「路由与运行」（0.9fr）
-   高度不等是内容量的自然结果，不强行等高（强行等工会破坏语义分组）。
+   ★ UI-3a C1（2026-11-27）：原为 1.45fr / 0.9fr 的固定两栏，线上 1440
+     实测左栏比右栏短约 370px，下方空一大块。现在改成等宽 auto-fit 两栏，
+     并在 settings.js 里把卡片按高度重新配平（左：安全模型 / 面板登录 / 系统日志 /
+     运行信息；右：路由 / API 端点），两栏总高差从 370px 降到 ~128px。
+     1000px 以下单列（460px 下限 × 2 + 16px 间距 = 936px 才放得下）。
    */
 
 .settings-two {
   display: grid;
-  grid-template-columns: minmax(0, 1.45fr) minmax(280px, 0.9fr);
+  grid-template-columns: repeat(auto-fit, minmax(460px, 1fr));
   gap: var(--space-4);
   align-items: start;
 }
 .settings-col { display: flex; flex-direction: column; gap: var(--space-4); min-width: 0; }
 
-@media (max-width: 960px) {
+@media (max-width: 1000px) {
   .settings-two { grid-template-columns: 1fr; }
 }
 
@@ -3460,7 +3498,10 @@ button.is-primary { background: var(--color-accent); border-color: var(--color-a
      修法：这类「多选列表」改成单列 —— 标签在上，网格在下，占满整行宽度。
    ──────────────────────────────────────────────────────────── */
 
-.field-row--stack { flex-direction: column; align-items: stretch; }
+/* ★ UI-3a：原规则写的是 `flex-direction: column`，但 `.field-row` 是 **grid**
+   → 这条声明完全不起作用，堆叠行实际仍是「标签左 / 内容右」两列。
+   实验室的 Key 名单 chip 组需要整行宽度，所以改成真正的单列栅格。 */
+.field-row--stack { grid-template-columns: minmax(0, 1fr); gap: var(--space-2); }
 .field-row__control--full { width: 100%; min-width: 0; }
 
 /* 自适应的 key 多选网格：每列最少 148px，自动折行 */
@@ -4838,3 +4879,360 @@ html[data-theme="light"] .native-login-notices p { color: #b91c1c; }
 /* 网页内登录那一页的说明是普通段落（不是 hint-box），
    与其他页的 .muted.tiny 保持同样的行距节奏，不额外加下边距。 */
 .card--auth [data-dumate-mode="web"] .card__body > p { margin: 0; }
+
+/* ════════════════════════════════════════════════════════════
+   组件 24：UI-3a 五页（总览 / 中继 / 设置 / Key 管理 / 实验室，2026-11-27）
+   ────────────────────────────────────────────────────────────
+   与 UI-1 / UI-2 同一套设计基座：
+     · 正文 13px、说明 12px、11px 只给大写微标签（本段一个都没用）
+     · 数字 sans + tabular-nums，等宽只留给要照着抄的技术串
+     · 说明文字承载信息时用 ink-2（不用 ink-3）
+   ──────────────────────────────────────────────────────────── */
+
+/* ── 通用：危险动作的 ghost 按钮（悬停才变红，不排一列红框） ──
+   .btn--ghost 的 hover 会把颜色拉成 ink-1，这里用更高优先级压回来。 */
+.btn.is-danger-hover { color: var(--color-ink-2); }
+.btn.is-danger-hover:hover,
+.btn.is-danger-hover:focus-visible {
+  color: var(--color-danger);
+  background: var(--color-danger-soft);
+  border-color: transparent;
+}
+
+/* ── 通用：紧凑卡片体（一行说明、一组端点行） ── */
+.card__body--tight { padding: var(--space-2) var(--space-4); }
+.card__foot-hint { font-size: var(--font-xs); color: var(--color-ink-2); }
+
+/* 大写微标签（WORKSPACE / LAB …）本身合规（11px + 0.06em 字距），
+   但极短标签（「LAB」）在 1280 下量到 23px，布局体检按「宽度 < 24px」记过小元素。
+   与 .mdl-preview__more / .chip__count 同一条处理：给最小宽度，不改字号。 */
+.shell-eyebrow { display: inline-block; min-width: 24px; }
+
+/* ── 通用：只读 chip（不是按钮，不响应点击；与可点 chip 视觉区分靠 cursor） ── */
+.chip--readonly { cursor: default; }
+.chip--readonly:hover { border-color: var(--color-line); color: var(--color-ink-2); }
+
+/* ── 通用：空态收成一行（图标 + 一句） ── */
+.empty-inline {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: var(--size-control-md);
+  font-size: var(--font-sm);
+  color: var(--color-ink-2);
+}
+.empty-inline__icon { display: inline-flex; color: var(--color-success); flex: 0 0 auto; }
+.empty-inline__text { min-width: 0; }
+
+/* ── 对比度（验收 3：承载信息的 12px 文字 ≥ 4.5:1）
+   两处基座色在**软底**上差一点，UI-3a 这三处正是 12px 信息文字，所以就地校正：
+     · .badge--success：成功绿 #0a8f4a 在 #e6f6ee 上只有 3.73:1
+       → 浅色用 #067a3f（4.86:1）；深色本来就是 6.18:1，不动。
+     · .chip.is-on / .key-chip 选中态：accent #2f6bf0 在 #eaf0ff 上 4.11:1
+       → 文字改用 accent-hover #2457d0（5.50:1），底色与描边仍用 accent。
+   只改文字色，不动底色 / 描边，视觉上仍是同一个蓝 / 绿。 */
+.badge--success { color: #067a3f; }
+[data-theme="dark"] .badge--success { color: var(--color-success); }
+.chip--auth.is-on { color: var(--color-accent-hover); }
+.chip--auth.is-on .chip__count { color: var(--color-accent-hover); }
+
+/* ────────────────────────────────────────────────────────────
+   总览（A）
+   ──────────────────────────────────────────────────────────── */
+
+/* 服务格的「状态点 + 文案」：点用语义色，文案跟主值同字号（由 .strip__value 提供） */
+.strip__status { display: inline-flex; align-items: center; gap: var(--space-2); }
+.strip__dot {
+  width: 8px; height: 8px; border-radius: var(--radius-pill);
+  background: var(--color-ink-3); flex: 0 0 auto;
+}
+.strip__dot.is-success { background: var(--color-success); }
+.strip__dot.is-warn { background: var(--color-warning); }
+.strip__dot.is-idle { background: var(--color-ink-4); }
+
+/* 接入信息：一行一个端点，行尾各自一个复制按钮。
+   等宽只给地址本身（用户要照着抄），标签用正文字体。 */
+.endpoint-list { display: flex; flex-direction: column; }
+.endpoint-row {
+  display: grid;
+  grid-template-columns: minmax(140px, 200px) minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-2) 0;
+  border-bottom: 1px solid var(--color-line-subtle);
+}
+.endpoint-row:last-child { border-bottom: 0; }
+.endpoint-row__label { font-size: var(--font-xs); color: var(--color-ink-2); }
+/* P2-7：与设置页同一套规则 —— 只在 `/` 处折行（`<wbr>` 由 urlBreakHtml 插入），
+   窄屏不会在数字中间断开。 */
+.endpoint-row__value {
+  min-width: 0;
+  font-size: var(--font-xs);
+  color: var(--color-ink-1);
+  word-break: normal;
+  overflow-wrap: normal;
+}
+/* Base URL 是用户最常抄的一条 → 放大一档（仍用等宽，因为它要被逐字复制） */
+.endpoint-row__value--primary { font-size: var(--font-sm); font-weight: var(--weight-medium); }
+/* 方法标签（POST / GET）：直角 tag，与地址串分开，避免被当成地址的一部分 */
+.endpoint-row__method { margin-right: var(--space-2); vertical-align: middle; }
+.endpoint-row__copy { flex: 0 0 auto; }
+.endpoint-note { margin: var(--space-2) 0 0; font-size: var(--font-xs); color: var(--color-ink-2); }
+/* A3：最近错误每条一行 —— 摘要单行截断，完整内容在 title 上。
+   .err-msg 的基座规则是 word-break: break-word（可换行），总览页按任务书
+   收成一行；作用域限定在本页的 .err-row 内，不影响其它用到 err-list 的地方。 */
+.err-row .err-msg {
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ────────────────────────────────────────────────────────────
+   中继（B）
+   ──────────────────────────────────────────────────────────── */
+
+/* 列表：fixed 布局 + 显式列宽（任务书硬性要求 col-num 表头 / 单元格成对） */
+.relays-tbl { table-layout: fixed; min-width: 860px; }
+.relays-tbl .col-name { width: auto; }
+.relays-tbl .col-type { width: 110px; }
+.relays-tbl .col-status { width: 200px; }
+.relays-tbl .col-ip { width: 110px; }
+.relays-tbl .col-actions { width: 232px; }
+/* 整表都没有出口 IP（全是直连 / 非 VPS）→ 收窄该列，别让一整列「—」占着宽度 */
+.relays-tbl--no-ip .col-ip { width: 76px; }
+.relays-tbl:not(.relays-tbl--no-ip) .col-ip { width: 110px; }
+
+.relay-name-cell { min-width: 0; }
+.relay-name {
+  font-size: var(--font-sm);
+  font-weight: var(--weight-medium);
+  color: var(--color-ink-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* 地址：要照着抄 → 12px 等宽 + 单行截断，完整值进 title */
+.relay-url {
+  font-size: var(--font-xs);
+  color: var(--color-ink-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  line-height: 1.35;
+}
+/* ★ 2026-11-27（审查 P1-4）：状态列**允许换行**。
+   本批给表加了 table-layout:fixed + 200px 状态列 + nowrap，而登录修复批 L 在
+   检测结果 >30 分钟时会追加「N 小时前 · 结果可能已过期」（约 150px）。两者相加
+   超过 200px，文字被压进「出口 IP」列 60–75px（1440/1280 × 浅/深四组合全复现）。
+   现在：胶囊 / 检测时间 / 停用标记是三个不拆开的单元，放不下时整体折行 ——
+   四种状态（未测试 / 健康·刚刚 / 健康·已过期 / 不可达）都不溢出、不截断。
+   （用单元内的 flex 容器而不是直接给 td 设 display:flex：后者会覆盖 table-cell
+     的计算值，破坏表格布局。） */
+.relay-status { display: flex; flex-wrap: wrap; align-items: center; gap: 2px var(--space-2); }
+.relay-status > .pill,
+.relay-status > .badge,
+.relay-status > .relay-test-age { flex: 0 0 auto; }
+.relay-status .relay-test-age { margin-left: 0; }
+/* 出口 IP：只有 VPS 才有值，直连类型是「—」→ 用弱化色，且列宽已收窄。
+   min-width 24px + 右对齐：单个「—」只有 13px，布局体检会记成过小元素；
+   与 .chip__count / .mdl-preview__more 同一条处理（设计基座已定）。 */
+.relay-ip-empty { display: inline-block; min-width: 24px; text-align: right; font-size: var(--font-xs); color: var(--color-ink-2); }
+/* P2-6（审查）：VPS 的出口 IP 数量是单个数字（实测 8px 宽），同样命中
+   「文本叶 < 24px = 过小元素」判据 —— 与 .relay-ip-empty 同一处理。 */
+.relay-ip-cell .num { display: inline-block; min-width: 24px; text-align: right; }
+.relay-actions-cell { white-space: nowrap; }
+/* VPS 的出口 IP 展开行 */
+.relay-ip-row__cell { background: var(--color-bg-soft); padding-top: var(--space-2); padding-bottom: var(--space-2); }
+.relay-url-label { font-size: var(--font-xs); color: var(--color-ink-2); }
+
+/* Clash 卡（B3/B4/B5）：状态 chip 组 + 订阅 / 节点行 */
+.clash-card .card__head { align-items: flex-start; }
+.clash-body { display: flex; flex-direction: column; gap: var(--space-4); }
+.clash-status {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--color-line-subtle);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-soft);
+}
+.clash-status__name { font-size: var(--font-sm); font-weight: var(--weight-semibold); color: var(--color-ink-1); }
+.clash-status__chips { display: inline-flex; align-items: center; gap: var(--space-1); flex-wrap: wrap; }
+.clash-status__bin {
+  font-size: var(--font-xs);
+  color: var(--color-ink-2);
+  max-width: 360px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.clash-status__right { display: inline-flex; align-items: center; gap: var(--space-2); margin-left: auto; }
+.clash-status__count { font-size: var(--font-xs); color: var(--color-ink-2); white-space: nowrap; }
+
+.clash-section__head { display: flex; align-items: center; gap: var(--space-2); margin-bottom: var(--space-1); }
+.clash-section__head > strong { font-size: var(--font-sm); font-weight: var(--weight-medium); color: var(--color-ink-1); }
+.clash-section__spacer { flex: 1 1 auto; }
+.clash-section__hint { margin: 0 0 var(--space-2); font-size: var(--font-xs); color: var(--color-ink-2); line-height: var(--lh-normal); }
+.clash-rows { display: flex; flex-direction: column; gap: var(--space-2); }
+.clash-empty {
+  padding: var(--space-2) 0;
+  font-size: var(--font-xs);
+  color: var(--color-ink-2);
+}
+
+/* 订阅行：主区（标题 / 地址 / 错误 / 时间）+ 行尾操作。
+   地址行里 [显示] 与 [复制] 紧跟地址，不推到最右 —— 它们操作的就是这串地址。 */
+.relay-row__main { flex: 1 1 auto; min-width: 0; }
+.relay-row__title { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; min-width: 0; }
+.relay-row__title > strong { font-size: var(--font-sm); font-weight: var(--weight-medium); color: var(--color-ink-1); }
+.relay-row__url {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  flex-wrap: wrap;
+  margin-top: var(--space-1);
+  font-size: var(--font-xs);
+  color: var(--color-ink-2);
+  min-width: 0;
+}
+.relay-row__url > .mono {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-all;
+  color: var(--color-ink-2);
+}
+.relay-row__error { margin-top: var(--space-1); font-size: var(--font-xs); color: var(--color-danger); }
+.relay-row__meta { margin-top: var(--space-1); font-size: var(--font-xs); color: var(--color-ink-2); }
+.relay-row__actions { display: flex; align-items: center; gap: var(--space-1); flex: 0 0 auto; }
+
+/* ────────────────────────────────────────────────────────────
+   设置（C）
+   ──────────────────────────────────────────────────────────── */
+
+/* C1：两栏栅格定义见上方「组件 16/16：两列语义分组」（不重复定义同名规则）。 */
+
+/* C4：开关 / 单行控件的行垂直居中（纯标签行保持顶部对齐，与多行控件基线一致） */
+.field-row--center { align-items: center; }
+.field-row--center .field-row__label { padding-top: 0; }
+
+/* C3：URL 只在斜杠处折行 —— 覆盖 .kv__v 的 word-break: break-all。
+   `<wbr>` 提供可选断点；数字与单词内部不再断开。
+   行结构：.kv__row 用 display:contents 参与父栅格（标签 / 值 / 复制三列），
+   这样复制按钮在值右侧同一行底部对齐，而不是挤进值文本里。 */
+/* 标签列用 max-content（Base URL / Chat / Models 都很短），把宽度让给地址 ——
+   1280 下地址列只有 181px 时连 `…:8899/v1` 都要折行，缩短标签列后能放下。 */
+.kv--urls { grid-template-columns: max-content minmax(0, 1fr) auto; align-items: center; }
+.kv__row { display: contents; }
+.kv__v--url { word-break: normal; overflow-wrap: normal; }
+.kv__copy { flex: 0 0 auto; }
+/* 窄屏：标签 / 值纵排，复制按钮跟在值行尾（与 .kv 的移动端单列规则保持一致）。 */
+@media (max-width: 720px) {
+  .kv--urls { grid-template-columns: minmax(0, 1fr) auto; }
+  .kv--urls .kv__k { grid-column: 1 / -1; }
+}
+
+
+/* ────────────────────────────────────────────────────────────
+   Key 管理（D）
+   ──────────────────────────────────────────────────────────── */
+
+.apikeys-tbl { table-layout: fixed; min-width: 820px; }
+.apikeys-tbl .col-name { width: auto; }
+.apikeys-tbl .col-key { width: 260px; }
+.apikeys-tbl .col-models { width: 260px; }
+.apikeys-tbl .col-status { width: 90px; }
+.apikeys-tbl .col-actions { width: 128px; }
+
+.key-name-cell { min-width: 0; }
+.key-name {
+  font-size: var(--font-sm);
+  font-weight: var(--weight-medium);
+  color: var(--color-ink-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.key-value-cell { white-space: nowrap; }
+/* 尾号是要照着核对的串 → 等宽；默认只显示后 4 位 */
+.key-tail { font-size: var(--font-xs); color: var(--color-ink-2); }
+.key-value-actions { display: inline-flex; gap: var(--space-1); margin-left: var(--space-1); vertical-align: middle; }
+.key-models-cell { white-space: normal; }
+.key-status-cell, .key-actions-cell { white-space: nowrap; }
+
+/* ────────────────────────────────────────────────────────────
+   实验室（E）
+   ──────────────────────────────────────────────────────────── */
+
+/* E2：折叠说明（details）。必须有 :not([open]) 收起规则（护栏按每个 class 检查）。 */
+.lab-help {
+  margin-top: var(--space-2);
+  border-top: 1px solid var(--color-line-subtle);
+}
+.lab-help:not([open]) > *:not(summary) { display: none !important; }
+.lab-help > summary {
+  cursor: pointer;
+  list-style: none;
+  padding: var(--space-2) 0;
+  font-size: var(--font-xs);
+  color: var(--color-ink-2);
+}
+.lab-help > summary::-webkit-details-marker { display: none; }
+.lab-help > summary:hover { color: var(--color-ink-1); }
+.lab-help__body { padding: 0 0 var(--space-2); font-size: var(--font-xs); color: var(--color-ink-2); line-height: var(--lh-normal); }
+.lab-help__body p { margin: 0 0 var(--space-2); }
+.lab-help__body p:last-child { margin-bottom: 0; }
+.lab-help__body ul { margin: 0; padding-left: var(--space-4); }
+
+/* E2/E3：子区块标题与行内小标签 */
+.lab-subhead { display: flex; align-items: baseline; gap: var(--space-2); flex-wrap: wrap; padding: var(--space-3) 0 var(--space-1); }
+.lab-subhead__title { font-size: var(--font-sm); font-weight: var(--weight-medium); color: var(--color-ink-1); }
+.lab-subhead__hint { font-size: var(--font-xs); color: var(--color-ink-2); }
+.lab-inline-label { font-size: var(--font-xs); color: var(--color-ink-2); }
+.lab-inline-note { font-size: var(--font-xs); color: var(--color-ink-2); }
+.lab-empty { margin: var(--space-1) 0; font-size: var(--font-xs); color: var(--color-ink-2); }
+
+/* E4：Key 名单 chip 组。
+   label 包真 checkbox（视觉隐藏），选中态 = 强调色软底 + 勾；未选中 = 安静描边。 */
+.key-chips { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-top: var(--space-1); }
+.key-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-height: var(--size-control-sm);
+  padding: 0 var(--space-3);
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-pill);
+  background: var(--color-bg-elev);
+  font-size: var(--font-sm);
+  color: var(--color-ink-2);
+  cursor: pointer;
+  max-width: 280px;
+  transition: border-color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
+}
+.key-chip:hover { border-color: var(--color-line-strong); color: var(--color-ink-1); }
+/* 真 checkbox 保留在 DOM（数据钩子与无障碍都靠它），只视觉隐藏 */
+.key-chip > input {
+  position: absolute;
+  width: 1px; height: 1px;
+  margin: -1px; padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+.key-chip__check { display: none; color: currentColor; flex: 0 0 auto; }
+.key-chip.is-on,
+.key-chip:has(input:checked) {
+  border-color: var(--color-accent);
+  background: var(--color-accent-soft);
+  color: var(--color-accent-hover);
+  font-weight: var(--weight-medium);
+}
+.key-chip.is-on .key-chip__check,
+.key-chip:has(input:checked) .key-chip__check { display: inline-flex; }
+.key-chip__name { min-width: 24px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 键盘可达：checkbox 隐藏后焦点要在 chip 上可见 */
+.key-chip:has(input:focus-visible) { outline: 2px solid var(--color-accent); outline-offset: 2px; }

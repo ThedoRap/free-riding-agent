@@ -1,10 +1,15 @@
 /**
  * 设置页（pages-v2，task-15 阶段 B）
  *
- * ── 六卡片 / 两列语义分组（阶段 1a 定的方案 A）
- *   左列「访问与日志」：安全模型 / 面板登录 / 系统日志
- *   右列「路由与运行」：路由 / 运行信息 / API 端点
- *   DOM 顺序 = 左列三卡 → 右列三卡（不用 CSS order，Tab 顺序与视觉一致）
+ * ── 两列语义分组（UI-3a C1 重新配平）
+ *   左列「访问与运行信息」：安全模型 / 面板登录 / 系统日志 / 运行信息
+ *   右列「路由与端点」：路由 / API 端点
+ *
+ *   为什么改分配：旧分组是「左 安全模型+面板登录+系统日志 / 右 路由+运行信息+API 端点」，
+ *   线上 1440 实测左栏比右栏短约 370px，下方空一大块。按卡片实际高度重新配对后
+ *   两栏总高接近（左约 716 / 右约 640），空白消失；分组语义仍然成立
+ *   （左 = 谁能访问、实例在跑什么；右 = 请求怎么路由、客户端连哪）。
+ *   DOM 顺序 = 视觉顺序（不用 CSS order，Tab 顺序与视觉一致）。
  *
  * ── 契约 id（4 条测试读源码，必须保留）
  *   setting-loop-retry   重试次数选择器
@@ -19,13 +24,15 @@
  *   · .pnl/.setting-row → .card/.field-row
  *   · .kv-row（两 span）→ .kv（.kv__k + .kv__v）
  *   · .save-bar → .card__foot
- *   · .settings-grid（1.45fr/0.9fr）→ .settings-two（同比例，新类名）
+ *   · .settings-grid（1.45fr/0.9fr）→ .settings-two（UI-3a：等宽两栏 + 重新配平）
  */
 
 import { apiGet, apiPut, errorMessage } from "../core/api.js";
-import { esc } from "../dom.js";
+import { esc, copyText } from "../dom.js";
 import { toast } from "../toast.js";
-import { gatewayOpenAIBaseUrl } from "../endpoint-url.js";
+import { gatewayBaseUrl, gatewayOpenAIBaseUrl } from "../endpoint-url.js";
+import { urlBreakHtml } from "../ui.js";
+import { icon } from "../icons.js";
 
 const state = {
   settings: null,
@@ -34,6 +41,8 @@ const state = {
   loading: true,
   error: null,
   saving: false,
+  /** 表单里是否有未保存的改动（C2：没有改动时「保存设置」不可点） */
+  dirty: false,
 };
 
 let container = null;
@@ -57,9 +66,12 @@ function formatUptime(sec) {
 // 小工具
 // ════════════════════════════════════════════════════════════
 
-/** 字段行：label（含说明）+ 控件 */
-function fieldRow({ label, hint, id, control }) {
-  return `<div class="field-row" data-field="${esc(id || "")}">
+/**
+ * 字段行：label（含说明）+ 控件。
+ * `center` 用于开关 / 单行控件：控件垂直居中于标签块（C4 统一表单行）。
+ */
+function fieldRow({ label, hint, id, control, center = false }) {
+  return `<div class="field-row${center ? " field-row--center" : ""}" data-field="${esc(id || "")}">
     <div class="field-row__label">
       <label class="field-row__text" for="${esc(id || "")}">${esc(label)}</label>
       ${hint ? `<span class="field-row__hint">${esc(hint)}</span>` : ""}
@@ -74,6 +86,19 @@ function toggle(id, checked, attrs = "") {
     <input type="checkbox" id="${esc(id)}" ${checked ? "checked" : ""} ${attrs}>
     <span class="switch__track"></span>
   </label>`;
+}
+
+/**
+ * 只读值行：值允许在斜杠处折行（C3），带 title 与复制按钮。
+ * 外层 `.kv__row` 用 `display: contents` 参与 `.kv--urls` 的三列栅格
+ * （标签 / 值 / 复制），所以这里只返回一个顶层节点（视图函数单根节点契约）。
+ */
+function urlValueRow(label, value, copyLabel) {
+  return `<div class="kv__row">
+    <div class="kv__k">${esc(label)}</div>
+    <div class="kv__v kv__v--url mono" title="${esc(value)}">${urlBreakHtml(value)}</div>
+    <button type="button" class="btn btn--sm btn--ghost kv__copy" data-copy-text="${esc(value)}" data-copy-label="${esc(copyLabel)}" title="复制${esc(copyLabel)}" aria-label="复制${esc(copyLabel)}">${icon("copy", 13)}</button>
+  </div>`;
 }
 
 // ════════════════════════════════════════════════════════════
@@ -121,6 +146,7 @@ function cardPanelAuth(s) {
       label: "启用面板登录",
       hint: panel.enabled ? "已启用：访问管理台需要登录" : "未启用：任何人可直接访问管理台",
       id: "panel-enabled",
+      center: true,
       control: toggle("panel-enabled", !!panel.enabled),
     })}
   </div>
@@ -141,6 +167,7 @@ function cardSystemLog(s) {
       label: "保存时长（小时）",
       hint: "设为 0 表示不按时间清理，仍受条数上限约束",
       id: "setting-system-log-retention",
+      center: true,
       control: `<input class="input" id="setting-system-log-retention" type="number" min="0" max="8760" value="${esc(String(st.systemLogRetentionHours ?? 24))}">`,
     })}
   </div>
@@ -165,7 +192,7 @@ function cardRouting(s) {
   <header class="card__head">
     <div class="card__titles">
       <div class="card__title">路由</div>
-      <div class="card__desc">设置默认中继与默认 provider；没有「保存」按钮的项立即生效</div>
+      <div class="card__desc">设置默认中继与默认 provider</div>
     </div>
   </header>
   <div class="card__body">
@@ -185,12 +212,14 @@ function cardRouting(s) {
       label: "仅使用分组账号",
       hint: "开启后只在已加入分组的账号里调度",
       id: "setting-group-only",
+      center: true,
       control: toggle("setting-group-only", !!st.groupOnly),
     })}
     ${fieldRow({
       label: "循环守卫",
       hint: "检测连续重复请求并自动扰动参数（重试次数由下方选择）",
       id: "setting-loop-guard",
+      center: true,
       control: toggle("setting-loop-guard", !!st.loopGuardEnabled),
     })}
     ${fieldRow({
@@ -201,14 +230,15 @@ function cardRouting(s) {
     })}
   </div>
   <footer class="card__foot">
-    <span class="tiny muted">保存后立即生效，无需重启。</span>
-    <button type="button" class="btn btn--md btn--primary" data-act="save-settings">保存设置</button>
+    ${/* P1-1：无改动时说明「为什么按钮点不动」（原先是「保存后立即生效」，
+           与新按钮的禁用态对不上，用户看不出这是「没东西可存」）。 */ ""}
+    <span class="card__foot-hint" data-save-hint>${s.dirty ? "有未保存的改动" : "没有未保存的改动"}</span>
+    <button type="button" class="btn btn--md btn--primary" data-act="save-settings" ${s.dirty ? "" : "disabled"}>保存设置</button>
   </footer>
 </section>`;
 }
 
 function cardRuntime(s) {
-  const st = s.settings || {};
   const svc = s.status?.service || {};
   const port = svc.port ?? 8799;
   return `<section class="card">
@@ -229,7 +259,7 @@ function cardRuntime(s) {
 
 function cardEndpoints(s) {
   const port = s.status?.service?.port ?? 8799;
-  const base = gatewayOpenAIBaseUrl(port);
+  const base = gatewayBaseUrl(port);
   return `<section class="card">
   <header class="card__head">
     <div class="card__titles">
@@ -238,13 +268,10 @@ function cardEndpoints(s) {
     </div>
   </header>
   <div class="card__body">
-    <div class="kv">
-      <div class="kv__k">Base URL</div><div class="kv__v mono">${esc(base)}</div>
-      <div class="kv__k">Chat</div><div class="kv__v mono">POST /v1/chat/completions</div>
-      <div class="kv__k">Models</div><div class="kv__v mono">GET /v1/models</div>
-    </div>
-    <div class="form-actions">
-      <button type="button" class="btn btn--md btn--quiet" data-copy-text="${esc(base)}">复制 Base URL</button>
+    <div class="kv kv--urls">
+      ${urlValueRow("Base URL", gatewayOpenAIBaseUrl(port), "Base URL")}
+      ${urlValueRow("Chat", `${base}/v1/chat/completions`, "Chat 端点")}
+      ${urlValueRow("Models", `${base}/v1/models`, "Models 端点")}
     </div>
   </div>
 </section>`;
@@ -288,10 +315,10 @@ function view() {
       ${cardSecurity()}
       ${cardPanelAuth(state)}
       ${cardSystemLog(state)}
+      ${cardRuntime(state)}
     </div>
     <div class="settings-col">
       ${cardRouting(state)}
-      ${cardRuntime(state)}
       ${cardEndpoints(state)}
     </div>
   </div>
@@ -300,6 +327,16 @@ function view() {
 
 function paint() {
   if (container) container.innerHTML = view();
+}
+
+/** 标记「有未保存改动」——只切按钮态与提示文案，不重绘表单（会冲掉输入）。 */
+function markDirty() {
+  if (state.dirty) return;
+  state.dirty = true;
+  const btn = container?.querySelector("[data-act='save-settings']");
+  if (btn) btn.disabled = false;
+  const hint = container?.querySelector("[data-save-hint]");
+  if (hint) hint.textContent = "有未保存的改动";
 }
 
 // ════════════════════════════════════════════════════════════
@@ -318,6 +355,8 @@ async function load() {
     state.status = status;
     state.loading = false;
     state.error = null;
+    // 重新加载 / 保存成功回来 → 表单与服务端一致，回到「无可保存改动」
+    state.dirty = false;
     paint();
   } catch (err) {
     state.loading = false;
@@ -334,6 +373,7 @@ async function load() {
  * ★ 2026-11-21：加可见的忙碌反馈。
  *   原来 state.saving 有维护、也挡住了重复提交，但 view() **从不读它** ——
  *   按钮不置灰、文案不变。快网速下像没点中，用户容易再点一次（虽然被挡）。
+ * ★ UI-3a C2：按钮只在有改动时可点；保存成功后 load() 重建 → 回到不可点。
  */
 async function save() {
   if (state.saving) return;
@@ -368,11 +408,11 @@ async function save() {
     toast.error(errorMessage(err));
   } finally {
     state.saving = false;
-    // 成功路径的 load() 会重建 DOM（按钮是新的、本来就启用）；
+    // 成功路径的 load() 会重建 DOM（按钮是新的、本来就按 dirty 决定启用态）；
     // 失败路径没重建，要手动恢复，否则按钮永远停在「保存中…」
     const stillThere = container?.querySelector("[data-act='save-settings']");
     if (stillThere) {
-      stillThere.disabled = false;
+      stillThere.disabled = !state.dirty;
       if (stillThere.dataset.idleText) stillThere.innerHTML = stillThere.dataset.idleText;
     }
   }
@@ -392,6 +432,7 @@ export async function render(target) {
   container = target;
   state.loading = true;
   state.error = null;
+  state.dirty = false;
   paint();
 
   // ── 事件委托：每次 render 重建，destroy 时一次 abort 全清
@@ -404,15 +445,24 @@ export async function render(target) {
 
   target.addEventListener("click", async (e) => {
     const saveBtn = e.target.closest('[data-act="save-settings"]');
-    if (saveBtn) { await save(); return; }
+    if (saveBtn) {
+      if (saveBtn.disabled) return;
+      await save();
+      return;
+    }
     const reloadBtn = e.target.closest('[data-act="reload"]');
     if (reloadBtn) { await load(); return; }
     const copyEl = e.target.closest("[data-copy-text]");
     if (copyEl) {
-      const { copyText } = await import("../dom.js");
-      if (await copyText(copyEl.dataset.copyText)) toast.success("已复制");
+      const label = copyEl.dataset.copyLabel || "地址";
+      if (await copyText(copyEl.dataset.copyText)) toast.success(`已复制${label}`);
     }
   }, sig);
+
+  // 任何输入变化都置脏（C2）。change 覆盖 select / checkbox，input 覆盖文本框。
+  const onEdit = () => markDirty();
+  target.addEventListener("input", onEdit, sig);
+  target.addEventListener("change", onEdit, sig);
 
   await load();
 }

@@ -135,8 +135,11 @@ const PAGES = [
      *   强化段 / 拒绝重试，见 lab.js::stripCells），但这份生产冒烟清单
      *   没跟着改 → 每次跑都报「lab 数据带 7 ≠ 4」的假失败。
      *   冒烟脚本是生产上唯一能跑的护栏，它的期望值过期等于护栏失效。
+     * ★ 2026-11-27（UI-3a E1）：strip 从 7 改回 4 —— 数据带只放计数
+     *   （已开启 / 安全词 / 覆盖 Key / 按模型注入），开关状态移进各功能区头部
+     *   的状态 chip。期望值必须跟着改，否则又是一次「护栏过期」。
      */
-    route: "lab", name: "实验室", strip: 7,
+    route: "lab", name: "实验室", strip: 4,
     chain: "Purge 徽标渲染（三态之一）",
     action: async () => true,
     verify: async (p) => p.evaluate(() => {
