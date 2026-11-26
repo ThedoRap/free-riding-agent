@@ -89,7 +89,10 @@ const PAGES = [
     }),
   },
   {
-    route: "models", name: "模型", strip: 7,
+    // ★ 2026-11-26（UI-2 B5）：数据带从 7 格改为 6 格 —— 去掉了「已筛选」
+    //   （标签行里已经写着「已选 n 项」，同一信息出现两次）。期望值必须跟着改，
+    //   否则每次冒烟都报「数据带 6 ≠ 7」的假失败。
+    route: "models", name: "模型", strip: 6,
     chain: "点「全部展开」→ 出现模型行",
     action: async (p) => p.evaluate(() => {
       const btn = document.querySelector('#view [data-fold-all="expand"]');
@@ -101,8 +104,16 @@ const PAGES = [
   },
   {
     route: "groups", name: "分组", strip: 4,
-    chain: "分组列表 + 表单渲染",
-    action: async () => true,
+    // ★ 2026-11-26（UI-2 C6）：新建表单默认收起（老用户 19 个分组，进去不该先滚过
+    //   一个空表单）。所以「表单渲染」的链路要先点一次「新建分组」再断言。
+    chain: "点「新建分组」→ 表单展开（含保存按钮）",
+    action: async (p) => p.evaluate(() => {
+      if (document.querySelector("#view [data-group-save]")) return true;   // 无分组时本就展开
+      const btn = document.querySelector("#view [data-group-new]");
+      if (!btn) return false;
+      btn.click();
+      return true;
+    }),
     verify: async (p) => p.evaluate(() => !!document.querySelector("#view [data-group-save]")),
   },
   {

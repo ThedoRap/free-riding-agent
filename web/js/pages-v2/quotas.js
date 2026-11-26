@@ -258,9 +258,58 @@ function noteWithoutDate(note) {
     .replace(/\s+$/, "");
 }
 
+/**
+ * 「只有余额」口径的账号，这个 0 到底是哪一种（UI-2 E5，**纯展示分类，不改任何计算**）。
+ *
+ * ── 为什么要分
+ *   线上分组头里 AutoClaw / KukuAI / CodeArts / KimiCode 都写着「余额 0」。打开
+ *   `/api/quotas` 的原始返回逐条核对（2026-11-26，72 条）后是三种完全不同的情况：
+ *     · **真的 0**（AutoClaw 15 条 / KukuAI 1 条）—— 网关确实读到了
+ *       `wallets.total_balance = 0`，`quotas` 里有「积分: {balance: 0}」。
+ *       用完积分后上游照常返回 0，这是有效读数，页面不该改口。
+ *     · **查询失败**（CodeArts 1 条）—— `error` 字段是 null，但 `detail` 里
+ *       `statistics.error = "HTTP 401"`、`benefit.error = "HTTP 401"`，
+ *       note 原文是「订阅统计未读到：HTTP 401；福利池未读到：HTTP 401」。
+ *       两个接口都是 401 —— 这是**没读到**，不是「读到 0」。
+ *     · **无数据**（KimiCode 1 条）—— note 是「用量端点暂未返回窗口数据」，
+ *       既没有余额读数也没有报错。
+ *   旧版把三种都归进「仅余额」并统一显示「余额 0」，等于替上游下了结论。
+ *
+ * @returns {"read"|"failed"|"nodata"} read = 有真实余额读数
+ */
+export function balanceKind(item) {
+  const quotas = item?.quotas || {};
+  const hasReading = Object.values(quotas).some((q) => q && (q.balance != null || Number(q.total) > 0));
+  if (hasReading) return "read";
+  const detail = item?.detail || {};
+  const detailErr = Object.values(detail).some((v) => v && typeof v === "object" && v.error);
+  const note = String(item?.note || "");
+  if (detailErr || /HTTP\s*[45]\d\d|未读到|读取失败|查询失败|不可用/i.test(note)) return "failed";
+  return "nodata";
+}
+
 // ════════════════════════════════════════════════════════════
 // 账号卡（导出的 accountLine 是它的纯函数入口，便于测试）
 // ════════════════════════════════════════════════════════════
+
+/**
+ * 卡片名后面的 id 尾号（UI-2 E2）。
+ *
+ * ── 为什么需要
+ *   线上三张 MiniMax 失败卡的标题都是「MiniMax」—— 脱敏把不同的账号 ID 掩成了
+ *   同一个形状，用户无法把它们和账号页上的行对上，也不知道该去重登哪一个。
+ *   同一个渠道分组内出现同名卡时，追加账号 id 的尾 4 位（12px / ink-3）。
+ *   不同名时不显示 —— 否则每张卡尾巴上都挂一串 id，纯噪音。
+ *
+ * @returns {string} 可直接插进 HTML 的片段（空串 = 不显示）
+ */
+export function accountIdTail(item) {
+  const id = String(item?.id || "");
+  if (!id) return "";
+  const tail = id.slice(-4);
+  if (!tail) return "";
+  return `<span class="qcard__id" title="账号 id 尾号（用于与账号页核对）">…${esc(tail)}</span>`;
+}
 
 /**
  * 一个账号的卡片。
@@ -271,12 +320,17 @@ function noteWithoutDate(note) {
  *   每张只承载一个账号的额度，横排阅读不需要跨屏扫视。
  *
  * 导出仅为可测试（纯函数，无副作用、不读模块 state）。
+ *
+ * @param {object} item  /api/quotas 的一个条目
+ * @param {object} [ctx] { duplicateName: boolean } —— 同组内有脱敏后同名的账号时为 true
  */
-export function accountLine(item) {
+export function accountLine(item, ctx = {}) {
   // 没有备注名时退回「未命名账号」，套餐名照常显示在右手边 ——
   // 不拿套餐名顶替账号名（`go` 这类套餐名会读起来像账号名，反而更迷惑）。
   const rawName = item.label || "未命名账号";
   const masked = maskIdentifier(rawName);
+  const idTail = ctx.duplicateName ? accountIdTail(item) : "";
+  const nameHtml = `<span class="qcard__name">${esc(masked)}${idTail}</span>`;
   // 套餐名与账号名重复时不再渲染：免密钥渠道的 plan 是「渠道名 · 免密钥」，
   // 与账号名说的是同一件事，重复一次既占宽度又会被 ellipsis 截断。
   const planText = String(item.plan || "");
@@ -291,7 +345,7 @@ export function accountLine(item) {
     const readable = describeQuotaFailure(item.error);
     return `<article class="qcard qcard--error">
       <div class="qcard__head">
-        <span class="qcard__name">${esc(masked)}</span>
+        ${nameHtml}
         <span class="tag tag-danger">查询失败</span>
       </div>
       <p class="qcard__err" title="${esc(item.error)}">${esc(readable)}</p>
@@ -303,7 +357,7 @@ export function accountLine(item) {
   //   渲染成「余额 0」，那是在撒谎（真实事实是「上游不提供额度接口」）。
   if (item.noteOnly) {
     return `<article class="qcard">
-      <div class="qcard__head"><span class="qcard__name">${esc(masked)}</span>${plan}</div>
+      <div class="qcard__head">${nameHtml}${plan}</div>
       <p class="qnote">${esc(item.note || "上游未提供余额接口")}</p>
     </article>`;
   }
@@ -311,7 +365,7 @@ export function accountLine(item) {
   // ── museweb：双轴（每周比例 + 永久词元），走既有块，不在这里重算
   if (item.creditSummary?.displayKind === "museweb") {
     return `<article class="qcard">
-      <div class="qcard__head"><span class="qcard__name">${esc(masked)}</span>${plan}</div>
+      <div class="qcard__head">${nameHtml}${plan}</div>
       <div class="qcard__body">${museWebCreditBlock(item.creditSummary)}</div>
     </article>`;
   }
@@ -333,8 +387,36 @@ export function accountLine(item) {
       if (clean && !sourceNotes.includes(clean)) sourceNotes.push(clean);
     }
     if (sourceNotes.length) metaBits.push(...sourceNotes.map((n) => `<span class="qcard__src">${esc(n)}</span>`));
+    /**
+     * ★ UI-2 E5：「仅余额」里混着两种完全不同的东西。
+     *   · 有余额读数（AutoClaw / KukuAI / CatPaw）→ 余额 0 就是 0，照原样显示
+     *   · 上游接口根本没读到（CodeArts：statistics / benefit 两个 HTTP 401；
+     *     KimiCode：用量端点没有返回窗口数据）→ **不能显示成「余额 0」**，
+     *     那是替上游下结论。这时改说「查询失败」+ 原来的 note（原文进 title）。
+     *   数字口径一点没动：remaining / total / used 与 creditTotals 完全一致，
+     *   这里只决定这句话怎么写。
+     */
+    const kind = balanceKind(item);
+    if (kind !== "read") {
+      const reason = String(item.note || "上游未返回余额数据").trim();
+      return `<article class="qcard${kind === "failed" ? " qcard--error" : ""}">
+        <div class="qcard__head">${nameHtml}${plan}</div>
+        <div class="qcard__meters">
+          ${meter({
+            label: kind === "failed" ? "查询失败" : "额度",
+            value: kind === "failed" ? "—" : "上游未返回",
+            pct: null,
+            tone: kind === "failed" ? "danger" : "",
+            main: true,
+            title: reason,
+          })}
+        </div>
+        <p class="qnote${kind === "failed" ? " is-bad" : ""}" title="${esc(reason)}">${esc(reason)}</p>
+        ${metaBits.length ? `<div class="qcard__meta">${metaBits.join("")}</div>` : ""}
+      </article>`;
+    }
     return `<article class="qcard">
-      <div class="qcard__head"><span class="qcard__name">${esc(masked)}</span>${plan}</div>
+      <div class="qcard__head">${nameHtml}${plan}</div>
       <div class="qcard__meters">
         ${meter({
           label: "余额",
@@ -410,7 +492,7 @@ export function accountLine(item) {
     : `<p class="qcard__headline ${head.tone === "danger" ? "is-bad" : head.tone === "warn" ? "is-warn" : ""}">${head.value}</p>`;
 
   return `<article class="qcard${head.tone === "danger" ? " qcard--crit" : ""}">
-    <div class="qcard__head"><span class="qcard__name">${esc(masked)}</span>${plan}</div>
+    <div class="qcard__head">${nameHtml}${plan}</div>
     ${headline}
     <div class="qcard__meters">
       ${meters.join("")}
@@ -545,12 +627,49 @@ function familySummary(family, items) {
   }
   if (balanceOnly.length > 0) {
     // 只有余额：给数字不给比例（画 100% 满格条会让人以为额度没消耗）
+    // ★ UI-2 E5：其中「其实没读到」的那些不能跟着一起说「余额 0」——
+    //   见 balanceKind 的注释（AutoClaw 是真的 0；CodeArts 是 HTTP 401 没读到；
+    //   KimiCode 是上游没返回窗口数据）。这里只改**文案与主指标**，
+    //   balanceSum / headline.pct 等一切数字口径原样不动。
+    const failed = balanceOnly.filter((r) => balanceKind(r.item) === "failed").length;
+    const nodata = balanceOnly.filter((r) => balanceKind(r.item) === "nodata").length;
+    const read = balanceOnly.length - failed - nodata;
+    const notes = [];
+    if (read > 0) notes.push("上游只返回当前余额，没有总额度，算不出占比");
+    if (failed > 0) notes.push(`${failed} 个账号查询失败（上游未读到余额）`);
+    if (nodata > 0) notes.push(`${nodata} 个账号上游未返回额度数据`);
     parts.push({
       label: "余额合计",
-      value: `${fmtNumber(balanceSum)}`,
-      note: "上游只返回当前余额，没有总额度，算不出占比",
+      value: read > 0 ? `${fmtNumber(balanceSum)}` : "",
+      note: notes.join("；"),
     });
-    if (!headline) headline = { text: `余额 ${fmtNumber(balanceSum)}`, pct: null, tone: "", bar: false, label: "余额" };
+    if (!headline) {
+      if (read > 0) {
+        headline = { text: `余额 ${fmtNumber(balanceSum)}`, pct: null, tone: "", bar: false, label: "余额" };
+      } else if (failed > 0 && nodata === 0) {
+        // 全是失败 → 与 MiniMax 那类同一口径（不进「查询失败」红点计数，
+        // 因为后端没有把它们标成 error；这里只在分组头主指标上说清楚）
+        headline = {
+          text: "查询失败",
+          pct: null,
+          tone: "danger",
+          bar: false,
+          label: "",
+          title: `${failed} 个账号的上游余额接口没有读到数据（原因见展开后的账号卡）`,
+        };
+      } else if (failed > 0) {
+        headline = {
+          text: `${failed} 个查询失败`,
+          pct: null,
+          tone: "warn",
+          bar: false,
+          label: "",
+          title: "部分账号的上游余额接口没有读到数据（原因见展开后的账号卡）",
+        };
+      } else {
+        headline = { text: "上游未返回额度", pct: null, tone: "", bar: false, label: "" };
+      }
+    }
   }
   if (percent.length > 0) {
     // 卡片头的百分比口径要带上「主窗口 + 全部窗口」，与单账号卡保持同一套信息量。
@@ -665,8 +784,21 @@ function familyCard(family, items, s) {
         ${sum.errors ? `<p class="qnote is-bad">${sum.errors} 个账号查询失败</p>` : ""}</div>`
     : "";
 
+  // ★ UI-2 E2：同组内脱敏后同名的账号，在卡名后追加 id 尾 4 位
+  //   （线上三张 MiniMax 失败卡标题都是「MiniMax」，用户对不上是哪一个）。
+  //   只在**有重名**的组里加 —— 不重名时每个卡尾巴挂 id 是纯噪音。
+  const nameCount = new Map();
+  for (const item of pageItems) {
+    const key = maskIdentifier(item.label || "未命名账号");
+    nameCount.set(key, (nameCount.get(key) || 0) + 1);
+  }
+  const cardOf = (item) => {
+    const key = maskIdentifier(item.label || "未命名账号");
+    return accountLine(item, { duplicateName: (nameCount.get(key) || 0) > 1 });
+  };
+
   return `${summary}${musewebBlock}
-    <div class="qgrid">${pageItems.map(accountLine).join("")}</div>
+    <div class="qgrid">${pageItems.map(cardOf).join("")}</div>
     ${pager(family, items.length, s)}`;
 }
 

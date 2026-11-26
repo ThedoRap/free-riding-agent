@@ -990,6 +990,12 @@ textarea.is-invalid {
   text-align: right;
 }
 .chip.is-on .chip__count { color: var(--color-accent); }
+/* ★ UI-2 D：chip 内所有子 span 的最小宽度 24px。
+   .chip 是 inline-flex，子元素即 flex item，min-width 生效。
+   理由与 .chip__count / .qmeter__pct 同一条：极短的标签（「Kilo」23px）与
+   单个数字（「7」7px）都会被布局体检记成「过小元素」，而它们都是芯片上唯一的
+   信息，不该是最小最淡的东西。 */
+.chip > span { min-width: 24px; }
 
 /* pill 两端是视觉延伸，不是点击目标。border-radius 不影响 hit 区（矩形碰撞）。 */
 @media (max-width: 720px) {
@@ -1034,9 +1040,13 @@ textarea.is-invalid {
   text-align: left;
 }
 .disclosure__caret {
-  width: 12px;
+  /* ★ UI-2 D：24px 盒（icon 16px 居中）—— 旧值是 12px 宽裸字符，布局体检记过小元素。
+     旋转由 aria-expanded 驱动（见下一条），收起 → 朝右、展开 → 朝下。 */
+  width: 24px;
+  height: 24px;
+  display: inline-grid;
+  place-items: center;
   flex: 0 0 auto;
-  font-size: var(--font-xs);
   color: var(--color-ink-3);
   transition: transform var(--dur-fast) var(--ease);
 }
@@ -1935,11 +1945,10 @@ tr:hover > .acc-chevron { color: var(--color-ink-2); }
 .acc-cell .channel-logo { flex: 0 0 auto; }
 
 /* ★ 2026-11-18：已关闭账号的行标识。
-   没有它时「关掉的账号」和「正常账号」长得完全一样，只能展开详情看开关 ——
-   关掉一批账号后完全看不出哪几个是关的（数据带只给总数）。
-   做法：整行降透明度（仍可读可点）+ 名称前加一个小灰点。 */
-tr.is-disabled > td { opacity: 0.55; }
-tr.is-disabled:hover > td { opacity: 0.8; }
+   ★ 2026-11-26（UI-2 A4）：**去掉整行 opacity**。旧实现 `tr.is-disabled > td {
+   opacity:.55 }` 把账号名、状态、额度一起变淡 —— 关掉的账号恰恰是用户要回头
+   核对的那几个，越淡越读不出来。现在只保留「名称前置灰点 + 中性『已关闭』标签」，
+   行的内容对比度与普通行一致。类名保留（选择器/测试仍按它定位）。 */
 .acc-off-dot {
   display: inline-block;
   width: 6px;
@@ -1949,10 +1958,45 @@ tr.is-disabled:hover > td { opacity: 0.8; }
   background: var(--color-ink-4);
   vertical-align: middle;
 }
+/* 中性标签：正常态 / 已关闭 —— 安静、不抢眼（用户要能一眼扫到的是异常色） */
+.badge.is-quiet { color: var(--color-ink-2); background: transparent; }
+.acc-off-tag { margin-left: var(--space-1); }
 
-/* 额度条：56px 宽 + 百分比数字 */
+/* ★ UI-2 A1：渠道分组头（只在「全部账号」视图出现）
+   一行：logo + 渠道名 · N 个账号 ……… 右侧异常摘要（只在 >0 时出现）。
+   没有边框、没有按钮感 —— 它是行间的分隔标题，不是可点控件。 */
+.acc-group-row > td { padding: 0 !important; background: var(--color-bg-soft); }
+.acc-group {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: 34px;
+  padding: 0 var(--space-3);
+  border-bottom: 1px solid var(--color-line-subtle);
+}
+.acc-group__name { font-size: var(--font-sm); font-weight: var(--weight-semibold); color: var(--color-ink-1); }
+.acc-group__count { font-size: var(--font-xs); color: var(--color-ink-2); }
+.acc-group__flag { font-size: var(--font-xs); color: var(--color-ink-2); white-space: nowrap; }
+.acc-group__flag .num { display: inline-block; min-width: 24px; text-align: right; }
+.acc-group__flag.is-bad { color: var(--color-danger); }
+.acc-group__flag.is-warn { color: var(--color-warning); }
+
+/* 额度列没有占比时的原因短句（12px；只有「查询失败」带警告色） */
+.acc-reason { font-size: var(--font-xs); color: var(--color-ink-2); white-space: nowrap; }
+.acc-reason.is-warn { color: var(--color-warning); }
+
+/* 展开详情里的完整账号名（主列表脱敏，这里给原文；管理视图要对账 / 复制） */
+.acc-detail__full { font-size: var(--font-xs); color: var(--color-ink-2); font-weight: var(--weight-medium); }
+
+/* 数据带分两行（UI-2 A6）：每行仍是同一套 .strip 格子，5 + 2 */
+.strip-stack { display: flex; flex-direction: column; gap: var(--space-2); }
+
+/* 额度条：72px 宽 + 百分比数字
+   ★ UI-2 A5：56 → 72px（任务书要求约 72px）。百分比数字给 24px 最小宽度，
+   否则「8%」只有 15px，布局体检记过小元素 —— 而它正是这一列的结论。 */
 .meter-row { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-2); }
-.meter { width: 56px; height: 6px; border-radius: var(--radius-pill); background: var(--color-bg-soft); overflow: hidden; flex: 0 0 auto; }
+.meter-row .num { display: inline-block; min-width: 24px; text-align: right; font-variant-numeric: tabular-nums; }
+.meter { width: 72px; height: 6px; border-radius: var(--radius-pill); background: var(--color-bg-soft); overflow: hidden; flex: 0 0 auto; }
 .meter-fill { height: 100%; border-radius: var(--radius-pill); background: var(--color-accent); }
 .meter-fill.is-warn { background: var(--color-warning); }
 .meter-fill.is-bad { background: var(--color-danger); }
@@ -1971,12 +2015,19 @@ tr.is-disabled:hover > td { opacity: 0.8; }
    列宽比例参照旧页 .acc-tbl（styles.css）的经验值：主标识列吃大头 46%，
    渠道/状态/额度三列各占够用的比例，箭头列 6%（旧页 4% 用了 32px 定值）。
    展开详情行是 colspan=5 的独立行，fixed 布局按首个 tr 定列宽，不受影响。 */
+/* ★ 2026-11-26（UI-2 A1）：去掉「渠道」列后变 4 列（账号 / 状态 / 额度 / 箭头）。
+   渠道信息改由分组头表达，所以账号列可以再宽一点（46% → 48%），
+   额度列给 30%（72px 条 + 百分比 + 12px 原因短句都放得下），箭头留 6% 足够。
+   仍是 table-layout: fixed + 显式列宽 —— 2026-11-20 的教训（auto 布局下省略号是装饰品）。 */
 .acc-dt { table-layout: fixed; }
-.acc-dt thead th:nth-child(1), .acc-dt tbody td:nth-child(1) { width: 46%; }
+.acc-dt thead th:nth-child(1), .acc-dt tbody td:nth-child(1) { width: 48%; }
 .acc-dt thead th:nth-child(2), .acc-dt tbody td:nth-child(2) { width: 16%; }
-.acc-dt thead th:nth-child(3), .acc-dt tbody td:nth-child(3) { width: 14%; }
-.acc-dt thead th:nth-child(4), .acc-dt tbody td:nth-child(4) { width: 18%; }
-.acc-dt thead th:nth-child(5), .acc-dt tbody td:nth-child(5) { width: 6%; }
+.acc-dt thead th:nth-child(3), .acc-dt tbody td:nth-child(3) { width: 30%; }
+.acc-dt thead th:nth-child(4), .acc-dt tbody td:nth-child(4) { width: 6%; }
+/* 组头 / 详情行是 colspan 行，fixed 布局按首行定宽；给它们显式 width:auto
+   以免被上面的 nth-child 规则当成普通列（colspan 行只有一个 td，会命中 nth-child(1)）。 */
+.acc-dt .acc-group-row > td,
+.acc-dt tbody tr > td[colspan] { width: auto; }
 
 /* 分页器 */
 .bar-spacer { flex: 1 1 auto; }
@@ -1993,6 +2044,8 @@ tr.is-disabled:hover > td { opacity: 0.8; }
   cursor: pointer;
 }
 .pg-btn.is-on { border-color: var(--color-accent); background: var(--color-accent-soft); color: var(--color-accent); font-weight: var(--weight-medium); }
+/* 页码数字查同一批规则：单字符「1」只有 7px 宽，布局体检记过小元素 */
+.pg-btn .num { display: inline-block; min-width: 24px; text-align: center; font-variant-numeric: tabular-nums; }
 .pg-btn:disabled { color: var(--color-ink-4); cursor: not-allowed; }
 .pg-gap { color: var(--color-ink-3); font-size: var(--font-xs); }
 .pg-jump { display: inline-flex; align-items: center; gap: var(--space-1); font-size: var(--font-xs); color: var(--color-ink-3); }
@@ -2471,6 +2524,15 @@ tr.is-disabled:hover > td { opacity: 0.8; }
   line-clamp: 2;
   line-height: var(--lh-tight);
 }
+/* ★ UI-2 E2：同名账号卡后的 id 尾号（12px / ink-3）—— 让用户能对上账号页那一行。
+   只在同组内脱敏后同名的卡片上出现，不同名时不渲染。 */
+.qcard__id {
+  font-size: var(--font-xs);
+  color: var(--color-ink-3);
+  font-variant-numeric: tabular-nums;
+  margin-left: var(--space-1);
+  white-space: nowrap;
+}
 .qcard__plan {
   flex: 0 1 auto;
   min-width: 24px;
@@ -2928,8 +2990,10 @@ html[data-theme="light"] .channel-logo.has-image { background: #fff; border-colo
 .mdl-ch .channel-logo { vertical-align: middle; margin-right: 6px; }
 .mdl-ch-name { vertical-align: middle; }
 
-/* 模型表 */
-.mdl-tbl tbody td { height: 44px; }
+/* 模型表
+   ★ UI-2 B7：行高 44 → 40（--size-row-dense）。旧实现把高度写在 td 上，
+     只改 tr 的 height 不生效（td 的显式高度会把行撑回 44），两处必须一起改。 */
+.mdl-tbl tbody td { height: var(--size-row-dense); }
 .mdl-name { width: 320px; max-width: 320px; }
 .mdl-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mdl-id {
@@ -4501,3 +4565,223 @@ html[data-theme="light"] .native-login-notices p { color: #b91c1c; }
 .native-login-challenge .btn { margin-top: 2px; }
 /* 浏览器画面模式需要更宽的弹层（1180px 画面 + 操作栏） */
 .modal:has(.native-login [data-nl-pane="browser"]:not([hidden])) { width: min(1240px, 100%); }
+
+/* ────────────────────────────────────────────────────────────
+   组件 23：UI-2 三页（账号分组头 / 模型目录 / 分组管理，2026-11-26）
+   ────────────────────────────────────────────────────────────
+   与 UI-1 的额度页同一套文法：
+     · 承载信息的说明一律 12px + ink-2（不承载才允许 ink-3）
+     · 数值 sans + tabular-nums，等宽只留给技术串（模型 id / token 尾号）
+     · 卡片头一行、内容一列，操作区固定在同一个 x 位置
+   ──────────────────────────────────────────────────────────── */
+
+/* ── 模型页：折叠行预览（B1） ──
+   胶囊在一行内，放不下就截断 —— 绝不允许换行把折叠头撑高（旧版折叠头 32px，
+   如果让 8 个名字换行会变成 60px+，19 个渠道就把首屏撑出两屏）。 */
+.mdl-head { display: flex; align-items: center; gap: var(--space-3); min-width: 0; flex: 1 1 auto; }
+.mdl-preview {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+  overflow: hidden;
+  flex: 1 1 auto;
+  flex-wrap: nowrap;
+}
+.mdl-preview__chip {
+  /* ★ UI-2 B1：不收缩、不内部省略 —— 放不下时 JS（applyPreviewTrim）把多余的
+     胶囊 `hidden` 掉（不是删掉：宽度变大时要能原样长回来），并把数补进 +N。
+     让胶囊自己 ellipsis 会被布局体检记成「文字截断」，而那一项的判据是
+     「承载信息的文字被裁掉」，不区分裁的是不是次要信息。 */
+  flex: 0 0 auto;
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-pill);
+  background: var(--color-bg-soft);
+  font-size: var(--font-xs);
+  color: var(--color-ink-2);
+  line-height: 20px;
+  white-space: nowrap;
+}
+.mdl-preview__more { flex: 0 0 auto; font-size: var(--font-xs); color: var(--color-ink-2); white-space: nowrap; min-width: 24px; display: inline-block; }
+/* ★ 作者样式的 display 会盖掉 UA 的 `[hidden] { display: none }`（.quota-more /
+   .gpsum-more 都踩过这一条）。预览胶囊与 +N 的显隐完全由 JS 用 hidden 驱动，
+   所以必须显式写死，否则「收起」的胶囊仍然占位、裁剪等于没做。 */
+.mdl-preview__chip[hidden],
+.mdl-preview__more[hidden] { display: none !important; }
+
+/* ── 模型页：工具栏一行（B3） ──
+   搜索 ≤420px、排序按内容宽（约 150px）、标签筛选跟在后面；窄屏自动换行。 */
+.mdl-toolbar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+.mdl-toolbar__search { flex: 0 1 420px; max-width: 420px; }
+.mdl-toolbar__divider {
+  width: 1px;
+  height: 20px;
+  background: var(--color-line);
+  flex: 0 0 auto;
+}
+@media (max-width: 1100px) {
+  .mdl-toolbar__search { flex: 1 1 100%; max-width: none; }
+  .mdl-toolbar__divider { display: none; }
+}
+.sortfield { display: inline-flex; align-items: center; gap: var(--space-2); flex: 0 0 auto; color: var(--color-ink-2); }
+.sortfield .select { width: auto; min-width: 150px; }
+
+/* ── 模型页：标签筛选器（B4） ──
+   计数用正文字色（旧版 12px 灰字看不出这里是可点的入口）；选中态带勾。 */
+.tagbar { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; min-width: 0; }
+.tagbar__label { display: inline-flex; align-items: center; gap: var(--space-1); font-size: var(--font-xs); color: var(--color-ink-2); flex: 0 0 auto; }
+.tagfilter { gap: var(--space-1); }
+.tagfilter__count { font-variant-numeric: tabular-nums; font-size: var(--font-xs); color: var(--color-ink-2); min-width: 24px; display: inline-block; text-align: right; }
+.tagfilter.is-on .tagfilter__count { color: var(--color-accent); }
+.tagfilter__check { display: inline-flex; align-items: center; }
+.tagbar__hint { font-size: var(--font-xs); color: var(--color-ink-2); }
+.tagbar__status { display: inline-flex; align-items: center; gap: var(--space-2); font-size: var(--font-xs); color: var(--color-ink-2); }
+.tagbar__picked { color: var(--color-ink-1); font-weight: var(--weight-medium); }
+
+/* ── 模型页：展开后的表（B7） ── */
+.mdl-tbl { table-layout: fixed; }
+.mdl-tbl tbody tr { height: var(--size-row-dense); }
+.mdl-tbl thead th:nth-child(1), .mdl-tbl tbody td:nth-child(1) { width: 34%; }
+.mdl-tbl thead th:nth-child(2), .mdl-tbl tbody td:nth-child(2) { width: 8%; }
+.mdl-tbl thead th:nth-child(3), .mdl-tbl tbody td:nth-child(3) { width: 22%; }
+.mdl-tbl thead th:nth-child(4), .mdl-tbl tbody td:nth-child(4) { width: 30%; }
+.mdl-tbl thead th:nth-child(5), .mdl-tbl tbody td:nth-child(5) { width: 6%; }
+.mdl-row .mdl-title { font-size: var(--font-sm); font-weight: var(--weight-medium); color: var(--color-ink-1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mdl-row .mdl-id { font-family: var(--font-mono); font-size: var(--font-xs); color: var(--color-ink-2); line-height: 1.3; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 倍率：正文字体 + tabular-nums（不是等宽 —— 它是数值，不是要照着抄的技术串） */
+.mdl-row .mdl-rate .num { font-family: var(--font-sans); font-variant-numeric: tabular-nums; font-size: var(--font-sm); }
+.mdl-row .mdl-tags { white-space: nowrap; overflow: hidden; }
+.mdl-row .mdl-tags .tag { height: 20px; }
+/* 渠道列：fixed 布局下必须自带截断（长渠道名会直接画进相邻列，见 .acc-fam 的同类教训） */
+.mdl-row .mdl-ch { overflow: hidden; text-overflow: ellipsis; }
+.tag.tag-more { color: var(--color-ink-2); }
+
+/* ── 模型页：「手动默认分组」摘要（B6） ── */
+.gpsum { display: flex; flex-wrap: wrap; gap: var(--space-2); min-width: 0; }
+.gpsum__chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  max-width: 100%;
+  padding: 0 var(--space-2);
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-soft);
+  font-size: var(--font-sm);
+  line-height: 26px;
+}
+.gpsum__name { color: var(--color-ink-1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 24px; }
+.gpsum__count { color: var(--color-ink-2); font-size: var(--font-xs); font-variant-numeric: tabular-nums; min-width: 24px; display: inline-block; }
+.gpsum__off { color: var(--color-ink-2); font-size: var(--font-xs); }
+.gpsum__empty { margin: 0; font-size: var(--font-xs); color: var(--color-ink-2); }
+.gpsum-more summary { font-size: var(--font-xs); color: var(--color-ink-2); cursor: pointer; padding: var(--space-2) 0; }
+.gpsum-more summary .num { display: inline-block; min-width: 24px; text-align: right; font-variant-numeric: tabular-nums; }
+.gpsum-more summary:hover { color: var(--color-ink-1); }
+.gpsum-more[open] summary { margin-bottom: var(--space-1); }
+/* ★ 与 .quota-more 同一课：作者样式的 display:flex 会盖掉 UA 的
+   `details:not([open]) > *:not(summary){display:none}`，收起态下内容仍占几何位置。
+   显式写死收起规则。 */
+.gpsum-more:not([open]) > *:not(summary) { display: none !important; }
+
+/* ── 分组页：卡片两列（C1） ──
+   左列内容 min-width:0（能截断），右列操作固定最小宽度 ——
+   所有卡片的两开关 + 三按钮落在同一个 x 位置。窄于 1100px 时上下堆叠、操作行靠右。 */
+.glist { display: flex; flex-direction: column; gap: var(--space-2); }
+.gcard {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 320px;
+  gap: var(--space-3);
+  align-items: start;
+  padding: var(--space-3);
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-lg);
+  background: var(--color-bg-elev);
+}
+.gcard__main { min-width: 0; }
+.gcard__title { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; min-width: 0; }
+.gcard__name { font-size: var(--font-sm); font-weight: var(--weight-semibold); color: var(--color-ink-1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 46ch; min-width: 24px; }
+.gcard__copy { padding: 0 var(--space-2); height: var(--size-control-sm); }
+.gcard__dot { width: 6px; height: 6px; border-radius: var(--radius-pill); background: var(--color-ink-4); flex: 0 0 auto; }
+.gcard__members { display: flex; flex-wrap: wrap; gap: var(--space-1); margin-top: var(--space-2); min-width: 0; }
+/* ★ UI-2 C3 / 审查 P1-1：成员标签**必须显式声明正文字体**。
+   `.tag` 基类是全站等宽的（app.css 组件 6），此前成员标签挂了 .tag 却没覆盖字体，
+   于是一整颗「#1 CodeBuddy · CN / deepseek-v4.1-flash」读起来像代码。
+   现在标签不挂 .tag，用这一条独立的类；font-family 显式写死（不依赖继承，
+   以后再有人给它加 .tag 也不会变回等宽）。等宽只留给 `.gcard__member-mid`（模型 id）。 */
+.gcard__member {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  height: 22px;
+  padding: 0 var(--space-2);
+  border-radius: 4px;
+  background: var(--color-bg-soft);
+  font-family: var(--font-sans);
+  font-size: var(--font-xs);
+  color: var(--color-ink-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* 序号 / 权重：短片段（「#1」15px、「×2」16px）会被布局体检记「过小元素」。
+   它们都是承载信息的数字，给足最小宽度而不是豁免（与 .chip__count 同一条规矩）。 */
+.gcard__member-idx { display: inline-block; min-width: 24px; font-variant-numeric: tabular-nums; color: var(--color-ink-3); }
+.gcard__member-name { min-width: 24px; overflow: hidden; text-overflow: ellipsis; }
+/* 模型 id：显示名与 id 不同时才出现，是要照着抄的技术串 → 等宽 + 稍淡 */
+.gcard__member-mid { font-family: var(--font-mono); color: var(--color-ink-3); }
+.gcard__member-w { display: inline-block; min-width: 24px; font-variant-numeric: tabular-nums; color: var(--color-ink-3); }
+.gcard__side { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-3); flex-wrap: wrap; }
+.gcard__switch { display: inline-flex; align-items: center; gap: var(--space-2); font-size: var(--font-xs); color: var(--color-ink-2); white-space: nowrap; cursor: pointer; }
+.gcard__switch-k { white-space: nowrap; }
+.gcard__btns { display: inline-flex; align-items: center; gap: var(--space-2); }
+@media (max-width: 1100px) {
+  .gcard { grid-template-columns: minmax(0, 1fr); }
+  .gcard__side { justify-content: flex-end; }
+}
+
+/* ── 分组页：新建表单（C6） ──
+   紧凑两行：① 分组名 + 策略 ② 成员行 ③ 渠道 + 模型 + 添加成员。
+   表单内的 .field-row 改成「标签在上、控件在下」的竖排 —— 原来的两列网格
+   （min 160px + 200px）每个字段就要 360px，三个并排必然溢出（实测 delta 18px）。 */
+.gform__row { display: flex; gap: var(--space-3); flex-wrap: wrap; align-items: flex-start; margin-bottom: var(--space-3); }
+.gform__row > .field-row {
+  flex: 1 1 200px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: 0;
+  border-bottom: 0;
+}
+.gform__row > .field-row > .field-row__label { padding-top: 0; }
+.gform__row > .field-row > .field-row__control { min-width: 0; }
+.gform__row > .field-row > .field-row__control > .input,
+.gform__row > .field-row > .field-row__control > .select { width: 100%; }
+.gform__row--members { margin-bottom: var(--space-2); }
+.gform__add { flex: 0 0 auto; align-self: flex-end; }
+.gform__empty { font-size: var(--font-xs); color: var(--color-ink-2); padding: var(--space-2) 0; }
+.gform__member {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) 0;
+  border-bottom: 1px solid var(--color-line-subtle);
+  min-width: 0;
+}
+.gform__member:last-child { border-bottom: 0; }
+.gform__grip { cursor: grab; color: var(--color-ink-3); flex: 0 0 auto; }
+.gform__idx { color: var(--color-ink-2); font-size: var(--font-xs); flex: 0 0 auto; font-variant-numeric: tabular-nums; }
+.gform__mname { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--font-sm); color: var(--color-ink-1); }
+.gform__mid { font-size: var(--font-xs); color: var(--color-ink-2); }
+.gform__weight { display: inline-flex; align-items: center; gap: var(--space-1); flex: 0 0 auto; font-size: var(--font-xs); color: var(--color-ink-2); }
+.gform__weight .input { width: 70px; }
+
+/* ── 分组页：测试结果行（C8） ── */
+.test-row__model { font-size: var(--font-xs); color: var(--color-ink-2); }
+.test-row__dot { display: inline-block; width: 6px; height: 6px; border-radius: var(--radius-pill); background: currentColor; margin-right: var(--space-1); }

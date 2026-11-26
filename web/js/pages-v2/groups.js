@@ -41,7 +41,7 @@
  */
 
 import { apiGet, apiPost, apiPut, apiDelete, errorMessage } from "../core/api.js";
-import { esc } from "../dom.js";
+import { esc, copyText } from "../dom.js";
 import { toast } from "../toast.js";
 import { icon } from "../icons.js";
 import { openModal, confirmModal } from "../components/modal.js";
@@ -55,6 +55,14 @@ const state = {
   groupDraft: { id: null, name: "", strategy: "sticky", members: [] },
   groupProvider: "",
   groupModel: "",
+  /**
+   * 新建表单是否展开（UI-2 C6）。
+   *   · 首屏默认收起 —— 19 个分组的老用户每次进页都要先滚过 ~400px 的空表单
+   *   · 点「新建分组」→ 展开并把焦点放到名称输入框
+   *   · 点「编辑」某一组 → 展开并填好（编辑语义不变，原来就是展开的）
+   *   · 一个分组都没有 → 默认展开（首次使用的人需要看到引导）
+   */
+  formOpen: false,
 };
 
 let container = null;
@@ -109,16 +117,21 @@ function groupRateLabel(model) {
 
 export function memberRows(members, options) {
   if (members.length === 0) {
-    return `<div class="tiny muted">还没有成员，请在下方选择渠道和模型后添加。</div>`;
+    return `<div class="gform__empty">还没有成员，请在下方选择渠道和模型后添加。</div>`;
   }
   return members.map((member, index) => {
     const model = options.find((option) => option.provider === member.provider)?.models.find((item) => item.id === member.model);
-    return `<div class="row" draggable="true" data-member-row="${index}" style="gap:var(--space-2);align-items:center;padding:var(--space-2) 0;border-bottom:1px solid var(--color-line-subtle)">
-      <span class="tiny muted" style="cursor:grab" title="长按拖拽排序">⋮⋮</span>
-      <span class="tiny muted mono">${index + 1}</span>
-      <span class="field-row__text" style="flex:1 1 auto;min-width:0">${esc(channelLabelOf(member.provider, options))} / <span class="mono">${esc(member.model)}</span> <span class="tag" title="该渠道模型的计费倍率">${esc(groupRateLabel(model))}</span></span>
-      <label class="tiny muted" style="display:inline-flex;align-items:center;gap:var(--space-1);flex:0 0 auto">权重
-        <input class="input" type="number" min="1" max="100" step="1" value="${memberWeight(member)}" data-member-weight="${index}" aria-label="成员权重" style="width:70px">
+    // ★ UI-2 C3：成员行用正文字体（旧版整行等宽，像一段代码）。等宽只留给
+    //   模型 id，而且只在显示名与 id 不同时才额外印一遍 —— 否则同一个串写两遍。
+    const display = model?.name || member.model;
+    const idBit = model?.name && model.name !== member.model ? ` <span class="mono gform__mid">${esc(member.model)}</span>` : "";
+    return `<div class="gform__member" draggable="true" data-member-row="${index}">
+      <span class="gform__grip" title="长按拖拽排序">⋮⋮</span>
+      <span class="gform__idx">#${index + 1}</span>
+      <span class="gform__mname">${esc(channelLabelOf(member.provider, options))} / ${esc(display)}${idBit}</span>
+      <span class="tag" title="该渠道模型的计费倍率">${esc(groupRateLabel(model))}</span>
+      <label class="gform__weight">权重
+        <input class="input" type="number" min="1" max="100" step="1" value="${memberWeight(member)}" data-member-weight="${index}" aria-label="成员权重">
       </label>
       <span class="row" style="gap:var(--space-1);flex:0 0 auto">
         <button class="btn btn--sm btn--ghost" type="button" data-member-up="${index}" ${index === 0 ? "disabled" : ""} title="上移">↑</button>
@@ -143,6 +156,18 @@ function fieldRow({ label, hint, id, control, required = false }) {
 // 视图
 // ════════════════════════════════════════════════════════════
 
+/**
+ * 新建 / 编辑表单此刻是否展开（UI-2 C6，纯函数，便于单测）。
+ *
+ *   编辑中          → 展开（要能改）
+ *   用户点了新建     → 展开
+ *   一个分组都没有   → 展开（首次使用的人需要看到引导，否则页面只有一个空列表）
+ *   其余             → 收起（19 个分组的老用户不该每次进页先滚过一张空表单）
+ */
+export function formShouldOpen({ editing = false, formOpen = false, groupCount = 0 } = {}) {
+  return Boolean(editing) || Boolean(formOpen) || groupCount === 0;
+}
+
 function groupForm() {
   // ★ 历史修复 ①：options 必须在本函数作用域内取
   const options = providerOptions(state.data);
@@ -154,47 +179,155 @@ function groupForm() {
   //    后续「添加成员」读 DOM 值、draftFromForm 读 state —— 两边不一致。
   if (state.groupProvider !== providerId) state.groupProvider = providerId;
   if (state.groupModel !== modelId) state.groupModel = modelId;
-  return `<section class="card">
+  const editing = Boolean(state.groupDraft.id);
+  // UI-2 C6：默认收起；编辑中 / 一个分组都没有 / 用户主动展开 时才渲染表单。
+  const open = formShouldOpen({ editing, formOpen: state.formOpen, groupCount: state.groups.length });
+  const title = editing ? "编辑分组" : "新建分组";
+  const desc = open
+    ? "可选择有可用账号的内置渠道或已启用的自定义渠道；已删除的来源会自动从分组移除。"
+    : (editing
+      ? `正在编辑「${state.groupDraft.name || "未命名"}」`
+      : "点右上角「新建分组」展开表单") + "。分组名本身就是调用入口（如 deepseek-v4.1-flash），无需 group/ 前缀。";
+  const closeBtn = open && !editing
+    ? `<button class="btn btn--sm btn--ghost" type="button" data-group-form-close>收起</button>`
+    : "";
+  const body = open ? groupFormBody(options, providerId, modelId, current) : "";
+  return `<section class="card gform${open ? " is-open" : ""}">
     <header class="card__head">
       <div class="card__titles">
-        <div class="card__title">手动汇聚分组</div>
-        <div class="card__desc">可选择有可用账号的内置渠道或已启用的自定义渠道；已删除的来源会自动从分组移除。</div>
+        <div class="card__title">${title}</div>
+        <div class="card__desc">${esc(desc)}</div>
       </div>
       <div class="card__actions">
+        ${closeBtn}
         <a class="btn btn--sm btn--ghost" href="#/models">${icon("arrowRight", 13)} 返回模型目录</a>
       </div>
     </header>
-    <div class="card__body">
-      <p class="tiny muted" style="margin-bottom:var(--space-3)">步骤：填分组名 → 选择渠道和模型 → 点「添加成员」→ 调整顺序/权重 → 保存分组。</p>
-      <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(220px,1fr))">
-        ${fieldRow({ label: "分组名", id: "group-name", required: true, control: `<input class="input" id="group-name" type="text" value="${esc(state.groupDraft.name)}" placeholder="glm-5.3" autocomplete="off" aria-label="分组名">` })}
-        ${fieldRow({ label: "策略", id: "group-strategy", control: `<select class="select" id="group-strategy">
-          <option value="sticky" ${state.groupDraft.strategy === "sticky" ? "selected" : ""}>sticky · 会话跟随，按权重选首选</option>
-          <option value="round_robin" ${state.groupDraft.strategy === "round_robin" ? "selected" : ""}>round_robin · 顺序轮换，权重决定占比</option>
-          <option value="weighted" ${state.groupDraft.strategy === "weighted" ? "selected" : ""}>weighted · 每次按权重随机</option>
-        </select>` })}
+    ${body}
+  </section>`;
+}
+
+/**
+ * 表单主体（UI-2 C6：紧凑两行）。
+ *
+ * 抽成独立函数不只是为了短 —— 静态护栏 G5b 要求「视图函数返回单根节点」，
+ * 而嵌套三层模板（${open ? `...${fieldRow({control: `...`})}...`}）会让它的
+ * 花括号配对判错、报成 4 个顶层节点。拆出来之后每个 return 都是一个根节点。
+ */
+function groupFormBody(options, providerId, modelId, current) {
+  const nameRow = fieldRow({
+    label: "分组名",
+    id: "group-name",
+    required: true,
+    control: `<input class="input" id="group-name" type="text" value="${esc(state.groupDraft.name)}" placeholder="glm-5.3" autocomplete="off" aria-label="分组名">`,
+  });
+  const strategyOpts = [
+    ["sticky", "sticky · 会话跟随，按权重选首选"],
+    ["round_robin", "round_robin · 顺序轮换，权重决定占比"],
+    ["weighted", "weighted · 每次按权重随机"],
+  ].map(([value, label]) => `<option value="${value}" ${state.groupDraft.strategy === value ? "selected" : ""}>${label}</option>`).join("");
+  const strategyRow = fieldRow({
+    label: "策略",
+    id: "group-strategy",
+    control: `<select class="select" id="group-strategy">${strategyOpts}</select>`,
+  });
+  const providerOpts = options.map((o) => `<option value="${esc(o.provider)}" ${o.provider === providerId ? "selected" : ""}>${esc(o.label)}</option>`).join("");
+  const modelOpts = (current?.models || []).map((m) => `<option value="${esc(m.id)}" ${m.id === modelId ? "selected" : ""}>${esc(m.name)}（${esc(m.id)} · ${esc(groupRateLabel(m))}）</option>`).join("");
+  const cancelEditing = state.groupDraft.id
+    ? `<button class="btn btn--md btn--ghost" type="button" data-group-new>取消编辑</button>`
+    : `<button class="btn btn--md btn--ghost" type="button" data-group-form-close>收起表单</button>`;
+  return `<div class="card__body">
+      <div class="gform__row">
+        ${nameRow}
+        ${strategyRow}
       </div>
-      <div class="field-row">
-        <div class="field-row__label">
-          <span class="field-row__text">成员顺序与权重</span>
-          <span class="field-row__hint">开启到期优先后，严格按账号到期时间选号，失败或耗尽才切换；相同到期时间按成员顺序，不做随机轮转。权重仅在关闭到期优先时生效。</span>
-        </div>
-        <div class="field-row__control"><div class="group-member-list">${memberRows(state.groupDraft.members, options)}</div></div>
-      </div>
-      <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(200px,1fr))">
-        ${fieldRow({ label: "渠道", id: "group-provider", control: `<select class="select" id="group-provider">${options.map((o) => `<option value="${esc(o.provider)}" ${o.provider === providerId ? "selected" : ""}>${esc(o.label)}</option>`).join("")}</select>` })}
-        ${fieldRow({ label: "模型", id: "group-model", control: `<select class="select" id="group-model">${(current?.models || []).map((m) => `<option value="${esc(m.id)}" ${m.id === modelId ? "selected" : ""}>${esc(m.name)}（${esc(m.id)} · ${esc(groupRateLabel(m))}）</option>`).join("")}</select>` })}
+      <div class="gform__row gform__row--members">
         <div class="field-row">
-          <div class="field-row__label"><span class="field-row__text">&nbsp;</span></div>
+          <div class="field-row__label">
+            <span class="field-row__text">成员顺序与权重</span>
+            <span class="field-row__hint">开启到期优先后，严格按账号到期时间选号，失败或耗尽才切换；相同到期时间按成员顺序，不做随机轮转。权重仅在关闭到期优先时生效。</span>
+          </div>
+          <div class="field-row__control"><div class="group-member-list">${memberRows(state.groupDraft.members, options)}</div></div>
+        </div>
+      </div>
+      <div class="gform__row">
+        ${fieldRow({ label: "渠道", id: "group-provider", control: `<select class="select" id="group-provider">${providerOpts}</select>` })}
+        ${fieldRow({ label: "模型", id: "group-model", control: `<select class="select" id="group-model">${modelOpts}</select>` })}
+        <div class="field-row gform__add">
           <div class="field-row__control"><button class="btn btn--sm btn--ghost" type="button" data-group-add-member>${icon("plus", 13)} 添加成员</button></div>
         </div>
       </div>
       <div class="form-actions">
         <button class="btn btn--md btn--primary" type="button" data-group-save>${icon("check", 14)} 保存分组</button>
-        ${state.groupDraft.id ? `<button class="btn btn--md btn--ghost" type="button" data-group-new>取消编辑</button>` : ""}
+        ${cancelEditing}
       </div>
-    </div>
-  </section>`;
+    </div>`;
+}
+
+/**
+ * 一个成员标签的各个部件（UI-2 C3）。
+ *
+ * ── 为什么拆成「部件」而不是一句话
+ *   审查 P1-1：标签此前用 `.tag` 的**全局等宽字体**渲染（`.tag { font-family: var(--font-mono) }`），
+ *   一整颗 `#1 CodeBuddy · CN / deepseek-v4.1-flash` 读起来像代码；而且文案里写的是
+ *   **模型 id** 而不是模型显示名。任务书 C3 的原话是「序号 + 渠道显示名 / 模型显示名」，
+ *   等宽**只留给模型 id**（显示名与 id 相同就不用等宽）。
+ *   所以这里把「渠道显示名 / 模型显示名 / 模型 id / 权重」分开返回，
+ *   由调用方决定哪些片段挂等宽类、哪些不挂；`title` 保留完整 provider / model id 原文。
+ *
+ * @returns {{index, channel, display, id, showId, weightText, title}}
+ *   display  模型显示名（元数据取不到时退回 id）
+ *   showId   显示名 ≠ id —— 只有这时才需要把 id 用等宽补一遍（与表单成员行同一规则）
+ */
+export function memberTagParts(member, index, options) {
+  const model = (options || [])
+    .find((option) => option.provider === member.provider)
+    ?.models?.find((item) => item.id === member.model);
+  const display = String(model?.name || member.model || "");
+  const weight = memberWeight(member);
+  return {
+    index: index + 1,
+    channel: channelLabelOf(member.provider, options),
+    display,
+    id: String(member.model || ""),
+    showId: display !== String(member.model || ""),
+    weightText: weight !== 1 ? `×${weight}` : "",
+    title: `${member.provider} / ${member.model}`,
+  };
+}
+
+/**
+ * 一个成员标签的纯文本（UI-2 C3）。
+ *
+ * 格式：`#1 CodeBuddy · CN / deepseek-v4.1-flash ×2`
+ *   · 权重等于 1 时不显示 `×1` —— 那是默认值，19 个分组几乎每条都带一个
+ *     「×1」，把真正非默认的权重淹没了。
+ *   · 模型段用**显示名**（取不到才退回 id）；id 本身的等宽呈现由
+ *     `memberTagParts` 的 `showId` 决定，见 groupList 的渲染。
+ */
+export function memberTagText(member, index, options) {
+  const parts = memberTagParts(member, index, options);
+  return `#${parts.index} ${parts.channel} / ${parts.display}${parts.weightText ? ` ${parts.weightText}` : ""}`;
+}
+
+/**
+ * 一个成员标签的 HTML（UI-2 C3 / 审查 P1-1）。
+ *
+ * ── 为什么必须是一个独立可测的函数
+ *   字体这件事在源码里「看起来对」是没用的（审查正是用 computed style 抓到
+ *   `.tag` 的等宽覆盖）。所以把「用哪个类」抽出来，测试能直接断言：
+ *   标签不带 `.tag`、带 `.gcard__member`，且只有真需要照抄的 id 才带 `.mono` 那一族。
+ *
+ * 类约定（样式在 app.css 组件 23）：
+ *   .gcard__member      容器：**正文字体**（显式 font-family，不继承 .tag 的等宽）
+ *   .gcard__member-idx  序号
+ *   .gcard__member-name 渠道显示名 / 模型显示名
+ *   .gcard__member-mid  模型 id（等宽）—— 只有显示名 ≠ id 时才出现
+ *   .gcard__member-w    权重（非 1 才出现）
+ */
+export function memberTagHtml(member, index, options) {
+  const p = memberTagParts(member, index, options);
+  return `<span class="gcard__member" title="${esc(p.title)}"><span class="gcard__member-idx">#${p.index}</span> <span class="gcard__member-name">${esc(p.channel)} / ${esc(p.display)}</span>${p.showId ? ` <span class="gcard__member-mid">${esc(p.id)}</span>` : ""}${p.weightText ? ` <span class="gcard__member-w">${esc(p.weightText)}</span>` : ""}</span>`;
 }
 
 function groupList() {
@@ -217,34 +350,47 @@ function groupList() {
       </div>
     </header>
     <div class="card__body">
-      <div class="credit-block" style="gap:var(--space-2)">${state.groups.map((group) => `<div class="card" style="padding:var(--space-3)${group.enabled === false ? ";opacity:.55" : ""}" data-group-card="${esc(group.id)}">
-        <div class="row" style="justify-content:space-between;align-items:flex-start;gap:var(--space-3);flex-wrap:wrap">
-          <div style="min-width:0">
-            <div class="row" style="gap:var(--space-2);flex-wrap:wrap;align-items:center">
-              <span class="field-row__text">${esc(group.name)}</span>
+      <div class="glist">${state.groups.map((group) => {
+        const off = group.enabled === false;
+        // ★ UI-2 C1：两列不换行 —— 左列内容（min-width:0，可截断），右列操作固定
+        //   最小宽度。所有卡片的开关 / 按钮落在同一个 x 位置。
+        return `<div class="gcard${off ? " is-off" : ""}" data-group-card="${esc(group.id)}">
+          <div class="gcard__main">
+            <div class="gcard__title">
+              ${off ? '<span class="gcard__dot" title="已禁用：聊天接口不可调用"></span>' : ""}
+              <span class="gcard__name">${esc(group.name)}</span>
+              <button class="gcard__copy btn btn--sm btn--ghost" type="button" data-copy-group="${esc(group.name)}" title="复制分组名" aria-label="复制分组名 ${esc(group.name)}">${icon("copy", 13)}</button>
               <span class="tag">${esc(group.strategy === "round_robin" ? "轮询" : group.strategy === "weighted" ? "权重随机" : "粘性")}</span>
               <span class="tag">${group.members.length} 个成员</span>
-              ${group.enabled === false ? `<span class="badge">已禁用</span>` : ""}
+              ${off ? `<span class="badge is-quiet">已禁用</span>` : ""}
             </div>
-            <div class="row" style="gap:var(--space-1);flex-wrap:wrap;margin-top:var(--space-1)">
-              ${group.members.map((m, index) => `<span class="tag">#${index + 1} ${esc(channelLabelOf(m.provider, options))} / ${esc(m.model)} ×${memberWeight(m)}</span>`).join("")}
+            <div class="gcard__members">
+              ${group.members.map((m, index) => memberTagHtml(m, index, options)).join("")}
             </div>
           </div>
-          <div class="row" style="gap:var(--space-2);flex:0 0 auto;align-items:center">
-            <label class="switch" title="优先消耗快到期的积分；关闭后只按策略与权重选择">
-              <input type="checkbox" data-group-expiry-priority="${esc(group.id)}" ${group.expiryPriority === false ? "" : "checked"}>
-              <span class="switch__track"></span>
-            </label><span class="tiny muted">到期优先</span>
-            <label class="switch" title="${group.enabled === false ? "已禁用：聊天接口不可调用" : "已启用"}">
-              <input type="checkbox" data-group-toggle="${esc(group.id)}" ${group.enabled === false ? "" : "checked"}>
-              <span class="switch__track"></span>
+          <div class="gcard__side">
+            <label class="gcard__switch" title="优先消耗快到期的积分；关闭后只按策略与权重选择">
+              <span class="gcard__switch-k">到期优先</span>
+              <span class="switch">
+                <input type="checkbox" data-group-expiry-priority="${esc(group.id)}" ${group.expiryPriority === false ? "" : "checked"} aria-label="到期优先">
+                <span class="switch__track"></span>
+              </span>
             </label>
-            <button class="btn btn--sm btn--ghost" type="button" data-group-test="${esc(group.id)}">${icon("activity", 13)} 测试</button>
-            <button class="btn btn--sm btn--ghost" type="button" data-group-edit="${esc(group.id)}">编辑</button>
-            <button class="btn btn--sm btn--danger" type="button" data-group-delete="${esc(group.id)}">删除</button>
+            <label class="gcard__switch" title="${off ? "已禁用：聊天接口不可调用" : "已启用"}">
+              <span class="gcard__switch-k">启用</span>
+              <span class="switch">
+                <input type="checkbox" data-group-toggle="${esc(group.id)}" ${off ? "" : "checked"} aria-label="启用分组">
+                <span class="switch__track"></span>
+              </span>
+            </label>
+            <span class="gcard__btns">
+              <button class="btn btn--sm btn--ghost" type="button" data-group-test="${esc(group.id)}">${icon("activity", 13)} 测试</button>
+              <button class="btn btn--sm btn--ghost" type="button" data-group-edit="${esc(group.id)}">编辑</button>
+              <button class="btn btn--sm btn--danger" type="button" data-group-delete="${esc(group.id)}">删除</button>
+            </span>
           </div>
-        </div>
-      </div>`).join("")}</div>
+        </div>`;
+      }).join("")}</div>
     </div>
   </section>`;
 }
@@ -280,10 +426,10 @@ function view() {
   </header>
 
   <div class="strip">
-    ${cell("分组", String(state.groups.length), "手动汇聚", "is-primary")}
-    ${cell("启用", String(state.groups.filter((g) => g.enabled !== false).length), `已禁用 ${state.groups.filter((g) => g.enabled === false).length}`, "strip__value--secondary")}
-    ${cell("成员", String(state.groups.reduce((n, g) => n + (g.members?.length || 0), 0)), "跨渠道条目", "strip__value--secondary")}
-    ${cell("可选来源", String(options.length), "有可用账号的渠道", "strip__value--secondary")}
+    ${cell("分组", String(state.groups.length), "个手动创建的分组", "is-primary")}
+    ${cell("启用", String(state.groups.filter((g) => g.enabled !== false).length), `已禁用 ${state.groups.filter((g) => g.enabled === false).length} 个`, "strip__value--secondary")}
+    ${cell("成员", String(state.groups.reduce((n, g) => n + (g.members?.length || 0), 0)), "条成员记录", "strip__value--secondary")}
+    ${cell("可选来源", String(options.length), "个有账号的渠道", "strip__value--secondary")}
   </div>
 
   ${groupForm()}
@@ -293,6 +439,18 @@ function view() {
 
 function paint() {
   if (container) container.innerHTML = view();
+}
+
+/** 把焦点放进新建表单的名称输入框（UI-2 C6）。框不存在时什么都不做（收起态）。 */
+function focusNameInput() {
+  const el = container?.querySelector("#group-name");
+  if (!el) return;
+  try {
+    el.focus({ preventScroll: true });
+    el.scrollIntoView({ block: "center", behavior: "smooth" });
+  } catch {
+    el.focus();
+  }
 }
 
 // ════════════════════════════════════════════════════════════
@@ -374,6 +532,8 @@ async function saveGroup() {
     state.groupDraft = { id: null, name: "", strategy: "sticky", members: [] };
     state.groupProvider = "";
     state.groupModel = "";
+    // 新建成功后收起表单（保存的落点回到列表）；一个分组都没有时才保持展开
+    state.formOpen = false;
     await load();
     paint();
   } catch (err) {
@@ -386,15 +546,21 @@ async function saveGroup() {
   }
 }
 
+/**
+ * 测试结果的一行（UI-2 C8）。
+ *
+ * 语义色：成功绿 / 失败红（原来的 pill 只是中性灰）；耗时走 `.num`（tabular-nums，
+ * 一列数字上下对齐才看得出谁慢）；模型 id 才用等宽。
+ */
 function testResultRow(result) {
   const tone = result.ok ? "pill-healthy" : "pill-unreachable";
   return `<tr>
-    <td>#${Number(result.order) + 1}</td>
-    <td><span class="mono tiny">${esc(result.provider)}/${esc(result.model)}</span></td>
-    <td>×${esc(result.weight ?? 1)}</td>
+    <td><span class="num">#${Number(result.order) + 1}</span></td>
+    <td><span class="test-row__model">${esc(result.provider)} / <span class="mono">${esc(result.model)}</span></span></td>
+    <td class="num">×${esc(result.weight ?? 1)}</td>
     <td class="mono tiny">${result.accountId ? esc(String(result.accountId).slice(0, 12)) : (result.label ? "" : "—")}${result.label ? `<div class="muted">${esc(result.label)}</div>` : ""}</td>
-    <td><span class="pill ${tone}">${esc(result.status)}</span></td>
-    <td class="mono tiny">${result.latencyMs != null ? `${esc(result.latencyMs)} ms` : "—"}</td>
+    <td><span class="pill ${tone}"><span class="test-row__dot" aria-hidden="true"></span>${esc(result.status)}</span></td>
+    <td class="num tiny">${result.latencyMs != null ? `${esc(result.latencyMs)} ms` : "—"}</td>
     <td class="tiny" style="max-width:220px;word-break:break-word">${esc(result.error || "")}</td>
   </tr>`;
 }
@@ -552,6 +718,9 @@ export async function render(target) {
   container = target;
   state.loading = true;
   state.error = null;
+  // ★ UI-2 C6：每次进页都从收起态开始（老用户 19 个分组，不需要先滚过一个空表单）
+  state.formOpen = false;
+  state.groupDraft = { id: null, name: "", strategy: "sticky", members: [] };
   // 每次 render 重置拖拽绑定标记（bindAbort 已清掉旧监听）
   dragBound = false;
   paint();
@@ -563,16 +732,37 @@ export async function render(target) {
   target.addEventListener("click", async (e) => {
     const el = e.target.closest(
       "[data-act], [data-group-new], [data-group-edit], [data-group-delete], [data-group-test], " +
-      "[data-group-add-member], [data-group-remove-member], [data-member-up], [data-member-down], [data-group-save]"
+      "[data-group-add-member], [data-group-remove-member], [data-member-up], [data-member-down], [data-group-save], " +
+      "[data-group-form-close], [data-copy-group]"
     );
     if (!el) return;
 
     if (el.dataset.act === "reload") { await load(); paint(); return; }
     if (el.dataset.groupNew !== undefined) {
+      // 同一个 data-group-new 有两个入口：页头「新建分组」与编辑态的「取消编辑」。
+      // 取消编辑时表单本来就该收起，所以按「刚才是不是在编辑」决定 formOpen。
+      const wasEditing = Boolean(state.groupDraft.id);
       state.groupDraft = { id: null, name: "", strategy: "sticky", members: [] };
       state.groupProvider = "";
       state.groupModel = "";
+      // ★ UI-2 C6：点「新建分组」→ 展开表单并把焦点放进名称输入框
+      //   （用户不用再滚动 + 找框；这也是「新建」这个动作的自然落点）。
+      state.formOpen = !wasEditing;
       paint();
+      if (!wasEditing) focusNameInput();
+      return;
+    }
+    // ★ UI-2 C6：收起表单（只在「新建」态出现；编辑态用「取消编辑」）
+    if (el.dataset.groupFormClose !== undefined) {
+      state.formOpen = false;
+      state.groupDraft = { id: null, name: "", strategy: "sticky", members: [] };
+      paint();
+      return;
+    }
+    // ★ UI-2 C4：复制分组名（分组名就是调用时用的模型名，用户要贴到别处）
+    if (el.dataset.copyGroup !== undefined) {
+      if (await copyText(el.dataset.copyGroup)) toast.success("已复制分组名");
+      else toast.error("复制失败：浏览器拒绝了剪贴板访问");
       return;
     }
     if (el.dataset.groupEdit) {
@@ -581,6 +771,7 @@ export async function render(target) {
       state.groupDraft = { id: group.id, name: group.name, strategy: group.strategy, members: [...group.members] };
       state.groupProvider = group.members[0]?.provider || "";
       state.groupModel = group.members[0]?.model || "";
+      state.formOpen = true;
       paint();
       return;
     }

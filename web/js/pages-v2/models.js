@@ -127,18 +127,31 @@ export function sectionRefreshButton(family, inFlight = inFlightSectionRefresh) 
  *   所以数据层不变（都走 /api/groups，后端 updateHandler 是合并式的，安全），
  *   但**界面只留一个管理入口**：本页只展示「当前有哪些分组、各自几个成员」，
  *   所有写操作跳转到分组管理页。想改分组 → 去那一页。
+ *
+ * ── UI-2 B6：摘要的排版
+ *   旧版是一整段等宽字体胶囊 `group/xxx 20 成员`，20 个分组挤成四行，
+ *   每个胶囊里「group/」前缀 + 「成员」二字占了一半宽度，看不出重点。
+ *   现在：正文字体、`分组名 ×N`、最多两行（超出折叠成「展开全部（N）」）。
+ *   仍是只读 —— 折叠只是 CSS/HTML 的 <details>，不新增任何写操作。
  */
+const GROUP_PREVIEW_LIMIT = 12;
+
 function groupPanel() {
   const total = state.groups.length;
+  const chip = (group) => `<span class="gpsum__chip" title="${esc(group.members.map((m) => `${m.provider}/${m.model}`).join("\n"))}">
+      <span class="gpsum__name">${esc(group.name)}</span>
+      <span class="gpsum__count">×${group.members.length}</span>
+      ${group.enabled === false ? `<span class="gpsum__off">已禁用</span>` : ""}
+    </span>`;
+  const head = state.groups.slice(0, GROUP_PREVIEW_LIMIT);
+  const tail = state.groups.slice(GROUP_PREVIEW_LIMIT);
   const rows = total === 0
-    ? `<p class="tiny muted">还没有手动分组。到「分组管理」页把多个渠道的同一个模型汇成一个分组，对外直接用分组名调用。</p>`
-    : `<div class="row" style="gap:var(--space-2);flex-wrap:wrap">
-        ${state.groups.map((group) => `<span class="tag" title="${esc(group.members.map((m) => `${m.provider}/${m.model}`).join("\n"))}">
-          group/${esc(group.name)}
-          <span class="muted">${group.members.length} 成员</span>
-          ${group.enabled === false ? '<span class="muted">· 已禁用</span>' : ""}
-        </span>`).join("")}
-      </div>`;
+    ? `<p class="gpsum__empty">还没有手动分组。到「分组管理」页把多个渠道的同一个模型汇成一个分组，对外直接用分组名调用。</p>`
+    : `<div class="gpsum">${head.map(chip).join("")}</div>
+       ${tail.length ? `<details class="gpsum-more">
+         <summary>展开全部（<span class="num">${total}</span>）</summary>
+         <div class="gpsum">${tail.map(chip).join("")}</div>
+       </details>` : ""}`;
 
   return `<section class="card">
     <header class="card__head">
@@ -154,6 +167,137 @@ function groupPanel() {
       ${rows}
     </div>
   </section>`;
+}
+
+/**
+ * 折叠行里的模型预览（UI-2 B1）。
+ *
+ * ── 为什么要有
+ *   19 个渠道全部折叠时，首屏一个模型名都看不见 —— 用户没法从「CodeBuddy 32 个模型」
+ *   判断这一组里有没有自己要找的那个，只能逐个点开再收起。
+ *   现在折叠头后面跟最多 8 个模型名胶囊 + `+N`：一行看完每个渠道都提供什么。
+ *
+ * 取的是**当前排序下的前 8 个**（与展开后表格第一屏一致，不另排一套顺序）。
+ *
+ * ★ 宽度不够时由 `trimPreviews` 从尾部**隐藏**胶囊（并把数补进 +N），
+ *   而不是把胶囊里的文字截成省略号 —— 「文字截断 0」是布局体检的硬指标，
+ *   而按字符估算宽度会在不同字体/缩放下失准。
+ *
+ * @param {object[]} models 已排序的模型数组
+ * @param {number} [limit=8]
+ * @returns {{shown: string[], more: number}} shown 为模型显示名
+ */
+export function modelPreview(models, limit = 8) {
+  const list = Array.isArray(models) ? models : [];
+  const shown = list.slice(0, Math.max(0, limit)).map((m) => String(m?.name || m?.id || ""));
+  return { shown, more: Math.max(0, list.length - shown.length) };
+}
+
+/** 折叠头预览最多摆几颗胶囊（超出进 +N）。 */
+export const PREVIEW_LIMIT = 8;
+
+/**
+ * 「前 n 颗」里最多能完整放下几颗（UI-2 B1 的纯函数内核）。
+ *
+ * ── 为什么要有这个纯函数（审查 P1-2 的直接产物）
+ *   旧实现是在已裁剪的 DOM 上继续 `.remove()`：**不可逆、也不是幂等的**。
+ *   只要第一次量的时候宽度是错的（样式表晚到 300ms、字体未就绪），
+ *   裁掉的胶囊就再也回不来了，直到页面重绘/resize 才自愈。
+ *   现在把「放得下几颗」这一判断抽成纯函数，DOM 层每次都以**完整列表**为基准重算，
+ *   于是「先窄后宽」再跑一次会自己长回来。
+ *
+ * 从上限往下找第一个放得下的 n —— 而不是从小往上加：
+ *   判断「溢出与否」只需一次比较，且不必假设宽度随 n 单调（换行/字体边界会让它不单调）。
+ *
+ * @param {number} limit               最多几颗（= 已渲染的胶囊数）
+ * @param {number} available           可用宽度（px）
+ * @param {(n:number)=>number} widthOf 显示前 n 颗时这一行的实际占宽（px）
+ * @returns {number} 0..limit
+ */
+export function fitPreview(limit, available, widthOf) {
+  const max = Math.max(0, Math.floor(Number(limit) || 0));
+  if (!(Number(available) > 0)) return 0;
+  for (let n = max; n >= 0; n -= 1) {
+    if (Number(widthOf(n)) <= Number(available)) return n;
+  }
+  return 0;
+}
+
+/**
+ * 把一颗预览的胶囊数量收敛到当前宽度能放下的值（幂等）。
+ *
+ * ── 与旧实现的三点不同（全是审查 P1-2 指出的）
+ *   ① 用 `hidden` 而不是 `.remove()`：完整列表一直留在 DOM 里，
+ *      宽度变大时可以原样长回来 —— 这就是「幂等」。
+ *   ② 每次都**先全部显示**再量：测量基准永远是完整列表，不是在已裁剪的结果上继续删。
+ *   ③ 宽度由调用方传进来（`measureAll`），便于单测注入「先窄后宽」的宽度序列。
+ *
+ * @param {HTMLElement} pv  `.mdl-preview` 元素
+ * @returns {{shown:number, more:number}} 本次收敛后的结果
+ */
+export function applyPreviewTrim(pv) {
+  if (!pv) return { shown: 0, more: 0 };
+  const chips = [...pv.querySelectorAll(".mdl-preview__chip")];
+  const moreEl = pv.querySelector(".mdl-preview__more");
+  if (!chips.length) return { shown: 0, more: 0 };
+  const total = Number(pv.dataset.total || 0) || chips.length;
+  const limit = Math.min(chips.length, PREVIEW_LIMIT);
+
+  /** 把前 n 颗设为可见、其余隐藏，并同步 +N 文案；返回此刻的实际占宽。 */
+  const showN = (n) => {
+    chips.forEach((chip, i) => {
+      // 第 limit 颗之后本来就不渲染，这里统一按完整列表处理
+      chip.hidden = i >= n;
+    });
+    if (moreEl) {
+      const more = Math.max(0, total - n);
+      moreEl.textContent = `+${more}`;
+      moreEl.hidden = more <= 0;
+    }
+    return pv.scrollWidth;
+  };
+
+  // 基准测量：先全部显示（`+N` 的宽度会随 n 变，所以每个 n 都重新量）
+  chips.forEach((chip) => { chip.hidden = false; });
+  const available = pv.clientWidth;
+  const shown = fitPreview(limit, available, showN);
+  // 落到最终状态（showN 的副作用即 DOM 状态）
+  showN(shown);
+  return { shown, more: Math.max(0, total - shown) };
+}
+
+/** 对一棵树里所有折叠头预览各跑一次（幂等，可反复调用）。 */
+function trimPreviews(root = container) {
+  if (!root || typeof root.querySelectorAll !== "function") return;
+  for (const pv of root.querySelectorAll(".mdl-preview")) applyPreviewTrim(pv);
+}
+
+/**
+ * 当前是否存在「会缩小结果集」的筛选条件（UI-2 B2）。
+ *
+ * 三件事都算：搜索词、标签多选、渠道子标签。任一存在 → 有匹配模型的分区
+ * 一律按展开渲染（但不改 `state.collapsedProviders`，条件清空后用户原来的
+ * 折叠状态自然恢复）。
+ */
+export function hasActiveFilter(s = state) {
+  return String(s.query || "").trim().length > 0
+    || (Array.isArray(s.activeTags) && s.activeTags.length > 0)
+    || (s.activeChannel && s.activeChannel !== "all");
+}
+
+/**
+ * 某分区此刻是否渲染为折叠。
+ *
+ * @param {string} pid          分区（family）id
+ * @param {string[]|null} raw   state.collapsedProviders
+ * @param {boolean} filterActive 是否有筛选条件
+ */
+export function sectionCollapsed(pid, raw, filterActive) {
+  // ★ 有筛选条件时**不动 state**，只在渲染时按展开算 —— 这样「全部折叠」按钮
+  //   之后仍然照旧工作，条件清空后回到用户自己设置的折叠状态。
+  if (filterActive) return false;
+  if (Array.isArray(raw)) return raw.includes(pid);
+  return true;   // null = 全部折叠
 }
 
 function view() {
@@ -209,22 +353,28 @@ function view() {
     const count = scopeModels.filter((m) => def.match(m)).length;
     if (count === 0 && !activeTags.includes(def.key)) return "";
     const on = activeTags.includes(def.key);
-    return `<button class="chip${on ? " is-on" : ""}" type="button" data-model-tag="${esc(def.key)}" aria-pressed="${on ? "true" : "false"}" title="${on ? "取消「" : "按「"}${esc(def.label)}${on ? "」筛选" : "」筛选"}">${esc(def.label)}<span class="tiny muted">${count}</span></button>`;
+    // ★ UI-2 B4：计数用正文字色（不再 12px 灰字），选中态带勾 —— 让这一行
+    //   一眼看上去就是「能点的筛选器」，而不是一排静止的说明标签。
+    return `<button class="chip tagfilter${on ? " is-on" : ""}" type="button" data-model-tag="${esc(def.key)}" aria-pressed="${on ? "true" : "false"}" title="${on ? "取消「" : "按「"}${esc(def.label)}${on ? "」筛选" : "」筛选"}">
+      ${on ? `<span class="tagfilter__check" aria-hidden="true">${icon("check", 12)}</span>` : ""}
+      <span>${esc(def.label)}</span>
+      <span class="tagfilter__count">${count}</span>
+    </button>`;
   }).join("");
   const activeTagLabels = activeTags.map((key) => {
     const def = TAG_DEFS.find((d) => d.key === key);
     return def ? def.label : key;
   });
-  const tagBarHtml = `<div class="row" style="gap:var(--space-2);flex-wrap:wrap;align-items:center;padding:var(--space-2) 0">
-      <span class="tiny muted" style="display:inline-flex;align-items:center;gap:var(--space-1)">${icon("filter", 13)} 标签筛选</span>
+  const tagBarHtml = `<div class="tagbar">
+      <span class="tagbar__label">${icon("filter", 13)} 标签</span>
       ${tagChips}
       ${activeTags.length
-        ? `<span class="tiny" role="status">
-             <span class="muted">已筛</span>
-             ${activeTagLabels.map((label) => `<span class="tag tag-active-filter">${esc(label)}</span>`).join("")}
-             <button class="btn btn--sm btn--ghost" type="button" data-model-tag-clear>${icon("x", 12)} 清除（${activeTags.length}）</button>
+        ? `<span class="tagbar__status" role="status">
+             已选 <span class="num">${activeTags.length}</span> 项
+             <span class="tagbar__picked">${activeTagLabels.map((label) => esc(label)).join(" · ")}</span>
+             <button class="btn btn--sm btn--ghost" type="button" data-model-tag-clear>${icon("x", 12)} 清除</button>
            </span>`
-        : `<span class="tiny muted">未筛选 · 点上方标签可多选（同时满足）</span>`}
+        : `<span class="tagbar__hint">可多选，同时满足</span>`}
     </div>`;
 
   const sortOptions = [
@@ -233,7 +383,7 @@ function view() {
     ["rate-desc", "倍率：高 → 低"],
     ["name", "名称 A→Z"],
   ];
-  const sortHtml = `<label class="row" style="gap:var(--space-1)">${icon("sort", 13)}<select class="select" id="model-sort" title="每个渠道内部各自排序">${sortOptions
+  const sortHtml = `<label class="sortfield" title="每个渠道内部各自排序">${icon("sort", 13)}<select class="select" id="model-sort">${sortOptions
     .map(([value, label]) => `<option value="${value}" ${state.sortBy === value ? "selected" : ""}>${esc(label)}</option>`)
     .join("")}</select></label>`;
 
@@ -241,25 +391,25 @@ function view() {
     // data.total / data.byProvider 可能缺失（后端在空结果时省略字段），
     // 原写法会让 tab 计数渲染成字符串 "undefined"（实测「全部undefined」）。
     const count = t.id === "all" ? (data.total ?? 0) : (data.byProvider?.[t.id] ?? 0);
-    return `<button class="chip${state.activeProvider === t.id ? " is-on" : ""}" type="button" data-model-tab="${esc(t.id)}">${esc(t.label)}<span class="tiny muted">${count}</span></button>`;
+    // ★ UI-2 D：计数改走 .chip__count（sans + tabular-nums + min-width 24px）——
+    //   账号页的渠道 chip 早就是这套；模型页此前用 .tiny.muted，单个数字只有 7px 宽，
+    //   布局体检每次都记「过小元素」，而且它正是这个筛选入口上唯一的信息。
+    return `<button class="chip${state.activeProvider === t.id ? " is-on" : ""}" type="button" data-model-tab="${esc(t.id)}">${esc(t.label)}<span class="chip__count">${count}</span></button>`;
   }).join("");
 
   const channelTabHtml = activeFamily && (activeFamily.channels || []).length > 1
     ? [
-        `<button class="chip${activeChannel === "all" ? " is-on" : ""}" type="button" data-model-channel="all">全部<span class="tiny muted">${activeFamily.models.length}</span></button>`,
+        `<button class="chip${activeChannel === "all" ? " is-on" : ""}" type="button" data-model-channel="all">全部<span class="chip__count">${activeFamily.models.length}</span></button>`,
         ...activeFamily.channels.map((channel) => {
           const count = activeFamily.models.filter((m) => (m.channels || []).some((c) => c.provider === channel.provider)).length;
-          return `<button class="chip${activeChannel === channel.provider ? " is-on" : ""}" type="button" data-model-channel="${esc(channel.provider)}">${esc(channel.label)}<span class="tiny muted">${count}</span></button>`;
+          return `<button class="chip${activeChannel === channel.provider ? " is-on" : ""}" type="button" data-model-channel="${esc(channel.provider)}">${esc(channel.label)}<span class="chip__count">${count}</span></button>`;
         }),
       ].join("")
     : "";
 
   const collapsedRaw = state.collapsedProviders;
-  const toggleableIds = visible.filter((p) => p.models.length > 0).map((p) => p.id);
-  const isCollapsed = (pid) => {
-    if (Array.isArray(collapsedRaw)) return collapsedRaw.includes(pid);
-    return true;   // null = 全部折叠
-  };
+  const filterActive = hasActiveFilter(state);
+  const isCollapsed = (pid) => sectionCollapsed(pid, collapsedRaw, filterActive);
 
   const sections = visible
     .filter((p) => p.models.length > 0)
@@ -269,20 +419,21 @@ function view() {
       const collapsedNow = isCollapsed(p.id);
       const rows = p.models.map((m) => {
         const rate = hasRate(m) ? `${Number(m.rateMultiplier)}x` : "—";
-        const tags = modelTagKeys(m)
+        const tagDefs = modelTagKeys(m)
           .map((k) => TAG_DEFS.find((d) => d.key === k))
-          .filter(Boolean)
-          .slice(0, 3)
-          .map((d) => `<span class="tag">${esc(d.label)}</span>`)
-          .join("");
+          .filter(Boolean);
+        // ★ UI-2 B7：标签最多 2 个 + `+N`（3 个胶囊会把标签列挤成两行）
+        const shownTags = tagDefs.slice(0, 2);
+        const tags = shownTags.map((d) => `<span class="tag">${esc(d.label)}</span>`).join("")
+          + (tagDefs.length > shownTags.length ? `<span class="tag tag-more" title="${esc(tagDefs.slice(2).map((d) => d.label).join("、"))}">+${tagDefs.length - shownTags.length}</span>` : "");
         const channels = (m.channels || []).map((c) => esc(c.label || c.provider)).join(" / ");
-        return `<tr>
+        return `<tr class="mdl-row">
           <td>
-            <div class="field-row__text" title="${esc(m.name || m.id)}" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(m.name || m.id)}</div>
-            <div class="tiny muted mono" title="${esc(m.fullId)}" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(m.fullId)}</div>
+            <div class="mdl-title" title="${esc(m.name || m.id)}">${esc(m.name || m.id)}</div>
+            <div class="mdl-id" title="${esc(m.fullId)}">${esc(m.fullId)}</div>
           </td>
-          <td class="col-num"><span class="num mono">${esc(rate)}</span></td>
-          <td style="white-space:nowrap">${tags || `<span class="tiny muted">—</span>`}</td>
+          <td class="col-num mdl-rate"><span class="num">${esc(rate)}</span></td>
+          <td class="mdl-tags">${tags || `<span class="mdl-none">—</span>`}</td>
           <td class="mdl-ch">${(() => {
             // ★ 已知问题 ③：单渠道行 logo + 名称；多渠道行保持纯文本
             //   （一行塞两个 logo 会把 266px 的列挤爆，且那时渠道是并列关系，
@@ -304,25 +455,40 @@ function view() {
         </tr>`;
       }).join("");
 
+      // ★ UI-2 B1：折叠行后面跟最多 8 个模型名胶囊 + `+N`（取当前排序前 8 个）。
+      //   胶囊在一行内；放不下时由 paint() 的 trimPreviews 从尾部整颗移除并把数
+      //   补进 +N（不在胶囊内部截文字 —— 文字截断是布局体检的硬指标）。
+      const preview = collapsedNow ? modelPreview(p.models, 8) : null;
+      const previewHtml = preview && preview.shown.length
+        ? `<span class="mdl-preview" data-total="${p.models.length}" aria-hidden="true">${preview.shown.map((name) => `<span class="mdl-preview__chip" title="${esc(name)}">${esc(name)}</span>`).join("")}<span class="mdl-preview__more"${preview.more > 0 ? "" : " hidden"}>+${preview.more}</span></span>`
+        : "";
+
       return `<section class="card" data-model-section="${esc(p.id)}">
         <header class="card__head">
-          <button class="disclosure" type="button" data-fold-provider="${esc(p.id)}" aria-expanded="${collapsedNow ? "false" : "true"}">
-            <span class="disclosure__caret" aria-hidden="true">${collapsedNow ? "▸" : "▾"}</span>
-            ${/* ★ 已知问题 ②：图标 20×20（channelLogo 的 size 参数传 20）。
-                   盒 = size+14 = 34px，会撑高折叠头 → CSS 用 --logo-size:30px 压回 30px。
-                   详见 app.css「组件 25/26」注释块。
-                   ★ 2026-11-20：第三参数传 p.icon —— 自定义渠道的用户上传图标
-                   （后端 models-service 的 modelsPayloadWithCustom 传下来，
-                   内置渠道恒为 undefined → 走原有内置图片/几何图形路径）。 */ ""}
-            ${channelLogo(p.id, 20, p.icon || null)}
-            <span class="disclosure__title">${esc(meta.label)}</span>
-            <span class="badge">${p.models.length} 个模型</span>
-            <span class="tiny muted">${collapsedNow ? "展开" : "收起"}</span>
-          </button>
+          <div class="mdl-head">
+            <button class="disclosure" type="button" data-fold-provider="${esc(p.id)}" aria-expanded="${collapsedNow ? "false" : "true"}">
+              ${/* ★ UI-2 D：折叠箭头换成 icon 系统的 chevron（与额度页分组头同一语言）。
+                     旧写法是裸字符 ▸/▾：12px 宽、和字体不一致、布局体检每次都记「过小元素」，
+                     而且它和行尾的 .acc-chevron 说的是同一件事却长得不一样。
+                     统一用 chevronRight + CSS 的 rotate(90deg)（.disclosure[aria-expanded=true]）——
+                     收起时朝右、展开时朝下，与旧字符的语义一致。 */ ""}
+              <span class="disclosure__caret" aria-hidden="true">${icon("chevronRight", 16)}</span>
+              ${/* ★ 已知问题 ②：图标 20×20（channelLogo 的 size 参数传 20）。
+                     盒 = size+14 = 34px，会撑高折叠头 → CSS 用 --logo-size:30px 压回 30px。
+                     详见 app.css「组件 25/26」注释块。
+                     ★ 2026-11-20：第三参数传 p.icon —— 自定义渠道的用户上传图标
+                     （后端 models-service 的 modelsPayloadWithCustom 传下来，
+                     内置渠道恒为 undefined → 走原有内置图片/几何图形路径）。 */ ""}
+              ${channelLogo(p.id, 20, p.icon || null)}
+              <span class="disclosure__title">${esc(meta.label)}</span>
+              <span class="badge">${p.models.length} 个模型</span>
+            </button>
+            ${previewHtml}
+          </div>
           <div class="card__actions">${sectionRefreshButton(p)}</div>
         </header>
         ${collapsedNow ? "" : `<div class="card__body--table"><div class="dt-wrap" style="border:0;border-radius:0">
-          <table class="dt">
+          <table class="dt mdl-tbl">
             <thead><tr><th>模型</th><th class="col-num">倍率</th><th>标签</th><th>渠道</th><th class="col-num"></th></tr></thead>
             <tbody>${rows}</tbody>
           </table>
@@ -377,25 +543,26 @@ function view() {
 
   <div class="strip">
     ${cell("模型", String(totalVisible), coverageText || "—", "is-primary")}
-    ${cell("渠道", String(visible.filter((p) => p.models.length > 0).length), "按 provider 分组", "strip__value--secondary")}
+    ${cell("渠道", String(visible.filter((p) => p.models.length > 0).length), "个渠道有模型", "strip__value--secondary")}
     ${cell("免费", String(freeN), "倍率 0", "strip__value--secondary")}
+    ${/* ★ UI-2 B5：去掉了「已筛选」格（信息在标签行里重复），「高价」为 0 时用中性色 */ ""}
     ${cell("高价", String(priceyN), "倍率 ≥10", priceyN ? "strip__value--secondary is-warn" : "strip__value--secondary")}
     ${cell("Anthropic", String(anthropicN), "可用 /v1/messages", "strip__value--secondary")}
-    ${cell("已筛选", String(activeTags.length || 0), activeTags.length ? activeTags.map((k) => TAG_DEFS.find((d) => d.key === k)?.label || k).join(" + ") : "无标签条件", "strip__value--secondary")}
     ${cell("倍率覆盖", `${coverage.total ? Math.round((coverage.known / coverage.total) * 100) : 0}%`, `${coverage.known}/${coverage.total}`, "strip__value--secondary")}
   </div>
 
-  <div class="row" style="gap:var(--space-2);flex-wrap:wrap;align-items:center">
-    <div class="row" role="tablist" style="gap:var(--space-1);flex-wrap:wrap">${tabHtml}</div>
-    <span class="bar-spacer"></span>
-  </div>
+  <div class="row" role="tablist" style="gap:var(--space-1);flex-wrap:wrap">${tabHtml}</div>
 
-  <div class="row" style="gap:var(--space-2);flex-wrap:wrap;align-items:center">
-    <div class="search-box">${icon("search", 14)}<input class="input" type="search" id="model-search" placeholder="搜索模型 id 或名称…" value="${esc(state.query)}" autocomplete="off" aria-label="搜索模型 id 或名称"></div>
+  ${/* ★ UI-2 B3：工具栏收成一行 —— 搜索框（≤420px）+ 排序（内容宽）+ 标签筛选。
+         旧版搜索框 flex:1 横跨整行、排序图标贴着搜索框右边缘、标签行另起一段，
+         三件筛选工具被拆成三行。窄屏（<1100px）时这一行自动换行。 */ ""}
+  <div class="mdl-toolbar">
+    <div class="search-box mdl-toolbar__search">${icon("search", 14)}<input class="input" type="search" id="model-search" placeholder="搜索模型 id 或名称…" value="${esc(state.query)}" autocomplete="off" aria-label="搜索模型 id 或名称"></div>
     ${sortHtml}
+    <span class="mdl-toolbar__divider" aria-hidden="true"></span>
+    ${tagBarHtml}
   </div>
 
-  ${tagBarHtml}
   ${channelTabHtml ? `<div class="row" role="tablist" style="gap:var(--space-1);flex-wrap:wrap">${channelTabHtml}</div>` : ""}
 
   ${groupPanel()}
@@ -410,6 +577,58 @@ function view() {
 </div>`;
 }
 
+/**
+ * 挂在每个折叠头上的尺寸观察器（UI-2 B1 / 审查 P1-2）。
+ *
+ * ── 修的是什么（审查可确定性复现）
+ *   旧实现只在 paint() 之后量一次，resize 是唯一的重算触发点。
+ *   当样式表 / 字体晚到（本机复现：`/assets/app.css` 延迟 300ms），
+ *   paint 时页面还没有最终布局 → 按错误宽度裁完就再也不动了：
+ *   CSS 生效后实测 `scrollWidth 2136 vs clientWidth 621`、8 颗胶囊全被挤爆，
+ *   一直留到下一次重绘/resize。
+ *
+ * ── 怎么修
+ *   ① `ResizeObserver` 盯每个 `.mdl-preview` 的宽度：只要宽度变了就重算。
+ *      （`applyPreviewTrim` 是幂等的，多触发几次没有代价。）
+ *   ② 首帧之后补两枪：`document.fonts.ready`（字体度量变了宽度就变）
+ *      与一次 `requestAnimationFrame` 的双帧（样式表刚应用、布局还没稳的那一帧）。
+ *   ③ `destroy()` 里 disconnect —— 与页面生命周期同一条规矩（见 check-page-lifecycle）。
+ *
+ * 观察器拿不到（老浏览器 / 测试环境没有该 API）时就退化成「paint 时量一次 + resize 再量」，
+ * 不会因为缺 API 而整页报错。
+ */
+let previewObserver = null;
+
+function ensurePreviewObserver() {
+  if (typeof ResizeObserver !== "function") return;
+  if (!previewObserver) {
+    previewObserver = new ResizeObserver((entries) => {
+      // 只重算尺寸真的变了的那些（entry.target 就是 .mdl-preview 本身）
+      for (const entry of entries) {
+        if (entry.target?.isConnected) applyPreviewTrim(entry.target);
+      }
+    });
+  }
+}
+
+/** 重新把观察器绑到当前 DOM 的每个折叠头预览上（paint 之后调用）。 */
+function observePreviews() {
+  if (!previewObserver || !container) return;
+  previewObserver.disconnect();
+  for (const pv of container.querySelectorAll(".mdl-preview")) previewObserver.observe(pv);
+}
+
+/** 首帧之后的补救重算：字体就绪 + 样式应用后的下一帧（两次，覆盖「样式晚到」）。 */
+function settlePreviews() {
+  const run = () => { if (container) trimPreviews(); };
+  if (typeof document !== "undefined" && document.fonts?.ready?.then) {
+    document.fonts.ready.then(run).catch(() => {});
+  }
+  if (typeof requestAnimationFrame === "function") {
+    requestAnimationFrame(() => { run(); requestAnimationFrame(run); });
+  }
+}
+
 function paint() {
   if (!container) return;
   // ★ 搜索框焦点保持（旧实现 renderView 的核心逻辑）：
@@ -418,6 +637,11 @@ function paint() {
   const searchWasFocused = active && active.id === "model-search";
   const caret = searchWasFocused ? active.selectionStart : 0;
   container.innerHTML = view();
+  // 预览胶囊按真实宽度回收（见 applyPreviewTrim 的注释：不靠字符数估算）
+  ensurePreviewObserver();
+  trimPreviews();
+  observePreviews();
+  settlePreviews();
   if (searchWasFocused) {
     const next = container.querySelector("#model-search");
     if (next) {
@@ -666,11 +890,19 @@ export async function render(target) {
     paint();
   }, sig);
 
+  // 窗口变窄后预览胶囊要重新回收（否则 1440 下放得下的 8 个在 1280 下会溢出）
+  // 窗口变窄后预览胶囊要重新回收（ResizeObserver 已经覆盖折叠头本身的变化，
+  // 这一条兜住「观察器不可用」的环境，以及容器宽度变化但折叠头宽度没变的情形）
+  window.addEventListener("resize", () => trimPreviews(), sig);
+
   await load();
   paint();
 }
 
 export function destroy() {
   if (bindAbort) { bindAbort.abort(); bindAbort = null; }
+  // ★ 页面卸载时必须断开尺寸观察器（与 check-page-lifecycle 的规矩一致：
+  //   跨页累积的监听/观察器是同一个 BUG 家族）。
+  previewObserver?.disconnect();
   container = null;
 }

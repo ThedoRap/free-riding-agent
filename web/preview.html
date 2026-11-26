@@ -117,7 +117,6 @@
   /* accounts 步骤 1 需要的补充样式（正式版会进 app.css） */
   .acc-name { font-size: var(--font-sm); font-weight: var(--weight-medium); color: var(--color-ink-1); }
   .acc-sub { font-size: var(--font-xs); color: var(--color-ink-3); line-height: 1.3; }
-  .acc-fam { color: var(--color-ink-2); white-space: nowrap; }
   /* 额度条：宽度 56px，与百分比数字并排 */
   .meter-row { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-2); }
   .meter { width: 56px; height: 6px; border-radius: var(--radius-pill); background: var(--color-bg-soft); overflow: hidden; }
@@ -606,7 +605,6 @@
                   <thead>
                     <tr>
                       <th>账号</th>
-                      <th>渠道</th>
                       <th>状态</th>
                       <th class="col-num">额度</th>
                       <th class="col-num"></th>
@@ -618,7 +616,6 @@
         <div class="acc-name">主账号</div>
         <div class="acc-sub"><span>Ollama</span> · <span class="num">sk-…1000</span></div>
       </td>
-      <td class="acc-fam">Ollama</td>
       <td><span class="badge badge--warning">即将过期</span></td>
       <td class="col-num">
         <div class="meter-row"><div class="meter"><div class="meter-fill" style="width:60%"></div></div><span class="num">60%</span></div>
@@ -630,7 +627,6 @@
         <div class="acc-name">备用 1</div>
         <div class="acc-sub"><span>OpenCode</span> · <span class="num">sk-…1001</span></div>
       </td>
-      <td class="acc-fam">OpenCode</td>
       <td><span class="badge ">待确认</span></td>
       <td class="col-num">
         <div class="meter-row"><div class="meter"><div class="meter-fill is-warn" style="width:78%"></div></div><span class="num">78%</span></div>
@@ -642,7 +638,6 @@
         <div class="acc-name">备用 2</div>
         <div class="acc-sub"><span>Ollama</span> · <span class="num">sk-…1002</span></div>
       </td>
-      <td class="acc-fam">Ollama</td>
       <td><span class="badge badge--danger">凭据失效</span></td>
       <td class="col-num">
         <div class="meter-row"><div class="meter"><div class="meter-fill is-warn" style="width:78%"></div></div><span class="num">78%</span></div>
@@ -654,7 +649,6 @@
         <div class="acc-name">小号 A</div>
         <div class="acc-sub"><span>OpenCode</span> · <span class="num">sk-…1003</span></div>
       </td>
-      <td class="acc-fam">OpenCode</td>
       <td><span class="badge badge--warning">即将过期</span></td>
       <td class="col-num">
         <div class="meter-row"><div class="meter"><div class="meter-fill" style="width:28%"></div></div><span class="num">28%</span></div>
@@ -666,7 +660,6 @@
         <div class="acc-name">小号 B</div>
         <div class="acc-sub"><span>Ollama</span> · <span class="num">sk-…1004</span></div>
       </td>
-      <td class="acc-fam">Ollama</td>
       <td><span class="badge badge--success">正常</span></td>
       <td class="col-num">
         <div class="meter-row"><div class="meter"><div class="meter-fill" style="width:28%"></div></div><span class="num">28%</span></div>
@@ -678,7 +671,6 @@
         <div class="acc-name">免费额度 1</div>
         <div class="acc-sub"><span>OpenCode</span> · <span class="num">sk-…1005</span></div>
       </td>
-      <td class="acc-fam">OpenCode</td>
       <td><span class="badge badge--success">正常</span></td>
       <td class="col-num">
         <span class="muted">—</span>
@@ -690,7 +682,6 @@
         <div class="acc-name">免费额度 2</div>
         <div class="acc-sub"><span>Ollama</span> · <span class="num">sk-…1006</span></div>
       </td>
-      <td class="acc-fam">Ollama</td>
       <td><span class="badge badge--danger">凭据失效</span></td>
       <td class="col-num">
         <div class="meter-row"><div class="meter"><div class="meter-fill is-warn" style="width:78%"></div></div><span class="num">78%</span></div>
@@ -702,7 +693,6 @@
         <div class="acc-name">测试号</div>
         <div class="acc-sub"><span>OpenCode</span> · <span class="num">sk-…1007</span></div>
       </td>
-      <td class="acc-fam">OpenCode</td>
       <td><span class="badge badge--success">正常</span></td>
       <td class="col-num">
         <div class="meter-row"><div class="meter"><div class="meter-fill" style="width:28%"></div></div><span class="num">28%</span></div>
@@ -714,7 +704,6 @@
         <div class="acc-name">国际版</div>
         <div class="acc-sub"><span>Ollama</span> · <span class="num">sk-…1008</span></div>
       </td>
-      <td class="acc-fam">Ollama</td>
       <td><span class="badge badge--success">正常</span></td>
       <td class="col-num">
         <span class="muted">—</span>
@@ -726,7 +715,6 @@
         <div class="acc-name">国内版</div>
         <div class="acc-sub"><span>OpenCode</span> · <span class="num">sk-…1009</span></div>
       </td>
-      <td class="acc-fam">OpenCode</td>
       <td><span class="badge ">待确认</span></td>
       <td class="col-num">
         <div class="meter-row"><div class="meter"><div class="meter-fill is-bad" style="width:91%"></div></div><span class="num">91%</span></div>
@@ -738,7 +726,6 @@
         <div class="acc-name">团队共用</div>
         <div class="acc-sub"><span>Ollama</span> · <span class="num">sk-…1010</span></div>
       </td>
-      <td class="acc-fam">Ollama</td>
       <td><span class="badge badge--success">正常</span></td>
       <td class="col-num">
         <div class="meter-row"><div class="meter"><div class="meter-fill" style="width:28%"></div></div><span class="num">28%</span></div>
@@ -750,7 +737,6 @@
         <div class="acc-name">临时验证</div>
         <div class="acc-sub"><span>OpenCode</span> · <span class="num">sk-…1011</span></div>
       </td>
-      <td class="acc-fam">OpenCode</td>
       <td><span class="badge ">待确认</span></td>
       <td class="col-num">
         <div class="meter-row"><div class="meter"><div class="meter-fill" style="width:12%"></div></div><span class="num">12%</span></div>
@@ -762,7 +748,6 @@
         <div class="acc-name">主账号 13</div>
         <div class="acc-sub"><span>Ollama</span> · <span class="num">sk-…1012</span></div>
       </td>
-      <td class="acc-fam">Ollama</td>
       <td><span class="badge badge--danger">凭据失效</span></td>
       <td class="col-num">
         <span class="muted">—</span>
@@ -774,7 +759,6 @@
         <div class="acc-name">备用 1 14</div>
         <div class="acc-sub"><span>OpenCode</span> · <span class="num">sk-…1013</span></div>
       </td>
-      <td class="acc-fam">OpenCode</td>
       <td><span class="badge badge--danger">凭据失效</span></td>
       <td class="col-num">
         <div class="meter-row"><div class="meter"><div class="meter-fill" style="width:12%"></div></div><span class="num">12%</span></div>
@@ -786,7 +770,6 @@
         <div class="acc-name">备用 2 15</div>
         <div class="acc-sub"><span>Ollama</span> · <span class="num">sk-…1014</span></div>
       </td>
-      <td class="acc-fam">Ollama</td>
       <td><span class="badge badge--success">正常</span></td>
       <td class="col-num">
         <div class="meter-row"><div class="meter"><div class="meter-fill is-warn" style="width:78%"></div></div><span class="num">78%</span></div>
@@ -798,7 +781,6 @@
         <div class="acc-name">小号 A 16</div>
         <div class="acc-sub"><span>OpenCode</span> · <span class="num">sk-…1015</span></div>
       </td>
-      <td class="acc-fam">OpenCode</td>
       <td><span class="badge badge--success">正常</span></td>
       <td class="col-num">
         <div class="meter-row"><div class="meter"><div class="meter-fill" style="width:28%"></div></div><span class="num">28%</span></div>
@@ -810,7 +792,6 @@
         <div class="acc-name">小号 B 17</div>
         <div class="acc-sub"><span>Ollama</span> · <span class="num">sk-…1016</span></div>
       </td>
-      <td class="acc-fam">Ollama</td>
       <td><span class="badge badge--warning">即将过期</span></td>
       <td class="col-num">
         <div class="meter-row"><div class="meter"><div class="meter-fill is-bad" style="width:91%"></div></div><span class="num">91%</span></div>
@@ -822,7 +803,6 @@
         <div class="acc-name">免费额度 1 18</div>
         <div class="acc-sub"><span>OpenCode</span> · <span class="num">sk-…1017</span></div>
       </td>
-      <td class="acc-fam">OpenCode</td>
       <td><span class="badge badge--success">正常</span></td>
       <td class="col-num">
         <div class="meter-row"><div class="meter"><div class="meter-fill" style="width:60%"></div></div><span class="num">60%</span></div>
@@ -834,7 +814,6 @@
         <div class="acc-name">免费额度 2 19</div>
         <div class="acc-sub"><span>Ollama</span> · <span class="num">sk-…1018</span></div>
       </td>
-      <td class="acc-fam">Ollama</td>
       <td><span class="badge badge--success">正常</span></td>
       <td class="col-num">
         <div class="meter-row"><div class="meter"><div class="meter-fill is-warn" style="width:78%"></div></div><span class="num">78%</span></div>
@@ -846,7 +825,6 @@
         <div class="acc-name">测试号 20</div>
         <div class="acc-sub"><span>OpenCode</span> · <span class="num">sk-…1019</span></div>
       </td>
-      <td class="acc-fam">OpenCode</td>
       <td><span class="badge badge--warning">即将过期</span></td>
       <td class="col-num">
         <div class="meter-row"><div class="meter"><div class="meter-fill is-warn" style="width:78%"></div></div><span class="num">78%</span></div>
@@ -858,7 +836,6 @@
         <div class="acc-name">国际版 21</div>
         <div class="acc-sub"><span>Ollama</span> · <span class="num">sk-…1020</span></div>
       </td>
-      <td class="acc-fam">Ollama</td>
       <td><span class="badge badge--danger">凭据失效</span></td>
       <td class="col-num">
         <div class="meter-row"><div class="meter"><div class="meter-fill is-bad" style="width:91%"></div></div><span class="num">91%</span></div>
@@ -870,7 +847,6 @@
         <div class="acc-name">国内版 22</div>
         <div class="acc-sub"><span>OpenCode</span> · <span class="num">sk-…1021</span></div>
       </td>
-      <td class="acc-fam">OpenCode</td>
       <td><span class="badge badge--danger">凭据失效</span></td>
       <td class="col-num">
         <div class="meter-row"><div class="meter"><div class="meter-fill" style="width:28%"></div></div><span class="num">28%</span></div>
@@ -882,7 +858,6 @@
         <div class="acc-name">团队共用 23</div>
         <div class="acc-sub"><span>Ollama</span> · <span class="num">sk-…1022</span></div>
       </td>
-      <td class="acc-fam">Ollama</td>
       <td><span class="badge ">待确认</span></td>
       <td class="col-num">
         <div class="meter-row"><div class="meter"><div class="meter-fill" style="width:45%"></div></div><span class="num">45%</span></div>
@@ -894,7 +869,6 @@
         <div class="acc-name">临时验证 24</div>
         <div class="acc-sub"><span>OpenCode</span> · <span class="num">sk-…1023</span></div>
       </td>
-      <td class="acc-fam">OpenCode</td>
       <td><span class="badge ">待确认</span></td>
       <td class="col-num">
         <div class="meter-row"><div class="meter"><div class="meter-fill" style="width:12%"></div></div><span class="num">12%</span></div>
@@ -906,7 +880,6 @@
         <div class="acc-name">主账号 25</div>
         <div class="acc-sub"><span>Ollama</span> · <span class="num">sk-…1024</span></div>
       </td>
-      <td class="acc-fam">Ollama</td>
       <td><span class="badge ">待确认</span></td>
       <td class="col-num">
         <div class="meter-row"><div class="meter"><div class="meter-fill" style="width:45%"></div></div><span class="num">45%</span></div>
@@ -918,7 +891,6 @@
         <div class="acc-name">备用 1 26</div>
         <div class="acc-sub"><span>OpenCode</span> · <span class="num">sk-…1025</span></div>
       </td>
-      <td class="acc-fam">OpenCode</td>
       <td><span class="badge badge--success">正常</span></td>
       <td class="col-num">
         <div class="meter-row"><div class="meter"><div class="meter-fill" style="width:60%"></div></div><span class="num">60%</span></div>
@@ -930,7 +902,6 @@
         <div class="acc-name">备用 2 27</div>
         <div class="acc-sub"><span>Ollama</span> · <span class="num">sk-…1026</span></div>
       </td>
-      <td class="acc-fam">Ollama</td>
       <td><span class="badge badge--success">正常</span></td>
       <td class="col-num">
         <div class="meter-row"><div class="meter"><div class="meter-fill" style="width:28%"></div></div><span class="num">28%</span></div>
@@ -942,7 +913,6 @@
         <div class="acc-name">小号 A 28</div>
         <div class="acc-sub"><span>OpenCode</span> · <span class="num">sk-…1027</span></div>
       </td>
-      <td class="acc-fam">OpenCode</td>
       <td><span class="badge ">待确认</span></td>
       <td class="col-num">
         <div class="meter-row"><div class="meter"><div class="meter-fill" style="width:28%"></div></div><span class="num">28%</span></div>
@@ -954,7 +924,6 @@
         <div class="acc-name">小号 B 29</div>
         <div class="acc-sub"><span>Ollama</span> · <span class="num">sk-…1028</span></div>
       </td>
-      <td class="acc-fam">Ollama</td>
       <td><span class="badge badge--success">正常</span></td>
       <td class="col-num">
         <div class="meter-row"><div class="meter"><div class="meter-fill is-warn" style="width:78%"></div></div><span class="num">78%</span></div>
@@ -966,7 +935,6 @@
         <div class="acc-name">免费额度 1 30</div>
         <div class="acc-sub"><span>OpenCode</span> · <span class="num">sk-…1029</span></div>
       </td>
-      <td class="acc-fam">OpenCode</td>
       <td><span class="badge badge--danger">凭据失效</span></td>
       <td class="col-num">
         <div class="meter-row"><div class="meter"><div class="meter-fill is-warn" style="width:78%"></div></div><span class="num">78%</span></div>
@@ -978,7 +946,6 @@
         <div class="acc-name">免费额度 2 31</div>
         <div class="acc-sub"><span>Ollama</span> · <span class="num">sk-…1030</span></div>
       </td>
-      <td class="acc-fam">Ollama</td>
       <td><span class="badge badge--danger">凭据失效</span></td>
       <td class="col-num">
         <div class="meter-row"><div class="meter"><div class="meter-fill is-warn" style="width:78%"></div></div><span class="num">78%</span></div>
@@ -990,7 +957,6 @@
         <div class="acc-name">测试号 32</div>
         <div class="acc-sub"><span>OpenCode</span> · <span class="num">sk-…1031</span></div>
       </td>
-      <td class="acc-fam">OpenCode</td>
       <td><span class="badge badge--warning">即将过期</span></td>
       <td class="col-num">
         <div class="meter-row"><div class="meter"><div class="meter-fill" style="width:12%"></div></div><span class="num">12%</span></div>
@@ -1002,7 +968,6 @@
         <div class="acc-name">国际版 33</div>
         <div class="acc-sub"><span>Ollama</span> · <span class="num">sk-…1032</span></div>
       </td>
-      <td class="acc-fam">Ollama</td>
       <td><span class="badge badge--success">正常</span></td>
       <td class="col-num">
         <div class="meter-row"><div class="meter"><div class="meter-fill" style="width:12%"></div></div><span class="num">12%</span></div>
@@ -1014,7 +979,6 @@
         <div class="acc-name">国内版 34</div>
         <div class="acc-sub"><span>OpenCode</span> · <span class="num">sk-…1033</span></div>
       </td>
-      <td class="acc-fam">OpenCode</td>
       <td><span class="badge ">待确认</span></td>
       <td class="col-num">
         <span class="muted">—</span>
@@ -1026,7 +990,6 @@
         <div class="acc-name">团队共用 35</div>
         <div class="acc-sub"><span>Ollama</span> · <span class="num">sk-…1034</span></div>
       </td>
-      <td class="acc-fam">Ollama</td>
       <td><span class="badge badge--success">正常</span></td>
       <td class="col-num">
         <div class="meter-row"><div class="meter"><div class="meter-fill is-bad" style="width:91%"></div></div><span class="num">91%</span></div>
@@ -1038,7 +1001,6 @@
         <div class="acc-name">临时验证 36</div>
         <div class="acc-sub"><span>OpenCode</span> · <span class="num">sk-…1035</span></div>
       </td>
-      <td class="acc-fam">OpenCode</td>
       <td><span class="badge badge--success">正常</span></td>
       <td class="col-num">
         <div class="meter-row"><div class="meter"><div class="meter-fill" style="width:45%"></div></div><span class="num">45%</span></div>
@@ -1050,7 +1012,6 @@
         <div class="acc-name">主账号 37</div>
         <div class="acc-sub"><span>Ollama</span> · <span class="num">sk-…1036</span></div>
       </td>
-      <td class="acc-fam">Ollama</td>
       <td><span class="badge badge--success">正常</span></td>
       <td class="col-num">
         <div class="meter-row"><div class="meter"><div class="meter-fill" style="width:12%"></div></div><span class="num">12%</span></div>
@@ -1062,7 +1023,6 @@
         <div class="acc-name">备用 1 38</div>
         <div class="acc-sub"><span>OpenCode</span> · <span class="num">sk-…1037</span></div>
       </td>
-      <td class="acc-fam">OpenCode</td>
       <td><span class="badge badge--success">正常</span></td>
       <td class="col-num">
         <div class="meter-row"><div class="meter"><div class="meter-fill" style="width:45%"></div></div><span class="num">45%</span></div>
@@ -1074,7 +1034,6 @@
         <div class="acc-name">备用 2 39</div>
         <div class="acc-sub"><span>Ollama</span> · <span class="num">sk-…1038</span></div>
       </td>
-      <td class="acc-fam">Ollama</td>
       <td><span class="badge badge--warning">即将过期</span></td>
       <td class="col-num">
         <span class="muted">—</span>
@@ -1086,7 +1045,6 @@
         <div class="acc-name">小号 A 40</div>
         <div class="acc-sub"><span>OpenCode</span> · <span class="num">sk-…1039</span></div>
       </td>
-      <td class="acc-fam">OpenCode</td>
       <td><span class="badge badge--success">正常</span></td>
       <td class="col-num">
         <div class="meter-row"><div class="meter"><div class="meter-fill" style="width:45%"></div></div><span class="num">45%</span></div>
@@ -1098,7 +1056,6 @@
         <div class="acc-name">小号 B 41</div>
         <div class="acc-sub"><span>Ollama</span> · <span class="num">sk-…1040</span></div>
       </td>
-      <td class="acc-fam">Ollama</td>
       <td><span class="badge badge--success">正常</span></td>
       <td class="col-num">
         <div class="meter-row"><div class="meter"><div class="meter-fill is-warn" style="width:78%"></div></div><span class="num">78%</span></div>
@@ -1110,7 +1067,6 @@
         <div class="acc-name">免费额度 1 42</div>
         <div class="acc-sub"><span>OpenCode</span> · <span class="num">sk-…1041</span></div>
       </td>
-      <td class="acc-fam">OpenCode</td>
       <td><span class="badge badge--success">正常</span></td>
       <td class="col-num">
         <div class="meter-row"><div class="meter"><div class="meter-fill" style="width:12%"></div></div><span class="num">12%</span></div>
@@ -1122,7 +1078,6 @@
         <div class="acc-name">免费额度 2 43</div>
         <div class="acc-sub"><span>Ollama</span> · <span class="num">sk-…1042</span></div>
       </td>
-      <td class="acc-fam">Ollama</td>
       <td><span class="badge badge--danger">凭据失效</span></td>
       <td class="col-num">
         <div class="meter-row"><div class="meter"><div class="meter-fill" style="width:60%"></div></div><span class="num">60%</span></div>
@@ -1134,7 +1089,6 @@
         <div class="acc-name">测试号 44</div>
         <div class="acc-sub"><span>OpenCode</span> · <span class="num">sk-…1043</span></div>
       </td>
-      <td class="acc-fam">OpenCode</td>
       <td><span class="badge badge--danger">凭据失效</span></td>
       <td class="col-num">
         <div class="meter-row"><div class="meter"><div class="meter-fill" style="width:28%"></div></div><span class="num">28%</span></div>
@@ -1146,7 +1100,6 @@
         <div class="acc-name">国际版 45</div>
         <div class="acc-sub"><span>Ollama</span> · <span class="num">sk-…1044</span></div>
       </td>
-      <td class="acc-fam">Ollama</td>
       <td><span class="badge badge--danger">凭据失效</span></td>
       <td class="col-num">
         <div class="meter-row"><div class="meter"><div class="meter-fill" style="width:60%"></div></div><span class="num">60%</span></div>
@@ -1158,7 +1111,6 @@
         <div class="acc-name">国内版 46</div>
         <div class="acc-sub"><span>OpenCode</span> · <span class="num">sk-…1045</span></div>
       </td>
-      <td class="acc-fam">OpenCode</td>
       <td><span class="badge badge--danger">凭据失效</span></td>
       <td class="col-num">
         <div class="meter-row"><div class="meter"><div class="meter-fill is-warn" style="width:78%"></div></div><span class="num">78%</span></div>
@@ -1170,7 +1122,6 @@
         <div class="acc-name">团队共用 47</div>
         <div class="acc-sub"><span>Ollama</span> · <span class="num">sk-…1046</span></div>
       </td>
-      <td class="acc-fam">Ollama</td>
       <td><span class="badge badge--success">正常</span></td>
       <td class="col-num">
         <div class="meter-row"><div class="meter"><div class="meter-fill" style="width:45%"></div></div><span class="num">45%</span></div>
@@ -1182,7 +1133,6 @@
         <div class="acc-name">临时验证 48</div>
         <div class="acc-sub"><span>OpenCode</span> · <span class="num">sk-…1047</span></div>
       </td>
-      <td class="acc-fam">OpenCode</td>
       <td><span class="badge badge--success">正常</span></td>
       <td class="col-num">
         <div class="meter-row"><div class="meter"><div class="meter-fill" style="width:12%"></div></div><span class="num">12%</span></div>
@@ -1194,7 +1144,6 @@
         <div class="acc-name">主账号 49</div>
         <div class="acc-sub"><span>Ollama</span> · <span class="num">sk-…1048</span></div>
       </td>
-      <td class="acc-fam">Ollama</td>
       <td><span class="badge badge--success">正常</span></td>
       <td class="col-num">
         <div class="meter-row"><div class="meter"><div class="meter-fill" style="width:60%"></div></div><span class="num">60%</span></div>
@@ -1206,7 +1155,6 @@
         <div class="acc-name">备用 1 50</div>
         <div class="acc-sub"><span>OpenCode</span> · <span class="num">sk-…1049</span></div>
       </td>
-      <td class="acc-fam">OpenCode</td>
       <td><span class="badge badge--success">正常</span></td>
       <td class="col-num">
         <span class="muted">—</span>

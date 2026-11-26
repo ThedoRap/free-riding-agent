@@ -41,7 +41,7 @@ import { toast } from "../toast.js";
 import { FAMILIES, PROVIDERS, providerMeta, CUSTOM_FAMILIES, needsLoginCard, KEYLESS_PROVIDERS } from "../data/channels.js";
 import { channelLogo } from "../channel-logos.js";
 import { groupQuotaRows } from "../quota-group.js";
-import { quotaRemainPercent, fmtCredit, emptyState, flagField, requiredMark } from "../ui.js";
+import { quotaRemainPercent, quotaRowView, fmtPercent, maskIdentifier, emptyState, flagField, requiredMark } from "../ui.js";
 import { loginStateOf } from "../accounts/login-actions.js";
 import { setLoginRelayOptions } from "../components/login-ui.js";
 import { confirmModal, openModal } from "../components/modal.js";
@@ -1504,6 +1504,15 @@ async function refreshStatuses(el) {
 // 渲染
 // ════════════════════════════════════════════════════════════
 
+/**
+ * 顶部数据带（UI-2 A6）。
+ *
+ * ── 为什么拆成两行
+ *   7 格挤在一行时（旧版 `minmax(150px,1fr)` 在 1121px 里正好排 7 列）每格只有
+ *   158px 可用、12px 的说明文字频繁被 ellipsis 截断；而「已拒绝 / 待确认」这两个
+ *   异常指标和「账号 / 启用」这类总量指标混在同一行，读的人也分不出主次。
+ *   现在按文法拆成「总量 5 格」+「异常 2 格」两行，格子数与数字口径都不变。
+ */
 function dataStrip(list) {
   const famN = new Set(list.map((a) => familyOf(a))).size;
   const enabledN = list.filter((a) => a.enabled !== false).length;
@@ -1523,14 +1532,18 @@ function dataStrip(list) {
     <div class="strip__sub" title="${esc(sub)}">${esc(sub)}</div>
   </div>`;
 
-  return `<div class="strip">
-    ${cell("账号", list.length, `覆盖 ${famN} 个渠道`, "is-primary")}
-    ${cell("启用", enabledN, `已关闭 ${list.length - enabledN}`, "strip__value--secondary")}
-    ${cell("凭据失效", badN, badN ? "需重新登录" : "全部正常", badN ? "strip__value--secondary is-bad" : "strip__value--secondary")}
-    ${cell("可刷新", refreshableN, "支持自动续期", "strip__value--secondary")}
-    ${cell("即将过期", soonExpireN, "7 天内", soonExpireN ? "strip__value--secondary is-warn" : "strip__value--secondary")}
-    ${cell("已拒绝", probeFailN, probeFailN ? "上游明确拒绝" : "无拒绝", "strip__value--secondary")}
-    ${cell("待确认", unknownN, "未探测过", unknownN ? "strip__value--secondary is-warn" : "strip__value--secondary")}
+  return `<div class="strip-stack">
+    <div class="strip">
+      ${cell("账号", list.length, `覆盖 ${famN} 个渠道`, "is-primary")}
+      ${cell("启用", enabledN, `已关闭 ${list.length - enabledN}`, "strip__value--secondary")}
+      ${cell("凭据失效", badN, badN ? "需重新登录" : "全部正常", badN ? "strip__value--secondary is-bad" : "strip__value--secondary")}
+      ${cell("可刷新", refreshableN, "支持自动续期", "strip__value--secondary")}
+      ${cell("即将过期", soonExpireN, "7 天内", soonExpireN ? "strip__value--secondary is-warn" : "strip__value--secondary")}
+    </div>
+    <div class="strip">
+      ${cell("已拒绝", probeFailN, probeFailN ? "上游明确拒绝" : "无拒绝", "strip__value--secondary")}
+      ${cell("待确认", unknownN, "未探测过", unknownN ? "strip__value--secondary is-warn" : "strip__value--secondary")}
+    </div>
   </div>`;
 }
 
@@ -1587,14 +1600,80 @@ function channelTabs(s) {
   </div>`;
 }
 
+/**
+ * 状态标签（UI-2 A3）。
+ *
+ * ── 为什么「正常」不再绿底
+ *   线上 62 行账号里 56 行都是「正常」，绿底标签在每一行重复 → 真正要看的
+ *   异常（凭据失效 4 / 需重登 / 待确认 6）被一片绿色淹没。现在：
+ *     · 正常 → 安静的中性描边标签（.badge 默认色，不加语义底色）
+ *     · 异常 → 语义色软底（danger / warning），一眼能扫出来
+ *   判定口径**完全不变**：仍然只看 `a.status`（credential_invalid / unknown / valid），
+ *   由后端 accounts-service.accountStatusFor 计算，这里不新增任何推导。
+ */
 function statusBadge(a) {
   const map = {
     credential_invalid: ["凭据失效", "badge--danger"],
     unknown: ["待确认", "badge--warning"],
-    valid: ["正常", "badge--success"],
+    valid: ["正常", ""],
   };
   const [text, cls] = map[a.status] || ["未知", ""];
-  return `<span class="badge ${cls}">${esc(text)}</span>`;
+  return `<span class="badge${cls ? ` ${cls}` : " is-quiet"}">${esc(text)}</span>`;
+}
+
+/**
+ * 额度列没有占比时的原因短句（UI-2 A5）。
+ *
+ * ── 为什么要写出来
+ *   旧实现只渲染一个「—」，原因藏在 `title` 里 —— 不悬停就不知道是「上游没有
+ *   额度接口」还是「查询失败了」。三种情况对用户意味着完全不同的下一步：
+ *     免密钥渠道   → 没有可查的额度接口（正常，不用管）
+ *     只返回余额   → 有额度数字但没有分母，算不出占比（正常）
+ *     查询失败     → 需要去看错误（异常）
+ *   所以失败一律用警告色，并把完整错误放进 title。
+ *
+ * @returns {{text: string, cls: string, title: string}}
+ */
+export function quotaCellReason(q) {
+  if (!q) return { text: "", cls: "", title: "" };
+  if (q.error) return { text: "查询失败", cls: "is-warn", title: String(q.error) };
+  if (q.noteOnly) return { text: "无额度接口", cls: "", title: q.note || "免密钥渠道：上游不提供额度接口，可用性以实际调用为准" };
+  return { text: "仅返回余额", cls: "", title: "该渠道上游只返回当前余额，没有总额度，无法计算占比" };
+}
+
+/**
+ * 渠道分组头（UI-2 A1，只在「全部账号」视图出现）。
+ *
+ * 右侧异常摘要**只在大于 0 时出现**：一屏 24 行同渠道账号，
+ * 每行都写「0 个异常」等于噪音。
+ *
+ * @param {string} family  渠道 id
+ * @param {object[]} rows  本组在本页的账号（已排序 + 已分页）
+ */
+function familyGroupRow(family, rows) {
+  const label = familyLabel(family);
+  const needRelogin = rows.filter((a) => a.status === "credential_invalid").length;
+  const soonExpire = rows.filter((a) => {
+    if (!a.expiresAt) return false;
+    const ms = new Date(a.expiresAt).getTime() - Date.now();
+    return ms > 0 && ms < 7 * 24 * 3600 * 1000;
+  }).length;
+  const disabled = rows.filter((a) => a.enabled === false).length;
+  const bits = [];
+  if (needRelogin) bits.push(`<span class="acc-group__flag is-bad">需重登 <span class="num">${needRelogin}</span></span>`);
+  if (soonExpire) bits.push(`<span class="acc-group__flag is-warn">即将过期 <span class="num">${soonExpire}</span></span>`);
+  if (disabled) bits.push(`<span class="acc-group__flag">已关闭 <span class="num">${disabled}</span></span>`);
+  return `<tr class="acc-group-row" data-acc-group="${esc(family)}">
+    <td colspan="4">
+      <div class="acc-group">
+        ${channelLogo(family, 16)}
+        <span class="acc-group__name">${esc(label)}</span>
+        <span class="acc-group__count">${rows.length} 个账号</span>
+        <span class="bar-spacer"></span>
+        ${bits.join("")}
+      </div>
+    </td>
+  </tr>`;
 }
 
 function detailControls(a, s) {
@@ -1683,6 +1762,23 @@ function detailActions(a, s) {
   return `<div class="acc-detail__actions">${acts.join("")}</div>`;
 }
 
+/**
+ * 一条额度明细（UI-2 E3）：**与额度页同一份口径实现**。
+ *
+ * 抽成模块级函数是为了让它可以被单测直接调用（验收要求「每个新函数至少一次变异」）。
+ * 口径全部来自 `ui.js::quotaRowView`：
+ *   · pct === null（纯余额 / 占比未知）→ 不画条，只给数值
+ *   · 有分母 → 条长 = 剩余比例，阈值 ≤10 危险 / ≤30 警告
+ */
+export function usageRowHtml(name, v) {
+  const view = quotaRowView({ name, q: v });
+  const tone = view.tone === "danger" ? "is-bad" : view.tone === "warn" ? "is-warn" : "";
+  const track = view.bar
+    ? `<div class="meter" style="width:100px"><div class="meter-fill${tone ? ` ${tone}` : ""}" style="width:${view.pct}%"></div></div><span class="num tiny">${esc(fmtPercent(view.pct))}</span>`
+    : `<span class="num tiny">${esc(view.value)}</span>`;
+  return `<div class="quota-row"><span class="quota-row__k">${esc(view.label)}</span>${track}</div>`;
+}
+
 function usageHtml(q, s) {
   if (!q) return `<div class="tiny muted">尚未查询用量</div>`;
   if (q.error) return `<div class="tiny" style="color:var(--color-danger)">用量读取失败：${esc(q.error)}</div>`;
@@ -1697,18 +1793,20 @@ function usageHtml(q, s) {
     .map(([name, v]) => ({ name, q: v }));
   const { singles, batches } = groupQuotaRows(rows);
 
-  // 单行进度条：口径与额度页 creditBar 一致（条长 = 剩余比例）。
-  // 余额型行（有 balance、used 恒 0）没有分母，不画条 —— 否则恒满格。
-  const bar = (name, v) => {
-    const total = Number(v.total) || 0;
-    const used = Math.max(0, Number(v.used) || 0);
-    const balanceOnly = v.balance != null && !v.percent && !used;
-    if (balanceOnly || (v.percent && v.used == null)) {
-      return `<div class="quota-row"><span class="quota-row__k">${esc(name)}</span><span class="num tiny">余额 ${esc(fmtCredit(v.balance ?? total))}</span></div>`;
-    }
-    const pct = v.percent ? Math.max(0, 100 - used) : (total > 0 ? Math.round((total - used) / total * 100) : 0);
-    return `<div class="quota-row"><span class="quota-row__k">${esc(name)}</span><div class="meter" style="width:100px"><div class="meter-fill${pct <= 10 ? " is-bad" : pct <= 30 ? " is-warn" : ""}" style="width:${pct}%"></div></div><span class="num tiny">${pct}%</span></div>`;
-  };
+  /**
+   * 单行额度：**与额度页同一份口径实现**（UI-2 E3）。
+   *
+   * ── 修的是什么
+   *   这里此前自己算「余额型 / 占比未知 / 有分母」三态（旧 creditBar 的等价重写），
+   *   而额度页走 `quotaRowView`。两份算法都「看起来对」，但线上实测的差异是：
+   *   只报余额的行（CatPaw / AutoClaw / Accio）在这里仍会画一条满格条 ——
+   *   用户看到的正是「进度条好像永远都是百分百」。
+   *   现在统一取 `quotaRowView` 的 { value, pct, tone, bar }：
+   *     · pct === null（纯余额 / 占比未知）→ **不画条**，只给数值
+   *     · 有分母 → 条长 = 剩余比例，阈值 ≤10 危险 / ≤30 警告（与额度页一致）
+   *   行序列（排序 + 折叠）仍由下面的 remainRatio / sortedSingles 决定，未改动。
+   */
+  const bar = (name, v) => usageRowHtml(name, v);
 
   // ── 单条排序：**还有额度的排前面，已用尽的沉底** ──────────────────
   // ★ 用户报「全是百分之 0 的积分」（2026-11-16，第三个同类问题）：
@@ -1795,9 +1893,12 @@ function accountRow(a, s) {
   const pct = usagePercent(a, s);
   const q = quotaForAccount(a, s);
 
-  // ★ 2026-11-18：已关闭的账号行加 is-disabled（整行降透明度 + 名称前置灰点），
-  //   否则「关掉的账号」和「正常账号」长得一样，只能靠展开详情看开关状态。
+  // ★ 2026-11-18：已关闭的账号行名称前置灰点。
+  // ★ 2026-11-26（UI-2 A4）：不再整行降透明度 —— 旧版 `tr.is-disabled > td {
+  //   opacity:.55 }` 连账号名和状态一起变淡，关掉的账号反而更读不清。
+  //   现在只靠「灰点 + 中性『已关闭』标签」表达，内容保持原对比度。
   const disabled = a.enabled === false;
+  const reason = pct === null ? quotaCellReason(q) : null;
   const mainRow = `<tr class="is-clickable${open ? " is-active" : ""}${disabled ? " is-disabled" : ""}" data-account-row="${esc(a.id)}" data-account-toggle="${esc(a.id)}" aria-expanded="${open}">
     <td>
       ${/* ★ 2026-11-20：账号列加渠道 logo（用户报「只看名字区分太难了」）。
@@ -1808,19 +1909,21 @@ function accountRow(a, s) {
       <div class="acc-cell">
         ${channelLogo(fam, 18)}
         <div class="acc-cell__text">
-          <div class="acc-name" title="${esc(a.label || "未命名账号")}">${disabled ? '<span class="acc-off-dot" title="已关闭：不参与选号"></span>' : ""}${esc(a.label) || "未命名账号"}</div>
-          <div class="acc-sub" title="${esc([meta?.label || a.providerLabel || a.provider, a.accessTokenTail].filter(Boolean).join(" · "))}">${esc(meta?.label || a.providerLabel || a.provider)}${a.accessTokenTail ? ` · <span class="num">${esc(a.accessTokenTail)}</span>` : ""}</div>
+          ${/* ★ 2026-11-26（UI-2 A2）：主标题脱敏，完整值留在 title；
+                 展开后的详情里显示完整值（见下面的 acc-detail__meta）。
+                 手机号 / 十六进制 ID / 邮箱前缀此前直接当主标题印在表上。 */ ""}
+          <div class="acc-name" title="${esc(a.label || "未命名账号")}">${disabled ? '<span class="acc-off-dot" title="已关闭：不参与选号"></span>' : ""}${esc(maskIdentifier(a.label, { empty: "未命名账号" }))}</div>
+          <div class="acc-sub" title="${esc([meta?.label || a.providerLabel || a.provider, a.accessTokenTail].filter(Boolean).join(" · "))}">${esc(meta?.label || a.providerLabel || a.provider)}${a.accessTokenTail ? ` · <span class="num mono">${esc(a.accessTokenTail)}</span>` : ""}</div>
         </div>
       </div>
     </td>
-    <td class="acc-fam">${esc(familyLabel(fam))}</td>
-    <td>${statusBadge(a)}</td>
+    <td>${statusBadge(a)}${disabled ? `<span class="badge is-quiet acc-off-tag">已关闭</span>` : ""}</td>
     <td class="col-num">
       ${pct === null
-        ? `<span class="muted" title="${q?.noteOnly
-          ? "免密钥渠道：上游不提供额度接口，可用性以实际调用为准"
-          : "该渠道上游只返回当前余额，没有总额度，无法计算占比"}">—</span>`
-        : `<div class="meter-row" title="剩余 ${pct}%（与额度页同一口径）"><div class="meter"><div class="meter-fill${pct <= 10 ? " is-bad" : pct <= 30 ? " is-warn" : ""}" style="width:${pct}%"></div></div><span class="num">${pct}%</span></div>`}
+        ? (reason.text
+          ? `<span class="acc-reason${reason.cls ? ` ${reason.cls}` : ""}" title="${esc(reason.title)}">${esc(reason.text)}</span>`
+          : `<span class="muted">—</span>`)
+        : `<div class="meter-row" title="剩余 ${pct}%（与额度页同一口径）"><div class="meter"><div class="meter-fill${pct <= 10 ? " is-bad" : pct <= 30 ? " is-warn" : ""}" style="width:${pct}%"></div></div><span class="num">${fmtPercent(pct)}</span></div>`}
     </td>
     <td class="col-num acc-chevron" aria-hidden="true">${icon(open ? "chevronDown" : "chevronRight", 14)}</td>
   </tr>`;
@@ -1828,15 +1931,17 @@ function accountRow(a, s) {
   if (!open) return mainRow;
 
   const metaBits = [
+    // ★ UI-2 A2：详情里给完整账号名（管理视图要核对 / 复制），主列表才脱敏。
+    `<span class="acc-detail__full" title="完整账号名">${esc(a.label || "未命名账号")}</span>`,
     a.accessTokenTail ? `<span class="tag">${esc(a.accessTokenTail)}</span>` : "",
     a.expiresAt ? `<span class="tiny muted">到期 ${esc(String(a.expiresAt).slice(0, 10))}</span>` : `<span class="tiny muted">无到期时间</span>`,
     q?.plan ? `<span class="tiny muted">套餐 ${esc(q.plan)}</span>` : "",
     a.refreshable ? "" : `<span class="tag">不可续期</span>`,
-    a.lastRefreshError ? `<span class="tiny" style="color:var(--color-danger)">续期失败：${esc(a.lastRefreshError.message)}</span>` : "",
+    a.lastRefreshError ? `<span class="tiny is-bad">续期失败：${esc(a.lastRefreshError.message)}</span>` : "",
   ].filter(Boolean).join(" ");
 
   return `${mainRow}
-  <tr><td colspan="5" style="padding:0">
+  <tr><td colspan="4" style="padding:0">
     <div class="acc-detail">
       <div class="acc-detail__meta">${metaBits}</div>
       <div class="acc-detail__usage">${usageHtml(q, s)}</div>
@@ -1981,6 +2086,41 @@ function visibleAccounts(s) {
   ));
 }
 
+/**
+ * 一页账号行 → 表格行 HTML（UI-2 A1：全部视图里按渠道插分组头）。
+ *
+ * ── 分组头为什么按「本页上一行」判断
+ *   分页后同一渠道的账号可能横跨两页：第 1 页末尾是 CodeBuddy、第 2 页开头还是
+ *   CodeBuddy。若只在「全量列表里第一次出现」插头，第 2 页就完全没有组头，用户
+ *   翻页后失去上下文。所以判据是「本页上一行的 family 与当前行不同（或本页第一行）」，
+ *   组头的计数 / 异常摘要仍按**当前筛选范围内的整组**算（不是只算本页那几行）。
+ *
+ * @param {object[]} pageList 当前页的行（已排序）
+ * @param {object[]} scoped   当前筛选范围内的全部行（供组头计数）
+ * @param {boolean} isAll     是否「全部账号」视图（只有这里才插组头）
+ * @param {object} [s]        页面状态（默认模块 state；显式传入便于单测）
+ */
+export function accountTableRows(pageList, scoped, isAll, s = state) {
+  if (pageList.length === 0) return "";
+  const byFamily = new Map();
+  if (isAll) {
+    for (const a of scoped) {
+      const fam = familyOf(a);
+      if (!byFamily.has(fam)) byFamily.set(fam, []);
+      byFamily.get(fam).push(a);
+    }
+  }
+  const out = [];
+  let prevFamily = null;
+  for (const a of pageList) {
+    const fam = familyOf(a);
+    if (isAll && fam !== prevFamily) out.push(familyGroupRow(fam, byFamily.get(fam) || [a]));
+    prevFamily = fam;
+    out.push(accountRow(a, s));
+  }
+  return out.join("");
+}
+
 function view() {
   if (state.loading && state.accounts.length === 0) {
     return `<div class="page">
@@ -2031,15 +2171,15 @@ function view() {
       <div class="dt-wrap" style="border:0;border-radius:0">
         <table class="dt acc-dt">
           <thead><tr>
-            <th>账号</th><th>渠道</th><th>状态</th>
+            <th>账号</th><th>状态</th>
             <th class="col-num">额度${state.quotasError
               ? `<span class="tiny" style="color:var(--color-warning);font-weight:normal" title="${esc(state.quotasError)}">（刷新失败，显示的是${quotaStaleText()}）</span>`
               : ""}</th>
             <th class="col-num"></th>
           </tr></thead>
           <tbody>${pageList.length === 0
-            ? `<tr><td colspan="5" style="padding:var(--space-6) var(--space-3)">${accountsEmptyState(state)}</td></tr>`
-            : pageList.map((a) => accountRow(a, state)).join("")}</tbody>
+            ? `<tr><td colspan="4" style="padding:var(--space-6) var(--space-3)">${accountsEmptyState(state)}</td></tr>`
+            : accountTableRows(pageList, list, isAll)}</tbody>
         </table>
       </div>
     </div>
