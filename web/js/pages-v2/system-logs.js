@@ -153,6 +153,18 @@ function formatLogTime(ts) {
   return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
 }
 
+/**
+ * 一行日志：时间 / 来源 / 级别 / 正文。
+ *
+ * ★ UI-3b I2：旧模板只有三列（时间 / 来源 / 正文），级别只体现在正文颜色上；
+ *   用户在 2000 行里找不到「这一行是什么级别」。现在拆成**四列对齐**：
+ *   时间 8ch、来源 12ch、级别 5ch、正文自动换行。级别用颜色区分（沿用原有
+ *   配色语义：warn 黄、error 红、其余中性），同时保留 `lv-*` class 与
+ *   `data-level` 钩子（updateTermCounters 按它统计 warn / error 数量）。
+ *
+ * ★ 行为红线（不变）：本函数只负责「一行长什么样」。批量 flush、4000 行裁剪、
+ *   全历史窗口重绘、暂停队列、向上翻取消跟随 —— 一概没动（见文件头注释）。
+ */
 function termLineHtml(entry) {
   const level = String(entry.level || "info");
   const time = formatLogTime(entry.ts);
@@ -162,6 +174,7 @@ function termLineHtml(entry) {
   return `<div class="term-line lv-${esc(level)}" data-level="${esc(level)}" data-source="${esc(source)}">`
     + `<span class="term-time" title="${esc(String(entry.ts || ""))}">${esc(time)}</span>`
     + `<span class="term-source" title="${esc(source)}">${esc(source)}</span>`
+    + `<span class="term-level" title="级别 ${esc(level)}">${esc(level)}</span>`
     + `<span class="term-msg">${esc(entry.message || "")}</span>`
     + `</div>`;
 }
@@ -326,8 +339,8 @@ function systemShell() {
   // 数据带的计数由 pushTermEntry / updateTermCounters 在运行时更新，初始值均为 0
   const cell = (label, sub, attr) => `<div class="strip__cell">
     <div class="strip__label">${esc(label)}</div>
-    <div class="strip__value" ${attr}>0</div>
-    <div class="strip__sub">${esc(sub)}</div>
+    <div class="strip__value strip__value--secondary num" ${attr}>0</div>
+    <div class="strip__sub" title="${esc(sub)}">${esc(sub)}</div>
   </div>`;
 
   return `<div class="page">
@@ -338,6 +351,7 @@ function systemShell() {
     </div>
   </header>
 
+  ${/* ★ UI-3b I1：数据带 4 格按文法（主值 22px + 副行单行 + title）。 */ ""}
   <div class="strip">
     ${cell("总行数", "本会话累计", "data-stat-total")}
     ${cell("当前可见", "受级别筛选", "data-stat-visible")}
@@ -345,36 +359,37 @@ function systemShell() {
     ${cell("错误", "level=error", "data-stat-error")}
   </div>
 
-  <div class="row" style="gap:var(--space-2);flex-wrap:wrap;align-items:center">
-    <select class="select" id="term-level" style="width:auto;min-width:120px">
+  ${/* ★ UI-3b I1/I3：工具条一行等高对齐；行数计数推到右侧（12px）。
+         每个控件的 id / data-* 钩子保持原样（行为测试与冒烟脚本都认它们）。 */ ""}
+  <div class="term-toolbar">
+    <select class="select term-toolbar__level" id="term-level">
       <option value="all">全部级别</option>
       <option value="warn">警告 + 错误</option>
       <option value="error">仅错误</option>
     </select>
-    <label class="tiny muted" style="display:flex;align-items:center;gap:var(--space-1)">
+    <label class="term-toolbar__follow">
       <input type="checkbox" id="term-follow" checked aria-label="自动滚动到最新日志"> 自动滚动
     </label>
     <button class="btn btn--sm btn--ghost" type="button" data-term-pause>${icon("activity", 12)} <span data-term-pause-text>暂停</span></button>
     <button class="btn btn--sm btn--ghost" type="button" data-term-clear>${icon("trash", 12)} 清屏</button>
-    <span class="bar-spacer"></span>
-    <span class="tiny muted"><span class="num" data-term-count>0</span> 行可见 · 共 <span class="num" data-term-total>0</span> 行</span>
+    <span class="term-toolbar__spacer"></span>
+    <span class="term-toolbar__count num"><span data-term-count>0</span> 行可见 · 共 <span data-term-total>0</span> 行</span>
   </div>
 
   <section class="card" data-block="terminal">
     <div class="card__body">
       <div class="term">
-        <div class="row" style="gap:var(--space-2);align-items:center;padding:var(--space-2) var(--space-3);border-bottom:1px solid var(--color-line-subtle)">
-          <span class="row" style="gap:4px" aria-hidden="true">
-            <span style="width:10px;height:10px;border-radius:50%;background:var(--color-danger);display:inline-block"></span>
-            <span style="width:10px;height:10px;border-radius:50%;background:var(--color-warn,orange);display:inline-block"></span>
-            <span style="width:10px;height:10px;border-radius:50%;background:var(--color-success);display:inline-block"></span>
+        <div class="term-head">
+          <span class="term-lights" aria-hidden="true">
+            <span class="term-light term-light--red"></span>
+            <span class="term-light term-light--amber"></span>
+            <span class="term-light term-light--green"></span>
           </span>
-          <span class="tiny muted mono">freeload-gateway · system log</span>
-          <span class="tiny muted" data-term-status><span data-term-status-text>连接中</span></span>
+          <span class="term-title">freeload-gateway · system log</span>
+          <span class="term-status" data-term-status><span data-term-status-text>连接中</span></span>
         </div>
-        <div class="term-body" data-term-body role="log" aria-live="polite"
-             style="height:520px;overflow-y:auto;font-family:var(--font-mono);font-size:var(--font-xs);padding:var(--space-2) var(--space-3)">
-          <div class="term-empty tiny muted">等待日志…</div>
+        <div class="term-body" data-term-body role="log" aria-live="polite">
+          <div class="term-empty">等待日志…</div>
         </div>
       </div>
     </div>

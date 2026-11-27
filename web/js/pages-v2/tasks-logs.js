@@ -26,7 +26,9 @@ import { apiGet, errorMessage } from "../core/api.js";
 import { esc } from "../dom.js";
 import { toast } from "../toast.js";
 import { icon } from "../icons.js";
-import { statusGroup, statusTone, taskLabel, triggerLabel, matches } from "../console-utils.js";
+import { statusGroup, taskLabel, triggerLabel, matches } from "../console-utils.js";
+// ★ UI-3b H1：账号列走全站唯一脱敏实现；数字列用正文字体 + tabular-nums（基座 .num）。
+import { maskIdentifier } from "../ui.js";
 
 const PAGE_SIZES = [20, 50, 100];
 const AUTO_REFRESH_MS = 15000;
@@ -54,20 +56,40 @@ let autoTimer = null;
 // 行渲染（旧 logRow L89-104）
 // ════════════════════════════════════════════════════════════
 
+/**
+ * 状态标签的**视觉档位**（UI-3b H2）。
+ *
+ * `statusTone()` 给出的 pill 色调是「四组互不相同」，用在账号状态上是必要的；
+ * 但任务日志一屏几十行、绝大多数是 done —— 一片绿底反而把真正的失败淹掉。
+ * 所以这里只在**本页**把 tone 收敛成三档视觉：
+ *   failed  → 危险色（唯一的强信号）
+ *   skipped / other → 中性偏灰
+ *   success（done / ok / signed）→ 安静的中性标签（.badge.is-quiet）
+ * 分组口径本身仍走 console-utils 的 statusGroup（与筛选、数据带同源），不另立一套。
+ */
+function statusTag(status) {
+  const g = statusGroup(status);
+  const text = esc(status || g);
+  if (g === "failed") return `<span class="badge badge--danger">${text}</span>`;
+  if (g === "success") return `<span class="badge is-quiet" title="执行成功">${text}</span>`;
+  if (g === "skipped") return `<span class="badge is-quiet" title="已跳过">${text}</span>`;
+  return `<span class="badge is-quiet">${text}</span>`;
+}
+
 function logRow(row, schedule) {
   const g = statusGroup(row.status);
-  return `<tr data-log-row="${esc(String(row.id ?? row.ts ?? ""))}">
-    <td class="tiny muted nowrap">${esc(String(row.ts || "").slice(0, 19).replace("T", " "))}</td>
-    <td><span class="tag">${esc(triggerLabel(row.trigger))}</span></td>
-    <td>
-      <div class="tiny">${esc(taskLabel(row.task, schedule))}</div>
-      <div class="tiny muted">${esc(row.provider || "—")}</div>
+  return `<tr data-log-row="${esc(String(row.id ?? row.ts ?? ""))}" class="is-${esc(g)}">
+    <td class="tiny nowrap tlog-time num">${esc(String(row.ts || "").slice(0, 19).replace("T", " "))}</td>
+    <td><span class="tag tlog-trigger">${esc(triggerLabel(row.trigger))}</span></td>
+    <td class="tlog-task-cell">
+      <div class="tlog-task" title="${esc(taskLabel(row.task, schedule))}">${esc(taskLabel(row.task, schedule))}</div>
+      <div class="tlog-provider" title="${esc(row.provider || "")}">${esc(row.provider || "—")}</div>
     </td>
-    <td class="tiny">${esc(row.accountLabel || row.accountId || "—")}</td>
-    <td><span class="pill ${statusTone(row.status)}">${esc(row.status || "—")}</span></td>
-    <td class="col-num mono tiny">${row.points != null ? esc(String(row.points)) : "—"}</td>
-    <td class="col-num mono tiny">${row.latencyMs != null ? `${esc(String(row.latencyMs))}ms` : "—"}</td>
-    <td class="tiny" style="max-width:280px;word-break:break-word">${esc(row.message || row.error || "")}</td>
+    <td class="tlog-acct-cell" title="${esc(row.accountId || "")}"><div class="tlog-acct">${esc(maskIdentifier(row.accountLabel || row.accountId || "", { empty: "—" }))}</div></td>
+    <td>${statusTag(row.status)}</td>
+    <td class="col-num num">${row.points != null ? esc(String(row.points)) : "—"}</td>
+    <td class="col-num num">${row.latencyMs != null ? `${esc(String(row.latencyMs))}ms` : "—"}</td>
+    <td class="tlog-msg-cell" title="${esc(row.message || row.error || "")}"><div class="tlog-msg">${esc(row.message || row.error || "")}</div></td>
   </tr>`;
 }
 
@@ -125,10 +147,10 @@ function view() {
   const cell = (label, value, sub, tone = "") => `<div class="strip__cell">
     <div class="strip__label">${esc(label)}</div>
     <div class="strip__value ${tone}">${value}</div>
-    <div class="strip__sub">${esc(sub)}</div>
+    <div class="strip__sub" title="${esc(sub)}">${esc(sub)}</div>
   </div>`;
 
-  const select = (id, options, value) => `<select class="select" id="${id}" style="width:auto;min-width:110px">${options
+  const select = (id, options, value) => `<select class="select" id="${id}">${options
     .map((o) => `<option value="${esc(o.value)}" ${String(o.value) === String(value) ? "selected" : ""}>${esc(o.label)}</option>`)
     .join("")}</select>`;
 
@@ -139,11 +161,12 @@ function view() {
       <p class="page-head__desc">记录定时与手动任务的渠道、账号、状态与耗时 · 每页 ${state.pageSize} 条</p>
     </div>
     <div class="page-head__actions">
-      <span class="tiny muted">更新于 ${esc(String(state.updatedAt).slice(11, 19) || "—")}</span>
+      <span class="tlog-updated">更新于 ${esc(String(state.updatedAt).slice(11, 19) || "—")}</span>
       <button class="btn btn--md btn--ghost" type="button" data-act="reload">${icon("refresh", 13)} 刷新</button>
     </div>
   </header>
 
+  ${/* ★ UI-3b H4：数据带 5 格按文法（主值走基座格式化，副行单行 + title）。 */ ""}
   <div class="strip">
     ${cell("记录", String(allLogs.length), `最近 ${state.logs.length} 条已载入`, "is-primary")}
     ${cell("成功", String(okN), execN ? `执行成功率 ${okRate}%` : "当前筛选", "strip__value--secondary")}
@@ -152,7 +175,9 @@ function view() {
     ${cell("累计耗时", `${(totalMs / 1000).toFixed(1)}s`, timedN ? `均 ${Math.round(totalMs / timedN)}ms（按执行计）` : "—", "strip__value--secondary")}
   </div>
 
-  <div class="row" style="gap:var(--space-2);flex-wrap:wrap;align-items:center">
+  ${/* ★ UI-3b H4：四个下拉 + 自动刷新排成一条等高的筛选条（旧版靠 .row 的
+         内联 gap 拼，勾选框比下拉矮 4px、基线不齐）。 */ ""}
+  <div class="tlog-toolbar">
     ${select("console-provider", [{ value: "all", label: "全部渠道" }, ...providers.map((p) => ({ value: p, label: p }))], state.provider)}
     ${select("console-task", [{ value: "all", label: "全部任务" }, ...tasks.map((t) => ({ value: t, label: taskLabel(t, state.schedule) }))], state.task)}
     ${select("console-status", [
@@ -167,8 +192,9 @@ function view() {
       { value: "scheduled", label: "定时任务" },
       { value: "manual", label: "手动执行" },
     ], state.trigger)}
-    <label class="tiny muted" style="display:flex;align-items:center;gap:var(--space-1)">
-      <input type="checkbox" data-console-auto ${state.auto ? "checked" : ""} aria-label="自动刷新任务日志"> 自动刷新
+    <label class="auto-refresh tlog-toolbar__auto">
+      <input type="checkbox" data-console-auto ${state.auto ? "checked" : ""} aria-label="自动刷新任务日志">
+      <span>自动刷新</span>
     </label>
   </div>
 
@@ -186,8 +212,13 @@ function view() {
           <div class="empty__text">在账号页点击「任务」或等待定时任务执行后，这里会显示每个渠道的结果。</div>
         </div></div>`
       : `<div class="card__body--table">
-          <div class="dt-wrap" style="border:0;border-radius:0">
+          <div class="dt-wrap">
             <table class="dt tlog-tbl">
+              <colgroup>
+                <col class="col-time"><col class="col-trigger"><col class="col-task">
+                <col class="col-acct"><col class="col-status"><col class="col-points">
+                <col class="col-lat"><col class="col-msg">
+              </colgroup>
               <thead><tr>
                 <th>时间</th><th>触发</th><th>任务 / 渠道</th><th>账号</th><th>状态</th>
                 <th class="col-num">积分</th><th class="col-num">耗时</th><th>信息</th>
@@ -199,7 +230,7 @@ function view() {
     ${allLogs.length > state.pageSize ? `<div class="card__foot">
       <div class="row" style="gap:var(--space-2);align-items:center;flex-wrap:wrap">
         <button class="btn btn--sm btn--ghost" type="button" data-console-page="prev" ${page <= 1 ? "disabled" : ""} aria-label="上一页">上一页</button>
-        <span class="tiny muted">第 <span class="num">${page}</span> / ${pages} 页 · 共 <span class="num">${allLogs.length}</span> 条</span>
+        <span class="tiny muted tlog-pager">第 <span class="num">${page}</span> / ${pages} 页 · 共 <span class="num">${allLogs.length}</span> 条</span>
         <button class="btn btn--sm btn--ghost" type="button" data-console-page="next" ${page >= pages ? "disabled" : ""} aria-label="下一页">下一页</button>
         <select class="select" id="console-page-size" style="width:auto;margin-left:auto">
           ${PAGE_SIZES.map((n) => `<option value="${n}" ${state.pageSize === n ? "selected" : ""}>${n} 条/页</option>`).join("")}

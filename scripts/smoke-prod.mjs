@@ -117,7 +117,15 @@ const PAGES = [
     verify: async (p) => p.evaluate(() => !!document.querySelector("#view [data-group-save]")),
   },
   {
-    route: "logs", name: "调用记录", strip: 7,
+    /**
+     * ★ 2026-11-27（UI-3b F5）：strip 从 7 改为 5。
+     *   数据带按文法重排成「请求 / 成功率 / 失败 / 总 tokens / 缓存命中」5 格
+     *   （旧 7 格里「成功 190.6k · 失败 93…」被截断，7 格在 1280 下也排不开）。
+     *   口径没变：请求数仍来自 summarizeRequests.totals，只是把
+     *   「成功 / 失败」拆到副行与独立格、把「入 / 出 tokens」并进「总 tokens」。
+     *   冒烟脚本期望值跟着界面事实更新，不放宽断言。
+     */
+    route: "logs", name: "调用记录", strip: 5,
     chain: "点折叠头 → 统计详情展开（3 张饼图可见）",
     action: async (p) => p.evaluate(() => {
       const s = document.querySelector("#view [data-stats-summary]");
