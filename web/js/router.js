@@ -94,7 +94,15 @@ const STYLE_OLD = "/assets/styles.css?v=20261109-ds1";
 // ★ 本次（-20261127-3，批 K 网关密钥通道修复，未改 CSS）：
 //     · core/api.js 的取值键统一为 sessionStorage["gatewayKey"]、请求头改 Bearer
 //     · 改的是 JS，但两个入口戳必须一起走（新 JS + 旧 CSS 同属错配形态）
-const STYLE_NEW = "/assets/app.css?v=20261127-3";
+// ★ 本次（-20261127-5，UI-3b 返工：调用记录表格列宽 / 行结构与热力图标签对齐）：
+//     · 表格 10 → 9 列（中继并入模型·渠道格）、固定两行 .logs-cell 网格
+//     · 列宽按实测重算，数值格 nowrap；标识符由 logs.js::ellipsize 截断补 `…`
+//     · 热力图：月份标签跨 3 列、星期列行距按格子实测
+// ★ 上一版（-20261127-4，UI-3b 四页）：
+//     · app.css 尾部新增「组件 25：UI-3b」整块（logs-* / sch-* / bulk-* / tlog-* / term-*）
+//     · 清掉 app.css 里最后三处 < 12px 字号（.heat-weekdays / .heat-months / .logs-tbl .logs-err）
+//     · 与 index.html 的 main.js?v=20261127-4 同戳。
+const STYLE_NEW = "/assets/app.css?v=20261127-5";
 
 const ROUTES = {
   overview: {

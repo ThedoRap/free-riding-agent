@@ -834,10 +834,18 @@ export function loadingBlock(rows = 3) {
  *
  * `label` 可选：自定义渠道的 provider 是内部 id（`ch-…`），PROVIDER_META 认不出，
  * 不传 label 会显示成一串 hex。调用方若有渠道名就传进来。
+ *
+ * ★ UI-3b G2：新增可选的 `opts.full` —— 显示渠道**显示名**（`meta.label`）而不是
+ *   内部缩写（`meta.short`，如 `AC-CN`）。默认 `false`，所有既有调用点行为不变
+ *   （日志等紧凑页面仍用缩写）；任务计划页有空间，传 `{ full: true }`。
+ *   `title` 永远带缩写 / label 的对照，鼠标悬停能认出是哪个渠道。
+ *   显式传 `label` 时仍以 `label` 为准（自定义渠道名优先于元数据）。
  */
-export function providerTag(provider, label = "") {
+export function providerTag(provider, label = "", opts = {}) {
   const meta = providerMeta(provider);
-  return `<span class="tag tag-${esc(meta.tone)}">${esc(label || meta.short)}</span>`;
+  const text = label || (opts && opts.full ? meta.label : meta.short);
+  const title = `${meta.label}${meta.short && meta.short !== meta.label ? `（${meta.short}）` : ""}`;
+  return `<span class="tag tag-${esc(meta.tone)}" title="${esc(title)}">${esc(text)}</span>`;
 }
 
 export function familyTag(family) {

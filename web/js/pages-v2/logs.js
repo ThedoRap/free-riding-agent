@@ -49,7 +49,13 @@ import { apiGet, errorMessage } from "../core/api.js";
 import { esc } from "../dom.js";
 import { icon } from "../icons.js";
 import {
-  familyMeta, PROVIDER_META, FAMILY_META, formatDateTime,
+  familyMeta, PROVIDER_META, FAMILY_META,
+  // ★ UI-3b F2/F5：账号列脱敏走全站唯一实现；数据带与汇总表的数字用基座格式化函数
+  //   （本页的 fmtNum 保留 —— 图例 / 饼图中心的大数缩写仍按它，口径不变）。
+  maskIdentifier, fmtNumber, fmtToken,
+  // ★ UI-3b F8：饼图配色走「图内唯一」分配器（起点仍是 familyColorIndex），
+  //   同一渠道在三张图 / 翻页 / 切区间后颜色恒定。
+  allocateFamilyTones, familyColorIndex,
 } from "../ui.js";
 
 const PAGE_SIZES = [50, 100, 200];
@@ -178,6 +184,10 @@ let bindAbort = null;
 let searchDebounce = null;
 let autoTimer = null;
 let tickTimer = null;
+/** 拖窗防抖：跨 1360px 断点时重绘一次（见 render() 的 onResize） */
+let resizeTimer = null;
+/** 上一次渲染用的预算档位（窄 / 宽），用于判断「是否跨过断点」 */
+let lastNarrow = null;
 
 // ════════════════════════════════════════════════════════════
 // 工具（旧 L51-245 逐字）
@@ -224,11 +234,30 @@ function keyLabel(row) {
   return "未识别";
 }
 
-/** 账号展示：优先用户备注（label），否则 provider，否则 id 尾号。 */
-function accountLabel(row) {
-  if (row.accountLabel) return row.accountLabel;
+/**
+ * ★ UI-3b F2b：Key 的**尾号**（副行用）。
+ *
+ * ── 为什么是尾号而不是头部
+ *   旧副行是 `key-39aa93f6`（头部 12 字符）。但 `key-` 是固定前缀，排在 96px 的
+ *   列里只能显示到 `key-` 本身 —— 等于这一行没有任何信息（用户评审的原话）。
+ *   尾号是**唯一能区分两个 Key 的部位**（`…93f6` / `…41e3`），也更短。
+ */
+function keyTail(row) {
+  const id = String(row.apiKeyId ?? "").trim();
+  if (!id) return "";
+  return `…${id.slice(-4)}`;
+}
+
+/**
+ * 账号展示：优先用户备注（label），否则 provider，否则 id 尾号。
+ *
+ * ★ UI-3b F2：备注名也要脱敏 —— 线上备注名里确实有手机号（`用户85262015393`），
+ *   脱敏实现只走 ui.js 的 maskIdentifier（全站唯一）；完整值由 rowHtml 放进 title。
+ */
+function accountLabelMasked(row) {
+  if (row.accountLabel) return maskIdentifier(row.accountLabel);
   if (row.provider) return row.provider;
-  if (row.accountId) return String(row.accountId).slice(0, 14);
+  if (row.accountId) return maskIdentifier(String(row.accountId).slice(0, 14), { empty: "—" });
   return "—";
 }
 
@@ -316,51 +345,349 @@ function fmtRate(rate) {
   return `${Number(rate).toFixed(1)}%`;
 }
 
-function rowHtml(row) {
+
+
+/**
+ * 各文本列的**视觉宽度预算**（单位：半角字符位 = 13px 下约 7.2px）。
+ *
+ * ── 为什么按「视觉宽度」而不是字符数
+ *   中文占两个西文字位（13px 下「用」≈ 13px、「a」≈ 7px）。按字符数截断时，
+ *   `用户852****5393` 只有 12 个字符却比 22 个字符的 `gemini-3-pro-preview` 还宽，
+ *   实测超出 3px → 布局体检记横向溢出。所以按「半角位」算：
+ *   中文 / 全角记 2，其它记 1，截断点补 `…`（也占 1 位）。
+ *
+ * ── 数值从哪来（实测列宽 ÷ 单字宽度 × 0.9 余量）
+ *     模型列 260 − 12 = 248 ÷ 7.2 = 34 位；取 33（留字体回退余量）
+ *     路径行 260 − 12 − 65（anthropic chip）− 4（gap）= 179
+ *       ÷ 6.7 = 26 位；取 26（放得下「AutoClaw Global · 分组 自定…」这类组合）
+ *     Key 列 84 − 12 = 72 ÷ 7.2 = 10 位；取 9
+ *     账号列 88 − 12 = 76 ÷ 7.2 = 10.5 位；取 11（中部省略，尾部 4 位完整可见）
+ *     错误列：1280 下 152 − 12 = 140 ÷ 6.7 = 21 位 → 19；
+ *             1440 下 312 − 12 = 300 ÷ 6.7 = 45 位 → 43
+ */
+/**
+ * ★ 预算必须**每次渲染时求值**，不能是模块级常量。
+ *
+ * ── 审查 P1 打回的事实（第一版是模块顶层 `const NARROW = matchMedia(...)`）
+ *   1440 下加载 → 拖到 1280（不整页刷新）→ 之后**所有重绘**
+ *   （15 秒自动刷新 / 翻页 / 切筛选）仍然用 1440 的宽预算去截 1280 的窄列：
+ *   `.logs-model__name` 溢出 16px、`.logs-path` 溢出 6px，字符被
+ *   `overflow: hidden` 硬裁、连省略号都没有，只有 F5 整页刷新才恢复。
+ *   「下一次刷新即修正」是错的 —— 重绘不是模块重载，模块级 const 永远不会变。
+ *
+ * ── 现在的做法
+ *   `logBudgets()` 在**每次调用**时读一次 `matchMedia(...).matches`
+ *   （浏览器里是廉价的媒体查询结果缓存，不是布局读取），
+ *   `rowHtml()` 每次渲染都调它 → 跨断点后第一次重绘就是对的预算。
+ *   view() 里只算一次再逐行传入，避免 50 行各查一遍。
+ */
+const NARROW_MEDIA = "(max-width: 1360px)";
+
+/** 当前视口下的字符预算（半角位）。每次调用都重新判定视口，不做缓存。 */
+function logBudgets() {
+  const narrow = typeof window !== "undefined" && typeof window.matchMedia === "function"
+    ? window.matchMedia(NARROW_MEDIA).matches
+    : false;
+  return narrow
+    ? { model: 30, path: 16, key: 8, acct: 9, err: 19, narrow: true }
+    : { model: 33, path: 26, key: 9, acct: 10, err: 43, narrow: false };
+}
+
+/**
+ * 单字符占几个半角位（CJK / 全角 → 2，其它 → 1）。
+ * 用码位区间近似即可：这里只需要「别超出列宽」，宁可多算不愿少算。
+ */
+function charCells(ch) {
+  const code = ch.codePointAt(0);
+  const wide =
+    (code >= 0x1100 && code <= 0x115f) ||   // 韩文字母
+    (code >= 0x2e80 && code <= 0xa4cf) ||   // CJK 部首 / 汉字 / 假名 / 全角
+    (code >= 0xac00 && code <= 0xd7a3) ||   // 韩文音节
+    (code >= 0xf900 && code <= 0xfaff) ||   // CJK 兼容汉字
+    (code >= 0xfe30 && code <= 0xfe6f) ||   // CJK 兼容形式
+    (code >= 0xff00 && code <= 0xff60) ||   // 全角标点
+    (code >= 0xffe0 && code <= 0xffe6) ||   // 全角符号
+    // ★ 数学字母数字符号（𝕏 / 𝐀 / 𝟡 …，U+1D400–U+1D7FF）+ 数学字母补充（U+1D6B4–U+1D7CB）
+    //   实测（13px，本机 Chrome）：`𝕏` 9.00px、`𝐀` 9.00px、`𝟡` 8.00px，
+    //   而 ASCII `a` 7.19px、CJK `用` 13px —— 比半角宽 25%，比全角窄 30%。
+    //   按 1 计会每字符少算 1.8px，33 位预算里全是这类字符就溢出 59px
+    //   （审查员在窄预算场景实测到 16px 溢出）；按 2 计略保守（少显示 1~2 个字符），
+    //   符合本函数「宁可多算不愿少算」的原则。这类字符在模型名里极罕见，代价可忽略。
+    (code >= 0x1d400 && code <= 0x1d7ff) ||
+    code >= 0x1f300;                        // emoji
+  return wide ? 2 : 1;
+}
+
+/**
+ * 按**视觉宽度**截断并补省略号（本页唯一的「带省略号截断」实现）。
+ *
+ * ── 为什么不用 CSS（4× 放大实测过，两个方案各缺一半）
+ *   · `-webkit-line-clamp: 1` + `white-space: normal`：scrollWidth === clientWidth
+ *     （布局体检不报溢出），但**不画省略号** —— 字符被硬切，用户看不出被截了。
+ *   · `white-space: nowrap` + `text-overflow: ellipsis`：有省略号，但
+ *     scrollWidth = 内容宽度（实测 349 vs 180）→ 必被判成横向溢出。
+ *   所以由渲染层截：按 maxCells（半角位）累计字符宽度，超出就 `slice + …`。
+ *   CSS 侧仍保留 `overflow: hidden; white-space: nowrap` 当兜底
+ *   （字体回退等极端情况下也不会撑破列宽）。完整值一律进 `title`。
+ *
+ * @param {string} value    原文
+ * @param {number} maxCells 可见半角位上限（`…` 占 1 位）
+ */
+function ellipsize(value, maxCells) {
+  const text = String(value ?? "");
+  let used = 0;
+  let out = "";
+  for (const ch of text) {
+    const cells = charCells(ch);
+    // `…` 自己要占 1 位：留出这一位再判断
+    if (used + cells > maxCells - 1) return `${out}…`;
+    used += cells;
+    out += ch;
+  }
+  return out;
+}
+
+/**
+ * 中部省略（保头保尾）：`用户852****5393` → `用户…5393`。
+ *
+ * ── 为什么账号 / Key 名要保尾
+ *   这两列的**辨识点都在尾部**：账号是脱敏后的后 4 位（`5393`）、
+ *   Key 名往往也带编号后缀。头部截断会把唯一的辨识信息切掉 ——
+ *   而 `用户852**…` 与 `用户852****9999` 在界面上长得一模一样。
+ *   模型名相反（家族前缀就是辨识点），继续用头部截断 `ellipsize()`。
+ *
+ * 头尾分配：头 40% / 尾 60%（尾更重要），中间一个 `…`（占 1 位）。
+ */
+function ellipsizeMiddle(value, maxCells) {
+  const text = String(value ?? "");
+  if (cellWidth(text) <= maxCells) return text;
+  /**
+   * ★ 审查 P2-3：预算太小时提前返回，否则会**超出预算输出**。
+   *   原来 budget = maxCells - 1 在 maxCells ≤ 2 时得到 ≤1，而
+   *   headBudget / tailBudget 各自被 Math.max(1, …) 抬到 1，
+   *   于是输出 `头 + … + 尾` = 3 个半角位 > 预算 2 —— 越截越长。
+   *   语义明确成：预算装不下「1 头 + … + 1 尾」（最少 3 位）时
+   *   直接返回 `…`（1 位，必定 ≤ 预算 ≥1 的情形），预算是 0 或负数时返回空串。
+   *   调用点的预算都在 8~11，这条守卫实际不可达，纯健壮性。
+   */
+  if (!Number.isFinite(maxCells) || maxCells <= 0) return "";
+  if (maxCells < 3) return "…";
+  const budget = maxCells - 1;            // 给 `…` 留一位
+  const headBudget = Math.max(1, Math.floor(budget * 0.4));
+  const tailBudget = Math.max(1, budget - headBudget);
+  const chars = [...text];
+  let head = "";
+  let used = 0;
+  for (const ch of chars) {
+    const c = charCells(ch);
+    if (used + c > headBudget) break;
+    used += c; head += ch;
+  }
+  let tail = "";
+  used = 0;
+  for (let i = chars.length - 1; i >= 0; i -= 1) {
+    const ch = chars[i];
+    const c = charCells(ch);
+    if (used + c > tailBudget) break;
+    used += c; tail = ch + tail;
+  }
+  return `${head}…${tail}`;
+}
+
+/** 字符串的视觉宽度（半角位数）。 */
+function cellWidth(text) {
+  let n = 0;
+  for (const ch of String(text ?? "")) n += charCells(ch);
+  return n;
+}
+
+/**
+ * 一行请求记录。
+ *
+ * ── 结构（UI-3b 返工：用户评审「真实数据下读不清」后重排）
+ *
+ *   每格都是**固定的两行网格**（`.logs-cell`：`grid-template-rows: auto auto`），
+ *   所以**同样形状的两行，行高必然一致** —— 用户报的「行高忽高忽低」根因是
+ *   有的格只有一行、有的格折到三行。现在：
+ *
+ *     时间   | 14:43:01 / 11-27
+ *     模型   | 模型名        / 协议 chip + 思考强度 chip
+ *            | 渠道 · 分组 · 中继（同一行副文本，超长由省略号截断 + title）
+ *     Key    | 名称 / …尾号
+ *     账号   | 脱敏名 / 脱敏 id
+ *     状态   | 胶囊
+ *     耗时   | 2.1s / 首字节 1.7s
+ *     速度   | 212.5 / t/s
+ *     tokens | 入 1,234,567 / 出 2,268（第三行缓存，仅在有缓存时）
+ *     错误   | 一行截断 + title 全文
+ *
+ * ── 三条硬约束（用户要求，已由行为测试钉住）
+ *   ① **数值绝不折行、绝不被裁**：数值格一律 `white-space: nowrap`，
+ *      列宽按「7 位数入 / 4 位数出 / 两位数秒 / 5 位数速度」的实测宽度分配；
+ *   ② 截断只能发生在标识符 / 文案上，且必须带省略号 —— 由 `ellipsize()` /
+ *      `ellipsizeMiddle()` 在**渲染层**截断并补 `…`（CSS 做不到两全：
+ *      `-webkit-line-clamp` 不画省略号、`nowrap + ellipsis` 会撑大 scrollWidth
+ *      被判成横向溢出），CSS 侧只留 `overflow: hidden; nowrap` 兜底；
+ *   ③ 中继并入模型列的第二行（旧「中继」列在全是直连时白占 68px，
+ *      而模型名正好缺这 68px）。直连不显示任何字（安静），走中继时显示
+ *      `中继 relay-xxxxxxxx`，完整 id 在 title。
+ *
+ * @param {object} row     一条请求记录
+ * @param {object} [budget] 字符预算（由 `logBudgets()` 在渲染时求值后传入）。
+ *   缺省时现场求一次 —— 单测直接调 `rowHtml(row)` 也能拿到当前视口的预算。
+ */
+/**
+ * 渲染一批行：**每次渲染只求一次预算**（不是每行查一遍 matchMedia，
+ * 也不是模块加载时查一次）。
+ *
+ * ★ 审查 P1 的修复点就在这里：只要走这条路径，跨断点后第一次重绘（自动刷新 /
+ *   翻页 / 切筛选）拿到的就是**当前视口**的预算；拖窗本身不重绘，但没有任何
+ *   用户可见的中间态需要立刻修正（拖窗时列宽也同时变了，重绘后立刻对齐）。
+ */
+function renderRows(rows) {
+  const budget = logBudgets();
+  return rows.map((row) => rowHtml(row, budget)).join("");
+}
+
+function rowHtml(row, budget = logBudgets()) {
   const family = row.family || "";
-  const meta = family ? familyMeta(family) : { label: "—" };
-  // 自定义渠道的 provider 是 `ch-<hash>`，显示出来对用户没有意义：
-  // 有 channelName（用户自己起的渠道名）就用它，否则该位置留空。
-  const channelText = family === "custom" ? (row.channelName || "") : (row.provider || "");
+  // 渠道显示名：providerLabelOf 认 provider / family / 自定义三种粒度；
+  // 自定义渠道优先取用户起的渠道名（`ch-<hash>` 对用户没有意义）。
+  const channelText = family === "custom"
+    ? (row.channelName || providerLabelOf(row.provider))
+    : (row.provider ? providerLabelOf(row.provider) : family ? familyMeta(family).label : "");
   const speed = speedOf(row);
-  return `<tr>
-    <td class="nowrap muted tiny">${esc(formatDateTime(row.ts))}</td>
-    <td><span class="tag">${esc(row.protocol || "openai")}</span></td>
-    <td>
-      <div class="tiny">${esc(row.model || "—")}${row.thinkingLevel ? ` <span class="tag" title="思考强度">💭${esc(row.thinkingLevel)}</span>` : ""}</div>
-      <div class="tiny muted">${esc(meta.label)}${channelText ? ` · ${esc(channelText)}` : ""}${row.groupName ? ` · 分组 ${esc(row.groupName)}` : ""}</div>
+  const { date: dayText, time: timeText } = splitLogTs(row.ts);
+  const failed = statusClass(row.status) !== "2xx";
+  const speedText = `${speedIsFallback(row) ? "~" : ""}${fmtSpeed(speed)}`;
+
+  // 第二行（渠道 · 分组 · 中继）——三者都是「这条请求走的哪条路」，合成一行。
+  // ★ 分组**与模型同名时不显示**：线上大量请求的 groupName 就是模型名
+  //   （`deepseek-v4.1-flash` / `deepseek-v4.1-pro` 各成一个分组），拼上去
+  //   只是把渠道名挤掉、一个字的新信息都没多。只有用户自定义了不同的分组名
+  //   才有独立价值。
+  const showGroup = Boolean(row.groupName) && row.groupName !== row.model;
+  // 直连不占字（避免每行都重复「直连」这种零信息量的词）。
+  const routeBits = [channelText, showGroup ? `分组 ${row.groupName}` : ""];
+  if (row.relayId) routeBits.push(`中继 ${String(row.relayId).slice(0, 12)}`);
+  const routeText = routeBits.filter(Boolean).join(" · ");
+  const routeTitle = [
+    channelText,
+    showGroup ? `分组 ${row.groupName}` : (row.groupName ? `分组 ${row.groupName}（与模型同名）` : ""),
+    row.relayId ? `中继 ${String(row.relayId)}${row.relayIp ? `（${row.relayIp}）` : ""}` : "直连",
+  ].filter(Boolean).join(" · ");
+
+  const hasTokens = row.promptTokens != null || row.completionTokens != null;
+  const cached = Number(row.cachedTokens) > 0;
+
+  return `<tr${failed ? ' class="is-failed"' : ""}>
+    <td title="${esc(String(row.ts || ""))}">
+      <div class="logs-cell">
+        <div class="logs-time__main num">${esc(timeText)}</div>
+        <div class="logs-time__sub num">${esc(dayText)}</div>
+      </div>
     </td>
     <td>
-      <div class="tiny">${esc(keyLabel(row))}</div>
-      ${row.apiKeyId ? `<div class="tiny muted mono">${esc(String(row.apiKeyId).slice(0, 12))}</div>` : ""}
+      ${/* 第一行**只放模型名**：它是这一列的主语，chip 挤在同一行会把
+             `deepseek-v4.1-flash` 直接截掉一截（用户评审的第 1 条）。
+             第二行才是协议 chip + 思考强度 chip + 渠道·分组·中继。 */ ""}
+      <div class="logs-cell logs-cell--model">
+        <div class="logs-model__name" title="${esc(row.model || "")}">${esc(ellipsize(row.model || "—", budget.model))}</div>
+        <div class="logs-path-row">
+          <span class="logs-proto">${esc(row.protocol || "openai")}</span>
+          ${/* ★ 思考强度不再占第二个 chip：它只对部分渠道有意义（off 是默认值），
+                 却和协议 chip 一起吃掉 105px 里的一半。现在并进正文的 title，
+                 并在路径文案为空时降到第三行位置（见 logs-sub）。 */ ""}
+          <span class="logs-path" title="${esc(routeTitle)}${row.thinkingLevel ? ` · 思考强度 ${esc(row.thinkingLevel)}` : ""}">${esc(ellipsize(routeText, budget.path))}</span>
+        </div>
+      </div>
     </td>
     <td>
-      <div class="tiny">${esc(accountLabel(row))}</div>
-      ${row.accountId ? `<div class="tiny muted mono">${esc(String(row.accountId).slice(0, 12))}</div>` : ""}
+      <div class="logs-cell">
+        <div class="logs-key" title="${esc(row.apiKeyName || row.apiKeyId || "")}">${esc(ellipsizeMiddle(keyLabel(row), budget.key))}</div>
+        <div class="logs-key__tail mono" title="${esc(row.apiKeyId ? String(row.apiKeyId) : "")}">${esc(keyTail(row))}</div>
+      </div>
     </td>
-    <td class="mono tiny">${esc(row.relayId ? String(row.relayId).slice(0, 12) : "直连")}${row.relayIp ? `<div class="muted">${esc(row.relayIp)}</div>` : ""}</td>
+    <td>
+      <div class="logs-cell">
+        <div class="logs-acct" title="${esc(row.accountLabel || row.accountId || "")}">${esc(ellipsizeMiddle(accountLabelMasked(row), budget.acct))}</div>
+        <div class="logs-acct__id mono" title="${esc(row.accountId ? String(row.accountId) : "")}">${esc(row.accountId ? `…${String(row.accountId).slice(-6)}` : "")}</div>
+      </div>
+    </td>
     <td>${statusBadge(row.status)}</td>
-    ${/* ★ 耗时列两行：主行总耗时 + 副行首字节（历史修复 ⑤）。
-         col-num 必须与表头一致（表头「耗时/速度/tokens」都是 col-num 右对齐）；
-         此前只有表头带、单元格没带 → 表头右对齐、内容左对齐，整块看起来错位。 */ ""}
-    <td class="mono tiny col-num">${esc(fmtDuration(row.latencyMs))}<div class="muted" style="font-size:9.5px">首字 ${esc(fmtDuration(row.ttfbMs))}</div></td>
-    <td class="mono tiny logs-speed col-num" title="${speed == null
+    <td class="col-num">
+      <div class="logs-cell">
+        <div class="num">${esc(fmtDuration(row.latencyMs))}</div>
+        <div class="logs-sub num">首字节 ${esc(fmtDuration(row.ttfbMs))}</div>
+      </div>
+    </td>
+    <td class="col-num" title="${speed == null
       ? "无足够数据（缺 usage / 首字节，生成时长过短，或上游一次性吐完导致速度超出物理上限）"
       : speedIsFallback(row)
         // ★ 回退口径必须显式说明，否则用户会把两种含义不同的数字放在一起比
-        ? `含首包等待的总体吞吐（${esc(fmtDuration(row.latencyMs))} 总耗时）：上游一次性吐完整段响应，无法拆分生成段`
-        : `${esc(fmtDuration(genMsOf(row)))} 生成 ${esc(row.completionTokens)} tokens`}">${speedIsFallback(row) ? '<span class="muted">~</span>' : ""}${esc(fmtSpeed(speed))}${speed == null ? "" : '<span class="muted" style="font-size:9.5px"> t/s</span>'}</td>
-    <td class="mono tiny col-num">${row.promptTokens != null || row.completionTokens != null
-      ? `${esc(row.promptTokens ?? "—")} / ${esc(row.completionTokens ?? "—")}${
-          Number(row.cachedTokens) > 0 ? `<div class="muted" style="font-size:9.5px">缓存 ${esc(fmtNum(row.cachedTokens))}</div>` : ""
-        }`
-      : "—"}</td>
-    ${/* ★ 错误列（历史修复 ④）：title 全文 + CSS ellipsis（不换行，否则 50 行会撑成上百行） */ ""}
-    <td class="logs-err" title="${esc(row.error || "")}">${esc(row.error || "")}</td>
+        ? `含首包等待的总体吞吐（${esc(fmtDuration(row.latencyMs))} 总耗时）：上游一次性整段吐完，无法拆分生成段`
+        : `${esc(fmtDuration(genMsOf(row)))} 生成 ${esc(row.completionTokens)} tokens`}">
+      <div class="logs-cell">
+        <div class="num">${esc(speedText)}</div>
+        <div class="logs-sub">${speed == null ? "" : "t/s"}</div>
+      </div>
+    </td>
+    ${/* ★ tokens 格**恒定三行**（入 / 出 / 缓存）：没有缓存时第三行写「缓存 —」。
+           行数恒定 = 同样形状的行行高必然一致（用户要求「行高必须一致」）；
+           缺 usage 时整格写「—」，仍占满三行高度，不让行高塌下去。 */ ""}
+    <td class="col-num">
+      <div class="logs-cell logs-cell--tokens" title="${hasTokens
+        ? `输入 ${esc(fmtNumber(row.promptTokens ?? 0))} · 输出 ${esc(fmtNumber(row.completionTokens ?? 0))}${cached ? ` · 缓存命中 ${esc(fmtNumber(row.cachedTokens))}` : " · 无缓存命中"}`
+        : "上游未返回 usage（该请求不计 token）"}">
+        <div class="num">${hasTokens ? `入 ${esc(fmtNumber(row.promptTokens ?? 0))}` : "—"}</div>
+        <div class="num">${hasTokens ? `出 ${esc(fmtNumber(row.completionTokens ?? 0))}` : ""}</div>
+        <div class="logs-sub num">${hasTokens ? `缓存 ${cached ? esc(fmtNumber(row.cachedTokens)) : "—"}` : ""}</div>
+      </div>
+    </td>
+    <td class="logs-err-cell" title="${esc(row.error || "")}"><div class="logs-err">${esc(ellipsize(row.error || "", budget.err))}</div></td>
   </tr>`;
 }
 
-const TALLY_HEAD = `<tr><th>名称</th><th>请求</th><th>成功</th><th>失败</th><th>输入 tokens</th><th>输出 tokens</th><th class="col-num">输出速度</th><th>缓存命中</th><th>命中率</th><th>合计</th></tr>`;
+/**
+ * ★ UI-3b F1：时间列拆成「时分秒 / 月-日」两行（主行 13px、副行 12px）。
+ *   原来一行 19 字符的 `2026-11-27 05:10:09` 在 12px 下就吃掉 130px，
+ *   而列表里真正要扫的是「今天几点」，日期在副行足够。
+ *   解析失败时原样返回（不猜），与 formatDateTime 的兜底口径一致。
+ */
+function splitLogTs(ts) {
+  const text = String(ts ?? "");
+  if (!text) return { date: "—", time: "—" };
+  const date = new Date(text);
+  if (Number.isNaN(date.getTime())) {
+    // 已是 `YYYY-MM-DD HH:MM:SS` 这类本地串：直接切
+    const m = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}(?::\d{2})?)/.exec(text);
+    if (m) return { date: m[1].slice(5), time: m[2] };
+    return { date: text.slice(0, 10), time: text.slice(11, 19) };
+  }
+  const pad = (n) => String(n).padStart(2, "0");
+  return {
+    date: `${pad(date.getMonth() + 1)}-${pad(date.getDate())}`,
+    time: `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`,
+  };
+}
+
+/**
+ * ★ UI-3b F7：逐日 / 分组汇总表头。
+ *   「输入 tokens / 输出 tokens」在标题里带单位说明（副行），数字列一律千分位
+ *   （由 fmtNumber 保证），col-num 表头与单元格成对。
+ */
+const TALLY_HEAD = `<tr>
+  <th>名称</th>
+  <th class="col-num">请求</th>
+  <th class="col-num">成功</th>
+  <th class="col-num">失败</th>
+  <th class="col-num">输入 tokens<small class="tally-unit">prompt</small></th>
+  <th class="col-num">输出 tokens<small class="tally-unit">completion</small></th>
+  <th class="col-num">输出速度</th>
+  <th class="col-num">缓存命中</th>
+  <th class="col-num">命中率</th>
+  <th class="col-num">合计</th>
+</tr>`;
 
 /**
  * ★ 加权平均速度：后端算的是 ∑completionTokens / ∑genMs × 1000（不是各行 tok/s 的算术平均）。
@@ -369,18 +696,18 @@ const TALLY_HEAD = `<tr><th>名称</th><th>请求</th><th>成功</th><th>失败<
 function tallyRows(list, nameOf) {
   return list
     .map((item) => `<tr>
-      <td class="tiny">${esc(nameOf(item))}</td>
-      <td class="mono">${fmtNum(item.requests)}</td>
-      <td class="mono">${fmtNum(item.success)}</td>
-      <td class="mono">${fmtNum(item.failed)}</td>
-      <td class="mono">${fmtNum(item.promptTokens)}</td>
-      <td class="mono">${fmtNum(item.completionTokens)}</td>
-      <td class="mono col-num" title="${item.speedSamples
+      <td class="tally-name">${esc(nameOf(item))}</td>
+      <td class="col-num num">${fmtNumber(item.requests)}</td>
+      <td class="col-num num">${fmtNumber(item.success)}</td>
+      <td class="col-num num${Number(item.failed) > 0 ? " is-bad" : ""}">${fmtNumber(item.failed)}</td>
+      <td class="col-num num">${fmtNumber(item.promptTokens)}</td>
+      <td class="col-num num">${fmtNumber(item.completionTokens)}</td>
+      <td class="col-num num" title="${item.speedSamples
         ? `${esc(item.speedSamples)} 条样本的加权平均${item.speedFallback ? "（含首包等待的总体吞吐：该组样本全部是上游一次性吐完，无法拆分生成段）" : ""}`
-        : "没有可参与计算的样本"}">${item.speedFallback ? '<span class="muted">~</span>' : ""}${esc(fmtSpeed(item.tokensPerSec))}${item.tokensPerSec == null ? "" : '<span class="muted" style="font-size:9.5px"> t/s</span>'}</td>
-      <td class="mono">${fmtNum(item.cachedTokens)}</td>
-      <td class="mono">${esc(fmtRate(item.cacheHitRate))}</td>
-      <td class="mono">${fmtNum(item.totalTokens)}</td>
+        : "没有可参与计算的样本"}">${item.speedFallback ? '<span class="tally-mark">~</span>' : ""}${esc(fmtSpeed(item.tokensPerSec))}${item.tokensPerSec == null ? "" : '<span class="tally-unit"> t/s</span>'}</td>
+      <td class="col-num num">${fmtNumber(item.cachedTokens)}</td>
+      <td class="col-num num">${esc(fmtRate(item.cacheHitRate))}</td>
+      <td class="col-num num">${fmtNumber(item.totalTokens)}</td>
     </tr>`)
     .join("");
 }
@@ -545,19 +872,19 @@ function pageList(current, total) {
 function pagerHtml() {
   const total = totalPages();
   if (total <= 1) return "";
-  const btn = (page, label, { disabled = false, active = false } = {}) =>
-    `<button type="button" class="btn btn--sm ${active ? "btn--primary" : "btn--ghost"}" data-log-page="${page}" ${disabled ? "disabled" : ""}>${label}</button>`;
+  const btn = (page, label, { disabled = false, active = false, step = false } = {}) =>
+    `<button type="button" class="btn btn--sm ${step ? "btn--ghost logs-pager__step" : active ? "btn--primary" : "btn--ghost"}" data-log-page="${page}" ${disabled ? "disabled" : ""}>${label}</button>`;
   const items = pageList(state.page, total).map((p) =>
-    p === "…" ? `<span class="tiny muted" style="padding:0 2px">…</span>` : btn(p, String(p), { active: p === state.page })
+    p === "…" ? `<span class="logs-pager__gap">…</span>` : btn(p, String(p), { active: p === state.page })
   );
   const from = (state.page - 1) * state.pageSize + 1;
   const to = Math.min(state.page * state.pageSize, state.total);
   return `<div class="row" style="gap:var(--space-2);flex-wrap:wrap;margin-top:var(--space-3)">
     <span class="tiny muted">第 ${from}–${to} 条 / 共 ${state.total} 条</span>
     <div class="row" style="gap:var(--space-1);margin-left:auto">
-      ${btn(state.page - 1, "‹", { disabled: state.page <= 1 })}
+      ${btn(state.page - 1, "‹", { disabled: state.page <= 1, step: true })}
       ${items.join("")}
-      ${btn(state.page + 1, "›", { disabled: state.page >= total })}
+      ${btn(state.page + 1, "›", { disabled: state.page >= total, step: true })}
       <select class="select" id="log-page-size" style="width:auto;min-width:88px;margin-left:6px">
         ${PAGE_SIZES.map((n) => `<option value="${n}" ${state.pageSize === n ? "selected" : ""}>${n} 条/页</option>`).join("")}
       </select>
@@ -608,32 +935,38 @@ function familyTabs() {
 
 function logsFilterBar() {
   const selectedKeyLabel = state.stats?.byKey?.find((item) => item.keyId === state.keyId)?.keyName || state.keyId;
-  return `<div class="row" style="gap:var(--space-2);flex-wrap:wrap;align-items:center">
-    <select class="select" id="log-status" style="width:auto;min-width:120px">
+  /**
+   * ★ UI-3b F6：筛选行收成**一条工具栏**（旧实现散成两行，且日期区与预设各成一个
+   *   flex 容器，窄屏下换行位置随机）。
+   *   顺序固定：状态 → 模型搜索 → 日期区间 + 预设 → 生效中的分组 / Key 筛选 →
+   *   自动刷新（推右）。所有 data-* 钩子与 id 保持不变（行为测试与冒烟脚本都认它们）。
+   */
+  return `<div class="logs-toolbar">
+    <select class="select logs-toolbar__status" id="log-status">
       <option value="all" ${state.statusClass === "all" ? "selected" : ""}>全部状态</option>
       <option value="2xx" ${state.statusClass === "2xx" ? "selected" : ""}>成功 2xx</option>
       <option value="4xx" ${state.statusClass === "4xx" ? "selected" : ""}>客户端 4xx</option>
       <option value="5xx" ${state.statusClass === "5xx" ? "selected" : ""}>服务端 5xx</option>
     </select>
-    <div class="search-box">
+    <div class="search-box logs-toolbar__search">
       ${icon("search", 15)}
       <input class="input" type="search" id="log-search" placeholder="按模型过滤…" value="${esc(state.model)}" autocomplete="off" aria-label="按模型过滤调用记录">
     </div>
-    <div class="row" style="gap:var(--space-2);align-items:center;flex-wrap:wrap">
-      <input class="input" type="date" id="log-from" value="${esc(state.from)}" title="开始日期（含）" style="width:auto">
-      <span class="tiny muted">至</span>
-      <input class="input" type="date" id="log-to" value="${esc(state.to)}" title="结束日期（含）" style="width:auto">
-      <div class="row" style="gap:var(--space-1);flex-wrap:wrap">
-        ${[["today", "今天"], ["yesterday", "昨天"], ["7d", "近 7 天"], ["30d", "近 30 天"], ["all", "全部"]]
-          .map(([key, label]) => `<button type="button" class="chip${state.datePreset === key ? " is-on" : ""}" data-date-preset="${key}">${label}</button>`)
-          .join("")}
-      </div>
+    <div class="logs-toolbar__dates">
+      <input class="input" type="date" id="log-from" value="${esc(state.from)}" title="开始日期（含）" aria-label="开始日期">
+      <span class="logs-toolbar__dash" aria-hidden="true">至</span>
+      <input class="input" type="date" id="log-to" value="${esc(state.to)}" title="结束日期（含）" aria-label="结束日期">
     </div>
-    ${state.group !== "all" ? `<button type="button" class="chip is-on" data-log-clear-group title="取消分组筛选">分组：${esc(state.group === "unknown" ? "未分组" : state.group)} ×</button>` : ""}
-    ${state.keyId !== "all" ? `<button type="button" class="chip is-on" data-log-clear-key title="取消 API Key 筛选">Key：${esc(selectedKeyLabel)} ×</button>` : ""}
+    <div class="logs-toolbar__presets">
+      ${[["today", "今天"], ["yesterday", "昨天"], ["7d", "近 7 天"], ["30d", "近 30 天"], ["all", "全部"]]
+        .map(([key, label]) => `<button type="button" class="chip${state.datePreset === key ? " is-on" : ""}" data-date-preset="${key}">${label}</button>`)
+        .join("")}
+    </div>
+    ${state.group !== "all" ? `<button type="button" class="chip is-on logs-toolbar__filter" data-log-clear-group title="取消分组筛选">分组：${esc(state.group === "unknown" ? "未分组" : state.group)} ×</button>` : ""}
+    ${state.keyId !== "all" ? `<button type="button" class="chip is-on logs-toolbar__filter" data-log-clear-key title="取消 API Key 筛选">Key：${esc(selectedKeyLabel)} ×</button>` : ""}
     ${/* ★ 2026-11-17：勾选框加「上次刷新」时间提示 —— 之前勾了没有任何可见反馈，
            用户以为没生效。15 秒一轮，显示相对时间让用户知道它真的在跑。 */ ""}
-    <label class="auto-refresh" title="每 15 秒静默刷新列表与统计（不影响你正在输入的筛选）">
+    <label class="auto-refresh logs-toolbar__auto" title="每 15 秒静默刷新列表与统计（不影响你正在输入的筛选）">
       <input type="checkbox" data-log-auto ${state.auto ? "checked" : ""}>
       <span>自动刷新</span>
       ${state.auto && state.lastRefreshedAt
@@ -765,12 +1098,25 @@ function usageSection() {
   // ★ 2026-11-17：size 168 → 132。三图并排时每张卡只有 ~358px 宽，
   //   168px 的饼图吃掉一半，图例只剩 152px，长名称全被省略号截掉。
   //   132px 仍能放下「总 tokens + 数值」两行，且图例拿到 ~188px。
-  const providerPie = pieChart(stats?.byProvider || [], providerNameOf, { clickable: true, size: 96, thickness: 18 });
+  //
+  // ★ UI-3b F8：三张饼图的配色改走「同一维度内图例唯一」的基座分配器
+  //   （ui.js 的 allocateFamilyTones，起点是 familyColorIndex）：
+  //   同一渠道在三张图之间、翻页与切换区间之后都是同一个颜色。
+  //   ⚠ 只换配色来源，切割数据（byProvider / byGroup / byKey）与占比口径不变。
+  const providerTones = allocateFamilyTones((stats?.byProvider || []).map((item) => item.provider));
+  const groupTones = allocateFamilyTones((stats?.byGroup || []).map((item) => item.group || "unknown"));
+  const keyTones = allocateFamilyTones((stats?.byKey || []).map((item) => item.keyId || "unknown"));
+  const providerPie = pieChart(stats?.byProvider || [], providerNameOf, {
+    clickable: true, size: 96, thickness: 18,
+    colorOf: (item) => providerTones.get(String(item.provider)) ?? familyColorIndex(item.provider),
+  });
   const groupPie = pieChart(stats?.byGroup || [], (item) => item.group || "未分组", {
     clickable: true, kind: "group", size: 96, thickness: 18, filterOf: (item) => item.group || "unknown",
+    colorOf: (item) => groupTones.get(String(item.group || "unknown")) ?? familyColorIndex(item.group),
   });
   const keyPie = pieChart(stats?.byKey || [], (item) => item.keyName || item.keyId, {
     clickable: true, kind: "key", size: 96, thickness: 18, filterOf: (item) => item.keyId || "unknown",
+    colorOf: (item) => keyTones.get(String(item.keyId || "unknown")) ?? familyColorIndex(item.keyId),
   });
 
   // ── 历史区间：趋势柱 + 热力图 ──
@@ -813,14 +1159,19 @@ function usageSection() {
     <div class="strip__sub">${esc(sub)}</div>
   </div>`;
 
+  /**
+   * ★ UI-3b F5：数据带 7 格 → 5 格一行。
+   *   —— 只重排「格子怎么分工」，口径与数字一个字没改（全部来自 summarizeRequests / report）：
+   *      · 计数类（请求 / 成功 / 失败）走 fmtNumber（千分位，不缩写 —— 请求数要能对账）；
+   *      · token 类走 fmtToken（万 / 亿）—— 基座规矩「大数缩写只用于 token 量级」。
+   *      旧版 7 格里「成功 190.6k · 失败 93…」被截断，就是因为一格塞了两条长文案。
+   */
   const stripHtml = `<div class="strip">
-    ${cell("请求", fmtNum(t.requests), `成功 ${fmtNum(t.success)} · 失败 ${fmtNum(t.failed)}`, "is-primary")}
-    ${cell("成功率", `${successRate}%`, t.requests ? "当前筛选" : "无请求", `strip__value--secondary${Number(successRate) < 95 && t.requests ? " is-warn" : ""}`)}
-    ${cell("失败", fmtNum(t.failed), t.failed ? "下方筛失败可查" : "无失败", `strip__value--secondary${t.failed ? " is-bad" : ""}`)}
-    ${cell("输入 tokens", fmtNum(t.promptTokens), t.cachedTokens ? `缓存命中 ${fmtNum(t.cachedTokens)}` : "无缓存数据", "strip__value--secondary")}
-    ${cell("输出 tokens", fmtNum(t.completionTokens), stats?.recordsWithCache ? `${stats.recordsWithCache} 条有命中` : "上游未报缓存", "strip__value--secondary")}
-    ${cell("缓存命中率", fmtRate(stats?.cacheHitRate ?? t.cacheHitRate), "cached / prompt", "strip__value--secondary")}
-    ${cell("总 tokens", fmtNum(t.totalTokens), "入 + 出", "strip__value--secondary")}
+    ${cell("请求", fmtNumber(t.requests), `成功 ${fmtNumber(t.success)}`, "is-primary")}
+    ${cell("成功率", `${successRate}%`, t.requests ? `失败 ${fmtNumber(t.failed)}` : "无请求", `strip__value--secondary${Number(successRate) < 95 && t.requests ? " is-warn" : ""}`)}
+    ${cell("失败", fmtNumber(t.failed), t.failed ? "下方筛失败可查" : "无失败", `strip__value--secondary${t.failed ? " is-bad" : ""}`)}
+    ${cell("总 tokens", fmtToken(t.totalTokens), `入 ${fmtToken(t.promptTokens)} · 出 ${fmtToken(t.completionTokens)}`, "strip__value--secondary")}
+    ${cell("缓存命中", fmtToken(t.cachedTokens), `${fmtRate(stats?.cacheHitRate ?? t.cacheHitRate)} · cached / prompt`, "strip__value--secondary")}
   </div>`;
 
   // ★ 方案 B（Lead 定）：数据带留在外面，只折叠「饼图 + 明细 + 统计卡 + 趋势 + 热力」。
@@ -906,7 +1257,13 @@ function usageSection() {
           <div class="heat-body">
             <div class="heat-canvas" style="--weeks:${grid.weeks}">
               <div class="heat-months" aria-hidden="true">
-                ${grid.monthLabels.map((m) => `<span style="grid-column:${m.week + 1}">${m.label}</span>`).join("")}
+                ${/* ★ UI-3b 返工：月份标签必须**跨 3 列**（`grid-column: N / span 3`）。
+                       以前只占 1 列（`grid-column: N`），而 12px 的「11月」宽 36px、
+                       单列只有 ~20px → 标签被压进相邻列，12 个标签全部横向溢出
+                       （展开用量统计后实测 monthOverflow=12，视觉上是
+                       「1月2月3月…」连成一串）。跨 3 列与 buildHeatGrid 里
+                       「相邻标签至少隔 3 列」的口径正好对应。 */ ""}
+                ${grid.monthLabels.map((m) => `<span style="grid-column:${m.week + 1} / span 3">${m.label}</span>`).join("")}
               </div>
               <div class="heat-grid">${cells}</div>
             </div>
@@ -955,7 +1312,7 @@ function view() {
     </div>
   </header>
 
-  <div class="row" style="gap:var(--space-1);flex-wrap:wrap">${familyTabs()}</div>
+  <div class="logs-families">${familyTabs()}</div>
 
   ${usageSection()}
 
@@ -973,13 +1330,31 @@ function view() {
         </div>`
       : `<div class="card__body--table${state.loading ? " is-loading" : ""}">
           ${state.loading ? `<div class="dt-loading" role="status" aria-live="polite">加载中…</div>` : ""}
-          <div class="dt-wrap" style="border:0;border-radius:0">
+          ${/* ★ UI-3b F6：表格放进限高滚动区 → 表头 position: sticky 才真的吸得住
+               （.dt-wrap 只横向滚动时，竖向 sticky 永远不触发；见组件 25 注释）。
+               表格 10 列（协议并入模型列），table-layout: fixed + 显式列宽。 */ ""}
+          <div class="dt-wrap logs-scroll">
             <table class="dt logs-tbl">
+              ${/* ★ UI-3b 返工（用户评审）：中继并入「模型 · 渠道」的第三行，
+                     「中继」独立列取消 —— 全是直连时它白占 68px，而模型名正好缺这 68px。
+                     9 列，col-num 只剩耗时 / 速度 / tokens 三对。 */ ""}
+              <colgroup>
+                <col class="col-time"><col class="col-model"><col class="col-key">
+                <col class="col-acct"><col class="col-status">
+                <col class="col-lat"><col class="col-speed"><col class="col-tokens"><col class="col-err">
+              </colgroup>
               <thead><tr>
-                <th>时间</th><th>协议</th><th>模型 / 渠道</th><th>API Key</th><th>账号</th><th>中继</th>
-                <th>状态</th><th class="col-num">耗时</th><th class="col-num">速度</th><th class="col-num">tokens 入/出</th><th>错误</th>
+                <th>时间</th>
+                <th>模型 · 渠道 · 中继</th>
+                <th>API Key</th>
+                <th>账号</th>
+                <th>状态</th>
+                <th class="col-num">耗时</th>
+                <th class="col-num">速度</th>
+                <th class="col-num">tokens 入/出</th>
+                <th>错误</th>
               </tr></thead>
-              <tbody>${state.logs.map(rowHtml).join("")}</tbody>
+              <tbody>${renderRows(state.logs)}</tbody>
             </table>
           </div>
         </div>
@@ -998,6 +1373,9 @@ function paint() {
   captureSubs();
   container.innerHTML = view();
   restoreSubs();
+  syncHeatRows();
+  // 记下这次渲染用的档位：拖窗时据此判断「是否真的跨了断点」
+  lastNarrow = logBudgets().narrow;
   if (searchWasFocused) {
     const next = container.querySelector("#log-search");
     if (next) {
@@ -1006,6 +1384,38 @@ function paint() {
       next.setSelectionRange(pos, pos);
     }
   }
+}
+
+/**
+ * ★ UI-3b 返工：热力图的**星期列行距**必须等于格子的真实行距。
+ *
+ * ── 为什么必须量而不能纯 CSS
+ *   格子是 `aspect-ratio: 1`（高 = 宽），行距还要加 3px gap；而 `.heat-weekdays`
+ *   与 `.heat-canvas` 是两个不同的 grid 列（列宽不同），`100%` 在两边解析出的
+ *   值不一样 → 任何百分比 / calc 公式都会算错。实测纯 CSS 方案下
+ *   「三」偏 1.5px、「日」偏 3.9px，越往下越偏。
+ *   这里在 paint 之后量一次 `offsetHeight + 3`（gap），写到 `--heat-row`。
+ *
+ * ── 只在热力图存在时做
+ *   统计区收起（默认）时元素不存在，直接返回，不产生无谓的布局读取。
+ */
+function syncHeatRows() {
+  if (!container) return;
+  const measure = () => {
+    const canvas = container?.querySelector(".heat-canvas");
+    const cell = canvas?.querySelector(".heat-cell");
+    const grid = canvas?.querySelector(".heat-grid");
+    const weekdays = container?.querySelector(".heat-weekdays");
+    if (!cell || !grid || !weekdays) return;
+    const h = cell.offsetHeight;
+    if (!h) return;
+    // 行距 = 格子高 + gap。gap 从计算样式读（3px 写在 CSS 里，别再复制一个数字）。
+    const gap = parseFloat(getComputedStyle(grid).rowGap) || 0;
+    weekdays.style.setProperty("--heat-row", `${h + gap}px`);
+  };
+  // ★ 展开 <details> 的同一帧里元素还没有最终尺寸 → 下一帧再量。
+  if (typeof requestAnimationFrame === "function") requestAnimationFrame(measure);
+  else setTimeout(measure, 16);
 }
 
 // ════════════════════════════════════════════════════════════
@@ -1246,6 +1656,9 @@ export async function render(target) {
     if (el?.matches?.("[data-stats-fold]")) {
       state.statsOpen = el.open;
       writeStatsOpen(el.open);
+      // ★ 展开后格子才有尺寸（收起时 display:none，offsetHeight = 0）——
+      //   所以星期列行距必须在**展开这一刻**补算，否则标签与格子错位。
+      if (el.open) syncHeatRows();
       return;
     }
     // ★ 子折叠：记录展开态，供 paint() 还原
@@ -1257,6 +1670,31 @@ export async function render(target) {
       }
     }
   }, { capture: true, signal: bindAbort.signal });
+
+  /**
+   * 视口变化 → 两件事要跟着变：
+   *   ① 热力图格子宽高变了 → 星期列行距重算（轻量，每帧都做）；
+   *   ② **跨过 1360px 断点** → 字符预算要换档，否则窄视口配宽预算会硬裁字
+   *      （审查 P1）。这一条不能等「下次重绘」：15 秒自动刷新期间用户就看着
+   *      被裁的文字。做法是只在**断点跨过时**重绘一次（用上一次的档位比对），
+   *      不是每次 resize 都重绘 —— 同一档内拖窗不会重绘，不打断阅读。
+   */
+  lastNarrow = logBudgets().narrow;
+  const onResize = () => {
+    syncHeatRows();
+    if (resizeTimer) clearTimeout(resizeTimer);
+    // 断点判定本身很便宜，但重绘要等拖窗停手（120ms）再做一次，避免连续重排。
+    resizeTimer = setTimeout(() => {
+      resizeTimer = null;
+      const narrow = logBudgets().narrow;
+      if (narrow === lastNarrow) return;
+      lastNarrow = narrow;
+      if (container) paint();
+    }, 120);
+  };
+  if (typeof window !== "undefined") {
+    window.addEventListener("resize", onResize, { signal: bindAbort.signal });
+  }
 
   // ★ 自动刷新的「N 秒前刷新」需要每秒重算（15s 一轮，秒级刷新才看得出在跑）
   if (tickTimer) clearInterval(tickTimer);
@@ -1274,6 +1712,8 @@ export async function render(target) {
 export function destroy() {
   if (autoTimer) clearInterval(autoTimer);
   autoTimer = null;
+  if (resizeTimer) clearTimeout(resizeTimer);
+  resizeTimer = null;
   if (tickTimer) clearInterval(tickTimer);
   tickTimer = null;
   openSubs = new Set();
@@ -1284,4 +1724,10 @@ export function destroy() {
 }
 
 // 供验收脚本直接调用的纯函数
-export { genMsOf, speedOf, fmtDuration, fmtSpeed, presetRange, statusClass, providerLabelOf, relativeTime };
+// ★ UI-3b F：额外导出 rowHtml / splitLogTs / TALLY_HEAD / tallyRows / fmtNum / fmtRate，
+//   行为测试用它们「同一份 fixture 喂新行模板 → 逐列比对格式化后的字符串」。
+export {
+  genMsOf, speedOf, fmtDuration, fmtSpeed, presetRange, statusClass, providerLabelOf, relativeTime,
+  rowHtml, splitLogTs, tallyRows, fmtNum, fmtRate, TALLY_HEAD, accountLabelMasked, speedIsFallback,
+  keyTail, keyLabel, ellipsize, ellipsizeMiddle, charCells, cellWidth, logBudgets, renderRows,
+};

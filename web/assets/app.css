@@ -3166,14 +3166,8 @@ button.is-primary { background: var(--color-accent); border-color: var(--color-a
      改后：hover 有 title 全文 + 超宽显示省略号（ellipsis）。
      为什么不改成多行：错误列表里一行一个请求，多行会把 50 行撑成上百行。
    ──────────────────────────────────────────────────────────── */
-.logs-err {
-  max-width: 220px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: var(--font-xs);
-  color: var(--color-danger);
-}
+/* ★ UI-3b：具体声明已移到文件末尾「组件 25：UI-3b」的 .logs-err / .logs-err-cell
+   （这一节属于历史修复记录，保留注释不重复定义）。 */
 
 /* ────────────────────────────────────────────────────────────
    统计区折叠头（logs 页方案 B）
@@ -3563,80 +3557,14 @@ button.is-primary { background: var(--color-accent); border-color: var(--color-a
    （旧实现是 gap 8 + margin-right 4，两处拼出间距，改一处就对不上）。
    ──────────────────────────────────────────────────────────── */
 
-/* 终端外壳：深浅主题下都保持深色，与「终端」的心智一致 */
-.term {
-  border: 1px solid rgba(148, 163, 184, 0.18);
-  border-radius: var(--radius-sm);
-  background: #0a0d13;
-  overflow: hidden;
-}
-.term-body {
-  height: 60vh;
-  min-height: 320px;
-  overflow-y: auto;
-  padding: 10px 12px 14px;
-  font-family: var(--font-mono);
-  font-size: var(--fs-mono, var(--font-sm));
-  line-height: 1.6;
-  scrollbar-color: rgba(148, 163, 184, 0.35) transparent;
-}
-.term-body::-webkit-scrollbar { width: 10px; }
-.term-body::-webkit-scrollbar-thumb {
-  background: rgba(148, 163, 184, 0.28);
-  border-radius: var(--radius-sm);
-  border: 3px solid transparent;
-  background-clip: content-box;
-}
-.term-body::-webkit-scrollbar-thumb:hover { background: rgba(148, 163, 184, 0.45); background-clip: content-box; }
-
-/* 一行日志：时间 / 来源 / 正文三列。
-   gap:12px 是本行的**唯一**间距来源（见上方口径说明）。 */
-.term-line {
-  display: flex;
-  gap: 12px;
-  align-items: baseline;
-  padding: 1px 0;
-  color: #b3bdd0;
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-
-/* 时间列：定宽 + 右对齐。定宽让 8 个字符占固定槽位，
-   等宽字体下各行冒号对齐；tabular-nums 保证字体回退到非等宽时数字仍等宽。 */
-.term-time {
-  flex: 0 0 8ch;
-  width: 8ch;
-  text-align: right;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-  overflow: hidden;
-  color: #9aa7bd;
-}
-
-/* 来源列：定宽 + 左对齐。渠道名长度差异大（api / gateway / task-scheduler…），
-   不定宽会让右侧正文起点逐行左右跳。超长名用省略号（title 属性带全文）。 */
-.term-source {
-  flex: 0 0 12ch;
-  max-width: 12ch;
-  min-width: 0;
-  padding: 0 5px;
-  border-radius: var(--radius-sm);
-  font-size: var(--font-xs);
-  background: rgba(148, 163, 184, 0.12);
-  color: #8b96ab;
-  text-align: left;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-/* 正文列吃掉剩余宽度（min-width:0 才能让长消息正常折行而不是撑破行） */
-.term-msg { flex: 1 1 auto; min-width: 0; }
-.term-line.lv-warn .term-msg { color: #fcd34d; }
-.term-line.lv-error .term-msg { color: #fca5a5; }
-
-/* 空态：底色是深色终端面板，用与 .term-time 同一个可读灰 */
-.term-empty { padding: 14px 4px; color: #9aa7bd; }
+/* ★ UI-3b I2：.term / .term-body / .term-line / .term-time / .term-source /
+   .term-msg 的**具体声明已移到文件末尾「组件 25：UI-3b」**（那里按四列对齐
+   重排：时间 / 来源 / 级别 / 正文，字号 12px、行距 1.5）。
+   这一节保留历史修复的结论（间距必须由 gap 提供、不能靠 span 之间的空白字符），
+   但不再重复定义同名规则 —— 同一个类只允许一处定义。
+   ── 历史修复（2026-11-14）：这些规则此前只写在 styles.css，而本页加载的是
+      app.css → .term-line 退化成普通 div，三个 span 首尾相接渲染成
+      `06:27:41gateway[RTK] saved …`。修法是把规则落到 app.css。 */
 
 /* ────────────────────────────────────────────────────────────
    组件 31：给「已迁移页 / 弹层」补回只存在于 styles.css 的组件规则
@@ -3853,22 +3781,42 @@ html[data-theme="light"] .device-code-box { background: rgba(37, 99, 235, 0.05);
   grid-column: 1;
   grid-row: 1;
   display: grid;
-  grid-template-rows: repeat(7, 1fr);
-  gap: 3px;
-  /* 与网格首行对齐：月份标尺高(13) + 其下间距(3) */
-  padding-top: 16px;
+  /* ★ UI-3b 返工：轨道高度必须与格子**逐行等高**（原来 repeat(7, 1fr) 是等分整块
+     高度，而格子的实际高 = 列宽（aspect-ratio: 1）+ 3px gap；两者不一致时
+     「三」「五」会落在两行之间 —— 实测「三」比第 2 行中心低 21px）。
+     现在用同一套格子尺寸算行高：--heat-cell 由 .heat-canvas 的列宽推出。 */
+  /* ★ 行轨道用 `--heat-row`（JS 量出真实格子行距后写在这个元素上）。
+     为什么不能纯 CSS：`.heat-weekdays` 在 grid-column 1、`.heat-canvas` 在
+     column 2，两列宽度不同 → `100%` 在两者里解析出的值不一样，
+     用百分比算不出格子的真实高度（实测会逐行漂移 0.6px、7 行累计 4px）。
+     JS 在 paint 之后量一次 `.heat-cell` 的 offsetHeight + 3px gap 即可。 */
+  /* ★ 不再用 gap：gap + 轨道高会让**轨道间距**比格子行距多 3px
+     （实测轨道 20px + gap 3px = 23px/行，而格子行距是 17.4 + 3 = 20.4px
+     → 「日」累计偏 16.9px）。把 gap 直接并入轨道高度、gap 归零，
+     两边的行距就是同一个值。 */
+  grid-template-rows: repeat(7, var(--heat-row, 21px));
+  gap: 0;
+  /* 与网格首行对齐：月份标尺高(16) + 其下间距(3) */
+  padding-top: 19px;
   flex: 0 0 auto;
-  align-self: stretch;
   height: auto;
 }
 .heat-weekdays > span {
-  font-size: 9.5px;
-  line-height: 1.2;
-  color: var(--color-ink-3);
+  /* ★ UI-3b F：9.5px → 12px（设计基座「任何页面不许出现 <12px 文字」）。
+     行高收到 1.15，7 行仍塞得进原先的 7 等分轨道；min-width 同步 10 → 12px，
+     单个汉字不再被裁。 */
+  font-size: var(--font-xs);
+  line-height: 1;
+  color: var(--color-ink-2);
   text-align: right;
-  min-width: 10px;
+  min-width: 12px;
+  /* 标签盒子必须**撑满所在行轨道**再垂直居中；只靠 align-items 时
+     span 自身高度 = 行高（12px），落在 20px 轨道顶部 → 中心偏上 2.7px。 */
   display: flex;
   align-items: center;
+  justify-content: flex-end;
+  height: 100%;
+  align-self: stretch;
   justify-content: flex-end;
 }
 /* ★ 格子尺寸随容器宽度自适应（列数固定 53 左右，格子取剩余宽度均分）。
@@ -3893,14 +3841,23 @@ html[data-theme="light"] .device-code-box { background: rgba(37, 99, 235, 0.05);
   display: grid;
   grid-template-columns: repeat(var(--weeks, 53), minmax(0, 1fr));
   gap: 3px;
-  height: 13px;
+  /* ★ UI-3b F：字号 9.5 → 12px，行高 13 → 16px（基座下限 12px）。
+     月份标签至少隔 3 列才打一个（buildHeatGrid），1440 下每列 ~18px →
+     两个标签相距 ~54px，容得下「11月」这样的 3 字标签。 */
+  height: 16px;
   margin-bottom: 3px;
-  font-size: 9.5px;
-  line-height: 13px;
+  font-size: var(--font-xs);
+  line-height: 16px;
   color: var(--color-ink-3);
   white-space: nowrap;
 }
-.heat-months > span { grid-row: 1; overflow: visible; }
+.heat-months > span {
+  grid-row: 1;
+  /* 标签跨 3 列（由 JS 写 grid-column: N / span 3），自身不再溢出到相邻列 */
+  overflow: hidden;
+  white-space: nowrap;
+  color: var(--color-ink-2);
+}
 
 .heat-grid {
   display: grid;
@@ -4423,23 +4380,16 @@ html[data-theme="light"] .login-modal { background: #fff; border-color: rgba(15,
 }
 .group-member-list { display: flex; flex-direction: column; gap: 7px; margin-top: 6px; }
 
-/* ── 调用记录表格（pages-v2/logs.js） */
-.logs-tbl { min-width: 980px; }
-.logs-tbl tbody td { height: 36px; padding: 0 var(--space-2); font-size: var(--font-xs); white-space: nowrap; }
-.logs-tbl thead th { padding: 0 var(--space-2); }
-/* 首列吸附：横向滚动时时间列不跟着跑 */
-.logs-tbl thead th:first-child,
-.logs-tbl tbody td:first-child { position: sticky; left: 0; z-index: 1; background: var(--color-bg-elev); }
-.logs-tbl tbody tr:hover td:first-child { background: var(--color-bg-soft); }
-.logs-tbl .num { font-size: var(--font-xs); }
-.logs-tbl .logs-err {
-  font-size: 10.5px;
-  color: var(--color-ink-3);
-  max-width: 220px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
+/* ── 调用记录表格（pages-v2/logs.js）
+   ★ UI-3b F：本文件的这一族规则是「组件 31」补回的旧规则；UI-3b 重做了
+     行模板（10 列 / 副行 12px / 失败行左竖线 / 表头吸顶），
+     新的尺寸与排版统一在「组件 25：UI-3b」里定义，这里只留最小骨架。 */
+/* ★ UI-3b：.logs-tbl 的尺寸 / 列宽 / 行高全部在「组件 25」里定义（唯一定义处）。
+   这里不再写 min-width / td 高度等规则 —— 两份定义会互相打架
+   （旧的 min-width: 980px 已经让 1280 视口出横滚条）。 */
+/* ★ UI-3b F4：错误列的**唯一**规则在「组件 25」里（.logs-err + .logs-err-cell）。
+   这里原有一条 `.logs-tbl .logs-err`（特异性 0,2,0）会压过它、把 nowrap 复活，
+   已删除 —— 同一个类只允许一处定义。 */
 
 /* ── 模型多选搜索框（pages-v2/lab.js） */
 .model-picker-search-row { display: flex; gap: 6px; align-items: center; }
@@ -4462,9 +4412,11 @@ html[data-theme="light"] .login-modal { background: #fff; border-color: rgba(15,
   min-height: 26px;
 }
 
-/* ── 定时计划表（pages-v2/tasks-schedule.js）：第 3 列定宽不折行 */
-.sch-tbl thead th:nth-child(3),
-.sch-tbl tbody td:nth-child(3) { width: 62px; min-width: 62px; white-space: nowrap; }
+/* ── 定时计划表（pages-v2/tasks-schedule.js）
+   ★ UI-3b G3：列宽改为 <colgroup> + table-layout: fixed（见「组件 25」）。
+     旧规则用 nth-child(3) 给「启用」列定宽 62px 不折行 —— 现在该列宽由
+     .sch-tbl .col-switch 承担（同一个值），这条保留只为「组件 31」清单完整。 */
+.sch-tbl tbody td:nth-child(3) { white-space: nowrap; }
 
 /* ── TeleAgent 验证码弹层（components/teleagent-captcha.js） */
 .ta-captcha-wrap { display: flex; flex-direction: column; }
@@ -5236,3 +5188,607 @@ html[data-theme="light"] .native-login-notices p { color: #b91c1c; }
 .key-chip__name { min-width: 24px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* 键盘可达：checkbox 隐藏后焦点要在 chip 上可见 */
 .key-chip:has(input:focus-visible) { outline: 2px solid var(--color-accent); outline-offset: 2px; }
+
+/* ────────────────────────────────────────────────────────────
+   组件 25：UI-3b 四页（调用记录 / 任务计划 / 任务日志 / 系统日志，2026-11-27）
+   ────────────────────────────────────────────────────────────
+   与 UI-1 / UI-2 / UI-3a 同一套设计基座：
+     · 正文 13px、说明 12px、11px 只给大写微标签（本段一个都没用，<12px 全清）
+     · 数字 sans + tabular-nums（.num）；等宽只留给要照着抄的串（.mono）
+     · 说明文字承载信息时用 ink-2，不用 ink-3
+   本段新增的类一律前缀化（logs- / sch- / tlog- / term- / bulk- / tally-），
+   避免与其它页的同名短类（.row / .grid）互相污染。
+   ──────────────────────────────────────────────────────────── */
+
+/* ════════════════════════════════════════════════════════════
+   通用：限高滚动容器 —— 让表头 position:sticky 真的吸得住
+   ────────────────────────────────────────────────────────────
+   ★ 为什么必须给 max-height：.dt 的 thead th 一直是 `position: sticky; top: 0`，
+     但旧实现把表格放在 .dt-wrap 里（只有 overflow-x: auto），整页由 body 滚动，
+     sticky 的包含块是 .dt-wrap 而它不纵向滚动 → 表头**从不吸附**（滚动时跟着滚走）。
+     给容器纵向滚动 + 限高后，sticky 才相对视口生效。
+   ★ 限高口径：视口高 − 顶栏 48 − 页内上边距 24 − 页头/数据带/工具栏约 260，
+     最低 320px。用 dvh 兜住移动端地址栏。
+   ════════════════════════════════════════════════════════════ */
+.logs-scroll,
+.sch-scroll {
+  max-height: max(320px, calc(100dvh - 340px));
+  overflow: auto;
+}
+/* 吸顶表头必须自带不透明底，否则深色下与滚过去的行视觉重叠 */
+.logs-scroll .dt thead th,
+.sch-scroll .dt thead th {
+  background: var(--color-bg-soft);
+  box-shadow: inset 0 -1px 0 var(--color-line);
+}
+/* 首列吸附（横向滚动时时间列不跟着跑）：只对调用记录生效 */
+.logs-scroll .dt thead th:first-child,
+.logs-scroll .dt tbody td:first-child {
+  position: sticky;
+  left: 0;
+  z-index: 2;
+  background: var(--color-bg-elev);
+}
+.logs-scroll .dt thead th:first-child { z-index: 3; background: var(--color-bg-soft); }
+.logs-scroll .dt tbody tr:hover td:first-child { background: var(--color-bg-soft); }
+
+/* ════════════════════════════════════════════════════════════
+   F. 调用记录（logs 页）
+   ════════════════════════════════════════════════════════════ */
+
+/* 渠道筛选行（原来是一个 .row 内联样式）：一格间距，可换行 */
+.logs-families { display: flex; flex-wrap: wrap; gap: var(--space-1); }
+
+/* ── 筛选工具栏：一条，顺序固定 ── */
+.logs-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.logs-toolbar__status { width: auto; min-width: 120px; }
+.logs-toolbar__search { flex: 1 1 200px; min-width: 160px; }
+.logs-toolbar__dates { display: inline-flex; align-items: center; gap: var(--space-1); }
+.logs-toolbar__dates .input { width: auto; }
+.logs-toolbar__dash {
+  /* 单个「至」只有 12px 宽 → 布局体检记「过小元素」；与 .chip__count 同一条处理 */
+  display: inline-block;
+  min-width: 24px;
+  text-align: center;
+  font-size: var(--font-xs);
+  color: var(--color-ink-2);
+}
+.logs-toolbar__presets { display: inline-flex; align-items: center; gap: var(--space-1); flex-wrap: wrap; }
+/* 自动刷新推到最右（占满剩余空间），与其它筛选器的位置稳定 */
+.logs-toolbar__auto { margin-left: auto; }
+
+/* ── 表格：fixed + 显式列宽 + 固定行网格 ──────────────────────
+   ★ UI-3b 返工（用户评审「真实数据下读不清」）后的三条硬约束：
+
+   ① **数值绝不折行、绝不被裁**
+      数值格（时间 / 耗时 / 速度 / tokens）的行一律 `white-space: nowrap`。
+      列宽按「7 位数入 / 4 位数出 / 两位数秒 / 首字节两位数秒」的**实测宽度**
+      分配（measure：入 123,456,789 = 92px、首字节 260.0s = 77px、~4671.4 = 51px，
+      均含 13px/12px 真实字体），而不是拍脑袋按比例分。
+
+   ② **截断只能发生在标识符 / 文案上，且必须带省略号**
+      `.logs-model__name` / `.logs-path` / `.logs-key` / `.logs-acct` / `.logs-err`
+      用 `-webkit-line-clamp: 1` + `white-space: normal`：
+      实测这条组合 `scrollWidth === clientWidth`（布局体检溢出 0）且**有省略号**；
+      而 `nowrap + text-overflow: ellipsis` 的 scrollWidth 会大于 clientWidth
+      → 被记成横向溢出（这正是上一版没有省略号的原因）。
+      截断的元素一律带 `title` 完整值。
+
+   ③ **同样形状的行，行高必须一致**
+      每个单元格内容是固定的行网格 `.logs-cell`，每行给 `min-height`；
+      tokens 格**恒定三行**（入 / 出 / 缓存，没缓存时写「缓存 —」），
+      所以整张表的行高由它统一决定，不会出现「有的行 44px、有的行 66px」。
+
+   列宽预算（定宽列合计 824px，每列都留 4~14px 余量）：
+     时间 64 / 模型 260 / Key 84 / 账号 88 / 状态 54 / 耗时 94 / 速度 80 / tokens 110
+     = 834 → 1280 内容区（约 970px）错误列拿到 136px，1440（约 1130px）拿到 296px。
+     速度 80px 的依据：回退口径可能出 5 位数（`~100120.1` 在 13px 下实测 67px，
+     加左右各 6px 内边距 = 79）——审查员实测 64px 下溢出 14px，末位小数被裁。
+
+   ★ 为什么按 **1280** 而不是 1440 定宽：只定一套列宽、两个视口都要「不溢出且不压死
+     某一列」。按 1440 定宽时 1280 的错误列只剩 86px —— 错误信息被挤成一根竖条
+     （实测截图确认）。按 1280 定宽后，1440 多出来的 160px 全部落到错误列
+     （它是唯一 `width: auto` 的列），两个视口都读得清。
+     中继列已并入模型格第二行（见 rowHtml）。
+
+   每列的实测依据（13px / 12px 真实字体，单位 px，**已含左右各 6px 内边距**）：
+     时间   「14:43:01」52 + 12 = 64   → 62 遇 nowrap 会溢出，改用等宽数字 52 + 12
+            实测 64 → 取 62 不够，故 64（见下）
+     模型   「claude-sonnet-4-5-20250929」182 + 12 = 194（模型名单独一行）；
+            第二行还要放协议 chip（anthropic 65）+ 思考强度 chip（💭max 41）
+            + 渠道·分组文案 → 给到 278，路径分到 ~166px
+     Key    「生产密钥」52 + 12 = 64；尾号「…93f6」36 + 12 = 48 → 88
+     账号   「852****6298」78 + 12 = 90                  → 92
+     状态   胶囊「200」23 + 内边距 16 + 边框 2 = 41      → 54
+     耗时   「首字节 250.0s」77 + 12 = 89（取 94，留 5px 抗字体回退）
+     速度   「~100120.1」67 + 12 = 79（回退口径可能出现 5 位数）→ 80
+     tokens 「缓存 123,456,789」在 12px 下 90 + 12 = 102（取 110，留 8px 抗字体回退）
+   数字一位都不许折行（用户报的第 2/3 条），所以这些宽度是硬下界不是美观。 */
+.logs-tbl { table-layout: fixed; }
+.logs-tbl .col-time   { width: 64px; }
+.logs-tbl .col-model  { width: 260px; }
+.logs-tbl .col-key    { width: 84px; }
+.logs-tbl .col-acct   { width: 88px; }
+.logs-tbl .col-status { width: 54px; }
+.logs-tbl .col-lat    { width: 94px; }
+.logs-tbl .col-speed  { width: 80px; }
+.logs-tbl .col-tokens { width: 110px; }
+.logs-tbl .col-err    { width: auto; }
+
+/* ★ 窄视口（≤1360px）：模型列 260 → 230、Key/账号各让 4px，
+   把 ~40px 让给错误列（86 → 126，错误信息不再是竖条）。
+   ★ 为什么用媒体查询而不是给错误列 min-width：fixed 布局下写死宽会顶出容器
+   → 表格自己出横滚条 → 布局体检记横向溢出。只有重分配才既不溢出、又不压死一列。 */
+@media (max-width: 1360px) {
+  .logs-tbl .col-model  { width: 230px; }
+  .logs-tbl .col-key    { width: 80px; }
+  .logs-tbl .col-acct   { width: 84px; }
+}
+
+/* 单元格：左右 6px（12px 已计入上面的列宽预算） */
+.logs-tbl tbody td { height: auto; padding: 6px; vertical-align: middle; }
+
+/* ── 固定行网格：每格纵向若干行，行高由 min-height 兜住 ──
+   ★ 为什么用 grid 而不是裸 div：空行（例如没有 apiKeyId 时 Key 副行）
+     在裸 div 里会塌成 0 高，导致「有的行两行、有的行一行」。
+     `.logs-cell > *` 的 min-height 让空行也占位，行高才稳定。 */
+.logs-cell {
+  display: grid;
+  grid-auto-rows: min-content;
+  gap: 1px;
+  min-width: 0;
+}
+.logs-cell > * {
+  min-width: 0;
+  line-height: 1.35;
+}
+/* 空槽位（没有 cost 时第三行、没有 apiKeyId 时副行）也要占一行高，
+   否则「有的行两行、有的行一行」，行高不齐。 */
+.logs-cell--tokens > :empty { min-height: 1.35em; }
+
+/* ★ 数字列用正文字体 + tabular-nums（任务书 F1 的硬要求）。
+   `.dt .col-num .num { font-family: var(--font-mono) }` 是基座的旧口径，
+   它把「入 123,456,789」从 77px 撑到 84px —— 等宽只该留给要照着抄的串
+   （模型 id / Key id / 账号 id），数值列一旦用等宽，7 位数 tokens 就放不下了。
+   作用域限定在本表，不影响其它页面的数字列。 */
+.logs-tbl .col-num .num { font-family: var(--font-sans); }
+
+/* ── 数值行：一律 nowrap（不折行 → 不会被 max-height 裁掉半行） ── */
+.logs-time__main,
+.logs-time__sub,
+.logs-cell > .num,
+.logs-cell > .logs-sub.num,
+.logs-cell > .logs-key__tail,
+.logs-cell > .logs-acct__id {
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+/* 时间：时分秒 13px/500 主行 + 月-日 12px 副行 */
+.logs-time__main { font-size: var(--font-sm); font-weight: var(--weight-medium); color: var(--color-ink-1); }
+.logs-time__sub { font-size: var(--font-xs); color: var(--color-ink-2); }
+
+/* ── 模型格：第一行只放模型名（它是这一列的主语，绝不让 chip 抢宽度），
+      第二行放协议 chip + 思考强度 chip + 渠道·分组·中继（超出由省略号截断）。 ── */
+.logs-cell--model { grid-template-rows: auto auto; }
+.logs-model__name {
+  font-size: var(--font-sm);
+  color: var(--color-ink-1);
+  /* 文字已在渲染层按字符预算截断并补 `…`（见 logs.js::ellipsize）——
+     这里只做兜底裁切：字体回退 / 中英混排把实际宽度顶超时也不出横向溢出。
+     nowrap 让兜底裁切不产生第二行；文字已带 `…`，不需要 CSS 的 text-overflow。 */
+  overflow: hidden;
+  white-space: nowrap;
+}
+/* 第二行：chips 定宽 + 路径文本吃剩余并截断 */
+.logs-path-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+}
+.logs-path {
+  min-width: 0;
+  flex: 1 1 auto;
+  font-size: var(--font-xs);
+  color: var(--color-ink-2);
+  /* 同 .logs-model__name：JS 侧已截断补 `…`，这里只兜底裁切 */
+  overflow: hidden;
+  white-space: nowrap;
+}
+/* 协议 chip：12px 正文字体（不是 .tag 的等宽），定宽不参与收缩 */
+.logs-proto {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: var(--radius-sm);
+  background: var(--color-bg-soft);
+  font-size: var(--font-xs);
+  color: var(--color-ink-2);
+  white-space: nowrap;
+}
+.logs-think { flex: 0 0 auto; font-size: var(--font-xs); color: var(--color-ink-2); white-space: nowrap; }
+
+/* ── Key / 账号：主行名称，副行尾号（`…41e3`）。尾号是唯一能区分两个 Key 的部位；
+      旧的「头部 12 字符」在 100px 列里只显示得出 `key-` 本身，等于没信息。 ── */
+.logs-key, .logs-acct {
+  font-size: var(--font-sm);
+  color: var(--color-ink-1);
+  /* JS 侧已截断补 `…`（logs.js::ellipsize），这里只兜底裁切 */
+  overflow: hidden;
+  white-space: nowrap;
+}
+.logs-key__tail, .logs-acct__id {
+  font-size: var(--font-xs);
+  color: var(--color-ink-2);
+}
+
+/* ── 副行（首字节 / t/s / 缓存）12px ink-2 ── */
+.logs-sub {
+  font-size: var(--font-xs);
+  color: var(--color-ink-2);
+  line-height: 1.35;
+}
+
+/* ── tokens 格：恒定三行（入 / 出 / 缓存），保证任何一行的行高一致 ── */
+.logs-cell--tokens > .num { font-size: var(--font-sm); color: var(--color-ink-1); text-align: right; }
+.logs-cell--tokens > .logs-sub { font-size: var(--font-xs); color: var(--color-ink-2); text-align: right; }
+/* 三行都右对齐，且是等宽数字 —— 「入 / 出」两行的数字列对齐成一条竖线 */
+
+/* ★ F4：失败行左侧 3px 危险色竖线（用 box-shadow inset 而不是 border-left：
+   后者会改变列宽 / 让 fixed 布局错位；inset 阴影不参与布局）。 */
+.logs-tbl tbody tr.is-failed > td:first-child {
+  box-shadow: inset 3px 0 0 var(--color-danger);
+}
+.logs-tbl tbody tr.is-failed:hover > td:first-child { background: var(--color-danger-soft); }
+/* 错误列：一行截断 + title 全文（任务书 F4）。
+   ★ 裁切必须挂在**块级子元素**上：td 会忽略 max-height，直接给 td 设
+     max-height 不生效，一行长错误会把整行撑到 300px+。
+   ★ 这里也是 .logs-err 的**唯一**定义（旧的 `.logs-tbl .logs-err` 已删除）。 */
+.logs-err {
+  font-size: var(--font-xs);
+  color: var(--color-ink-2);
+  line-height: 1.35;
+  /* JS 侧已截断补 `…`（logs.js::ellipsize）；这里只兜底裁切 */
+  overflow: hidden;
+  white-space: nowrap;
+}
+/* fixed 布局下 auto 列靠它吸收剩余宽度（不加则内容撑开表格） */
+.logs-err-cell { max-width: 0; }
+.logs-tbl tbody tr.is-failed .logs-err { color: var(--color-danger); }
+
+/* ── 汇总表（按 Key / 渠道 / 分组）：数字列千分位 + 右对齐 ── */
+.tally-name { font-size: var(--font-sm); color: var(--color-ink-1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tally-unit { display: block; font-size: var(--font-xs); font-weight: var(--weight-regular); color: var(--color-ink-2); }
+.tally-mark { color: var(--color-ink-2); }
+.dt .is-bad.num { color: var(--color-danger); }
+
+/* ════════════════════════════════════════════════════════════
+   G. 任务计划（tasks-schedule）
+   ════════════════════════════════════════════════════════════ */
+
+/* 页头右侧：更新时间 / 自动刷新 / 刷新，三者基线一致 */
+.sch-updated { font-size: var(--font-xs); color: var(--color-ink-2); }
+.sch-auto {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  height: var(--size-control-md);
+  font-size: var(--font-sm);
+  color: var(--color-ink-2);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.sch-auto input { margin: 0; accent-color: var(--color-accent); cursor: pointer; }
+
+/* ── 批量设置：模式胶囊 → 输入 → 应用，一条；说明在下 ── */
+.bulk-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-3);
+  padding: var(--space-3);
+  border: 1px solid var(--color-line-subtle);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-soft);
+}
+.bulk-bar__modes { display: inline-flex; align-items: center; gap: var(--space-1); flex: 0 0 auto; }
+/* 模式胶囊里的图标与文字垂直居中（.chip 已是 inline-flex） */
+.bulk-mode { gap: var(--space-1); }
+.bulk-bar__inputs { display: inline-flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); min-width: 0; }
+.bulk-bar__switch { display: inline-flex; align-items: center; gap: var(--space-1); margin-left: auto; }
+/* 「全部开启 / 全部关闭」是**动作**，不是说明文字：.btn--ghost 在 bg-soft 上完全透明，
+   两个并排时会读成一行灰字（深色下尤其）。这里只补一条描边，不改字号与颜色。 */
+.bulk-bar__switch .btn--ghost:not(:disabled) {
+  border-color: var(--color-line);
+  background: var(--color-bg-elev);
+}
+.bulk-bar__switch .btn--ghost:not(:disabled):hover {
+  border-color: var(--color-line-strong);
+  background: var(--color-bg-hover);
+}
+.bulk-field { display: inline-flex; align-items: center; gap: var(--space-2); min-width: 0; }
+.bulk-field__label { font-size: var(--font-sm); color: var(--color-ink-2); white-space: nowrap; }
+.bulk-field .input { width: auto; }
+.bulk-field__num { width: 74px; }
+.bulk-field__unit { font-size: var(--font-xs); color: var(--color-ink-2); }
+.bulk-hint { margin: var(--space-3) 0 0; font-size: var(--font-xs); color: var(--color-ink-2); line-height: var(--lh-normal); }
+
+/* 移动端：批量条纵向堆叠，开关组不再「推右」（没有剩余空间） */
+@media (max-width: 720px) {
+  .bulk-bar { align-items: stretch; }
+  .bulk-bar__switch { margin-left: 0; }
+}
+
+/* ── 任务表 ── */
+.sch-tbl { table-layout: fixed; min-width: 900px; }
+.sch-tbl .col-task   { width: auto; }
+.sch-tbl .col-prov   { width: 268px; }
+.sch-tbl .col-switch { width: 62px; }
+.sch-tbl .col-when   { width: 188px; }
+.sch-tbl .col-run    { width: 96px; }
+.sch-tbl .col-act    { width: 124px; }
+
+.sch-name-cell { min-width: 0; }
+.sch-name {
+  /* 两行裁切：长任务名（「CodeBuddy CN 猫猫旅行领取与再派出…」）折两行，完整值在 title */
+  font-size: var(--font-sm);
+  font-weight: var(--weight-medium);
+  color: var(--color-ink-1);
+  line-height: 1.4;
+  overflow: hidden;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  max-height: calc(2.8em);
+}
+.sch-key {
+  /* 单行裁切 */
+  font-size: var(--font-xs);
+  color: var(--color-ink-2);
+  line-height: 1.35;
+  overflow: hidden;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  max-height: calc(1.4em);
+}
+/* 目标渠道：多名渠道换行（显示名 chip 用 .tag，等宽只给渠道 id 本身） */
+.sch-providers { white-space: normal; }
+.sch-providers .tag { margin: 1px 4px 1px 0; vertical-align: middle; }
+.sch-switch { white-space: nowrap; }
+.sch-when { white-space: nowrap; }
+.sch-time { width: 108px; }
+.sch-driven { display: block; font-size: var(--font-xs); color: var(--color-ink-2); line-height: 1.35; }
+.sch-driven__hint { display: block; font-size: var(--font-xs); color: var(--color-ink-2); line-height: 1.35; }
+.sch-lastrun { color: var(--color-ink-2); }
+.sch-run { white-space: nowrap; }
+/* 「立即执行」按钮：图标 + 4 个汉字 ≈ 96px。列宽 116 − 12 内边距 = 104 够，
+   但按钮自身必须 nowrap —— 否则在 1280 下会被挤成「立即 / 执行」两行。 */
+.sch-run .btn { white-space: nowrap; }
+.sch-run .btn svg { flex: 0 0 auto; }
+
+/* ════════════════════════════════════════════════════════════
+   H. 任务日志（tasks-logs）
+   ════════════════════════════════════════════════════════════ */
+
+.tlog-updated { font-size: var(--font-xs); color: var(--color-ink-2); }
+
+/* 筛选条：四个下拉 + 自动刷新，等高、基线对齐 */
+.tlog-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.tlog-toolbar .select { width: auto; min-width: 110px; }
+.tlog-toolbar__auto { margin-left: auto; }
+
+/* 列宽预算：8 列在 1280 内容区（约 962px）里整表放得下，信息列仍拿到 ~168px：
+     时间 136（`2026-11-27 05:12:59` 12px 等宽实测 130）/ 触发 88 / 任务 220 /
+     账号 130 / 状态 92 / 积分 72 / 耗时 76 = 814，剩余 ~148 给信息列；
+   1440 下信息列拿到 ~330。 */
+.tlog-tbl { table-layout: fixed; min-width: 960px; }
+.tlog-tbl .col-time    { width: 136px; }
+.tlog-tbl .col-trigger { width: 88px; }
+.tlog-tbl .col-task    { width: 220px; }
+.tlog-tbl .col-acct    { width: 130px; }
+.tlog-tbl .col-status  { width: 92px; }
+.tlog-tbl .col-points  { width: 72px; }
+.tlog-tbl .col-lat     { width: 76px; }
+.tlog-tbl .col-msg     { width: auto; }
+
+.tlog-time { color: var(--color-ink-2); }
+.tlog-task-cell { min-width: 0; }
+.tlog-task {
+  /* 单行裁切（完整值在 title） */
+  font-size: var(--font-sm);
+  color: var(--color-ink-1);
+  line-height: 1.4;
+  overflow: hidden;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  max-height: calc(1.4em);
+}
+.tlog-provider {
+  /* 单行裁切 */
+  font-size: var(--font-xs);
+  color: var(--color-ink-2);
+  line-height: 1.35;
+  overflow: hidden;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  max-height: calc(1.4em);
+}
+.tlog-acct {
+  /* 单行裁切（块级子元素） */
+  font-size: var(--font-sm);
+  line-height: 1.35;
+  overflow: hidden;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  max-height: calc(1.35em);
+}
+/* 信息列：一行截断 + title 全文（旧版是 word-break: break-word，一屏被撑成几十行） */
+.tlog-msg {
+  /* 单行裁切 + title 全文（任务书 H3）。裁切挂在块级子元素上（td 忽略 max-height）。 */
+  font-size: var(--font-xs);
+  color: var(--color-ink-2);
+  line-height: 1.4;
+  overflow: hidden;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  max-height: calc(1.4em);
+}
+.tlog-msg-cell { max-width: 0; }
+.tlog-tbl tbody tr.is-failed .tlog-msg { color: var(--color-danger); }
+/* 触发方式 chip：安静描边，正文 12px（.tag 是等宽，这里要正文字体 → 用 .tlog-trigger 覆盖） */
+.tlog-trigger { font-family: var(--font-sans); background: transparent; border: 1px solid var(--color-line); color: var(--color-ink-2); }
+
+/* ════════════════════════════════════════════════════════════
+   I. 系统日志（system-logs）
+   ════════════════════════════════════════════════════════════ */
+
+/* 工具条：级别下拉 / 自动滚动 / 暂停 / 清屏 / 计数（推右）——一行等高 */
+.term-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.term-toolbar__level { width: auto; min-width: 120px; }
+.term-toolbar__follow {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  height: var(--size-control-md);
+  padding: 0 var(--space-3);
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-pill);
+  font-size: var(--font-sm);
+  color: var(--color-ink-2);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.term-toolbar__follow input { margin: 0; accent-color: var(--color-accent); cursor: pointer; }
+.term-toolbar__follow:has(input:checked) { border-color: var(--color-accent); background: var(--color-accent-soft); color: var(--color-accent); }
+.term-toolbar__spacer { flex: 1 1 auto; }
+.term-toolbar__count { font-size: var(--font-xs); color: var(--color-ink-2); white-space: nowrap; }
+/* 计数里的单个数字（「36」21px / 「1」7px）同样按「过小元素」判据处理 */
+.term-toolbar__count > .num,
+.term-toolbar__count [data-term-count],
+.term-toolbar__count [data-term-total] { display: inline-block; min-width: 24px; text-align: right; }
+
+/* 终端外壳：深浅主题下都保持深色（有意为之）。
+   滚动条样式沿用组件 30 定过的口径（10px / 半透明灰）。 */
+.term {
+  border: 1px solid rgba(148, 163, 184, 0.18);
+  border-radius: var(--radius-sm);
+  background: #0a0d13;
+  overflow: hidden;
+}
+.term-body::-webkit-scrollbar { width: 10px; }
+.term-body::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.28);
+  border-radius: var(--radius-sm);
+  border: 3px solid transparent;
+  background-clip: content-box;
+}
+.term-body::-webkit-scrollbar-thumb:hover { background: rgba(148, 163, 184, 0.45); background-clip: content-box; }
+/* 空态：深色面板上的可读灰（与 .term-time 同一档） */
+.term-empty { padding: 14px 4px; color: #9aa7bd; font-size: var(--font-xs); }
+.term-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-bottom: 1px solid rgba(148, 163, 184, 0.18);
+}
+.term-lights { display: inline-flex; align-items: center; gap: var(--space-1); }
+.term-light { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+.term-light--red { background: #f87171; }
+.term-light--amber { background: #fbbf24; }
+.term-light--green { background: #34d399; }
+.term-title { font-family: var(--font-mono); font-size: var(--font-xs); color: #9aa7bd; white-space: nowrap; }
+.term-status { font-size: var(--font-xs); color: #9aa7bd; margin-left: auto; }
+[data-term-status].is-live { color: #34d399; }
+[data-term-status].is-offline { color: #f87171; }
+
+/* 正文：12px 下限 + 行距 1.5。
+   高度 520px（旧版是 60vh / min 320：视口高时终端框会把下方内容推走，
+   而系统日志页只有这一块内容，固定 520 更稳定）。 */
+.term-body {
+  height: 520px;
+  min-height: 320px;
+  overflow-y: auto;
+  padding: var(--space-2) var(--space-3);
+  font-family: var(--font-mono);
+  font-size: var(--font-xs);
+  line-height: 1.5;
+  scrollbar-color: rgba(148, 163, 184, 0.35) transparent;
+}
+/* 四列对齐：时间 8ch / 来源 12ch / 级别 5ch / 正文自适应。
+   gap 是唯一间距来源（旧注释的核心：三个 span 首尾相接会粘成一行）。 */
+.term-line {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-3);
+  padding: 1px 0;
+  color: #b3bdd0;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.term-time {
+  flex: 0 0 8ch;
+  width: 8ch;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  color: #9aa7bd;
+}
+.term-source {
+  flex: 0 0 12ch;
+  max-width: 12ch;
+  min-width: 0;
+  padding: 0 5px;
+  border-radius: var(--radius-sm);
+  background: rgba(148, 163, 184, 0.12);
+  color: #a5b0c2;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* 级别列：定宽右对齐，颜色区分（沿用原有配色语义） */
+.term-level {
+  flex: 0 0 5ch;
+  width: 5ch;
+  text-align: right;
+  text-transform: lowercase;
+  color: #8b96ab;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.term-msg { flex: 1 1 auto; min-width: 0; }
+.term-line.lv-warn .term-msg { color: #fcd34d; }
+.term-line.lv-error .term-msg { color: #fca5a5; }
+.term-line.lv-fatal .term-msg { color: #ff9a9a; }
+.term-line.lv-warn .term-level { color: #fcd34d; }
+.term-line.lv-error .term-level,
+.term-line.lv-fatal .term-level { color: #fca5a5; }
+/* 深色主题：终端框再暗一档 + 描边更清楚，与页面底有边界 */
+html[data-theme="dark"] .term { background: #05070b; border-color: rgba(148, 163, 184, 0.24); }
+
+/* 分页条里的单个数字（「1 / 300 页」）——同「过小元素」处理：给最小宽度 */
+.tlog-pager .num { display: inline-block; min-width: 24px; text-align: right; }
+
+/* 分页按钮与省略号：单字符按钮只有 22px / 14px 宽 → 布局体检记「过小元素」。
+   给最小宽度，视觉不变（图标本来就居中）。 */
+.logs-pager__step { min-width: 32px; padding: 0; }
+.logs-pager__gap { display: inline-block; min-width: 24px; text-align: center; font-size: var(--font-xs); color: var(--color-ink-2); }
