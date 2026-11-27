@@ -91,7 +91,10 @@ const STYLE_OLD = "/assets/styles.css?v=20261109-ds1";
 //     · .field-row--stack 修成真正的单列栅格（原 flex-direction 对 grid 无效）
 //     · .field-required 星号改伪元素（消除 6px 过小元素）
 //   ★ 与 index.html 的 main.js?v=20261127-2 同戳。
-const STYLE_NEW = "/assets/app.css?v=20261127-2";
+// ★ 本次（-20261127-3，批 K 网关密钥通道修复，未改 CSS）：
+//     · core/api.js 的取值键统一为 sessionStorage["gatewayKey"]、请求头改 Bearer
+//     · 改的是 JS，但两个入口戳必须一起走（新 JS + 旧 CSS 同属错配形态）
+const STYLE_NEW = "/assets/app.css?v=20261127-3";
 
 const ROUTES = {
   overview: {

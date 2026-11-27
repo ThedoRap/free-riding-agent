@@ -1,4 +1,4 @@
-import { apiGet, apiPost, errorMessage } from "../core/api.js";
+import { apiGet, apiPost, errorMessage, subscribeSse } from "../core/api.js";
 import { toast } from "../toast.js";
 import { currentLoginRelayId } from "../components/login-ui.js";
 
@@ -388,8 +388,31 @@ function closePendingLoginTab(provider, win) {
 // 后端只允许 codebuddy-cn / codebuddy-intl（server/api/accounts.js L157 硬校验）
 const OAUTH_PROVIDERS = new Set(["codebuddy-cn", "codebuddy-intl"]);
 
-/** SSE 订阅（旧实现 subscribeSse 的等价最小实现） */
+/** provider → { abort }。订阅句柄必须留在表里，供「重订阅 / done() / 停止」逐一收掉。 */
 const sseSubs = new Map();
+
+/**
+ * flow 在服务端的寿命（`server/services/accounts-service.js:FLOW_TTL_MS = 5min`）。
+ *
+ * ★ 前端订阅不能活得比它长：flow 被淘汰后建连只会拿到 404，
+ *   到时自己停掉才对（返工 P1-1 ③「订阅有寿命上限」）。
+ *   与后端同值；后端改这里也要改（注释里互指）。
+ */
+const OAUTH_FLOW_TTL_MS = 5 * 60 * 1000;
+
+/** 收掉某个 provider 的 OAuth 订阅（幂等）。返回是否真的收掉了一条。 */
+function abortOauthSub(provider) {
+  const sub = sseSubs.get(provider);
+  if (!sub) return false;
+  sseSubs.delete(provider);
+  try { sub.abort(); } catch { /* 已停 / 已结束：忽略 */ }
+  return true;
+}
+
+/** 收掉全部 OAuth 订阅（弹层关闭 / 切页这类「所有渠道都停」的路径用）。 */
+export function abortAllOauthSubscriptions() {
+  for (const provider of [...sseSubs.keys()]) abortOauthSub(provider);
+}
 
 export function isOauthProvider(provider) {
   return OAUTH_PROVIDERS.has(provider);
@@ -439,15 +462,68 @@ export async function startOauthLogin(provider) {
   }
 }
 
-/** SSE 订阅（EventSource；终态后关闭） */
+/**
+ * SSE 订阅（终态后关闭）。
+ *
+ * ★ 2026-11-27（批 K）：从 `new EventSource(...)` 换成 core 的 `subscribeSse`。
+ *
+ * ── 为什么必须换（否则这条路径在环境变量密钥形态下永远是 401）
+ *   EventSource 的浏览器实现**不能自定义请求头**，只能把凭据塞进 URL 的
+ *   `?key=` —— 而 query 里的密钥会进各种访问日志，这是明确不接受的形态。
+ *   core 的 subscribeSse 走 fetch 流式读，带 `Authorization: Bearer`，
+ *   与页面其它取数同一条通道。
+ *   面板登录形态不受影响：cookie 会被 fetch 同源自动带上，同样能建连。
+ *
+ * ── 2026-11-27 返工（审查 P1-1）：四种结束情况必须都真的结束
+ *   旧 EventSource 版 `onerror` 里 `close()` —— 任何一次连接异常都会停。
+ *   fetch 版把「连接正常关闭」当成「该重连」，于是两类**终态**退化成了无限循环：
+ *     ① flow 收到 `timeout` 终态（前端只处理 success/failed）→ 服务端重放终态
+ *        并关闭 → 每次都算建连成功 → backoff 重置 → 约 1s 一次；
+ *     ② flow 被服务端按 `FLOW_TTL_MS` 淘汰 → 404 → 同样无限重连。
+ *   实测（审查探针 probe-oauth B/E）：10.5 秒 11 次请求，切页也不停。
+ *
+ *   现在逐一封住：
+ *     ① 三个终态事件（success / failed / timeout，服务端全集见
+ *        `server/services/accounts-service.js` 的 `flow.finalEvent`）→ UI 收尾 + `stopThis()`。
+ *        ★ 停止只有**一个**点：finish() 里的 stopThis()。刻意不在 onEvent 里
+ *        再返回 false —— 双保险会让「删掉 abort」这类回退被另一条机制兜住，
+ *        变异就永远测不出来（返工第一版踩过）。
+ *     ② 404 / 410（flow 不存在或已过期）→ `onStatus` 返回 false → 不再重连。
+ *     ③ 瞬时网络错误 → 继续重连（与改前同一条退避曲线），但订阅寿命上限 = flow TTL。
+ *     ④ 关闭弹层 / 切渠道 / 切页 → `stopProviderLogin` / `cancelProviderLogin`
+ *        都会 `abortOauthSub()`（见那两处注释）。
+ *
+ * ── timeout 的 UI 语义（刻意与改前一致）
+ *   改前没有 timeout 监听，界面停在 pending 等待态。本批只保证**连接被收掉**，
+ *   不改 UI；用户仍可「重新发起」拿到新 flow。加提示是另一个产品决定
+ *   （要同时定「提示多久」「是否自动重试」），不夹带在本修复里。
+ */
 function subscribeOauthFlow(provider, flowId) {
   try {
-    if (sseSubs.has(provider)) sseSubs.get(provider).close();
-    const es = new EventSource(`/api/accounts/oauth/${encodeURIComponent(flowId)}`);
-    sseSubs.set(provider, es);
-    const done = (status, message) => {
-      es.close();
-      sseSubs.delete(provider);
+    abortOauthSub(provider);
+    /**
+     * 本进程里这条订阅的句柄。
+     *
+     * ★ 为什么用「按句柄停」而不是只靠 `sseSubs`：同一 provider 可能在旧流还活着的
+     *   时候被重新发起，此时表里已经是新句柄了。旧流迟到的终态事件必须只收掉
+     *   **它自己**，不能把新的那条掐掉。
+     */
+    let subscription = null;
+    /**
+     * 句柄还没拿到就被叫停的情形（事件在第一帧就落地时）。
+     * 拿到句柄后立刻补一次 abort —— 否则「已经该停了」的流会挂在那儿。
+     */
+    let stopRequested = false;
+    const stopThis = () => {
+      stopRequested = true;
+      if (subscription && sseSubs.get(provider) === subscription) sseSubs.delete(provider);
+      try { subscription?.abort(); } catch { /* 已停 */ }
+    };
+    const finish = (status, message) => {
+      // ★ 唯一的停止点（对应改前 `done()` 里的 `es.close()`）。
+      //   删掉这一行 → 服务端「重放终态并关闭」会被当成建连成功 → 退避重置 →
+      //   约 1 次/秒无限重连、每次重放 toast（审查 M4 实测的形状）。
+      stopThis();
       if (status === "success") {
         // ★ 成功后写成功态而非清空：setLogin 的 status==="success" 分支会把整张
         //   卡重置回初始态（清掉 authUrl / message），用户刚授权完就看到卡「弹回
@@ -477,26 +553,47 @@ function subscribeOauthFlow(provider, flowId) {
         onRefresh?.();
         return;
       }
+      if (status === "timeout") {
+        // ★ UI 语义与改前**逐字段一致**：改前没有 timeout 监听，卡片停在等待态
+        //   （status / message / authUrl 全不变），用户仍可「重新发起」拿到新 flow。
+        //   本函数只负责把订阅收掉（接线正确的部分），不动任何展示字段。
+        return;
+      }
       setLogin(provider, { status, message });
       toast.error(message || "登录失败");
     };
-    es.addEventListener("success", (ev) => {
-      let msg = "登录成功";
-      try { msg = JSON.parse(ev.data)?.message || msg; } catch { /* 忽略 */ }
-      done("success", msg);
+    subscription = subscribeSse(`/api/accounts/oauth/${encodeURIComponent(flowId)}`, {
+      maxLifetimeMs: OAUTH_FLOW_TTL_MS,
+      onEvent: (eventName, evtData) => {
+        const msg = evtData && typeof evtData === "object" ? evtData.message : null;
+        // 服务端终态全集：success / failed / timeout（pending 是过程事件，不结束）。
+        // ★ 这里**不**返回 false：停止只发生在 finish() 的 stopThis() 里 ——
+        //   只要那一行在，连接就断；不在，subscribeSse 会继续重连。这样 M4 型
+        //   回退（删 abort）一定会被「终态后仍有请求」抓住，而不是被另一条
+        //   机制偷偷兜住（上一版就踩了这个坑：双保险让变异全绿）。
+        if (eventName === "success") finish("success", msg || "登录成功");
+        else if (eventName === "failed") finish("failed", msg || "登录失败");
+        else if (eventName === "timeout") finish("timeout", msg);
+      },
+      onStatus: (status) => {
+        // 404（flow 不存在/已过期）/ 410（已删除）：这条流再连也不会有终态了。
+        if (status === 404 || status === 410) {
+          stopThis();
+          return false;
+        }
+        // 其它非 2xx（5xx 等）仍按原行为重连（服务端可能正在重启）
+        return undefined;
+      },
+      // 瞬时网络错误：不当作登录失败（服务端可能只是重启），继续按退避重连；
+      // 401 时 subscribeSse 自己停下（它会先回调这里）。
+      // ★ 不在这里删表项：句柄由 finish / abortOauthSub 统一收，
+      //   否则「错误之后重建的连接」就没人能 abort（返工 M5 的形状）。
+      onError: () => {},
     });
-    es.addEventListener("failed", (ev) => {
-      let msg = "登录失败";
-      try { msg = JSON.parse(ev.data)?.message || msg; } catch { /* 忽略 */ }
-      done("failed", msg);
-    });
-    es.onerror = () => {
-      // 连接断了：不当作失败（服务端可能只是重启），交给用户重试
-      es.close();
-      sseSubs.delete(provider);
-    };
+    sseSubs.set(provider, subscription);
+    if (stopRequested) stopThis();
   } catch {
-    // EventSource 不可用时降级为不订阅（用户可手动刷新）
+    // SSE 不可用时降级为不订阅（用户可手动刷新）
   }
 }
 
@@ -1296,6 +1393,13 @@ export function stopProviderLogin(provider) {
   }
   const win = loginTabs.get(provider);
   closePendingLoginTab(provider, win);
+  /**
+   * ★ 返工 P1-1 ④：弹层关闭 / 切渠道都会走到这里（`auth-modal-wire.js` 的
+   *   `stopActiveLogin()` → `stopProviderLogin` / `cancelProviderLogin`）。
+   *   旧 EventSource 版靠 `onerror` 的 `close()` 兜底；fetch 版会一直重连，
+   *   切页后还在每秒打已鉴权的接口 —— 所以「停登录」必须显式收掉 OAuth 订阅。
+   */
+  abortOauthSub(provider);
 }
 
 /** 该 provider 是否由本模块负责（供 acceptance 脚本查「登录可用」） */

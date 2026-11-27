@@ -24,6 +24,8 @@
  *   真正触发靠「发送验证码」处理器里显式调 verify()。
  */
 
+import { withGatewayAuth } from "../core/api.js";
+
 /** captchaId 来自 kimi.com 官方页 getconf 调用（REVERSE.md §8.7）。 */
 const KIMIWORK_CAPTCHA_ID = "2752f01d87dc45948de1a1e0ac2b7160";
 
@@ -47,6 +49,29 @@ function kimiworkRewriteUrl(u) {
 }
 
 /**
+ * 给一个已被改写的 SDK 请求算头：只有**同源**才补网关鉴权头。
+ *
+ * ★ 2026-11-27（批 K）：被改写到 `/api/accounts/kimiwork/captcha/*` 的请求
+ *   必须补上网关鉴权头。控制面守卫只认 `Authorization: Bearer` 或面板会话
+ *   cookie；「只用环境变量 GATEWAY_API_KEY」的部署下，易盾 SDK 自己不带任何
+ *   凭据 → 401，滑块永远出不来。SDK 代码不能改，只能在改写处补头
+ *   （query 里放密钥会进访问日志，明确不选）。
+ *
+ * ★ 返工（审查第 4 条）：同源判定走 core 的 `withGatewayAuth` 单点。
+ * ★ 没有可补的头时返回 `null` → 调用方原样转发，与改前逐字段一致。
+ *
+ * @param {string} target 改写后的目标
+ * @param {HeadersInit} [base] 调用方自己的头
+ * @returns {Headers|null}
+ */
+function proxyAuthHeaders(target, base) {
+  const merged = new Headers(base || undefined);
+  const auth = withGatewayAuth(target, Object.fromEntries(merged.entries()));
+  if (!Object.keys(auth).some((key) => key.toLowerCase() === "authorization")) return null;
+  return new Headers(auth);
+}
+
+/**
  * 网络层 shim：SDK 的三类出站请求都改写到代理。
  * 幂等（按 window 上的标记）。只改写易盾域名的请求，面板自己的 API 一律不受影响。
  */
@@ -61,10 +86,32 @@ function installKimiworkNetworkShim() {
   });
   const origOpen = XMLHttpRequest.prototype.open;
   XMLHttpRequest.prototype.open = function (method, url, ...rest) {
-    return origOpen.call(this, method, kimiworkRewriteUrl(String(url)), ...rest);
+    const rewritten = kimiworkRewriteUrl(String(url));
+    const result = origOpen.call(this, method, rewritten, ...rest);
+    // open 之后才允许 setRequestHeader；只在真被改写时补，面板自身请求不受影响。
+    // ★ 易盾 SDK 主要走 XHR（审查探针实测），这条才是真实路径。
+    if (rewritten !== String(url)) {
+      const headers = proxyAuthHeaders(rewritten, undefined);
+      if (headers) {
+        for (const [key, value] of headers.entries()) {
+          try {
+            this.setRequestHeader(key, value);
+          } catch { /* 忽略：不改变 SDK 原行为 */ }
+        }
+      }
+    }
+    return result;
   };
   const origFetch = window.fetch?.bind(window);
-  if (origFetch) window.fetch = (input, init) => origFetch(typeof input === "string" ? kimiworkRewriteUrl(input) : input, init);
+  if (origFetch) {
+    window.fetch = (input, init) => {
+      if (typeof input !== "string") return origFetch(input, init);
+      const rewritten = kimiworkRewriteUrl(input);
+      if (rewritten === input) return origFetch(input, init);
+      const headers = proxyAuthHeaders(rewritten, init?.headers);
+      return headers ? origFetch(rewritten, { ...init, headers }) : origFetch(rewritten, init);
+    };
+  }
 }
 
 /**

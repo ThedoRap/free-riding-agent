@@ -24,7 +24,7 @@ import { toast } from "../toast.js";
 import { apiPost } from "../core/api.js";
 import {
   startProviderLogin, stopProviderLogin, loginStateOf, configureLoginActions,
-  startOauthLogin, isOauthProvider,
+  startOauthLogin, isOauthProvider, abortAllOauthSubscriptions,
   startBaiduLogin, startClineLogin,
   startLoomyPassword, sendLoomySmsCode, verifyLoomySmsCode, startLoomyWechat,
   startKimiworkQr, sendKimiworkSms, verifyKimiworkSms,
@@ -154,6 +154,12 @@ let listRefresh = null;
  *   这里一次全叫上，调用方（关闭弹层 / 切 provider / 返回目录）不用记谁是谁。
  */
 function stopActiveLogin() {
+  // ★ 返工 P1-1 ④（2026-11-27）：OAuth 终态 SSE 里的**全部**订阅先收掉。
+  //   放在 provider 早退之前：回到渠道目录后 modalState.provider 已被置 null，
+  //   若只按 provider 停，之前那条流会留在后台继续重连。
+  //   覆盖三个调用点：关闭弹层（onClose）、返回目录（backToCatalog）、
+  //   切 provider tab（pick-provider）；切页由 router 的 closeAllModals → onClose 走同一条路。
+  try { abortAllOauthSubscriptions(); } catch { /* 未加载，忽略 */ }
   // ★ KimiWork 易盾（2026-11-24 审查 B6）：校验到一半关弹层，滑块挂在 body 上
   //   不会跟着消失，挂起的 verify() 也要了结（否则重开弹层再点发码静默无响应）。
   //   放在 provider 早退**之前**：滑块在 document.body 上，与当前 provider 无关。

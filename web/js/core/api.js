@@ -13,16 +13,85 @@
 
 const JSON_HEADERS = { "Content-Type": "application/json" };
 
-/** 网关 Key：仅当用户在设置里配了 Key 且面板把它存进 sessionStorage 时才带 */
-const KEY_STORAGE = "fwg-gateway-key";
+/**
+ * 网关密钥在 sessionStorage 里的键。
+ *
+ * ★ 必须与 `web/js/main.js` 的 `promptGatewayKey()` **写的是同一个键**。
+ *
+ * ── 2026-11-27 事故（批 K）
+ *   这里原来写的是 `"fwg-gateway-key"` —— 全仓**没有任何代码写入这个键**，
+ *   而密钥弹窗写的是 `"gatewayKey"`。于是「只用环境变量 GATEWAY_API_KEY、
+ *   没开面板登录」的部署里，用户输入正确密钥后新版页面全部 401：
+ *   取值为 null → 不带任何凭据 → 控制面守卫拒绝。
+ *   两套键名就是这次事故的形状，所以只认 `gatewayKey`，不做双读兼容。
+ *
+ * ── 为什么同时换掉了请求头
+ *   原来发的是 `x-api-key`，那是**数据面**（/v1/*）客户端的头，控制面守卫
+ *   `server/guard.js::extractCandidateKey` 只认 `Authorization: Bearer` /
+ *   `x-gateway-api-key` / SSE 的 `?key=`。旧数据层 web/js/api.js 一直发 Bearer，
+ *   所以旧页面正常、新页面 401。这里改回 Bearer，与旧数据层和本文件头注释
+ *   「行为必须与旧 api.js 完全一致」的要求对齐。
+ */
+const KEY_STORAGE = "gatewayKey";
 
-function authHeaders(extra = {}) {
-  const h = { ...JSON_HEADERS, ...extra };
+/** 取 sessionStorage：隐私模式下**访问这个属性本身**就可能抛（Safari），故包一层。 */
+function defaultKeyStorage() {
   try {
-    const k = sessionStorage.getItem(KEY_STORAGE);
-    if (k) h["x-api-key"] = k;
+    return typeof sessionStorage === "undefined" ? null : sessionStorage;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 取当前网关密钥并组鉴权头（唯一出口）。
+ *
+ * 所有控制面请求（REST 与 SSE）都必须经过这里 —— 两套取值/两套头名正是
+ * 这次「输入正确密钥仍然 401」的成因。
+ *
+ * @param {Storage|null} [storage] 可注入（测试）；默认当前会话的 sessionStorage
+ * @param {object} [extra] 额外的头（Accept 之类），鉴权头叠加在上面
+ * @returns {object} 没有密钥 / storage 不可用时返回 extra 的浅拷贝（不带头，也不抛）
+ */
+export function gatewayAuthHeaders(storage = defaultKeyStorage(), extra = {}) {
+  const headers = { ...extra };
+  try {
+    const key = storage ? storage.getItem(KEY_STORAGE) : null;
+    if (key) headers.Authorization = `Bearer ${key}`;
   } catch { /* sessionStorage 不可用时静默跳过（隐私模式） */ }
-  return h;
+  return headers;
+}
+
+/**
+ * 只给**同源**请求叠网关鉴权头（批 K 返工第 4 条）。
+ *
+ * ── 为什么需要（契约保护，不是修现有 bug）
+ *   全仓目前没有任何绝对 URL 的调用点，但 `apiGet/apiSend/subscribeSse` 与两个
+ *   第三方 SDK shim 都是「谁调就带谁的头」。将来（或 SDK 改写逻辑出错时）只要
+ *   有一个 `fetch("https://other-origin/...")` 走这条通道，`Authorization:
+ *   Bearer <网关密钥>` 就会**外泄给第三方域** —— 这是密钥泄漏的形状，不是
+ *   性能问题。所以把「同源才带」写成一个单点，所有补头处统一走它。
+ *
+ * ── 判定口径
+ *   · 相对路径（`/api/...`、`api/...`）→ 以 `location.href` 解析后必然同源；
+ *   · 绝对 URL → 比 `origin`（协议 + 主机 + 端口），不一致就不带；
+ *   · 解析失败 / 没有 location（Node 测试）→ **不带**（fail closed）。
+ *
+ * @param {string|URL} url 目标地址（相对或绝对）
+ * @param {object} [headers] 基础头（会被浅拷贝，不改实参）
+ * @param {Storage|null} [storage] 可注入（测试）
+ * @returns {object} 同源 → 叠 `Authorization`；否则原样返回基础头
+ */
+export function withGatewayAuth(url, headers = {}, storage = defaultKeyStorage()) {
+  let sameOrigin = false;
+  try {
+    const target = new URL(String(url), globalThis.location?.href);
+    sameOrigin = target.origin === globalThis.location?.origin;
+  } catch {
+    sameOrigin = false;
+  }
+  if (!sameOrigin) return { ...headers };
+  return gatewayAuthHeaders(storage, headers);
 }
 
 /**
@@ -87,14 +156,14 @@ async function parseEnvelope(res) {
 }
 
 export async function apiGet(path) {
-  const res = await fetch(path, { headers: authHeaders(), cache: "no-store" });
+  const res = await fetch(path, { headers: withGatewayAuth(path, JSON_HEADERS), cache: "no-store" });
   return (await parseEnvelope(res))?.data;
 }
 
 export async function apiSend(method, path, payload) {
   const res = await fetch(path, {
     method,
-    headers: authHeaders(),
+    headers: withGatewayAuth(path, JSON_HEADERS),
     body: payload === undefined ? undefined : JSON.stringify(payload),
   });
   if (res.status === 204) return null;
@@ -120,6 +189,27 @@ export function errorMessage(err) {
  * 混用会让新页面同时依赖两套 api 模块，边界不清。
  * 逐字搬入 core 是最小改动：行为（重连 / lastEventId / 心跳 / backoff）完全一致。
  *
+ * ── 2026-11-27 返工（审查 P1-1）：给调用方两个「停止」的钩子
+ *   原实现只有「401 停止」，其余非 2xx 一律 `throw → onError → 退避重连`。
+ *   对**终态一次性**的流（OAuth flow：服务端把「重放终态并关闭」当正常 200 建连，
+ *   随后流结束）这会变成无限循环：每次建连成功都把 backoff 重置回 1s →
+ *   约 1 次/秒打已鉴权的接口，直到关标签页。旧 EventSource 版在 `onerror` 里
+ *   `close()` 就停了，所以这是换实现引入的回归。
+ *
+ *   现在把「要不要继续」交给调用方判断（通用函数里不写死任何业务语义）：
+ *     · `onStatus(status)`  —— 拿到**非 2xx** 响应时调；返回 `false` → 停止且不再重连
+ *     · `onEvent(...)` 返回 `false` —— 收到终态事件后由调用方叫停
+ *   两者都不返回 false 时，行为与改前逐字一致（系统日志页那条流不受影响）。
+ *
+ * @param {string} url
+ * @param {object} [handlers]
+ * @param {Function} [handlers.onOpen]
+ * @param {Function} [handlers.onEvent] (eventName, data, id) → 返回 false 表示「到此为止」
+ * @param {Function} [handlers.onError]
+ * @param {Function} [handlers.onStatus] (status) → 返回 false 表示「不要重连」
+ * @param {number} [handlers.maxLifetimeMs] 订阅寿命上限（到期自己停）。默认不限；
+ *   一次性流（OAuth）应传服务端 flow TTL（`FLOW_TTL_MS = 5min`），
+ *   避免服务端语义变化时再次退化成永久轮询。
  * @returns {{abort: Function}} —— 页面 destroy 时必须调用
  */
 export function subscribeSse(url, handlers = {}) {
@@ -127,13 +217,31 @@ export function subscribeSse(url, handlers = {}) {
   let lastEventId = 0;
   let stopped = false;
   let backoffMs = 1000;
+  const startedAt = Date.now();
+  const maxLifetimeMs = Number(handlers.maxLifetimeMs) > 0 ? Number(handlers.maxLifetimeMs) : 0;
+
+  /** 停止：不再重连、不再产生新请求。幂等。 */
+  function stop() {
+    stopped = true;
+    controller.abort();
+  }
+
+  /** 寿命上限：到点自己停（不在循环中途，下一轮开始前判定，避免打断正在读的流）。 */
+  function lifetimeExpired() {
+    return maxLifetimeMs > 0 && Date.now() - startedAt >= maxLifetimeMs;
+  }
 
   async function connect() {
     while (!stopped) {
+      if (lifetimeExpired()) { stop(); return; }
       try {
         const sep = url.includes("?") ? "&" : "?";
         const target = lastEventId > 0 ? `${url}${sep}lastEventId=${lastEventId}` : url;
-        const headers = authHeaders({ Accept: "text/event-stream" });
+        // ★ SSE 也必须走同一个取值函数（批 K）：控制面守卫对 SSE 同样校验，
+        //   而 fetch 流式读支持自定义头 —— 密钥放头里，不进 URL/日志。
+        //   这里不套 JSON 头：Content-Type: application/json 对 GET 的 SSE 没有意义。
+        // ★ 返工第 4 条：只在同源时带 Authorization（外域绝对 URL 不外泄密钥）。
+        const headers = withGatewayAuth(target, { Accept: "text/event-stream" });
         if (lastEventId > 0) headers["Last-Event-ID"] = String(lastEventId);
         const res = await fetch(target, { headers, signal: controller.signal, cache: "no-store" });
         if (res.status === 401) {
@@ -143,7 +251,12 @@ export function subscribeSse(url, handlers = {}) {
           stopped = true;
           return;
         }
-        if (!res.ok || !res.body) throw new Error(`SSE HTTP ${res.status}`);
+        if (!res.ok || !res.body) {
+          // 先问调用方：这类响应还要不要重连（404/410 的「flow 已不存在」就不该）。
+          const keepGoing = handlers.onStatus?.(res.status);
+          if (keepGoing === false) { stop(); return; }
+          throw new Error(`SSE HTTP ${res.status}`);
+        }
         handlers.onOpen?.();
         backoffMs = 1000;
         const reader = res.body.getReader();
@@ -173,7 +286,11 @@ export function subscribeSse(url, handlers = {}) {
                 } catch {
                   data = dataText;
                 }
-                handlers.onEvent?.(eventName, data, eventId);
+                // ★ 终态事件由调用方返回 false 叫停（OAuth 的 success/failed/timeout）
+                if (handlers.onEvent?.(eventName, data, eventId) === false) {
+                  stop();
+                  return;
+                }
               }
               eventName = "message";
               dataLines = [];
@@ -201,10 +318,5 @@ export function subscribeSse(url, handlers = {}) {
 
   connect();
 
-  return {
-    abort() {
-      stopped = true;
-      controller.abort();
-    },
-  };
+  return { abort: stop };
 }
