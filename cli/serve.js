@@ -1,6 +1,7 @@
 import { createHttpServer } from "../server/http-server.js";
 import { loadDynamicModels } from "../models/catalog.js";
 import { ensureKeylessAccounts } from "../accounts/keyless.js";
+import { createShutdown } from "./shutdown.js";
 
 /**
  * serve 子命令（设计 §3.6）：组装 gateway/ + server/，生命周期管理。
@@ -16,6 +17,39 @@ export function parseServeFlags(args) {
   }
   return flags;
 }
+
+/**
+ * 关闭时要 flush 的写入器（**数组顺序即执行顺序**）。
+ *
+ * 顺序理由：请求日志压实只等「已经登记」的后台任务（不新起重活），且它会重写
+ * 日志分片，所以排在最前；daily-stats / credit-daily 是本进程攒下的增量，随后。
+ *
+ * 导出是为了让测试能钉住顺序与「真的是这三个」——`createShutdown` 只消费 `.flush`，
+ * 运行时行为与直接把三个匿名函数写进 `flushers` 完全一致。
+ */
+export const SHUTDOWN_FLUSHERS = [
+  {
+    name: "request-log-compaction",
+    flush: async () => {
+      const { flushRequestLogCompaction } = await import("../gateway/request-log.js");
+      await flushRequestLogCompaction();
+    },
+  },
+  {
+    name: "daily-stats",
+    flush: async () => {
+      const { flushDailyStats } = await import("../gateway/daily-stats.js");
+      await flushDailyStats();
+    },
+  },
+  {
+    name: "credit-daily",
+    flush: async () => {
+      const { flushCreditDaily } = await import("../store/credit-daily-store.js");
+      await flushCreditDaily();
+    },
+  },
+];
 
 export async function runServe(args, { stdout, stderr }) {
   const flags = parseServeFlags(args);
@@ -62,15 +96,15 @@ export async function runServe(args, { stdout, stderr }) {
   stdout(`           http://${host}:${port}/v1/images/generations · /v1/search`);
   stdout(`中继模式：${flags.relay ? `relay ${flags.relay}` : "direct（可用 --relay 或 CODEBUDDY_RELAY 切换）"}`);
 
-  // 优雅退出（SIGINT/SIGTERM）
-  let closing = false;
-  const shutdown = (signal) => {
-    if (closing) return;
-    closing = true;
-    stdout(`收到 ${signal}，正在关闭…`);
-    instance.server.close(() => process.exit(0));
-    setTimeout(() => process.exit(0), 10_000).unref();
-  };
+  // 优雅退出（SIGINT/SIGTERM）：先 flush 节流写入器，再关服务器，再退出。
+  // 强退定时器在 flush 之前就起（flush 卡住也能退）；flush 失败不阻止关闭。
+  // 写入器与顺序见 SHUTDOWN_FLUSHERS（导出以便测试钉住顺序）。
+  const { shutdown } = createShutdown({
+    server: instance.server,
+    flushers: SHUTDOWN_FLUSHERS.map((entry) => entry.flush),
+    forceExitMs: 10_000,
+    log: stdout,
+  });
   process.on("SIGINT", () => shutdown("SIGINT"));
   process.on("SIGTERM", () => shutdown("SIGTERM"));
 
