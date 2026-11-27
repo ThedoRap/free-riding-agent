@@ -165,10 +165,9 @@ function migrateDay(raw, day) {
  * ── 代价（如实说明）
  *   · 进程崩溃或被 kill 时最多丢 3 秒的累计 —— 对「按天统计今日消耗」
  *     这个粒度可接受（丢的只是增量，不是整天）
- *   · **本仓库目前没有进程退出钩子**（`flushDailyStats` 等同类函数也一样没有）。
- *     正常 `systemctl restart` 走 SIGTERM 时，最后 ≤3 秒的改动会丢。
- *     若将来要补，挂载点是 bin/cli.js 的关闭路径 —— 那时这里再加调用，
- *     不要只改注释假装已经有了。
+ *   · 正常 `systemctl restart`（SIGTERM）时由 `cli/shutdown.js` 的关闭流程
+ *     flush（`cli/serve.js` 在信号回调里把它接进来，`bin/cli.js` 只做分发）；
+ *     被 `kill -9` / 崩溃时仍会丢最后 ≤3 秒。
  */
 const dirtyDays = new Set();
 const FLUSH_INTERVAL_MS = 3000;
