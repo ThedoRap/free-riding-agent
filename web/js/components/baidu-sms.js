@@ -1,4 +1,5 @@
 import { apiPost, apiBlob } from "../api.js";
+import { withGatewayAuth } from "../core/api.js";
 import { esc } from "../dom.js";
 import { icon } from "../icons.js";
 import { toast } from "../toast.js";
@@ -27,6 +28,38 @@ function rewriteBaiduSdkUrl(value) {
   return `/api/accounts/baidu/browser-proxy?provider=${encodeURIComponent(window.__baiduSdkProvider || "dumate")}&sdkSession=${encodeURIComponent(window.__baiduSdkSession)}&url=${encodeURIComponent(url.href)}`;
 }
 
+/**
+ * 给一个已被改写的 SDK 请求算头：同源才补网关鉴权头。
+ *
+ * ── 为什么需要（批 K，2026-11-27）
+ *   shim 把百度 SDK 的 `/viewlog`、`/cap/*` 改写到本网关的
+ *   `/api/accounts/baidu/browser-proxy`。控制面守卫只认 `Authorization: Bearer`
+ *   （或面板会话 cookie）。面板登录形态下 cookie 同源自动带上还能过；
+ *   「只用环境变量 GATEWAY_API_KEY」的形态下 SDK 不会带任何凭据 → 401。
+ *   SDK 代码不能改，只能在改写处补头。
+ *
+ * ── 返工（审查 P2-1 / 第 4 条）
+ *   · 合并基必须尊重 fetch 规范：**init.headers 优先于 Request.headers**。
+ *     原实现只在 Request 分支拿 `input.headers` 当基，把调用方的 init.headers
+ *     整体丢掉（无密钥的 A/B 实测：SDK 发的 X-Init-H 被换成 X-Req-H）。
+ *   · 只在同源时补（withGatewayAuth）——改写目标是本网关，但把「同源才带」
+ *     做成单点，将来 rewrite 规则写错也不会把密钥发给外域。
+ *
+ * ★ 没有可补的鉴权头时返回 `null`：调用方必须**原样转发**（连 init 引用都不换），
+ *   这样「面板登录形态 / 未登录」与改前逐字段一致（返工 P2-1 的 A/B 断言）。
+ *
+ * @param {string} target 改写后的目标地址（用于同源判定）
+ * @param {HeadersInit} [base] 调用方自己的头（必须先保留）
+ * @returns {Headers|null}
+ */
+function proxyAuthHeaders(target, base) {
+  const merged = new Headers(base || undefined);
+  const auth = withGatewayAuth(target, Object.fromEntries(merged.entries()));
+  const hasAuth = Object.keys(auth).some((key) => key.toLowerCase() === "authorization");
+  if (!hasAuth) return null;
+  return new Headers(auth);
+}
+
 function installBaiduSdkProxy(provider) {
   window.__baiduSdkProvider = provider;
   if (!window.__baiduSdkSession) {
@@ -36,16 +69,46 @@ function installBaiduSdkProxy(provider) {
   window.__baiduSdkProxyInstalled = true;
   const originalFetch = window.fetch.bind(window);
   window.fetch = (input, init) => {
-    if (typeof input === "string" || input instanceof URL) return originalFetch(rewriteBaiduSdkUrl(input), init);
+    if (typeof input === "string" || input instanceof URL) {
+      const rewritten = rewriteBaiduSdkUrl(input);
+      if (rewritten === String(input)) return originalFetch(input, init);
+      const headers = proxyAuthHeaders(rewritten, init?.headers);
+      return originalFetch(rewritten, headers ? { ...init, headers } : init);
+    }
     if (input instanceof Request) {
       const rewritten = rewriteBaiduSdkUrl(input.url);
-      if (rewritten !== input.url) return originalFetch(new Request(rewritten, input), init);
+      if (rewritten !== input.url) {
+        // ★ fetch(request, init) 的规范是 init.headers **覆盖** request.headers；
+        //   改前是 `originalFetch(new Request(rewritten, input), init)` —— 也就是
+        //   「有 init.headers 就只用它，没有才用 Request 自带的」。这里保持同一优先级：
+        //     有 init.headers → 以它为基（叠鉴权头）
+        //     无 init.headers → 以 input.headers 为基（叠鉴权头）
+        const base = init?.headers !== undefined ? init.headers : input.headers;
+        const headers = proxyAuthHeaders(rewritten, base);
+        const nextRequest = new Request(rewritten, input);
+        return headers ? originalFetch(nextRequest, { ...init, headers }) : originalFetch(nextRequest, init);
+      }
     }
     return originalFetch(input, init);
   };
   const originalOpen = XMLHttpRequest.prototype.open;
   XMLHttpRequest.prototype.open = function (method, url, ...args) {
-    return originalOpen.call(this, method, rewriteBaiduSdkUrl(url), ...args);
+    const rewritten = rewriteBaiduSdkUrl(url);
+    const result = originalOpen.call(this, method, rewritten, ...args);
+    // open 之后才能 setRequestHeader；只有真被改写到 /api/* 时才补。
+    // ★ 这是**真实路径**：百度 SDK 走 jQuery 的 XHR / JSONP（审查探针实测
+    //   cap/init、check?a=1 都是 XHR），只在 fetch 分支补头等于没补。
+    if (rewritten !== String(url)) {
+      const headers = proxyAuthHeaders(rewritten, undefined);
+      if (headers) {
+        for (const [key, value] of headers.entries()) {
+          try {
+            this.setRequestHeader(key, value);
+          } catch { /* 已发送等异常：忽略，SDK 自己的行为不受影响 */ }
+        }
+      }
+    }
+    return result;
   };
   const descriptor = Object.getOwnPropertyDescriptor(HTMLScriptElement.prototype, "src");
   if (descriptor?.set) {
