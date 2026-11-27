@@ -1125,6 +1125,7 @@ async function savePurge() {
       cb.checked = false;
       cb.focus({ preventScroll: false });
     }
+    syncPurgePreview();
     return;
   }
   // 同一模型出现在两行、注入词却不同：不猜，让用户先合并
@@ -1200,9 +1201,10 @@ export async function render(target) {
     if (act === "remove-by-model") {
       const row = el.closest("[data-by-model-row]");
       const builtinText = row?.dataset?.builtinText ?? "";
+      const builtinKeys = String(row?.dataset?.builtinKeys || "").split(",").filter(Boolean);
       const text = row?.querySelector(".by-model-name")?.value.trim() || "";
       if (builtinText) {
-        for (const name of splitModels(text)) pendingSuppressed.set(modelKeyOf(name), name);
+        for (const name of [...splitModels(text), ...builtinKeys]) pendingSuppressed.set(modelKeyOf(name), name);
       }
       row?.remove();
       return;

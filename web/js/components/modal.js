@@ -116,7 +116,6 @@ export function openModal(html, {
   const updateBodyScrollState = () => {
     if (!shellEl || !bodyEl) return;
     shellEl.classList.toggle("is-body-scrolled", bodyEl.scrollTop > 2);
-    shellEl.classList.toggle("has-scroll-bottom", bodyEl.scrollTop + bodyEl.clientHeight < bodyEl.scrollHeight - 2);
   };
   bodyEl?.addEventListener("scroll", updateBodyScrollState, { passive: true });
   if (typeof requestAnimationFrame === "function") requestAnimationFrame(updateBodyScrollState);

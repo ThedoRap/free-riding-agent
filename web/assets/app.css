@@ -47,7 +47,7 @@
   /* ── 中性色阶（对 --color-bg-elev 的对比度标注在行尾）
      次要文字下限是 --color-ink-2（4.02:1），比它更浅只能用于禁用态。 */
   /* 浅色：页面底 f8fafc（略灰）、卡片纯白，靠亮度差 + 边框双保险分层 */
-  --color-bg: #f8fafc;          /* 页面底 */
+  --color-bg: #f4f6fa;          /* 页面底：与纯白卡片形成更清晰的画布层次 */
   --color-bg-elev: #ffffff;     /* 卡片底 */
   --color-bg-elev2: #ffffff;    /* 浮层底（浅色下与 elev 同色，靠阴影分层） */
   --color-bg-soft: #f1f4f8;     /* 次级底 / 表头 / 悬停 */
@@ -143,7 +143,7 @@
   --opt-baseline-offset: 6px;
 
   /* ── 阴影：3 档；深色主题下全部置空（改由背景色阶 + 边框分层） */
-  --shadow-1: 0 1px 2px rgba(20, 25, 34, 0.06);
+  --shadow-1: 0 1px 3px rgba(15, 23, 42, 0.05), 0 1px 2px rgba(15, 23, 42, 0.03);
   --shadow-2: 0 8px 24px rgba(20, 25, 34, 0.10);
   --shadow-3: 0 24px 60px rgba(20, 25, 34, 0.18);
 
@@ -683,6 +683,7 @@ button, input, select, textarea {
   border-bottom: 1px solid var(--color-line-subtle);
   color: var(--color-ink-1);
   vertical-align: middle;
+  transition: background var(--dur-fast) var(--ease);
 }
 .dt tbody tr:last-child td { border-bottom: 0; }
 .dt tbody tr:hover td { background: var(--color-bg-soft); }
@@ -800,6 +801,8 @@ button, input, select, textarea {
 .field-row__label { display: flex; flex-direction: column; gap: 2px; padding-top: var(--opt-baseline-offset); }
 .field-row__text { font-size: var(--font-sm); font-weight: var(--weight-medium); color: var(--color-ink-1); }
 .field-row__hint { font-size: var(--font-xs); color: var(--color-ink-3); line-height: var(--lh-normal); }
+.field-row__control:not(.field-row__control--full) > .input,
+.field-row__control:not(.field-row__control--full) > .select { max-width: 560px; }
 
 /* 必填标记：插在 label 文字内部（不是兄弟节点 —— .field-row__label 是 column flex，
    放兄弟会另起一行并把标签行高撑开）。inline-block 才能吃到 margin-left。 */
@@ -2048,8 +2051,25 @@ tr:hover > .acc-chevron { color: var(--color-ink-2); }
 /* 展开详情里的完整账号名（主列表脱敏，这里给原文；管理视图要对账 / 复制） */
 .acc-detail__full { font-size: var(--font-xs); color: var(--color-ink-2); font-weight: var(--weight-medium); }
 
-/* 数据带分两行（UI-2 A6）：每行仍是同一套 .strip 格子，5 + 2 */
+/* 数据带分两行（UI-2 A6）：中窄屏 5 + 2 叠放；≥1480px 宽屏合并成完整 7 格一行，消灭右侧大面积空白 */
 .strip-stack { display: flex; flex-direction: column; gap: var(--space-2); }
+@media (min-width: 1480px) {
+  .strip-stack {
+    display: grid;
+    grid-template-columns: 5fr 2fr;
+    gap: 1px;
+    border: 1px solid var(--color-line);
+    border-radius: var(--radius-lg);
+    background: var(--color-line-subtle);
+    box-shadow: var(--shadow-1);
+    overflow: hidden;
+  }
+  .strip-stack > .strip {
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+  }
+}
 
 /* 额度条：72px 宽 + 百分比数字
    ★ UI-2 A5：56 → 72px（任务书要求约 72px）。百分比数字给 24px 最小宽度，
@@ -3279,14 +3299,25 @@ button.is-primary { background: var(--color-accent); border-color: var(--color-a
 .auth-json-import > summary::-webkit-details-marker { display: none; }
 .auth-json-import .textarea { margin-top: var(--space-2); }
 .lab-adv > summary {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
   cursor: pointer;
   list-style: none;
   font-size: var(--font-sm);
   color: var(--color-ink-2);
   border-top: 1px solid var(--color-line-subtle);
+  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
+.lab-adv > summary::before {
+  content: "▸";
+  font-size: var(--font-xs);
+  color: var(--color-ink-3);
+  transition: transform var(--dur-fast) var(--ease);
+}
+.lab-adv[open] > summary::before { transform: rotate(90deg); }
 .lab-adv > summary::-webkit-details-marker { display: none; }
-.lab-adv > summary:hover { background: var(--color-bg-hover); }
+.lab-adv > summary:hover { background: var(--color-bg-hover); color: var(--color-ink-1); }
 .stats-fold__label { font-weight: var(--weight-medium); color: var(--color-ink-1); }
 
 /* ────────────────────────────────────────────────────────────
@@ -5039,15 +5070,23 @@ html[data-theme="light"] .native-login-notices p { color: #b91c1c; }
    ──────────────────────────────────────────────────────────── */
 
 /* 列表：fixed 布局 + 显式列宽（任务书硬性要求 col-num 表头 / 单元格成对） */
-.relays-tbl { table-layout: fixed; min-width: 860px; }
+.relays-tbl { table-layout: fixed; min-width: 880px; }
 .relays-tbl .col-name { width: auto; }
 .relays-tbl .col-type { width: 110px; }
 .relays-tbl .col-status { width: 200px; }
 .relays-tbl .col-ip { width: 110px; }
-.relays-tbl .col-actions { width: 232px; }
+.relays-tbl .col-actions { width: 256px; }
 /* 整表都没有出口 IP（全是直连 / 非 VPS）→ 收窄该列，别让一整列「—」占着宽度 */
 .relays-tbl--no-ip .col-ip { width: 76px; }
 .relays-tbl:not(.relays-tbl--no-ip) .col-ip { width: 110px; }
+@media (min-width: 1520px) {
+  .relays-tbl .col-name { width: auto; }
+  .relays-tbl .col-type { width: 9%; }
+  .relays-tbl .col-status { width: 26%; }
+  .relays-tbl:not(.relays-tbl--no-ip) .col-ip { width: 12%; }
+  .relays-tbl--no-ip .col-ip { width: 7%; }
+  .relays-tbl .col-actions { width: 256px; }
+}
 
 .relay-name-cell { min-width: 0; }
 .relay-name {
@@ -5191,6 +5230,13 @@ html[data-theme="light"] .native-login-notices p { color: #b91c1c; }
 .apikeys-tbl .col-models { width: 260px; }
 .apikeys-tbl .col-status { width: 90px; }
 .apikeys-tbl .col-actions { width: 128px; }
+@media (min-width: 1520px) {
+  .apikeys-tbl .col-name { width: 24%; }
+  .apikeys-tbl .col-key { width: 22%; }
+  .apikeys-tbl .col-models { width: 32%; }
+  .apikeys-tbl .col-status { width: 10%; }
+  .apikeys-tbl .col-actions { width: 12%; }
+}
 
 .key-name-cell { min-width: 0; }
 .key-name {
@@ -5458,6 +5504,24 @@ html[data-theme="light"] .native-login-notices p { color: #b91c1c; }
 .logs-tbl .col-tokens { width: 110px; }
 .logs-tbl .col-err    { width: auto; }
 
+/* 宽屏比例重分配（≥1520px，如 1920/2560 桌面全屏）：
+   让模型、Key、账号、耗时、速度、tokens 与错误列按比例共同铺满整行，消灭右侧半屏留白；
+   同时 1280/1440 仍走上方像素硬下界，确保窄屏与既有回归断言零漂移。 */
+@media (min-width: 1520px) {
+  .logs-tbl .col-time   { width: 6.5%; }
+  .logs-tbl .col-model  { width: 25.5%; }
+  .logs-tbl .col-key    { width: 12%; }
+  .logs-tbl .col-acct   { width: 12%; }
+  .logs-tbl .col-status { width: 5.5%; }
+  .logs-tbl .col-lat    { width: 8.5%; }
+  .logs-tbl .col-speed  { width: 7.5%; }
+  .logs-tbl .col-tokens { width: 10.5%; }
+  .logs-tbl .col-err    { width: 12%; }
+}
+
+.logs-tbl tbody tr[data-log-idx] { cursor: pointer; }
+.logs-tbl tbody tr[data-log-idx]:hover td { background: var(--color-bg-soft); }
+
 /* ★ 窄视口（≤1360px）：模型列 260 → 230、Key/账号各让 4px，
    把 ~40px 让给错误列（86 → 126，错误信息不再是竖条）。
    ★ 为什么用媒体查询而不是给错误列 min-width：fixed 布局下写死宽会顶出容器
@@ -5601,6 +5665,66 @@ html[data-theme="light"] .native-login-notices p { color: #b91c1c; }
 /* fixed 布局下 auto 列靠它吸收剩余宽度（不加则内容撑开表格） */
 .logs-err-cell { max-width: 0; }
 .logs-tbl tbody tr.is-failed .logs-err { color: var(--color-danger); }
+.logs-detail-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+  margin-bottom: var(--space-4);
+  padding-bottom: var(--space-3);
+  border-bottom: 1px solid var(--color-line-subtle);
+}
+.logs-detail-model {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--font-lg);
+  font-weight: var(--weight-semibold);
+  color: var(--color-ink-1);
+  word-break: break-word;
+}
+.logs-detail-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: var(--space-3);
+}
+.logs-detail-item {
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--color-line-subtle);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-soft);
+}
+.logs-detail-k { font-size: var(--font-xs); color: var(--color-ink-3); margin-bottom: 2px; }
+.logs-detail-v { font-size: var(--font-sm); color: var(--color-ink-1); word-break: break-all; }
+.logs-detail-err {
+  margin-top: var(--space-4);
+  padding: var(--space-3);
+  border: 1px solid color-mix(in srgb, var(--color-danger) 28%, var(--color-line));
+  border-radius: var(--radius-md);
+  background: var(--color-danger-soft);
+}
+.logs-detail-err__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  margin-bottom: var(--space-2);
+  font-size: var(--font-xs);
+  font-weight: var(--weight-medium);
+  color: var(--color-danger);
+}
+.logs-detail-err__pre {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: var(--font-xs);
+  line-height: 1.5;
+  color: var(--color-ink-1);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 220px;
+  overflow-y: auto;
+}
 
 /* ── 汇总表（按 Key / 渠道 / 分组）：数字列千分位 + 右对齐 ── */
 .tally-name { font-size: var(--font-sm); color: var(--color-ink-1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -5673,6 +5797,14 @@ html[data-theme="light"] .native-login-notices p { color: #b91c1c; }
 .sch-tbl .col-when   { width: 188px; }
 .sch-tbl .col-run    { width: 96px; }
 .sch-tbl .col-act    { width: 124px; }
+@media (min-width: 1520px) {
+  .sch-tbl .col-task   { width: auto; }
+  .sch-tbl .col-prov   { width: 28%; }
+  .sch-tbl .col-switch { width: 68px; }
+  .sch-tbl .col-when   { width: 17%; }
+  .sch-tbl .col-run    { width: 100px; }
+  .sch-tbl .col-act    { width: 128px; }
+}
 
 .sch-name-cell { min-width: 0; }
 .sch-name {
@@ -5740,6 +5872,16 @@ html[data-theme="light"] .native-login-notices p { color: #b91c1c; }
 .tlog-tbl .col-points  { width: 72px; }
 .tlog-tbl .col-lat     { width: 76px; }
 .tlog-tbl .col-msg     { width: auto; }
+@media (min-width: 1520px) {
+  .tlog-tbl .col-time    { width: 144px; }
+  .tlog-tbl .col-trigger { width: 92px; }
+  .tlog-tbl .col-task    { width: 22%; }
+  .tlog-tbl .col-acct    { width: 15%; }
+  .tlog-tbl .col-status  { width: 96px; }
+  .tlog-tbl .col-points  { width: 76px; }
+  .tlog-tbl .col-lat     { width: 80px; }
+  .tlog-tbl .col-msg     { width: auto; }
+}
 
 .tlog-time { color: var(--color-ink-2); }
 .tlog-task-cell { min-width: 0; }

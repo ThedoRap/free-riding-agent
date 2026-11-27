@@ -46,8 +46,10 @@
  */
 
 import { apiGet, errorMessage } from "../core/api.js";
-import { esc } from "../dom.js";
+import { esc, copyText } from "../dom.js";
 import { icon } from "../icons.js";
+import { openModal } from "../components/modal.js";
+import { toast } from "../toast.js";
 import {
   familyMeta, PROVIDER_META, FAMILY_META,
   // ★ UI-3b F2/F5：账号列脱敏走全站唯一实现；数据带与汇总表的数字用基座格式化函数
@@ -187,7 +189,7 @@ let tickTimer = null;
 /** 拖窗防抖：跨 1360px 断点时重绘一次（见 render() 的 onResize） */
 let resizeTimer = null;
 /** 上一次渲染用的预算档位（窄 / 宽），用于判断「是否跨过断点」 */
-let lastNarrow = null;
+let lastTier = null;
 
 // ════════════════════════════════════════════════════════════
 // 工具（旧 L51-245 逐字）
@@ -382,15 +384,24 @@ function fmtRate(rate) {
  *   view() 里只算一次再逐行传入，避免 50 行各查一遍。
  */
 const NARROW_MEDIA = "(max-width: 1360px)";
+const WIDE_MEDIA = "(min-width: 1520px)";
+const ULTRAWIDE_MEDIA = "(min-width: 1840px)";
 
-/** 当前视口下的字符预算（半角位）。每次调用都重新判定视口，不做缓存。 */
+/** 当前视口下的字符预算（半角位）。四档自适应：1360 以下窄列 / 1440 中列 / 1520+ 宽列 / 1840+ 超宽列。 */
 function logBudgets() {
-  const narrow = typeof window !== "undefined" && typeof window.matchMedia === "function"
-    ? window.matchMedia(NARROW_MEDIA).matches
-    : false;
-  return narrow
-    ? { model: 30, path: 16, key: 8, acct: 9, err: 19, narrow: true }
-    : { model: 33, path: 26, key: 9, acct: 10, err: 43, narrow: false };
+  const mm = typeof window !== "undefined" && typeof window.matchMedia === "function"
+    ? (q) => window.matchMedia(q).matches
+    : () => false;
+  if (mm(NARROW_MEDIA)) {
+    return { model: 30, path: 16, key: 8, acct: 9, err: 19, narrow: true, tier: "narrow" };
+  }
+  if (mm(ULTRAWIDE_MEDIA)) {
+    return { model: 48, path: 40, key: 22, acct: 22, err: 26, narrow: false, tier: "ultrawide" };
+  }
+  if (mm(WIDE_MEDIA)) {
+    return { model: 38, path: 30, key: 16, acct: 16, err: 20, narrow: false, tier: "wide" };
+  }
+  return { model: 33, path: 26, key: 9, acct: 10, err: 43, narrow: false, tier: "mid" };
 }
 
 /**
@@ -546,10 +557,10 @@ function cellWidth(text) {
  */
 function renderRows(rows) {
   const budget = logBudgets();
-  return rows.map((row) => rowHtml(row, budget)).join("");
+  return rows.map((row, idx) => rowHtml(row, budget, idx)).join("");
 }
 
-function rowHtml(row, budget = logBudgets()) {
+function rowHtml(row, budget = logBudgets(), idx = null) {
   const family = row.family || "";
   // 渠道显示名：providerLabelOf 认 provider / family / 自定义三种粒度；
   // 自定义渠道优先取用户起的渠道名（`ch-<hash>` 对用户没有意义）。
@@ -580,7 +591,7 @@ function rowHtml(row, budget = logBudgets()) {
   const hasTokens = row.promptTokens != null || row.completionTokens != null;
   const cached = Number(row.cachedTokens) > 0;
 
-  return `<tr${failed ? ' class="is-failed"' : ""}>
+  return `<tr${failed ? ' class="is-failed"' : ""}${idx != null ? ` data-log-idx="${idx}" tabindex="0" title="点击或按回车查看完整记录详情"` : ""}>
     <td title="${esc(String(row.ts || ""))}">
       <div class="logs-cell">
         <div class="logs-time__main num">${esc(timeText)}</div>
@@ -1375,7 +1386,7 @@ function paint() {
   restoreSubs();
   syncHeatRows();
   // 记下这次渲染用的档位：拖窗时据此判断「是否真的跨了断点」
-  lastNarrow = logBudgets().narrow;
+  lastTier = logBudgets().tier;
   if (searchWasFocused) {
     const next = container.querySelector("#log-search");
     if (next) {
@@ -1509,6 +1520,61 @@ function restoreSubs() {
 // 生命周期
 // ════════════════════════════════════════════════════════════
 
+function openLogDetailModal(row) {
+  if (!row) return;
+  const speed = speedOf(row);
+  const speedText = speed == null
+    ? "—"
+    : `${speedIsFallback(row) ? "~" : ""}${fmtSpeed(speed)} t/s${speedIsFallback(row) ? "（总体吞吐）" : ""}`;
+  const providerName = row.family === "custom"
+    ? (row.channelName || providerLabelOf(row.provider))
+    : (row.provider ? providerLabelOf(row.provider) : (row.family ? familyMeta(row.family).label : "—"));
+  const items = [
+    ["时间", String(row.ts || "—")],
+    ["协议", `${row.protocol || "openai"}${row.thinkingLevel ? ` · 思考 ${row.thinkingLevel}` : ""}`],
+    ["渠道", providerName],
+    ["分组", row.groupName || "—"],
+    ["中继", row.relayId ? `${row.relayId}${row.relayIp ? ` (${row.relayIp})` : ""}` : "直连"],
+    ["API Key", `${keyLabel(row)}${row.apiKeyId ? ` (${row.apiKeyId})` : ""}`],
+    ["账号", `${accountLabelMasked(row)}${row.accountId ? ` (${row.accountId})` : ""}`],
+    ["总耗时 / 首字节", `${fmtDuration(row.latencyMs)} / ${fmtDuration(row.ttfbMs)}`],
+    ["输出速度", speedText],
+    ["Tokens（入 / 出 / 缓存）", `${fmtNumber(row.promptTokens ?? 0)} / ${fmtNumber(row.completionTokens ?? 0)} / ${fmtNumber(row.cachedTokens ?? 0)}`],
+  ];
+  const errText = String(row.error || "").trim();
+  const modal = openModal(
+    `<div class="logs-detail-head">
+       <div class="logs-detail-model">
+         <span>${esc(row.model || "—")}</span>
+         ${row.model ? `<button class="btn btn--sm btn--ghost" type="button" data-copy-field="model">${icon("copy", 13)} 复制模型</button>` : ""}
+       </div>
+       ${statusBadge(row.status)}
+     </div>
+     <div class="logs-detail-grid">
+       ${items.map(([k, v]) => `<div class="logs-detail-item"><div class="logs-detail-k">${esc(k)}</div><div class="logs-detail-v">${esc(v)}</div></div>`).join("")}
+     </div>
+     ${errText ? `<div class="logs-detail-err">
+       <div class="logs-detail-err__head">
+         <span>错误详情</span>
+         <button class="btn btn--sm btn--ghost" type="button" data-copy-field="error">${icon("copy", 13)} 复制错误</button>
+       </div>
+       <pre class="logs-detail-err__pre">${esc(errText)}</pre>
+     </div>` : ""}
+     <div class="modal-actions">
+       <button class="btn btn--md btn--primary" type="button" data-act="close">关闭</button>
+     </div>`,
+    { title: "调用记录详情", subtitle: String(row.ts || ""), size: "md" }
+  );
+  modal.overlay.addEventListener("click", async (ev) => {
+    const btn = ev.target.closest("[data-copy-field]");
+    if (!btn) return;
+    const text = btn.dataset.copyField === "error" ? errText : String(row.model || "");
+    if (text && (await copyText(text))) {
+      toast.success("已复制");
+    }
+  }, bindAbort?.signal ? { signal: bindAbort.signal } : undefined);
+}
+
 export const meta = {
   title: "调用记录",
   subtitle: "JSONL 日志的只读视图（不含提示词 / 响应正文）",
@@ -1540,7 +1606,17 @@ export async function render(target) {
     const el = e.target.closest(
       "[data-act], [data-log-family], [data-date-preset], [data-pie-filter], [data-log-clear-group], [data-log-clear-key], [data-log-page]"
     );
-    if (!el) return;
+    if (!el) {
+      const tr = e.target.closest("tr[data-log-idx]");
+      if (tr && !e.target.closest("a, button, input, select, summary")) {
+        const selected = typeof window !== "undefined" ? window.getSelection?.()?.toString() : "";
+        if (!selected) {
+          const idx = Number(tr.dataset.logIdx);
+          if (Number.isInteger(idx) && state.logs[idx]) openLogDetailModal(state.logs[idx]);
+        }
+      }
+      return;
+    }
 
     if (el.dataset.act === "reload") { state.loading = true; paint(); await load(); paint(); return; }
     // 切渠道 = 新过滤，回第 1 页并立即重拉
@@ -1650,6 +1726,17 @@ export async function render(target) {
     }
   }, sig);
 
+  target.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter") return;
+    const tr = e.target.closest?.("tr[data-log-idx]");
+    if (!tr || e.target.closest?.("a, button, input, select, summary")) return;
+    const idx = Number(tr.dataset.logIdx);
+    if (Number.isInteger(idx) && state.logs[idx]) {
+      e.preventDefault();
+      openLogDetailModal(state.logs[idx]);
+    }
+  }, sig);
+
   target.addEventListener("toggle", (e) => {
     // <details> 的 toggle 事件不冒泡，用 capture 在 container 上接住
     const el = e.target;
@@ -1679,16 +1766,16 @@ export async function render(target) {
    *      被裁的文字。做法是只在**断点跨过时**重绘一次（用上一次的档位比对），
    *      不是每次 resize 都重绘 —— 同一档内拖窗不会重绘，不打断阅读。
    */
-  lastNarrow = logBudgets().narrow;
+  lastTier = logBudgets().tier;
   const onResize = () => {
     syncHeatRows();
     if (resizeTimer) clearTimeout(resizeTimer);
     // 断点判定本身很便宜，但重绘要等拖窗停手（120ms）再做一次，避免连续重排。
     resizeTimer = setTimeout(() => {
       resizeTimer = null;
-      const narrow = logBudgets().narrow;
-      if (narrow === lastNarrow) return;
-      lastNarrow = narrow;
+      const tier = logBudgets().tier;
+      if (tier === lastTier) return;
+      lastTier = tier;
       if (container) paint();
     }, 120);
   };

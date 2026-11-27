@@ -42,6 +42,7 @@ export function extractSseTexts(chunk) {
   const texts = [];
   let sawTerminal = false;
   let sawReasoning = false;
+  let sawBlockStop = false;
   const src = String(chunk || "");
   const lines = src.split("\n");
   // 最后一段没有换行结尾 → 留着下次拼
@@ -86,15 +87,19 @@ export function extractSseTexts(chunk) {
       }
       continue;
     }
-    if (json?.type === "content_block_stop" || json?.type === "message_stop") {
+    if (json?.type === "message_stop") {
       sawTerminal = true;
+      continue;
+    }
+    if (json?.type === "content_block_stop") {
+      sawBlockStop = true;
       continue;
     }
     if (json?.type === "content_block_start" && json?.content_block?.type === "tool_use") {
       sawTerminal = true;
     }
   }
-  return { texts, remaining, sawTerminal, sawReasoning };
+  return { texts, remaining, sawTerminal, sawReasoning, sawBlockStop };
 }
 
 /**
@@ -141,14 +146,15 @@ export function createStreamRefusalGuard({ enabled = false, now = () => Date.now
 
       // ★ 拼接上次未闭合的行再解析
       const combined = pendingRaw + text;
-      const { texts, remaining, sawTerminal: term, sawReasoning } = extractSseTexts(combined);
+      const { texts, remaining, sawTerminal: term, sawReasoning, sawBlockStop } = extractSseTexts(combined);
       pendingRaw = remaining;
-      if (term) sawTerminal = true;
       if (sawReasoning) hasReasoning = true;
       for (const t of texts) {
         if (firstTextAt === null && t.length > 0) firstTextAt = now();
         acc += t;
       }
+      // 思考块结束时 content_block_stop 可能单独落在下一个 chunk；仅当已有正文输出或明确 message_stop/tool_use 时视为终态
+      if (term || (sawBlockStop && acc.length > 0)) sawTerminal = true;
 
       if (!enabled) {
         decided = "pass";
