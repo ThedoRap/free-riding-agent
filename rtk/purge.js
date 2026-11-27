@@ -719,6 +719,37 @@ function looksLikeRefusalReply(text) {
   return enRefuse.test(s);
 }
 
+/**
+ * 把文本块数组清洗后合并回单一非空文本块（避免保留空 text:"" 块引发上游 400）。
+ * 若原有后续文本块带有 cache_control 而首块没有，则将其迁移到首块以保留前缀缓存断点。
+ */
+function replaceTextBlocks(blocks, nextText) {
+  let firstDone = false;
+  let preservedCacheControl = null;
+  for (const b of blocks) {
+    if (b && typeof b.text === "string" && b.cache_control && !preservedCacheControl) {
+      preservedCacheControl = b.cache_control;
+    }
+  }
+  const out = [];
+  for (const b of blocks) {
+    if (b && typeof b.text === "string") {
+      if (!firstDone && nextText) {
+        firstDone = true;
+        const nextBlock = { ...b, text: nextText };
+        if (preservedCacheControl && !nextBlock.cache_control) {
+          nextBlock.cache_control = preservedCacheControl;
+        }
+        out.push(nextBlock);
+      }
+      // 其余文本块或清空后的文本块直接剔除，不留 text:"" 占位
+    } else {
+      out.push(b);
+    }
+  }
+  return out;
+}
+
 /** OpenAI 形：body.instructions（Responses）或 body.messages / body.input 里的 system/developer。 */
 function purgeOpenAISystem(body, mode, injectText, boostText) {
   let removed = 0;
@@ -735,38 +766,40 @@ function purgeOpenAISystem(body, mode, injectText, boostText) {
     : null;
   if (!arr) return { applied: false, removed: 0, injected: false, hits: [] };
 
-  // 只清洗第一条 system/developer（首条通常是「主提示词」；后续 system 多为工具上下文，不动）
-  const idx = arr.findIndex((m) => m && (m.role === "system" || m.role === "developer"));
-  if (idx >= 0) {
-    const msg = arr[idx];
+  // 清洗全部 system/developer：首条做「清洗 + 注入」，后续条只做「去约束清洗」，
+  // 防止多 system/developer 消息里后面几条的约束条款漏洗。
+  let handled = 0;
+  for (const msg of arr) {
+    if (!msg || (msg.role !== "system" && msg.role !== "developer")) continue;
+    const isPrimary = handled === 0;
+    handled += 1;
+    const runClean = (txt) => isPrimary
+      ? cleanSegment(txt, mode, injectText, boostText)
+      : (() => {
+          const p = purgeText(txt, mode);
+          return { out: p.text, removed: p.removed, injected: false, hits: p.hits };
+        })();
+
     if (typeof msg.content === "string") {
-      const r = cleanSegment(msg.content, mode, injectText, boostText);
+      const r = runClean(msg.content);
       msg.content = r.out;
       removed += r.removed; injected = injected || r.injected; hits.push(...r.hits);
-      return { applied: true, removed, injected, hits };
-    }
-    if (Array.isArray(msg.content)) {
+    } else if (Array.isArray(msg.content)) {
       const texts = msg.content.filter((p) => p && typeof p.text === "string");
       if (texts.length) {
         const joined = texts.map((p) => p.text).join("\n\n");
-        const r = cleanSegment(joined, mode, injectText, boostText);
-        // 清洗后重写：第一条文本块放清洗结果，其余文本块清空（避免残留）
-        let first = true;
-        for (const p of msg.content) {
-          if (p && typeof p.text === "string") {
-            if (first) { p.text = r.out; first = false; }
-            else p.text = "";
-          }
-        }
+        const r = runClean(joined);
+        msg.content = replaceTextBlocks(msg.content, r.out);
         removed += r.removed; injected = injected || r.injected; hits.push(...r.hits);
-        return { applied: true, removed, injected, hits };
       }
     } else {
-      const r = cleanSegment(String(msg.content || ""), mode, injectText, boostText);
+      const r = runClean(String(msg.content || ""));
       msg.content = r.out;
       removed += r.removed; injected = injected || r.injected; hits.push(...r.hits);
-      return { applied: true, removed, injected, hits };
     }
+  }
+  if (handled > 0) {
+    return { applied: true, removed, injected, hits };
   }
   // 没有 system：只有注入（没有可清洗的约束）
   const frame = [String(injectText || "").trim(), String(boostText || "").trim()].filter(Boolean).join("\n\n");
@@ -793,13 +826,7 @@ function purgeAnthropicSystem(body, mode, injectText, boostText) {
     if (texts.length) {
       const joined = texts.map((b) => b.text).join("\n\n");
       const r = cleanSegment(joined, mode, injectText, boostText);
-      let first = true;
-      for (const b of body.system) {
-        if (b && typeof b.text === "string") {
-          if (first) { b.text = r.out; first = false; }
-          else b.text = "";
-        }
-      }
+      body.system = replaceTextBlocks(body.system, r.out);
       removed += r.removed; injected = injected || r.injected; hits.push(...r.hits);
       return { applied: true, removed, injected, hits };
     }

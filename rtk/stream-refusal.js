@@ -24,6 +24,8 @@ import { looksLikeRefusal } from "./refusal.js";
 export const STREAM_REFUSAL_CHARS = 400;
 /** 缓冲期上限（毫秒）—— 超过就放弃重试 */
 export const STREAM_REFUSAL_TIMEOUT_MS = 2000;
+/** 推理模型仍在输出 reasoning/thinking、尚未吐出正文时的最大等待上限（毫秒） */
+export const STREAM_REFUSAL_REASONING_CAP_MS = 15000;
 
 /**
  * 从一串 SSE 原始文本里提取所有 text 增量。
@@ -33,12 +35,13 @@ export const STREAM_REFUSAL_TIMEOUT_MS = 2000;
  *   · Anthropic 形：data: {"type":"content_block_delta","delta":{"text":"…"}}
  *
  * @param {string} chunk 一段 SSE 原始文本（可能含多个事件，可能被截断在中间）
- * @returns {{ texts: string[], remaining: string, sawTerminal: boolean }}
+ * @returns {{ texts: string[], remaining: string, sawTerminal: boolean, sawReasoning: boolean }}
  *   remaining = 末尾未闭合的行，需要与下一个 chunk 拼接后再解析
  */
 export function extractSseTexts(chunk) {
   const texts = [];
   let sawTerminal = false;
+  let sawReasoning = false;
   const src = String(chunk || "");
   const lines = src.split("\n");
   // 最后一段没有换行结尾 → 留着下次拼
@@ -63,15 +66,24 @@ export function extractSseTexts(chunk) {
     if (choice) {
       const delta = choice.delta?.content;
       if (typeof delta === "string" && delta) texts.push(delta);
-      // 终态信号：finish_reason / tool_calls / reasoning
-      if (choice.finish_reason || choice.delta?.tool_calls || choice.delta?.reasoning_content) {
+      // 思考增量（DeepSeek R1 / GLM thinking / Claude thinking）不是终态：
+      // 模型思考完后仍可能紧接着输出拒绝正文，若在此处放行会导致拒绝检测 100% 旁路。
+      if (typeof choice.delta?.reasoning_content === "string" && choice.delta.reasoning_content) {
+        sawReasoning = true;
+      }
+      // 终态信号：finish_reason / tool_calls
+      if (choice.finish_reason || choice.delta?.tool_calls) {
         sawTerminal = true;
       }
       continue;
     }
     // Anthropic 形
-    if (json?.type === "content_block_delta" && typeof json?.delta?.text === "string") {
-      texts.push(json.delta.text);
+    if (json?.type === "content_block_delta") {
+      if (typeof json?.delta?.text === "string" && json.delta.text) {
+        texts.push(json.delta.text);
+      } else if (typeof json?.delta?.thinking === "string" && json.delta.thinking) {
+        sawReasoning = true;
+      }
       continue;
     }
     if (json?.type === "content_block_stop" || json?.type === "message_stop") {
@@ -82,7 +94,7 @@ export function extractSseTexts(chunk) {
       sawTerminal = true;
     }
   }
-  return { texts, remaining, sawTerminal };
+  return { texts, remaining, sawTerminal, sawReasoning };
 }
 
 /**
@@ -98,6 +110,8 @@ export function extractSseTexts(chunk) {
  */
 export function createStreamRefusalGuard({ enabled = false, now = () => Date.now() } = {}) {
   const startedAt = now();
+  let firstTextAt = null;
+  let hasReasoning = false;
   let acc = "";
   let pendingRaw = "";
   let decided = "buffer";        // buffer | pass | refusal | timeout
@@ -127,10 +141,14 @@ export function createStreamRefusalGuard({ enabled = false, now = () => Date.now
 
       // ★ 拼接上次未闭合的行再解析
       const combined = pendingRaw + text;
-      const { texts, remaining, sawTerminal: term } = extractSseTexts(combined);
+      const { texts, remaining, sawTerminal: term, sawReasoning } = extractSseTexts(combined);
       pendingRaw = remaining;
       if (term) sawTerminal = true;
-      for (const t of texts) acc += t;
+      if (sawReasoning) hasReasoning = true;
+      for (const t of texts) {
+        if (firstTextAt === null && t.length > 0) firstTextAt = now();
+        acc += t;
+      }
 
       if (!enabled) {
         decided = "pass";
@@ -148,7 +166,14 @@ export function createStreamRefusalGuard({ enabled = false, now = () => Date.now
         return { decision: decided, accLen: acc.length, flushed: decided === "pass" ? takeBuffered() : null };
       }
       // ③ 超时 → 放弃重试，原样放行
-      if (now() - startedAt >= STREAM_REFUSAL_TIMEOUT_MS) {
+      //    推理模型在思考期（acc 仍为空且收到 reasoning_content/thinking）时放宽至 15s，
+      //    一旦吐出正文仍按 2000ms 计（防止正文卡顿）。
+      const ts = now();
+      const waitingReasoningOnly = acc.length === 0 && hasReasoning;
+      const timedOut = waitingReasoningOnly
+        ? ts - startedAt >= STREAM_REFUSAL_REASONING_CAP_MS
+        : ts - (firstTextAt ?? startedAt) >= STREAM_REFUSAL_TIMEOUT_MS;
+      if (timedOut) {
         decided = "timeout";
         return { decision: "timeout", accLen: acc.length, flushed: takeBuffered() };
       }

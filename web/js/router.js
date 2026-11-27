@@ -102,7 +102,7 @@ const STYLE_OLD = "/assets/styles.css?v=20261109-ds1";
 //     · app.css 尾部新增「组件 25：UI-3b」整块（logs-* / sch-* / bulk-* / tlog-* / term-*）
 //     · 清掉 app.css 里最后三处 < 12px 字号（.heat-weekdays / .heat-months / .logs-tbl .logs-err）
 //     · 与 index.html 的 main.js?v=20261127-4 同戳。
-const STYLE_NEW = "/assets/app.css?v=20261127-5";
+const STYLE_NEW = "/assets/app.css?v=20261128-1";
 
 const ROUTES = {
   overview: {

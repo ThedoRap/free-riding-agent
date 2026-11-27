@@ -7,7 +7,7 @@ import { runWithLoginFetch, loginFetchByRelayId } from "../net/login-scope.js";
 import { handleMessages, handleCountTokens, handleModels } from "../gateway/messages-server.js";
 import { handleImagesGenerations, handleImagesEdits } from "../gateway/image-server.js";
 import { handleSearch } from "../gateway/search-server.js";
-import { readConfig, apiKeyConfigured } from "../config/settings-store.js";
+import { readConfig, apiKeyConfigured, verifyApiKey } from "../config/settings-store.js";
 import { readAccounts } from "../accounts/store.js";
 import { readRelays } from "../store/relays-store.js";
 import { resolveRelay } from "../relays/registry.js";
@@ -669,7 +669,16 @@ export function createHttpServer({ port, host }) {
     // 解析 JSON body（写操作）；Baidu SDK 代理例外：它上游就是表单/JSONP。
     let body = null;
     if (writeOp) {
-      body = pathname === "/api/accounts/baidu/browser-proxy" ? await readTextBody(req) : await readJsonBody(req);
+      try {
+        body = pathname === "/api/accounts/baidu/browser-proxy" ? await readTextBody(req) : await readJsonBody(req);
+      } catch (err) {
+        if (err?.code === "payload_too_large") {
+          res.writeHead(413, apiHeaders());
+          res.end(JSON.stringify({ ok: false, error: { code: "payload_too_large", message: "请求体超过大小限制" } }));
+          return;
+        }
+        throw err;
+      }
       if (body === undefined) {
         res.writeHead(400, apiHeaders());
         res.end(JSON.stringify({ ok: false, error: { code: "bad_request", message: "请求体不是合法 JSON" } }));
@@ -756,7 +765,7 @@ export function createHttpServer({ port, host }) {
     );
     const authenticate = async (provided) => {
       if (!provided) return null;
-      if (envKey && provided === envKey) {
+      if (envKey && verifyApiKey(provided, {}, envKey)) {
         return { id: "env", name: "env", models: ["*"], enabled: true };
       }
       return verifyKey(provided);
@@ -820,16 +829,25 @@ export function createHttpServer({ port, host }) {
   return { server, startedAt, version: VERSION, port };
 }
 
+const MAX_API_BODY_BYTES = 16 * 1024 * 1024;
+
 async function readTextBody(req) {
   const chunks = [];
-  for await (const chunk of req) chunks.push(chunk);
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > MAX_API_BODY_BYTES) {
+      const err = new Error("请求体超过大小限制");
+      err.code = "payload_too_large";
+      throw err;
+    }
+    chunks.push(chunk);
+  }
   return Buffer.concat(chunks).toString("utf8");
 }
 
 async function readJsonBody(req) {
-  const chunks = [];
-  for await (const chunk of req) chunks.push(chunk);
-  const text = Buffer.concat(chunks).toString("utf8");
+  const text = await readTextBody(req);
   if (text.length === 0) return {};
   try {
     return JSON.parse(text);

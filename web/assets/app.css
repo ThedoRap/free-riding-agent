@@ -155,10 +155,10 @@
   --z-nav-backdrop: 100; /* 移动端导航遮罩 */
   --z-nav: 110;          /* 移动端抽屉 */
   --z-popover: 150;      /* 下拉 / popover */
-  --z-toast: 400;
   --z-overlay: 500;      /* 弹层遮罩 */
   --z-modal: 510;        /* 弹窗本体 */
   --z-modal-top: 520;    /* 二次确认（在弹窗之上） */
+  --z-toast: 600;        /* 通知必须高于弹层与叠层（原 400 会被 510 遮罩盖住） */
 
   /* ── 布局 */
   --width-content: 2160px; /* 内容最大宽（2924 下居中，task-12 实测值） */
@@ -379,8 +379,8 @@ button, input, select, textarea {
 /* 移动端：标题在上、操作换行且等宽 */
 @media (max-width: 720px) {
   .page-head { align-items: stretch; flex-direction: column; gap: var(--space-3); }
-  .page-head__actions { width: 100%; }
-  .page-head__actions .btn { flex: 1 1 0; }
+  .page-head__actions { width: 100%; flex-wrap: wrap; }
+  .page-head__actions .btn { flex: 1 1 auto; min-width: 0; }
 }
 
 /* 工具栏：筛选 / 搜索 / 批量操作 */
@@ -421,9 +421,10 @@ button, input, select, textarea {
   line-height: 1;
   white-space: nowrap;
   cursor: pointer;
-  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
+  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease), transform 80ms var(--ease);
 }
 .btn:hover { background: var(--color-bg-hover); border-color: var(--color-line-strong); }
+.btn:active:not(:disabled) { transform: scale(0.985); }
 .btn:disabled { color: var(--color-ink-4); border-color: var(--color-line); cursor: not-allowed; }
 .btn:disabled:hover { background: var(--color-bg-elev); border-color: var(--color-line); }
 
@@ -436,7 +437,11 @@ button, input, select, textarea {
   border-color: var(--color-accent);
   color: var(--color-accent-ink);
 }
-.btn--primary:hover { background: var(--color-accent-hover); border-color: var(--color-accent-hover); }
+.btn--primary:hover {
+  background: var(--color-accent-hover);
+  border-color: var(--color-accent-hover);
+  box-shadow: 0 2px 10px color-mix(in srgb, var(--color-accent) 28%, transparent);
+}
 
 /* ★ 2026-11-27（UI-3a 审查 P1-1）：主按钮的禁用态必须**盖住 accent 底**。
    原来只有 `.btn:disabled { color: ink-4 }` —— 背景仍是 `.btn--primary` 的 accent 蓝，
@@ -623,11 +628,13 @@ button, input, select, textarea {
   height: 18px;
   border-radius: var(--radius-pill);
   background: var(--color-bg-elev);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);
   transition: transform var(--dur-base) var(--ease);
 }
 .switch input:checked + .switch__track { background: var(--color-accent); }
 .switch input:checked + .switch__track::after { transform: translateX(18px); }
 .switch input:disabled + .switch__track { opacity: 0.5; cursor: not-allowed; }
+.switch:has(input:focus-visible) .switch__track { outline: 2px solid var(--color-accent); outline-offset: 2px; }
 
 /* ────────────────────────────────────────────────────────────
    7. 组件 3/9：表格
@@ -728,7 +735,9 @@ button, input, select, textarea {
   border: 1px solid var(--color-line);
   border-radius: var(--radius-lg);
   background: var(--color-bg-elev);
+  box-shadow: var(--shadow-1);
   overflow: hidden;
+  transition: border-color var(--dur-fast) var(--ease);
 }
 
 .card__head {
@@ -870,17 +879,12 @@ textarea.is-invalid {
     更小的做法（min140）会让「Token 节省器」这类 7 字 label 被 ellipsis 截断。 */
 .strip {
   display: grid;
-  /* ★ 2026-11-24：下限 160 → 150。
-     账号页 7 格、内容区 1121px：160 时 1121/161=6.96 差一点到 7 列 → 排成 6 列、
-     第 7 格「待确认」独占第二行并拉满 1121px，右侧一大块死灰（截图实测）。
-     150 时 1121/151=7.4 → 7 列一格不多。可用宽 150−32=118px，仍容得下
-     「Token 节省器」这类 7 字 label（注释上方实测 66px）+ 4 位数值。
-     下方 200/160 两档的实测对照仍然成立，这里只是把下限再让 10px。 */
   grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
   gap: 1px;                                      /* = 分隔线宽度 */
   border: 1px solid var(--color-line);
   border-radius: var(--radius-lg);
   background: var(--color-line-subtle);          /* 1px gap 露出这个色 = 分隔线 */
+  box-shadow: var(--shadow-1);
   overflow: hidden;
 }
 
@@ -985,10 +989,10 @@ textarea.is-invalid {
   color: var(--color-ink-2);
   white-space: nowrap;
 }
-.badge--success { color: var(--color-success); border-color: var(--color-line); background: var(--color-success-soft); }
-.badge--warning { color: var(--color-warning); border-color: var(--color-line); background: var(--color-warning-soft); }
-.badge--danger  { color: var(--color-danger);  border-color: var(--color-line); background: var(--color-danger-soft); }
-.badge--accent  { color: var(--color-accent);  border-color: var(--color-line); background: var(--color-accent-soft); }
+.badge--success { color: var(--color-success); border-color: color-mix(in srgb, var(--color-success) 28%, transparent); background: var(--color-success-soft); }
+.badge--warning { color: var(--color-warning); border-color: color-mix(in srgb, var(--color-warning) 28%, transparent); background: var(--color-warning-soft); }
+.badge--danger  { color: var(--color-danger);  border-color: color-mix(in srgb, var(--color-danger) 28%, transparent);  background: var(--color-danger-soft); }
+.badge--accent  { color: var(--color-accent);  border-color: color-mix(in srgb, var(--color-accent) 28%, transparent);  background: var(--color-accent-soft); }
 
 .chip {
   display: inline-flex;
@@ -1635,10 +1639,14 @@ textarea.is-invalid {
   flex: 0 0 var(--width-side);
   width: var(--width-side);
   height: 100vh;
+  height: 100dvh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   padding: var(--space-5) var(--space-3) var(--space-4);
   border-right: 1px solid var(--color-line);
-  background: var(--color-bg);
+  background: var(--color-bg-elev);
 }
+[data-theme="dark"] .shell-side { background: var(--color-bg); }
 
 .shell-side-head { display: flex; align-items: center; justify-content: space-between; }
 
@@ -1654,10 +1662,11 @@ textarea.is-invalid {
 .shell-brand-mark {
   display: grid;
   place-items: center;
-  width: 28px; height: 28px;
-  border-radius: var(--radius-sm);
-  background: var(--color-accent);
+  width: 30px; height: 30px;
+  border-radius: var(--radius-md);
+  background: linear-gradient(135deg, var(--color-accent), var(--color-accent-hover));
   color: var(--color-accent-ink);
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--color-accent) 28%, transparent);
   flex: 0 0 auto;
 }
 .shell-brand-text { display: flex; flex-direction: column; line-height: 1.2; min-width: 0; }
@@ -1693,14 +1702,15 @@ textarea.is-invalid {
   transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
 .shell-navitem:hover { background: var(--color-bg-soft); color: var(--color-ink-1); }
-/* 选中态：左侧 2px 实线 + 轻微底（与 chip/pg-btn 的 .is-on 语义一致） */
-.shell-navitem.is-on { color: var(--color-ink-1); background: var(--color-bg-soft); }
+/* 选中态：左侧 2px 实线 + 柔和强调底 */
+.shell-navitem.is-on { color: var(--color-ink-1); background: var(--color-accent-soft); font-weight: var(--weight-medium); }
+.shell-navitem.is-on svg { color: var(--color-accent); }
 .shell-navitem.is-on::before {
   content: "";
   position: absolute;
   left: 0; top: 6px; bottom: 6px;
-  width: 2px;
-  border-radius: 1px;
+  width: 3px;
+  border-radius: 2px;
   background: var(--color-accent);
 }
 
@@ -1717,9 +1727,16 @@ textarea.is-invalid {
 .shell-card-meta { margin: var(--space-2) 0 var(--space-3); font-size: var(--font-xs); color: var(--color-ink-2); line-height: var(--lh-normal); }
 .shell-card-link { display: inline-flex; align-items: center; gap: var(--space-1); min-height: 32px; font-size: var(--font-xs); color: var(--color-accent); text-decoration: none; }
 
-.status-dot { width: 7px; height: 7px; border-radius: var(--radius-pill); background: var(--color-success); flex: 0 0 auto; }
-.status-dot.warn { background: var(--color-warning); }
-.status-dot.bad { background: var(--color-danger); }
+.status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: var(--radius-pill);
+  background: var(--color-success);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-success) 20%, transparent);
+  flex: 0 0 auto;
+}
+.status-dot.warn { background: var(--color-warning); box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-warning) 20%, transparent); }
+.status-dot.bad { background: var(--color-danger); box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-danger) 20%, transparent); }
 
 .shell-foot {
   display: flex;
@@ -1743,7 +1760,8 @@ textarea.is-invalid {
   min-height: var(--height-topbar);
   padding: var(--space-3) var(--space-6);
   border-bottom: 1px solid var(--color-line);
-  background: var(--color-bg);
+  background: color-mix(in srgb, var(--color-bg) 88%, transparent);
+  backdrop-filter: blur(10px);
 }
 .shell-heading { min-width: 0; display: flex; align-items: baseline; gap: var(--space-2); flex-wrap: wrap; }
 .shell-eyebrow { font-size: var(--font-micro); font-weight: var(--weight-medium); letter-spacing: 0.06em; text-transform: uppercase; color: var(--color-ink-3); }
@@ -1864,6 +1882,10 @@ body.nav-open { overflow: hidden; }
     height: 44px;
     border-radius: var(--radius-sm);
   }
+}
+@media (max-width: 640px) {
+  .shell-content { padding-top: var(--space-4); }
+  .shell-content > .page { padding: var(--space-3) var(--space-3) var(--space-6); gap: var(--space-4); }
 }
 
 /* ────────────────────────────────────────────────────────────
@@ -2173,7 +2195,11 @@ tr:hover > .acc-chevron { color: var(--color-ink-2); }
   text-align: left;
   transition: border-color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease);
 }
-.channel-card:hover { border-color: var(--color-line-strong); background: var(--color-bg-hover); }
+.channel-card:hover {
+  border-color: var(--color-line-strong);
+  background: var(--color-bg-hover);
+  box-shadow: var(--shadow-1);
+}
 /* 键盘焦点：卡片是 button，目录里靠 Tab/方向键走动，焦点环必须看得见
    （2026-11-24：打开弹层后焦点落在第一张卡上，没有可见环用户不知道自己在哪） */
 .channel-card:focus-visible { outline: 2px solid var(--color-accent); outline-offset: -2px; border-color: var(--color-accent); }
@@ -3281,44 +3307,46 @@ button.is-primary { background: var(--color-accent); border-color: var(--color-a
    z-index：overlay 必须高于侧栏（--z-header）与 toast 之下。
    ──────────────────────────────────────────────────────────── */
 
+body.modal-open {
+  overflow: hidden;
+  padding-right: var(--modal-scrollbar-gap, 0px);
+}
+
 .modal-overlay {
   position: fixed;
   inset: 0;
-  z-index: var(--z-modal, 1000);
+  z-index: var(--z-modal, 510);
   display: grid;
   place-items: center;
   padding: var(--space-4);
-  background: rgba(2, 6, 23, 0.55);
-  backdrop-filter: blur(2px);
+  background: rgba(2, 6, 23, 0.56);
+  backdrop-filter: blur(4px);
+  overscroll-behavior: contain;
   animation: modal-fade-in var(--dur-fast) var(--ease);
+}
+.modal-overlay.is-nested {
+  background: rgba(2, 6, 23, 0.36);
+  backdrop-filter: blur(2px);
+}
+.modal-overlay.is-under-stack .modal {
+  transform: scale(0.985);
+  filter: brightness(0.96);
 }
 @keyframes modal-fade-in {
   from { opacity: 0; }
   to { opacity: 1; }
 }
-/**
- * 弹层进出场（2026-11-24）
- *
- * ── 修的是什么
- *   原来只有遮罩淡入：弹层本体不动，「啪」地出现；关闭更是 overlay.remove()
- *   直接消失。进出不对称，也没有「这是一个浮在上面的层」的空间感。
- *
- * ── 现在的三段
- *   进入：遮罩淡入（120ms）+ 弹层从 98% 缩放、下移 6px 处浮起（180ms）
- *   退出：遮罩淡出 + 弹层缩回 98%（160ms）—— 由 modal.js 加 .is-closing 触发
- *   尺寸切换（目录 800px ⇄ 登录卡 440px）：width 过渡，避免「跳一下」
- *
- * ── 为什么位移只有 6px、缩放只有 2%
- *   弹层是从「当前操作」上浮出来的，不是从远处飞来。大幅位移会让用户
- *   追着看、丢失刚刚点击的位置；小幅上浮只交代「它出现了」。
- *
- * ── prefers-reduced-motion
- *   文件末尾的全局 reduce 规则会把 animation/transition 时长归零，
- *   这里不需要重复声明；modal.js 也按该偏好跳过了等待。
- */
 @keyframes modal-rise-in {
-  from { opacity: 0; transform: translateY(6px) scale(0.98); }
+  from { opacity: 0; transform: translateY(8px) scale(0.98); }
   to   { opacity: 1; transform: none; }
+}
+@keyframes modal-sheet-in {
+  from { opacity: 0; transform: translateY(28px); }
+  to   { opacity: 1; transform: none; }
+}
+@keyframes modal-sheet-out {
+  from { opacity: 1; transform: none; }
+  to   { opacity: 0; transform: translateY(24px); }
 }
 .modal-overlay.is-closing {
   pointer-events: none;             /* 退场中不再拦截点击，底下的页面可立即操作 */
@@ -3343,15 +3371,14 @@ button.is-primary { background: var(--color-accent); border-color: var(--color-a
 }
 
 .modal {
+  position: relative;
   display: flex;
   flex-direction: column;
   width: min(560px, 100%);
   max-height: calc(100vh - 2 * var(--space-4));
+  max-height: calc(100dvh - 2 * var(--space-4));
   animation: modal-rise-in var(--dur-base) var(--ease);
-  /* 目录(800px) ⇄ 登录卡 的尺寸切换走过渡，不要瞬间跳变。
-     ★ 过渡要成立，width 两端必须是**可插值长度**。`fit-content` 不是 ——
-       所以 .modal--auth 不再用 fit-content，改成按卡数给确定宽度（见下方）。 */
-  transition: width var(--dur-base) var(--ease);
+  transition: width var(--dur-base) var(--ease), transform var(--dur-base) var(--ease), filter var(--dur-base) var(--ease);
   border: 1px solid var(--color-line);
   border-radius: var(--radius-lg);
   background: var(--color-bg-elev);
@@ -3393,6 +3420,14 @@ button.is-primary { background: var(--color-accent); border-color: var(--color-a
   gap: var(--space-3);
   padding: var(--space-4) var(--space-5);
   border-bottom: 1px solid var(--color-line-subtle);
+  transition: box-shadow var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
+}
+.modal.is-body-scrolled .modal-header {
+  border-bottom-color: var(--color-line);
+  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.06);
+}
+[data-theme="dark"] .modal.is-body-scrolled .modal-header {
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
 }
 .modal-title {
   font-size: var(--font-lg);
@@ -3443,7 +3478,21 @@ button.is-primary { background: var(--color-accent); border-color: var(--color-a
 .modal-body {
   padding: var(--space-5);
   overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: thin;
   min-height: 0;
+}
+.modal-body::-webkit-scrollbar,
+.dt-wrap::-webkit-scrollbar,
+.logs-scroll::-webkit-scrollbar,
+.sch-scroll::-webkit-scrollbar { width: 8px; height: 8px; }
+.modal-body::-webkit-scrollbar-thumb,
+.dt-wrap::-webkit-scrollbar-thumb,
+.logs-scroll::-webkit-scrollbar-thumb,
+.sch-scroll::-webkit-scrollbar-thumb {
+  background: var(--color-line-strong);
+  border-radius: var(--radius-pill);
 }
 .modal-message {
   font-size: var(--font-sm);
@@ -3480,6 +3529,40 @@ button.is-primary { background: var(--color-accent); border-color: var(--color-a
   .modal-body { padding: var(--space-3) var(--space-4); }
   .modal-actions { justify-content: stretch; }
   .modal-actions .btn { flex: 1 1 auto; }
+}
+@media (max-width: 640px) {
+  .modal-overlay {
+    align-items: end;
+    padding: 0;
+  }
+  .modal {
+    border-radius: var(--radius-lg) var(--radius-lg) 0 0;
+    border-bottom: 0;
+    max-height: 92dvh;
+    animation: modal-sheet-in var(--dur-base) var(--ease);
+  }
+  .modal-overlay.is-closing .modal {
+    animation: modal-sheet-out 160ms var(--ease) forwards;
+  }
+  .modal::before {
+    content: "";
+    display: block;
+    width: 36px;
+    height: 4px;
+    margin: var(--space-2) auto 0;
+    border-radius: var(--radius-pill);
+    background: var(--color-line-strong);
+    flex: 0 0 auto;
+  }
+  .modal-header { padding: var(--space-2) var(--space-4) var(--space-3); }
+  .modal-body {
+    padding: var(--space-3) var(--space-4) calc(var(--space-4) + env(safe-area-inset-bottom, 0px));
+  }
+  .modal-close,
+  .modal-back {
+    width: 40px;
+    height: 40px;
+  }
 }
 
 /* ────────────────────────────────────────────────────────────
@@ -4162,19 +4245,30 @@ html[data-theme="dark"] .heat-cell.lv4 { background: #34d399; }
   position: fixed;
   top: 18px;
   right: 18px;
-  z-index: var(--z-toast, 60);
+  z-index: var(--z-toast, 600);
   display: flex;
   flex-direction: column;
   gap: 9px;
   pointer-events: none;
 }
+#toast-root .toast {
+  cursor: pointer;
+  animation: toast-in var(--dur-base) var(--ease);
+}
 .toast-icon { display: grid; place-items: center; flex: 0 0 auto; width: 16px; height: 16px; }
+.toast-success .toast-icon { color: var(--color-success); }
+.toast-error .toast-icon { color: var(--color-danger); }
+.toast-info .toast-icon { color: var(--color-accent); }
 .toast-text { flex: 1 1 auto; min-width: 0; }
 /* 语义色只落在左侧 3px 线（与 app.css 的 .toast--* 同表达，这里补 kebab 命名） */
 .toast-success { border-left: 3px solid var(--color-success); }
 .toast-error { border-left: 3px solid var(--color-danger); }
 .toast-info { border-left: 3px solid var(--color-accent); }
 @keyframes toast-in { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: none; } }
+@media (max-width: 640px) {
+  #toast-root { top: var(--space-3); left: var(--space-3); right: var(--space-3); }
+  #toast-root .toast { min-width: 0; max-width: 100%; width: 100%; }
+}
 
 /* ── 面板登录弹层（web/js/main.js）★ 未登录时人人都会看到
    login-* 只在 styles.css 定义 → app.css 页面上「登录面板」是完全没有样式的裸表单。 */
@@ -5188,6 +5282,50 @@ html[data-theme="light"] .native-login-notices p { color: #b91c1c; }
 .key-chip__name { min-width: 24px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* 键盘可达：checkbox 隐藏后焦点要在 chip 上可见 */
 .key-chip:has(input:focus-visible) { outline: 2px solid var(--color-accent); outline-offset: 2px; }
+
+/* 实验室按模型注入：分组/模型选择器弹出层 */
+.lab-picker-pop {
+  position: absolute;
+  z-index: var(--z-popover);
+  top: calc(100% + var(--space-1));
+  right: 0;
+  width: min(300px, calc(100vw - var(--space-8)));
+  max-height: 280px;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-elev2);
+  box-shadow: var(--shadow-3);
+  padding: var(--space-2);
+}
+.lab-picker-list {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  min-height: 0;
+  max-height: 170px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.lab-picker-item {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+.lab-picker-item:hover { background: var(--color-bg-soft); }
+.lab-picker-item input { accent-color: var(--color-accent); margin: 0; flex: 0 0 auto; }
+.lab-picker-foot {
+  gap: var(--space-1);
+  margin-top: var(--space-1);
+  padding-top: var(--space-1);
+  border-top: 1px solid var(--color-line-subtle);
+  justify-content: space-between;
+}
 
 /* ────────────────────────────────────────────────────────────
    组件 25：UI-3b 四页（调用记录 / 任务计划 / 任务日志 / 系统日志，2026-11-27）

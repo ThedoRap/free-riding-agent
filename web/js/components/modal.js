@@ -1,14 +1,49 @@
-import { $ } from "../dom.js";
+import { $, esc } from "../dom.js";
 import { icon } from "../icons.js";
 
 /**
- * modal.js — 弹层。支持标题、ESC、遮罩点击、焦点圈定。
+ * modal.js — 弹层。支持标题、ESC、遮罩点击、叠层管理、防误关拖拽、焦点圈定、滚动锁定。
  */
 
 // 弹层栈：允许弹层叠弹层（例：编辑 API Key 里再开「选择分组」）——
 // 此前是单例，openModal 会先 closeModal 把父弹层整个关掉，导致
 // 「取消全部模型 → 选分组 → 保存」流程里的编辑弹窗凭空消失。
 const stack = [];
+
+/** 打开弹层时锁住页面滚动，并补偿桌面端滚动条消失造成的宽度抖动。 */
+function syncBodyLock() {
+  if (typeof document === "undefined") return;
+  if (stack.length > 0) {
+    if (!document.body.classList.contains("modal-open")) {
+      const gap = Math.max(0, window.innerWidth - document.documentElement.clientWidth);
+      document.documentElement.style.setProperty("--modal-scrollbar-gap", `${gap}px`);
+      document.body.classList.add("modal-open");
+    }
+  } else {
+    document.body.classList.remove("modal-open");
+    document.documentElement.style.removeProperty("--modal-scrollbar-gap");
+  }
+}
+
+/** 同步多层弹层的前后景深、z-index 与 inert 隔离。 */
+function syncStackVisuals() {
+  for (let i = 0; i < stack.length; i += 1) {
+    const item = stack[i];
+    const isTop = i === stack.length - 1;
+    item.overlay.style.zIndex = String(510 + i * 10);
+    item.overlay.classList.toggle("is-nested", i > 0);
+    item.overlay.classList.toggle("is-under-stack", !isTop);
+    try {
+      if (isTop) {
+        item.overlay.removeAttribute("inert");
+        item.overlay.removeAttribute("aria-hidden");
+      } else {
+        item.overlay.setAttribute("inert", "");
+        item.overlay.setAttribute("aria-hidden", "true");
+      }
+    } catch { /* 老浏览器不认 inert，无碍 */ }
+  }
+}
 
 /**
  * @param {string} html 弹层正文
@@ -48,39 +83,43 @@ export function openModal(html, {
    *   所以返回值多给一个 `onSubmit(fn)`：开层之后再挂，等价于构造时传。
    *   两种写法都能用，内部只有一份实现。
    */
-  let submitHandler = onSubmit;  const root = document.getElementById("modal-root");
+  let submitHandler = onSubmit;
+  const root = document.getElementById("modal-root");
   const overlay = document.createElement("div");
   overlay.className = "modal-overlay";
   /**
    * 记住「打开前焦点在哪」，关闭时还回去。
-   * ★ 2026-11-24：原来弹窗直接消失，焦点掉回 <body>。键盘用户从表格某一行
-   *   打开弹窗、关掉后，得从页面顶部重新 Tab 才能回到那一行 —— 等于每次
-   *   开关一次就丢一次位置。现在把焦点还给触发它的元素（它还在文档里的话）。
    */
   const opener = document.activeElement;
-  /**
-   * size 支持 "auth-1" / "auth-2" / "auth-3"：登录卡档位带卡数（2026-11-24 复审 P2）。
-   * ★ 为什么要带卡数开层：`transition: width` 是「值变化」触发的。先按默认档（448）
-   *   插入、再在同一同步段改成 864 —— 浏览器首次渲染仍把它当作一次变化来过渡，
-   *   「重新登录」2 卡渠道第一帧能看到 448→864 的张开。开层时就带对档位，首帧即终值。
-   */
   const sizeMatch = /^(auth)-([1-4])$/.exec(String(size || ""));
   const sizeClass = sizeMatch
     ? " modal--auth"
     : (size && size !== "md" ? ` modal--${size}` : " modal--md");
   const sizeAttrs = sizeMatch ? ` data-cards="${sizeMatch[2]}"` : "";
+  const safeTitle = esc(title || "");
+  const safeSub = esc(subtitle || "");
   overlay.innerHTML = `
-    <div class="modal${sizeClass}"${sizeAttrs} role="dialog" aria-modal="true" aria-label="${title || "对话框"}">
+    <div class="modal${sizeClass}"${sizeAttrs} role="dialog" aria-modal="true" aria-label="${esc(title || "对话框")}">
       <div class="modal-header">
         <div class="modal-header__text">
-          <div class="modal-title">${onBack ? `<button type="button" class="modal-back" data-act="back" aria-label="返回上一级">${icon("arrowLeft", 16)}</button>` : ""}${title || ""}</div>
-          ${subtitle ? `<div class="modal-sub">${subtitle}</div>` : ""}
+          <div class="modal-title">${onBack ? `<button type="button" class="modal-back" data-act="back" aria-label="返回上一级">${icon("arrowLeft", 16)}</button>` : ""}${safeTitle}</div>
+          ${subtitle ? `<div class="modal-sub">${safeSub}</div>` : ""}
         </div>
         <button type="button" class="modal-close" data-act="close" aria-label="关闭">${icon("x", 16)}</button>
       </div>
       <div class="modal-body">${html}</div>
     </div>`;
   root.appendChild(overlay);
+
+  const shellEl = overlay.querySelector(".modal");
+  const bodyEl = overlay.querySelector(".modal-body");
+  const updateBodyScrollState = () => {
+    if (!shellEl || !bodyEl) return;
+    shellEl.classList.toggle("is-body-scrolled", bodyEl.scrollTop > 2);
+    shellEl.classList.toggle("has-scroll-bottom", bodyEl.scrollTop + bodyEl.clientHeight < bodyEl.scrollHeight - 2);
+  };
+  bodyEl?.addEventListener("scroll", updateBodyScrollState, { passive: true });
+  if (typeof requestAnimationFrame === "function") requestAnimationFrame(updateBodyScrollState);
 
   /**
    * 修改标题/副标题（一级 → 二级视图时用）。
@@ -131,6 +170,8 @@ export function openModal(html, {
      */
     const idx = stack.indexOf(entry);
     if (idx >= 0) stack.splice(idx, 1);
+    syncStackVisuals();
+    syncBodyLock();
     document.removeEventListener("keydown", keyHandler);
     overlay.classList.add("is-closing");
     try {
@@ -209,10 +250,20 @@ export function openModal(html, {
       return;
     }
     if (event.key === "Tab") {
-      const focusables = overlay.querySelectorAll("button:not(:disabled), input, select, textarea, a[href]");
-      if (focusables.length === 0) return;
-      const first = focusables[0];
-      const last = focusables[focusables.length - 1];
+      const candidates = [...overlay.querySelectorAll("button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href], [tabindex]:not([tabindex='-1'])")]
+        .filter((el) => {
+          if (el.hidden || el.closest("[hidden]") || el.tabIndex === -1) return false;
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        });
+      if (candidates.length === 0) return;
+      const first = candidates[0];
+      const last = candidates[candidates.length - 1];
+      if (!overlay.contains(document.activeElement)) {
+        event.preventDefault();
+        (event.shiftKey ? last : first).focus();
+        return;
+      }
       if (event.shiftKey && document.activeElement === first) {
         event.preventDefault();
         last.focus();
@@ -223,25 +274,29 @@ export function openModal(html, {
     }
   };
   document.addEventListener("keydown", keyHandler);
+  // 防拖拽选字误关：只有 pointerdown 与 click 都落在遮罩本体上才关闭
+  let pointerDownOnOverlay = false;
+  overlay.addEventListener("pointerdown", (event) => {
+    pointerDownOnOverlay = event.target === overlay;
+  });
   overlay.addEventListener("click", (event) => {
+    const downOnOverlay = pointerDownOnOverlay;
+    pointerDownOnOverlay = false;
     // 返回：只调回调，不关闭弹层（由调用方决定换回什么内容）
     if (event.target.closest("[data-act='back']")) {
       onBack?.();
       return;
     }
     if (event.target === overlay) {
-      /**
-       * 点遮罩关闭 —— dismissable:false 时禁用。
-       * ★ 只屏蔽「遮罩」这一条路径；× 与调用方的 close() 仍可用。
-       *   否则一次性明文 Key 弹层被误点时彻底丢失。
-       */
-      if (dismissable) close();
+      if (dismissable && downOnOverlay) close();
       return;
     }
     if (event.target.closest("[data-act='close']")) close();
   });
 
   stack.push(entry);
+  syncStackVisuals();
+  syncBodyLock();
   /**
    * 初始焦点（2026-11-24 重写落点顺序）。
    *
@@ -329,19 +384,20 @@ export function closeAllModals() {
 export function confirmModal({ title, message, confirmText = "确认", danger = false }) {
   return new Promise((resolve) => {
     let settled = false;
+    let modal = null;
     const finish = (value) => {
       if (settled) return;
       settled = true;
-      closeModal();
+      modal?.close();
       resolve(value);
     };
-    const modal = openModal(
-      `<p class="modal-message">${message}</p>
+    modal = openModal(
+      `<p class="modal-message">${esc(message)}</p>
        <div class="modal-actions">
-         <button type="button" class="btn" data-act="cancel"${danger ? " data-autofocus" : ""}>取消</button>
-         <button type="button" class="btn ${danger ? "btn-danger" : "btn-primary"}" data-act="ok"${danger ? "" : " data-autofocus"}>${confirmText}</button>
+         <button type="button" class="btn btn--md btn--ghost" data-act="cancel"${danger ? " data-autofocus" : ""}>取消</button>
+         <button type="button" class="btn btn--md ${danger ? "btn--danger" : "btn--primary"}" data-act="ok"${danger ? "" : " data-autofocus"}>${esc(confirmText)}</button>
        </div>`,
-      { title, onClose: () => finish(false) }
+      { title, size: "sm", onClose: () => finish(false) }
     );
     modal.overlay.addEventListener("click", (event) => {
       const act = event.target.closest("[data-act]")?.dataset.act;

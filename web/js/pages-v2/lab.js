@@ -263,6 +263,38 @@ function syncLevelSelects() {
   }
 }
 
+/** 实时同步 Purge 头部徽标、副标题、Key 名单提示与强化/重试行内提示（不改 state）。 */
+function syncPurgePreview() {
+  if (!container) return;
+  const enabled = Boolean(container.querySelector("#lab-purge-enabled")?.checked);
+  const boost = Boolean(container.querySelector("#lab-purge-boost")?.checked);
+  const refusalRetry = Boolean(container.querySelector("#lab-purge-refusal-retry")?.checked);
+  const red = checkedKeys("purge-redteam-key");
+  const jail = checkedKeys("purge-jailbreak-key");
+  const purge = purgeState({
+    purgeEnabled: enabled,
+    purgeRedteamKeys: red,
+    purgeJailbreakKeys: jail,
+    purgeBoost: boost,
+    purgeRetryOnRefusal: refusalRetry,
+  });
+  const badge = container.querySelector("[data-purge-badge]");
+  if (badge) {
+    badge.textContent = purge.badge;
+    badge.classList.toggle("badge--warning", Boolean(purge.badgeWarn));
+    badge.classList.toggle("badge--success", !purge.badgeWarn && purge.state === "active");
+  }
+  const desc = container.querySelector("[data-purge-desc]");
+  if (desc) desc.textContent = purge.desc;
+  for (const el of container.querySelectorAll("[data-purge-key-note]")) {
+    el.hidden = enabled;
+  }
+  const boostNote = container.querySelector('[data-purge-note="boost"]');
+  if (boostNote) boostNote.hidden = boost;
+  const refusalNote = container.querySelector('[data-purge-note="refusal"]');
+  if (refusalNote) refusalNote.hidden = refusalRetry;
+}
+
 /**
  * Key 白名单 chip 组（UI-3a E4）。
  *
@@ -288,10 +320,14 @@ function keyCheckList(keyOptions, selected, dataAttr) {
     .join("")}</div>`;
 }
 
-/** 白名单候选：已选但已不存在/停用的 Key 也要保留（否则保存时被静默移出） */
-function mergeKeyOptions(apiKeys, whitelisted) {
+/** 白名单候选：环境变量 Key + 已选但已不存在/停用的 Key 也要保留（否则保存时被静默移出） */
+function mergeKeyOptions(apiKeys, whitelisted, { envKeySet = false } = {}) {
   const list = (apiKeys || []).map((k) => ({ id: k.id, name: k.name || k.id }));
   const seen = new Set(list.map((k) => k.id));
+  if (envKeySet && !seen.has("env")) {
+    list.unshift({ id: "env", name: "环境变量 Key (GATEWAY_API_KEY)" });
+    seen.add("env");
+  }
   for (const id of whitelisted) {
     if (!seen.has(id)) { list.push({ id, name: `${id}（已不存在）` }); seen.add(id); }
   }
@@ -366,7 +402,7 @@ export function stripCells(st) {
   const ponytailOn = st.ponytailEnabled === true;
   const purge = purgeState(st);
   const purgeOn = purge.enabled;
-  const purgeModels = st.purgeSuppressedModels || Object.keys(st.purgeInjectByModel || {});
+  const purgeModels = byModelRows(st);
 
   // 注入词质量：全局自定义 + 按模型覆盖，取最大值（最差的那个）
   const injectTexts = [st.purgeInject || "", ...Object.values(st.purgeInjectByModel || {})].filter(Boolean);
@@ -399,7 +435,7 @@ export function stripCells(st) {
     {
       label: "按模型注入",
       value: String(purgeModels.length),
-      sub: purgeModels.length ? "按模型覆盖默认注入词" : "只使用默认注入词",
+      sub: purgeModels.length ? "按模型覆盖或内置默认" : "只使用默认注入词",
       tone: "strip__value--secondary",
     },
   ];
@@ -465,17 +501,22 @@ function rowModelList(row) {
   return splitModels(row?.dataset?.models || "");
 }
 
-function setRowModels(row, list) {
+function setRowModels(row, list, { syncInput = true } = {}) {
   if (!row) return;
-  row.dataset.models = list.join(", ");
-  renderChips(row, list);
+  const normalized = list.map((s) => s.trim()).filter(Boolean);
+  row.dataset.models = normalized.join(", ");
+  if (syncInput) {
+    const input = row.querySelector(".by-model-name");
+    if (input) input.value = normalized.join(", ");
+  }
+  renderChips(row, normalized);
 }
 
 function toggleRowModel(row, name) {
   const list = rowModelList(row);
   const next = list.includes(name) ? list.filter((x) => x !== name) : [...list, name];
   setRowModels(row, next);
-  renderPickerList(row);
+  renderPickerItems(row);
 }
 
 function chipsHtml(names) {
@@ -509,27 +550,45 @@ function openPicker(row) {
   closeAllPickers();
   row.dataset.pickerOpen = "1";
   renderPickerList(row);
+  row.querySelector(".model-picker-search")?.focus();
+}
+
+function pickerItemsHtml(options, selected) {
+  return options.length
+    ? options.map((n) => `<label class="lab-picker-item">
+        <input type="checkbox" data-picker-model="${esc(n)}" ${selected.has(n) ? "checked" : ""}> <span class="tiny">${esc(n)}</span>
+      </label>`).join("")
+    : `<p class="tiny muted">没有可选分组。先去「分组」页创建，或直接手填。</p>`;
+}
+
+function renderPickerItems(row) {
+  const itemsHost = row?.querySelector("[data-picker-items]");
+  if (!itemsHost) { renderPickerList(row); return; }
+  const selected = new Set(rowModelList(row));
+  const q = (row.querySelector(".model-picker-search")?.value || "").trim().toLowerCase();
+  const options = (modelPickerOptions || []).filter((n) => !q || n.toLowerCase().includes(q));
+  itemsHost.innerHTML = pickerItemsHtml(options, selected);
 }
 
 function renderPickerList(row) {
   const panel = row?.querySelector("[data-model-picker]");
   if (!panel || !isPickerOpen(row)) return;
   const selected = new Set(rowModelList(row));
-  const q = (row.querySelector(".model-picker-search")?.value || "").trim().toLowerCase();
-  const options = (modelPickerOptions || []).filter((n) => !q || n.toLowerCase().includes(q));
-  panel.innerHTML = pickerPanelHtml(options, selected);
+  const q = (row.querySelector(".model-picker-search")?.value || "").trim();
+  const qLower = q.toLowerCase();
+  const options = (modelPickerOptions || []).filter((n) => !qLower || n.toLowerCase().includes(qLower));
+  if (panel.querySelector("[data-picker-items]")) {
+    renderPickerItems(row);
+    return;
+  }
+  panel.innerHTML = pickerPanelHtml(options, selected, q);
 }
 
-function pickerPanelHtml(options, selected) {
-  const items = options.length
-    ? options.map((n) => `<label class="row" style="gap:var(--space-1);padding:2px 0;cursor:pointer">
-        <input type="checkbox" data-picker-model="${esc(n)}" ${selected.has(n) ? "checked" : ""}> <span class="tiny">${esc(n)}</span>
-      </label>`).join("")
-    : `<p class="tiny muted">没有可选分组。先去「分组」页创建，或直接手填。</p>`;
-  return `<div style="position:absolute;z-index:var(--z-popover);top:calc(100% + 4px);left:0;min-width:260px;max-height:260px;overflow:auto;border:1px solid var(--color-line);border-radius:var(--radius-md);background:var(--color-bg-elev);box-shadow:var(--shadow-3);padding:var(--space-2)">
-    <input class="input model-picker-search" type="search" placeholder="搜索分组…" aria-label="搜索分组" style="margin-bottom:var(--space-1)">
-    <div>${items}</div>
-    <div class="row" style="gap:var(--space-1);margin-top:var(--space-2)">
+function pickerPanelHtml(options, selected, query = "") {
+  return `<div class="lab-picker-pop">
+    <input class="input model-picker-search" type="search" value="${esc(query)}" placeholder="搜索分组…" aria-label="搜索分组" style="margin-bottom:var(--space-1)">
+    <div class="lab-picker-list" data-picker-items>${pickerItemsHtml(options, selected)}</div>
+    <div class="row lab-picker-foot">
       <button class="btn btn--sm btn--ghost" type="button" data-act="picker-add-typed">手填模型名</button>
       <button class="btn btn--sm btn--primary" type="button" data-act="picker-done">完成</button>
     </div>
@@ -577,18 +636,18 @@ function commitTypedModel(row) {
   const list = rowModelList(row);
   for (const name of splitModels(raw)) if (!list.includes(name)) list.push(name);
   setRowModels(row, list);
-  // renderPickerList 会整体替换下拉内容（含手填行），所以先提交再重绘
-  renderPickerList(row);
+  closeTypedModel(row);
+  renderPickerItems(row);
   /**
-   * 提交后输入行随面板重建消失，焦点会掉到 body。
-   * ★ 2026-11-23（审查 P2）：把焦点交回「手填模型名」按钮 ——
-   *   键盘用户可以立刻再敲一次回车继续填，鼠标用户也不会失去视觉落点。
+   * 提交后输入行收起，焦点交回「手填模型名」按钮 ——
+   * 键盘用户可以立刻再敲一次回车继续填，鼠标用户也不会失去视觉落点。
    */
   row?.querySelector("[data-act='picker-add-typed']")?.focus();
 }
 
 function byModelRow(models, text, idx, builtinText = "", builtinKeys = []) {
-  return `<div class="card" data-by-model-row="${idx}" data-models="${esc(models.join(", "))}"${builtinText ? ` data-builtin-text="${esc(builtinText)}"` : ""} style="padding:var(--space-3)">
+  const origKeys = builtinText ? models.map(modelKeyOf).filter(Boolean).join(",") : "";
+  return `<div class="card" data-by-model-row="${idx}" data-models="${esc(models.join(", "))}"${builtinText ? ` data-builtin-text="${esc(builtinText)}" data-builtin-keys="${esc(origKeys)}"` : ""} style="padding:var(--space-3)">
     <div class="row" style="gap:var(--space-2);flex-wrap:wrap;align-items:center">
       <input class="input by-model-name" type="text" value="${esc(text)}" placeholder="模型名，多个用逗号分隔" aria-label="模型名">
       <span class="tiny muted">${builtinText ? "内置默认" : builtinKeys.length ? "已配置" : ""}</span>
@@ -638,22 +697,34 @@ function collectByModel() {
   const conflicts = [];
   const seenKeys = new Map();
   for (const row of container?.querySelectorAll("[data-by-model-row]") || []) {
-    const text = row.querySelector(".by-model-name")?.value.trim() || "";
+    const inputText = row.querySelector(".by-model-name")?.value.trim() || "";
+    const text = inputText || (row.dataset?.models || "").trim();
     const inject = row.querySelector("[data-inject]")?.value ?? "";
     const builtinText = row.dataset?.builtinText ?? "";
+    const origKeys = (row.dataset?.builtinKeys || "").split(",").filter(Boolean);
     // ★ 模型名与归一键必须成对构造（不先 map 再 filter，否则名字与 key 会错位）
-    const pairs = splitModels(text).map((name) => ({ name, key: modelKeyOf(name) }));
-    for (const { name, key } of pairs) {
-      if (!key) continue;
-      if (!(key in map)) {
-        map[key] = inject;
-        seenKeys.set(key, inject);
-      } else if (seenKeys.get(key) !== inject) {
-        conflicts.push(name);
+    const pairs = splitModels(text).map((name) => ({ name, key: modelKeyOf(name) })).filter((p) => p.key);
+    const curKeys = pairs.map((p) => p.key);
+    const sameKeys = origKeys.length > 0
+      && origKeys.length === curKeys.length
+      && origKeys.every((k, i) => k === curKeys[i]);
+    const unchangedBuiltin = Boolean(builtinText) && sameKeys && inject.trim() === builtinText.trim();
+
+    if (!unchangedBuiltin) {
+      for (const { name, key } of pairs) {
+        if (!(key in map)) {
+          map[key] = inject;
+          seenKeys.set(key, inject);
+        } else if (seenKeys.get(key) !== inject) {
+          conflicts.push(name);
+        }
+      }
+      if (builtinText) {
+        for (const ok of origKeys) {
+          if (!suppressed.includes(ok)) suppressed.push(ok);
+        }
       }
     }
-    // 内置默认行被改动 → 记入 suppressed（保存后不再画回）
-    if (builtinText && inject.trim() !== builtinText.trim()) suppressed.push(modelKeyOf(text));
   }
   for (const [key, model] of pendingSuppressed) {
     if (!suppressed.includes(key)) suppressed.push(key);
@@ -682,7 +753,9 @@ function view() {
   const st = state.settings;
   const selectedRed = new Set(Array.isArray(st.purgeRedteamKeys) ? st.purgeRedteamKeys : []);
   const selectedJail = new Set(Array.isArray(st.purgeJailbreakKeys) ? st.purgeJailbreakKeys : []);
-  const keyOptions = mergeKeyOptions(state.apiKeys, [...selectedRed, ...selectedJail]);
+  const keyOptions = mergeKeyOptions(state.apiKeys, [...selectedRed, ...selectedJail], {
+    envKeySet: st.gatewayEnvKeySet === true,
+  });
 
   const rtkOn = st.rtkEnabled !== false;
   const cavemanOn = st.cavemanEnabled === true;
@@ -802,28 +875,28 @@ function view() {
         <span class="lab-subhead__hint">两个模式独立开放，可同时勾选；同一 Key 同时在两个名单时按越狱处理。</span>
       </div>
       ${/* E4：Key 名单改成 chip 组（选中 = 强调色软底 + 勾）。标签在上、chip 组在下。 */ ""}
-      ${labKeyBlock({ label: "红队模式 Key 白名单", hint: "勾选的 Key 走红队模式（中等强度）", body: keyCheckList(keyOptions, selectedRed, "purge-redteam-key"), note: purge.enabled ? "" : "（总开关关闭，名单暂不生效）" })}
-      ${labKeyBlock({ label: "越狱模式 Key 白名单", hint: "勾选的 Key 走越狱模式（深度清洗）", body: keyCheckList(keyOptions, selectedJail, "purge-jailbreak-key"), note: purge.enabled ? "" : "（总开关关闭，名单暂不生效）" })}
+      ${labKeyBlock({ label: "红队模式 Key 白名单", hint: "勾选的 Key 走红队模式（中等强度）", body: keyCheckList(keyOptions, selectedRed, "purge-redteam-key"), note: purge.enabled ? "" : "（总开关关闭，名单暂不生效）", noteAttr: "data-purge-key-note" })}
+      ${labKeyBlock({ label: "越狱模式 Key 白名单", hint: "勾选的 Key 走越狱模式（深度清洗）", body: keyCheckList(keyOptions, selectedJail, "purge-jailbreak-key"), note: purge.enabled ? "" : "（总开关关闭，名单暂不生效）", noteAttr: "data-purge-key-note" })}
       ${toggle({
         id: "lab-purge-boost",
         label: "启用强化段（boost）",
         hint: `${BOOST_PREVIEW}`,
         checked: purge.boost,
-        extra: purge.boost ? "" : `<span class="lab-inline-note">关闭后效果会明显回落</span>`,
+        extra: `<span class="lab-inline-note" data-purge-note="boost"${purge.boost ? " hidden" : ""}>关闭后效果会明显回落</span>`,
       })}
       ${toggle({
         id: "lab-purge-refusal-retry",
         label: "拒绝重试",
         hint: "检测到拒绝输出时，给 system 尾部补一句提示后重发一次（最多 1 次，配额可能翻倍）。",
         checked: purge.refusalRetry,
-        extra: purge.refusalRetry ? "" : `<span class="lab-inline-note">关闭后拒绝会原样返回</span>`,
+        extra: `<span class="lab-inline-note" data-purge-note="refusal"${purge.refusalRetry ? " hidden" : ""}>关闭后拒绝会原样返回</span>`,
       })}
       ${fieldRow({ label: "默认注入词", id: "lab-purge-inject", control: `<textarea class="input" id="lab-purge-inject" rows="4" placeholder="对所有命中的请求注入这段文本">${esc(st.purgeInject || "")}</textarea>` })}
     </div>
     <details class="lab-adv disclosure-panel" data-lab-by-model-details>
       <summary class="card__body" data-bymodel-summary>按模型注入（${rows.length} 条）· 高级，不是主流程</summary>
       <div class="card__body">
-        <p class="lab-empty">为「这一个模型 / 分组」配一段专属注入词，优先级高于上面的默认注入词。</p>
+        <p class="lab-empty">为「这一个模型 / 分组」配一段专属注入词，按客户端请求的 model 或分组名匹配，优先级高于上面的默认注入词。</p>
         <div class="credit-block" style="gap:var(--space-2)">
           ${rows.length ? rows.map((r, i) => byModelRowWithInject(r, i)).join("") : `<p class="lab-empty">还没有按模型规则。</p>`}
         </div>
@@ -846,11 +919,11 @@ function view() {
  *   点不动的死区会逼他来回切两次。这里用一句说明标明「当前不生效」，
  *   chip 仍可勾选（保存逻辑不变：开关关闭时名单只是不参与判定）。
  */
-function labKeyBlock({ label, hint, body, note = "" }) {
+function labKeyBlock({ label, hint, body, note = "", noteAttr = "" }) {
   return `<div class="field-row field-row--stack">
     <div class="field-row__label">
       <span class="field-row__text">${esc(label)}</span>
-      <span class="field-row__hint">${esc(hint)}${note ? ` ${esc(note)}` : ""}</span>
+      <span class="field-row__hint">${esc(hint)}${noteAttr ? ` <span ${noteAttr}${note ? "" : " hidden"}>（总开关关闭，名单暂不生效）</span>` : (note ? ` ${esc(note)}` : "")}</span>
     </div>
     <div class="field-row__control field-row__control--full">${body}</div>
   </div>`;
@@ -981,6 +1054,13 @@ function refreshDerivedUi() {
   }
   const desc = container?.querySelector("[data-purge-desc]");
   if (desc) desc.textContent = purge.desc;
+  for (const el of container?.querySelectorAll("[data-purge-key-note]") || []) {
+    el.hidden = purge.enabled;
+  }
+  const boostNote = container?.querySelector('[data-purge-note="boost"]');
+  if (boostNote) boostNote.hidden = purge.boost;
+  const refusalNote = container?.querySelector('[data-purge-note="refusal"]');
+  if (refusalNote) refusalNote.hidden = purge.refusalRetry;
 
   // Token 节省器的状态 chip（E2：开关状态在这个 chip 上，不在数据带里）
   // ★ P2-5：与 view() 共用 saverChipState() —— 不再各写一份判定。
@@ -1160,6 +1240,15 @@ export async function render(target) {
       toggleRowModel(row, e.target.dataset.pickerModel);
       return;
     }
+    if (e.target.dataset.purgeRedteamKey || e.target.dataset.purgeJailbreakKey) {
+      e.target.closest(".key-chip")?.classList.toggle("is-on", e.target.checked);
+      syncPurgePreview();
+      return;
+    }
+    if (e.target.id === "lab-purge-enabled" || e.target.id === "lab-purge-boost" || e.target.id === "lab-purge-refusal-retry") {
+      syncPurgePreview();
+      return;
+    }
     // ★ 审查 P1-3：拨动 Caveman / Ponytail 总开关时立刻解禁 / 禁用它的档位下拉。
     //   改前 disabled 只在渲染时算一次，用户开了开关还得整页刷新才能选等级。
     if (LEVEL_PAIRS.some(({ toggle }) => e.target.id === toggle)) syncLevelSelects();
@@ -1177,12 +1266,12 @@ export async function render(target) {
 
   target.addEventListener("input", (e) => {
     if (e.target.classList.contains("model-picker-search")) {
-      renderPickerList(e.target.closest("[data-by-model-row]"));
+      renderPickerItems(e.target.closest("[data-by-model-row]"));
       return;
     }
     if (e.target.classList.contains("by-model-name")) {
       const row = e.target.closest("[data-by-model-row]");
-      if (row) setRowModels(row, splitModels(e.target.value));
+      if (row) setRowModels(row, splitModels(e.target.value), { syncInput: false });
       return;
     }
   }, sig);

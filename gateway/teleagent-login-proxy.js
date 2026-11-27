@@ -56,6 +56,23 @@ const HOP_BY_HOP = new Set([
   "content-length",
 ]);
 
+const MAX_PROXY_BODY_BYTES = 2 * 1024 * 1024;
+
+/** 校验代理路径不含穿越/特殊跳转字符，且解析后仍落在目标 origin 内。 */
+export function isSafeTeleagentProxyPath(upstreamPath, upstreamOrigin) {
+  const p = String(upstreamPath || "");
+  if (!ALLOWED_PREFIXES.some((prefix) => p.startsWith(prefix))) return false;
+  if (p.includes("..") || p.includes("\\") || p.includes("@") || /%2e/i.test(p) || /[\u0000-\u001f\u007f]/.test(p)) {
+    return false;
+  }
+  try {
+    const resolved = new URL(p, upstreamOrigin);
+    return resolved.origin === upstreamOrigin && ALLOWED_PREFIXES.some((prefix) => resolved.pathname.startsWith(prefix));
+  } catch {
+    return false;
+  }
+}
+
 /**
  * 处理一次代理请求。
  *
@@ -67,21 +84,30 @@ const HOP_BY_HOP = new Set([
 export async function proxyTeleagentLogin(req, res, pathname, search = "") {
   const upstreamPath = pathname.slice(PROXY_PREFIX.length) || "/";
 
-  // 白名单校验：只代理登录相关的上游路径
-  if (!ALLOWED_PREFIXES.some((p) => upstreamPath.startsWith(p))) {
+  // 静态资源走 static.e.189.cn，其余走 open.e.189.cn
+  const upstreamOrigin =
+    upstreamPath.startsWith("/open/login/page/web/") ? UPSTREAM_STATIC : UPSTREAM;
+
+  // 白名单 + 路径穿越/SSRF 校验：只代理登录相关的安全路径
+  if (!isSafeTeleagentProxyPath(upstreamPath, upstreamOrigin)) {
     res.writeHead(403, { "content-type": "application/json; charset=utf-8" });
     res.end(JSON.stringify({ ok: false, error: { code: "forbidden", message: "该路径不允许代理" } }));
     return;
   }
 
-  // 收集请求体（POST 用）
+  // 收集请求体（POST 用），限制大小防 OOM
   const chunks = [];
-  for await (const chunk of req) chunks.push(chunk);
+  let bodySize = 0;
+  for await (const chunk of req) {
+    bodySize += chunk.length;
+    if (bodySize > MAX_PROXY_BODY_BYTES) {
+      res.writeHead(413, { "content-type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify({ ok: false, error: { code: "payload_too_large", message: "代理请求体超过大小限制" } }));
+      return;
+    }
+    chunks.push(chunk);
+  }
   const body = chunks.length ? Buffer.concat(chunks) : null;
-
-  // 静态资源走 static.e.189.cn，其余走 open.e.189.cn
-  const upstreamOrigin =
-    upstreamPath.startsWith("/open/login/page/web/") ? UPSTREAM_STATIC : UPSTREAM;
   const target = `${upstreamOrigin}${upstreamPath}${search}`;
 
   // 只转发业务头；Cookie 必须带（会话靠它）

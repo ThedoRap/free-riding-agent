@@ -13,31 +13,32 @@ import { toast } from "./toast.js";
 
 function promptGatewayKey() {
   return new Promise((resolve) => {
-    const modal = openModal(
-      `<p class="modal-message">当前网关已启用 API Key 保护。输入 <code>GATEWAY_API_KEY</code> 以访问管理台。</p>
-       <div class="form-row">
-         <label>Gateway API Key</label>
-         <input type="password" id="gateway-key-input" placeholder="GATEWAY_API_KEY" autocomplete="off" data-autofocus>
-       </div>
-       <div class="modal-actions">
-         <button type="button" class="btn btn-primary" data-act="submit-key">${icon("lock", 14)} 进入管理台</button>
-       </div>`,
-      { title: "需要网关 API Key", subtitle: "仅保存在当前浏览器会话", onClose: () => resolve(false) }
-    );
+    let modal = null;
     const submit = () => {
-      const input = modal.overlay.querySelector("#gateway-key-input");
+      const input = modal?.overlay.querySelector("#gateway-key-input");
       const value = input ? input.value.trim() : "";
-      if (!value) return;
+      if (!value) {
+        input?.focus();
+        return;
+      }
       sessionStorage.setItem("gatewayKey", value);
       setGatewayKey(value);
       resolve(true);
-      closeModal();
+      modal?.close();
     };
+    modal = openModal(
+      `<p class="modal-message">当前网关已启用 API Key 保护。输入 <code>GATEWAY_API_KEY</code> 以访问管理台。</p>
+       <div class="form-row">
+         <label for="gateway-key-input">Gateway API Key</label>
+         <input class="input" type="password" id="gateway-key-input" placeholder="GATEWAY_API_KEY" autocomplete="off" data-autofocus>
+       </div>
+       <div class="modal-actions">
+         <button type="button" class="btn btn--md btn--primary" data-act="submit-key">${icon("lock", 14)} 进入管理台</button>
+       </div>`,
+      { title: "需要网关 API Key", subtitle: "仅保存在当前浏览器会话", size: "sm", onSubmit: submit, onClose: () => resolve(false) }
+    );
     modal.overlay.addEventListener("click", (event) => {
       if (event.target.closest("[data-act='submit-key']")) submit();
-    });
-    modal.overlay.addEventListener("keydown", (event) => {
-      if (event.key === "Enter") submit();
     });
     const input = modal.overlay.querySelector("#gateway-key-input");
     if (input) input.focus();
@@ -93,30 +94,53 @@ function promptPanelLogin() {
         <div class="login-sub">输入面板账号密码继续</div>
       </div>
       <div class="login-body">
-        <div class="form-row"><label>用户名</label><input id="panel-user" type="text" autocomplete="username"></div>
-        <div class="form-row"><label>密码</label><input id="panel-pass" type="password" autocomplete="current-password"></div>
-        <p id="panel-login-error" class="error-text login-error" style="font-size:11px"></p>
-        <button type="button" class="btn btn-primary btn-block login-submit" data-panel-login>${icon("lock", 14)} 登录</button>
+        <div class="form-row"><label for="panel-user">用户名</label><input class="input" id="panel-user" type="text" autocomplete="username"></div>
+        <div class="form-row"><label for="panel-pass">密码</label><input class="input" id="panel-pass" type="password" autocomplete="current-password"></div>
+        <p id="panel-login-error" class="error-text login-error"></p>
+        <button type="button" class="btn btn--md btn--primary login-submit" data-panel-login>${icon("lock", 14)} 登录</button>
       </div>
     </div>`;
+    document.body.classList.add("modal-open");
     document.getElementById("modal-root").appendChild(overlay);
     const user = overlay.querySelector("#panel-user");
     const pass = overlay.querySelector("#panel-pass");
+    const btn = overlay.querySelector("[data-panel-login]");
     const error = overlay.querySelector("#panel-login-error");
     user.focus();
+    let submitting = false;
     const submit = async () => {
+      if (submitting) return;
       error.textContent = "";
+      submitting = true;
+      const idleHtml = btn.innerHTML;
+      btn.disabled = true;
+      btn.textContent = "登录中…";
       try {
         await apiPost("/api/auth/login", { username: user.value.trim(), password: pass.value });
+        document.body.classList.remove("modal-open");
         overlay.remove();
         resolve(true);
       } catch (err) {
         error.textContent = err?.message || "登录失败";
+        btn.disabled = false;
+        btn.innerHTML = idleHtml;
+      } finally {
+        submitting = false;
       }
     };
-    overlay.querySelector("[data-panel-login]").addEventListener("click", submit);
+    btn.addEventListener("click", submit);
+    user.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        if (!pass.value) pass.focus();
+        else submit();
+      }
+    });
     pass.addEventListener("keydown", (event) => {
-      if (event.key === "Enter") submit();
+      if (event.key === "Enter") {
+        event.preventDefault();
+        submit();
+      }
     });
   });
 }
@@ -239,27 +263,31 @@ document.addEventListener("DOMContentLoaded", () => {
   // appendChild 到 body 就再也回不去。侧栏改 position:fixed 后自带层叠上下文，
   // 不再需要「把 nav 提到 body」这一步，所以整段逻辑去掉，只切一个 class。
   const isNavOpen = () => !!shellSide?.classList.contains("is-open");
+  const navCloseBtn = document.getElementById("nav-close");
   const setNavOpen = (open) => {
+    const wasOpen = isNavOpen();
     shellSide?.classList.toggle("is-open", open);
     navBackdrop?.classList.toggle("is-open", open);
     navToggle?.setAttribute("aria-expanded", String(open));
     navToggle?.setAttribute("aria-label", open ? "关闭导航" : "打开导航");
     document.body.classList.toggle("nav-open", open);
+    if (open && !wasOpen) {
+      navCloseBtn?.focus({ preventScroll: true });
+    } else if (!open && wasOpen && shellSide?.contains(document.activeElement)) {
+      navToggle?.focus({ preventScroll: true });
+    }
   };
   navToggle?.addEventListener("click", () => setNavOpen(!isNavOpen()));
   navBackdrop?.addEventListener("click", () => setNavOpen(false));
-  // 关闭入口之二：抽屉内的 × 按钮。
-  // 移动端侧栏（z=180）打开时会盖住顶栏（z=20）左半，汉堡按钮因此不可点 ——
-  // 这正是「同一个按钮开/关」在覆盖式抽屉里不成立的原因。关闭入口必须放在
-  // 抽屉内部，才不会被抽屉自己挡住。
-  document.getElementById("nav-close")?.addEventListener("click", () => setNavOpen(false));
+  navCloseBtn?.addEventListener("click", () => setNavOpen(false));
   mainNav?.addEventListener("click", (event) => {
     if (event.target.closest("a")) setNavOpen(false);
   });
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape") setNavOpen(false);
   });
-  window.matchMedia("(min-width: 641px)").addEventListener("change", (event) => {
+  // 与 app.css 的 @media (max-width: 960px) 严格同断点
+  window.matchMedia("(min-width: 961px)").addEventListener("change", (event) => {
     if (event.matches) setNavOpen(false);
   });
 

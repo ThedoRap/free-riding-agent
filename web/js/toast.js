@@ -62,6 +62,7 @@ function show(kind, message) {
   const item = document.createElement("div");
   item.className = `toast toast-${kind}`;
   item.setAttribute("role", kind === "error" ? "alert" : "status");
+  item.setAttribute("title", "点击关闭");
   item.dataset.kind = kind;
   item.dataset.text = text0;
 
@@ -82,9 +83,19 @@ function show(kind, message) {
   // ② 堆叠上限：超出后从最旧的开始退场
   while (live.length > MAX_TOASTS) dismiss(live[0]);
 
-  // ③ 自适应停留时长
-  const timer = setTimeout(() => dismiss(item), durationFor(text0));
-  item.dataset.timer = String(timer);
+  // ③ 自适应停留时长；悬停暂停、点击立即关闭
+  const scheduleHide = () => {
+    clearTimeout(Number(item.dataset.timer));
+    const timer = setTimeout(() => dismiss(item), durationFor(text0));
+    item.dataset.timer = String(timer);
+  };
+  item.addEventListener("mouseenter", () => clearTimeout(Number(item.dataset.timer)));
+  item.addEventListener("mouseleave", scheduleHide);
+  item.addEventListener("click", () => {
+    clearTimeout(Number(item.dataset.timer));
+    dismiss(item);
+  });
+  scheduleHide();
 }
 
 export const toast = {

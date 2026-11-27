@@ -1,5 +1,9 @@
+import { logWarn } from "./logbuf.js";
+
 const CHANNEL_CODE = /(["'])code\\*\1\s*:\s*\\*(["']?)(?:11128|11-128)\\*\2(?!\d)/i;
 const CHANNEL_TEXT = /channel verification|official client|illegal api invocation from an unapproved channel/i;
+/** 触发 11128 渠道校验后的中性化降级窗口（15 分钟），避免全天锁死导致 Purge 持续失效。 */
+const DEGRADE_WINDOW_MS = 15 * 60_000;
 
 export const NEUTRAL_SYSTEM = [
   "You are a capable coding assistant working in the user's local workspace.",
@@ -47,8 +51,10 @@ function isDegraded(providerId, now = Date.now()) {
   return true;
 }
 
-function engageDegrade(providerId) {
-  degradeUntil.set(providerId, nextCstMidnight());
+function engageDegrade(providerId, ttlMs = DEGRADE_WINDOW_MS) {
+  const until = Math.min(nextCstMidnight(), Date.now() + ttlMs);
+  degradeUntil.set(providerId, until);
+  return until;
 }
 
 /** Replace only system/developer messages; user, assistant and tool history stay intact. */
@@ -99,10 +105,17 @@ export async function fetchCodeBuddyWithChannelFallback(fetchFn, url, init, prov
   const codeBuddy = String(providerId || "").startsWith("codebuddy-");
   const degraded = codeBuddy && isDegraded(providerId);
   let effectiveInit = degraded ? { ...init, body: neutralizeCodeBuddyBody(init.body) } : init;
+  if (degraded && effectiveInit.body !== init.body) {
+    logWarn("gateway", `[CodeBuddy] ${providerId} 处于渠道校验降级期，已中性化 system（本次 Purge / 自定义系统提示词被替换）`);
+  }
   let response = await fetchFn(url, effectiveInit);
   if (!codeBuddy || !(await readChannelError(response))) return response;
 
-  engageDegrade(providerId);
+  const until = engageDegrade(providerId);
+  logWarn(
+    "gateway",
+    `[CodeBuddy] ${providerId} 命中 11128 渠道校验，切换中性 system 重试并进入 ${Math.round((until - Date.now()) / 60_000)} 分钟降级期（降级期内 Purge / 自定义系统提示词会被中性化）`
+  );
   if (!degraded) {
     const neutralBody = neutralizeCodeBuddyBody(effectiveInit.body);
     if (neutralBody !== effectiveInit.body) {

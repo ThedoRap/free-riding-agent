@@ -307,7 +307,7 @@ function showCreatedKey(key) {
        <button type="button" class="btn btn--md btn--ghost" data-copy-created-key data-autofocus>${icon("copy", 13)} 复制</button>
        <button type="button" class="btn btn--md btn--primary" data-act="close">关闭</button>
      </div>`,
-    { title: "API Key 已创建", dismissable: false }
+    { title: "API Key 已创建", size: "sm", dismissable: false }
   );
   modal.overlay.addEventListener("click", async (event) => {
     const btn = event.target.closest("[data-copy-created-key]");
@@ -356,7 +356,7 @@ function openModelPicker({ initial = [], onConfirm = null, title = "选择分组
       <button type="button" class="btn btn--md btn--primary" data-picker-confirm>确定</button>
     </div>
   </div>`;
-  const modal = openModal(html, { title, subtitle: "可多选分组；该 Key 只能调用所选分组" });
+  const modal = openModal(html, { title, subtitle: "可多选分组；该 Key 只能调用所选分组", size: "sm" });
   const overlay = modal.overlay;
   const boxes = [...overlay.querySelectorAll("[data-model-pick]")];
 
@@ -455,7 +455,7 @@ function editApiKey(id) {
       <button type="button" class="btn btn--md btn--primary" data-modal-confirm data-autofocus>保存</button>
     </div>
   </div>`;
-  const modal = openModal(html, { title: `编辑 API Key · ${key.name}` });
+  const modal = openModal(html, { title: `编辑 API Key · ${key.name}`, size: "sm" });
   const overlay = modal.overlay;
 
   const syncMode = () => {
@@ -489,10 +489,13 @@ function editApiKey(id) {
     });
   }, bindSig || undefined);
 
-  overlay.addEventListener("click", async (event) => {
-    const btn = event.target.closest("[data-modal-confirm]");
-    if (!btn) return;
+  let savingEdit = false;
+  const commitEdit = async () => {
+    if (savingEdit) return;
+    const btn = overlay.querySelector("[data-modal-confirm]");
     const name = overlay.querySelector("#key-edit-name")?.value.trim() || key.name;
+    savingEdit = true;
+    if (btn) btn.disabled = true;
     try {
       const models = allowAll ? ["*"] : picked;
       await apiPut(`/api/api-keys/${id}`, { name, models });
@@ -502,7 +505,17 @@ function editApiKey(id) {
       paint();
     } catch (err) {
       toast.error(errorMessage(err));
+      if (btn) btn.disabled = false;
+    } finally {
+      savingEdit = false;
     }
+  };
+  modal.onSubmit(commitEdit);
+
+  overlay.addEventListener("click", async (event) => {
+    const btn = event.target.closest("[data-modal-confirm]");
+    if (!btn) return;
+    await commitEdit();
   }, bindSig || undefined);
 }
 
@@ -596,7 +609,7 @@ function revealApiKey(id) {
        <button type="button" class="btn btn--md btn--ghost" data-copy-reveal-key data-autofocus>${icon("copy", 13)} 复制</button>
        <button type="button" class="btn btn--md btn--primary" data-act="close">关闭</button>
      </div>`,
-    { title: `API Key · ${key.name}`, dismissable: false }
+    { title: `API Key · ${key.name}`, size: "sm", dismissable: false }
   );
   modal.overlay.addEventListener("click", async (event) => {
     const btn = event.target.closest("[data-copy-reveal-key]");

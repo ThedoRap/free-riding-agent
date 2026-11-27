@@ -168,7 +168,7 @@ function openAddRelayModal(type) {
       <button type="button" class="btn btn--md btn--ghost" data-act="close">取消</button>
       <button type="button" class="btn btn--md btn--primary" data-add-vps-install data-autofocus>${icon("rocket", 14)} 安装</button>
     </div>`;
-    const modal = openModal(html, { title: "添加中继 · VPS（SSH 自动安装）" });
+    const modal = openModal(html, { title: "添加中继 · VPS（SSH 自动安装）", size: "md" });
     modal.overlay.addEventListener("click", async (event) => {
       if (!event.target.closest("[data-add-vps-install]")) return;
       const get = (key) => modal.overlay.querySelector(`[data-add-field="${key}"]`)?.value.trim() || "";
@@ -185,18 +185,6 @@ function openAddRelayModal(type) {
         toast.error("请填写 VPS Host 与 SSH 密码");
         return;
       }
-      /**
-       * ★ 2026-11-21：加进度反馈 + 按钮锁。
-       *
-       * ── 原来会怎样（审查实测）
-       *   SSH 连接远程装 Python 是**几十秒级**的操作，但弹窗毫无变化
-       *   （无 spinner、无文案、按钮仍可点）→ 用户以为卡死，再点一次 →
-       *   两次安装并发。平台部署（Cloudflare 等）有 SSE 进度弹层，这条什么都没有。
-       *
-       * ── 现在
-       *   按钮 disable + 文案「安装中…（最长约 1 分钟）」+ 状态行提示，
-       *   让用户知道在等什么、也不要重复点。
-       */
       const installBtn = event.target.closest("[data-add-vps-install]");
       const statusEl = modal.overlay.querySelector("[data-vps-install-status]");
       const originalText = installBtn?.innerHTML;
@@ -204,13 +192,12 @@ function openAddRelayModal(type) {
       if (statusEl) { statusEl.hidden = false; statusEl.textContent = "正在通过 SSH 连接并安装中继（最长约 1 分钟）…"; }
       try {
         await apiPost("/api/relays/vps/install", body);
-        closeModal();
+        modal.close();
         toast.success("VPS 中继安装完成");
         await load();
         paint();
       } catch (err) {
         toast.error(errorMessage(err));
-        // 失败要恢复按钮，否则用户改完参数也点不了「安装」
         if (installBtn) { installBtn.disabled = false; installBtn.innerHTML = originalText; }
         if (statusEl) { statusEl.hidden = true; statusEl.textContent = ""; }
       }
@@ -232,28 +219,40 @@ function openAddRelayModal(type) {
       <button type="button" class="btn btn--md btn--ghost" data-act="close">取消</button>
       <button type="button" class="btn btn--md btn--primary" data-add-confirm data-autofocus>添加</button>
     </div>`;
-    const modal = openModal(html, { title: `添加中继 · ${meta.label}` });
-    modal.overlay.addEventListener("click", async (event) => {
-      if (!event.target.closest("[data-add-confirm]")) return;
+    const modal = openModal(html, { title: `添加中继 · ${meta.label}`, size: "sm" });
+    let adding = false;
+    const submitAdd = async () => {
+      if (adding) return;
       const get = (key) => modal.overlay.querySelector(`[data-add-field="${key}"]`)?.value.trim() || "";
       const url = get("url");
       if (!url) {
         toast.error(isSocks ? "请填写 SOCKS5 地址" : "请填写中继 URL");
         return;
       }
+      adding = true;
+      const confirmBtn = modal.overlay.querySelector("[data-add-confirm]");
+      if (confirmBtn) confirmBtn.disabled = true;
       try {
         if (isSocks) {
           await apiPost("/api/relays", { platform: "socks", name: get("name") || undefined, url });
         } else {
           await apiPost("/api/relays", { platform: "custom", name: get("name") || undefined, url, token: get("token") || undefined });
         }
-        closeModal();
+        modal.close();
         toast.success("中继已添加");
         await load();
         paint();
       } catch (err) {
         toast.error(errorMessage(err));
+        if (confirmBtn) confirmBtn.disabled = false;
+      } finally {
+        adding = false;
       }
+    };
+    modal.onSubmit(submitAdd);
+    modal.overlay.addEventListener("click", async (event) => {
+      if (!event.target.closest("[data-add-confirm]")) return;
+      await submitAdd();
     }, bindAbort?.signal ? { signal: bindAbort.signal } : undefined);
     return;
   }
@@ -268,7 +267,7 @@ function openAddRelayModal(type) {
       <button type="button" class="btn btn--md btn--ghost" data-act="close">取消</button>
       <button type="button" class="btn btn--md btn--primary" data-add-deploy="${esc(type)}" data-autofocus>${icon("rocket", 14)} 部署</button>
     </div>`;
-  const modal = openModal(html, { title: `添加中继 · ${meta.label}`, subtitle: card.desc });
+  const modal = openModal(html, { title: `添加中继 · ${meta.label}`, subtitle: card.desc, size: "md" });
   modal.overlay.addEventListener("click", async (event) => {
     const btn = event.target.closest("[data-add-deploy]");
     if (!btn) return;
@@ -290,7 +289,7 @@ function openAddRelayModal(type) {
     btn.disabled = true;
     try {
       const data = await apiPost("/api/relays", { platform: type, name, credentials });
-      closeModal();
+      modal.close();
       openDeployProgressModal(type, data.deployId, data.events || []);
     } catch (err) {
       toast.error(errorMessage(err));
@@ -760,14 +759,11 @@ function openEditRelayModal(id) {
        <button type="button" class="btn btn--md btn--ghost" data-act="cancel">取消</button>
        <button type="button" class="btn btn--md btn--primary" data-act="save-relay">保存</button>
      </div>`,
-    { title: "编辑中继", subtitle: platformMeta(relay.type).label }
+    { title: "编辑中继", subtitle: platformMeta(relay.type).label, size: "sm" }
   );
   /**
    * 保存逻辑抽成函数，三条入口共用：点「保存」、点「取消」之外的回车、以及
    * 下方 onSubmit 选项。
-   * ★ 2026-11-23：这正是 modal.js 新增 onSubmit 的预期用途 ——
-   *   四个单行输入框的编辑弹层，用户在哪个框里敲回车都该是「保存」。
-   *   抽成一份而不是复制两份，避免参数校验与「Token 留空不改」的语义漂移。
    */
   let saving = false;
   const save = async () => {
@@ -789,7 +785,7 @@ function openEditRelayModal(id) {
     if (btn) btn.disabled = true;
     try {
       await apiPut(`/api/relays/${id}`, patch);
-      closeModal();
+      modal.close();
       toast.success("中继已更新");
       await load();
       paint();
@@ -802,7 +798,7 @@ function openEditRelayModal(id) {
   modal.onSubmit(save);
   modal.overlay.addEventListener("click", async (event) => {
     if (event.target.closest("[data-act='cancel']")) {
-      closeModal();
+      modal.close();
       return;
     }
     if (!event.target.closest("[data-act='save-relay']")) return;

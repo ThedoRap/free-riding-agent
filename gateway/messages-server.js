@@ -1,3 +1,4 @@
+import { createHash, timingSafeEqual } from "node:crypto";
 import { callChatUpstream, aggregateSseToNonStream, UpstreamError, readClientSessionId } from "./upstream.js";
 import {
   anthropicToOpenAIRequest,
@@ -66,9 +67,15 @@ function extractKey(req) {
   return String(req.headers["x-api-key"] || "").trim();
 }
 
+function safeStringEqual(a, b) {
+  const da = createHash("sha256").update(String(a), "utf8").digest();
+  const db = createHash("sha256").update(String(b), "utf8").digest();
+  return timingSafeEqual(da, db);
+}
+
 function keyMatches(provided, expected) {
   if (!expected) return false;
-  if (typeof expected === "string") return provided === expected;
+  if (typeof expected === "string") return safeStringEqual(provided, expected);
   if (typeof expected?.compare === "function") return expected.compare(provided);
   return false;
 }
@@ -297,41 +304,38 @@ export async function handleMessages(req, res, deps) {
   // 默认关闭；每次实际生效都写 [PURGE] 审计日志（含 key、模式、移除条款数）。
   // 作用于 parsed（Anthropic 形）：openaiBody 由 parsed 转换而来，rawAnthropicBuffer
   // 也用 parsed 重建，两边都拿到清洗+注入后的结果。
-  {
-    const lab = await labSettings();
-    const purgeDecision = shouldApplyPurge(req, auth, lab);
-    if (purgeDecision.apply) {
-      const before = JSON.parse(JSON.stringify(parsed)); // 探针用快照（仅设了 PURGE_PROBE_KEY 时才落盘）
-      const result = await applyPurgeToBody(parsed, "anthropic", {
-        ...purgeDecision,
-        keyLabel: auth.name || auth.id || "-",
-      }, lab, parsed.model);
-      if (result.applied) bodyBuffer = Buffer.from(JSON.stringify(parsed), "utf8");
-      probe(auth, "anthropic", { before, after: parsed, format: "anthropic", purgeResult: result });
-    }
+  const lab = await labSettings().catch(() => ({}));
+  const purgeDecision = shouldApplyPurge(req, auth, lab);
+  if (purgeDecision.apply) {
+    const before = JSON.parse(JSON.stringify(parsed)); // 探针用快照（仅设了 PURGE_PROBE_KEY 时才落盘）
+    const result = await applyPurgeToBody(parsed, "anthropic", {
+      ...purgeDecision,
+      keyLabel: auth.name || auth.id || "-",
+    }, lab, parsed.model);
+    if (result.applied) bodyBuffer = Buffer.from(JSON.stringify(parsed), "utf8");
+    probe(auth, "anthropic", { before, after: parsed, format: "anthropic", purgeResult: result });
   }
 
-  const openaiBody = anthropicToOpenAIRequest(parsed, { forceStream: true });
-
-  // 输出侧节省器：注入 system 提示词（caveman 压缩输出文字 / ponytail 压制过度建码）。
-  // 作用于转换后的 OpenAI 形 body（这才是发往上游的形态）；
-  // 若上游是 Anthropic 格式，upstream.js 会再把这份 system 折回 body.system。
+  // 输出侧节省器：必须在 Purge 之后、anthropicToOpenAIRequest 之前作用于 parsed（Anthropic 形），
+  // 这样无论下游走 openaiBody 还是 rawAnthropicBuffer 透传到 Anthropic 上游，节省器都会生效。
   {
     const headerOff = String(req.headers["x-token-saver"] || "").toLowerCase() === "off";
     if (!headerOff) {
       const saver = await saverSettingsFor(req, deps);
       const flags = [];
       if (saver.caveman) {
-        const used = injectCaveman(openaiBody, "openai", saver.caveman);
+        const used = injectCaveman(parsed, "anthropic", saver.caveman);
         if (used) flags.push(`CAVEMAN:${used}`);
       }
       if (saver.ponytail) {
-        const used = injectPonytail(openaiBody, "openai", saver.ponytail);
+        const used = injectPonytail(parsed, "anthropic", saver.ponytail);
         if (used) flags.push(`PONYTAIL:${used}`);
       }
       if (flags.length) logWarn("gateway", `[RTK] 输出侧节省器已注入 ${flags.join(" · ")}`);
     }
   }
+
+  const openaiBody = anthropicToOpenAIRequest(parsed, { forceStream: true });
 
   const openaiBuffer = Buffer.from(JSON.stringify(openaiBody), "utf8");
   // 原始 Anthropic 体（未往返重建）：Anthropic 形上游优先用它。
@@ -459,11 +463,10 @@ export async function handleMessages(req, res, deps) {
     let attemptOpenai = openaiBuffer;
     let attemptAnthropic = rawAnthropicBuffer;
     let retried = 0;
-    // ★ 拒绝重试计数与开关（默认关，见 config/settings-store.js）
+    // ★ 拒绝重试计数与开关（受 Purge 总开关 + Key 白名单共同门控）
     let refusalRetried = 0;
     const refusalRetryLimit = 1;   // 只重试一次：配额翻倍要可控
-    const labForRefusal = await labSettings().catch(() => ({}));
-    const refusalRetryOn = labForRefusal?.purgeRetryOnRefusal === true;
+    const refusalRetryOn = purgeDecision.apply && lab?.purgeRetryOnRefusal === true;
     let loopTruncated = false;
     // 重试前的复读结果：重试失败（抛错或返回错误响应）时回落到它再截断
     let lastAggregated = null;
@@ -675,11 +678,10 @@ export async function handleMessages(req, res, deps) {
     return;
   }
 
-  // ★★ 流式拒绝检测：必须在这个位置开启（写响应头之前）。
+  // ★★ 流式拒绝检测：必须在这个位置开启（写响应头之前），且受 Purge 总开关 + Key 白名单门控。
   //    res.writeHead 一旦发出，客户端就认为「响应已开始」，之后无法改判。
   //    所以先缓冲上游前 400 字符（或 2000ms / 流结束）判断是否拒绝，再写头。
-  const refusalLab = await labSettings().catch(() => ({}));
-  const streamRefusalOn = refusalLab?.purgeRetryOnRefusal === true;
+  let streamRefusalOn = purgeDecision.apply && lab?.purgeRetryOnRefusal === true;
   const refusalGuard = createStreamRefusalGuard({ enabled: streamRefusalOn });
   let streamRefusalRetried = 0;
   const STREAM_REFUSAL_LIMIT = 1;
@@ -852,6 +854,9 @@ export async function handleMessages(req, res, deps) {
             upstream = retryResult.upstreamResponse;
             reader = upstream.body.getReader();
             ttfbMs = null;
+            // 重试流已换新：清空旧缓冲并关闭拒绝守卫，避免第二路首帧再进拒绝分支把第一次的拒绝原文冲刷出去
+            refusalGuard.takeBuffered();
+            streamRefusalOn = false;
             continue;   // 重新读第二路流（第二路不再判拒绝，直接透传）
           } catch (err) {
             logWarn("gateway", `[PURGE] 流式拒绝重试失败：${err?.message || err}，原样返回第一次的拒绝内容`);

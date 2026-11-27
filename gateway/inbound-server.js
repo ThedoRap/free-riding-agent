@@ -1,3 +1,4 @@
+import { createHash, timingSafeEqual } from "node:crypto";
 import { callChatUpstream, aggregateSseToNonStream, UpstreamError, readClientSessionId } from "./upstream.js";
 import { readCacheTokens } from "./cache-usage.js";
 import { appendRequest, thinkingLabel } from "./request-log.js";
@@ -82,6 +83,12 @@ export function createRateLimiter() {
     const windowStart = Math.floor(now / 60_000) * 60_000;
     let bucket = buckets.get(sourceKey);
     if (!bucket || bucket.windowStart !== windowStart) {
+      if (buckets.size > 4096) {
+        for (const [k, b] of buckets) {
+          if (b.windowStart !== windowStart) buckets.delete(k);
+        }
+        if (buckets.size > 4096) buckets.clear();
+      }
       bucket = { windowStart, count: 0 };
       buckets.set(sourceKey, bucket);
     }
@@ -104,9 +111,15 @@ function extractBearer(headerValue) {
   return value.slice(7).trim();
 }
 
+function safeStringEqual(a, b) {
+  const da = createHash("sha256").update(String(a), "utf8").digest();
+  const db = createHash("sha256").update(String(b), "utf8").digest();
+  return timingSafeEqual(da, db);
+}
+
 function keyMatches(provided, expected) {
   if (!expected) return false;
-  if (typeof expected === "string") return provided === expected; // env 明文比对
+  if (typeof expected === "string") return safeStringEqual(provided, expected); // env 恒时比对
   if (typeof expected?.compare === "function") return expected.compare(provided); // config 哈希比对
   return false;
 }
@@ -239,18 +252,16 @@ export async function handleChatCompletions(req, res, deps) {
   // 顺序反了会让「输出精简 / 精简建码」在开了 Purge 的 Key 上静默失效。
   // 清洗+注入（先剥离 system 里的约束条款，再挂执行框架），按 key 开放红队/越狱两档。
   // 默认关闭；每次实际生效都写 [PURGE] 审计日志（含 key）。
-  {
-    const lab = await labSettings();
-    const purgeDecision = shouldApplyPurge(req, auth.record, lab);
-    if (purgeDecision.apply) {
-      const before = JSON.parse(JSON.stringify(parsed)); // 探针用快照（仅设了 PURGE_PROBE_KEY 时才落盘）
-      const result = await applyPurgeToBody(parsed, "openai", {
-        ...purgeDecision,
-        keyLabel: auth.record?.name || auth.record?.id || "-",
-      }, lab, parsed.model);
-      if (result.applied) bodyBuffer = Buffer.from(JSON.stringify(parsed), "utf8");
-      probe(auth.record, "openai", { before, after: parsed, format: "openai", purgeResult: result });
-    }
+  const lab = await labSettings().catch(() => ({}));
+  const purgeDecision = shouldApplyPurge(req, auth.record, lab);
+  if (purgeDecision.apply) {
+    const before = JSON.parse(JSON.stringify(parsed)); // 探针用快照（仅设了 PURGE_PROBE_KEY 时才落盘）
+    const result = await applyPurgeToBody(parsed, "openai", {
+      ...purgeDecision,
+      keyLabel: auth.record?.name || auth.record?.id || "-",
+    }, lab, parsed.model);
+    if (result.applied) bodyBuffer = Buffer.from(JSON.stringify(parsed), "utf8");
+    probe(auth.record, "openai", { before, after: parsed, format: "openai", purgeResult: result });
   }
 
   // 输出侧节省器：注入 system 提示词（caveman 压缩输出文字 / ponytail 压制过度建码）。
@@ -356,11 +367,8 @@ export async function handleChatCompletions(req, res, deps) {
   // 5. 响应透传
   if (wantsStream) {
     // ★★ 流式拒绝检测（2026-11-12，与 messages-server 的 Anthropic 流式路径同一套写法）：
-    //    关键是**先别写响应头**。res.writeHead 一旦发出，客户端就认为响应已开始，
-    //    之后无法改判。所以先用 createStreamRefusalGuard 缓冲上游前 400 字符
-    //    （或 2000ms / 流结束），确认不是拒绝再写头。
-    const streamRefusalLab = await labSettings().catch(() => ({}));
-    const streamRefusalOn = streamRefusalLab?.purgeRetryOnRefusal === true;
+    //    受 Purge 总开关 + Key 白名单共同门控；关键是**先别写响应头**。
+    let streamRefusalOn = purgeDecision.apply && lab?.purgeRetryOnRefusal === true;
     const STREAM_REFUSAL_LIMIT = 1;
     let streamRefusalRetried = 0;
     let streamResult = result;
@@ -599,10 +607,11 @@ export async function handleChatCompletions(req, res, deps) {
                 streamUpstream = streamResult.upstreamResponse;
                 streamHeaders = streamUpstream.headers;
                 ttfbMs = null;
-                // ★ 第一路（被拒）的缓冲作废（2026-11-14 修）：第二路要从头完整透传。
-                //   曾经不清空 —— 第二路第一帧仍会走「已用尽」分支把第一路的
-                //   拒绝开头 flush 出去，与新回答拼在一起、内容重复。
+                // ★ 第一路（被拒）的缓冲作废（2026-11-14 修）：第二路要从头完整透传，
+                //   且关闭拒绝守卫以免第二路首帧再进拒绝分支误打「已重试 1 次」日志。
                 pendingChunks.length = 0;
+                guard.takeBuffered();
+                streamRefusalOn = false;
                 continue restart;   // 重新读第二路流（第二路不再判拒绝，直接透传）
               } catch (err) {
                 logWarn("gateway", `[PURGE] 流式拒绝重试失败：${err?.message || err}，原样返回第一次的拒绝内容`);
@@ -742,11 +751,8 @@ export async function handleChatCompletions(req, res, deps) {
   // 一次再聚合；流式路径不重试（客户端已收到内容，重发会拼成两段回答）。
   const retryLimit = await loopRetryLimit(deps);
   const guardOn = await loopGuardEnabledFor(req, deps);
-  // ★ 拒绝检测 + 自动重试开关（默认开，见 config/settings-store.js）。
-  //   .catch(() => ({})) 不能省：labSettings 抛错会让整个请求 500，
-  //   而这里读配置失败的正确行为是「当作没开」继续正常转发。
-  const refusalLab = await labSettings().catch(() => ({}));
-  const refusalRetryOn = refusalLab?.purgeRetryOnRefusal === true;
+  // ★ 拒绝检测 + 自动重试开关（受 Purge 总开关 + Key 白名单共同门控）。
+  const refusalRetryOn = purgeDecision.apply && lab?.purgeRetryOnRefusal === true;
   const refusalRetryLimit = 1;
   let refusalRetried = 0;
   let aggregated;

@@ -47,6 +47,10 @@ async function loadKeys(config) {
   return keys;
 }
 
+async function persistKeys(config, keys) {
+  await writeConfig({ ...config, apiKeys: keys.filter((k) => k.id !== "legacy") });
+}
+
 export async function listKeys() {
   const config = await readConfig();
   const keys = await loadKeys(config);
@@ -94,7 +98,7 @@ export async function createKey({ name, models, key }) {
     createdAt: new Date().toISOString(),
   };
   keys.push(record);
-  await writeConfig({ ...config, apiKeys: keys.filter((key) => key.id !== "legacy") });
+  await persistKeys(config, keys);
   return { key: plaintext, record: { ...record, keyHash: undefined } };
 }
 
@@ -113,17 +117,18 @@ export async function deleteKey(id) {
   }
   const next = keys.filter((key) => key.id !== id);
   if (next.length === keys.length) return false;
-  await writeConfig({ ...config, apiKeys: next });
+  await persistKeys(config, next);
   return true;
 }
 
 export async function setKeyEnabled(id, enabled) {
+  if (id === "legacy") return false;
   const config = await readConfig();
   const keys = await loadKeys(config);
   const key = keys.find((k) => k.id === id);
   if (!key) return false;
   key.enabled = Boolean(enabled);
-  await writeConfig({ ...config, apiKeys: keys });
+  await persistKeys(config, keys);
   return true;
 }
 
@@ -133,6 +138,7 @@ export async function setKeyEnabled(id, enabled) {
  * 名称/分组/开关全保留，旧密钥立即失效。
  */
 export async function rotateKey(id, { key } = {}) {
+  if (id === "legacy") return null;
   const config = await readConfig();
   const keys = await loadKeys(config);
   const record = keys.find((k) => k.id === id);
@@ -158,12 +164,13 @@ export async function rotateKey(id, { key } = {}) {
   record.keyHash = hashApiKey(plaintext);
   record.tail = tokenTail(plaintext);
   record.key = plaintext;
-  await writeConfig({ ...config, apiKeys: keys });
+  await persistKeys(config, keys);
   return { key: plaintext, record: { ...record, keyHash: undefined } };
 }
 
 /** 编辑 Key 的名称 / 模型限制。返回更新后的记录（不含哈希）。 */
 export async function updateKey(id, { name, models } = {}) {
+  if (id === "legacy") return null;
   const config = await readConfig();
   const keys = await loadKeys(config);
   const key = keys.find((k) => k.id === id);
@@ -172,7 +179,7 @@ export async function updateKey(id, { name, models } = {}) {
   if (models !== undefined) {
     key.models = Array.isArray(models) ? models.map(String) : ["*"];
   }
-  await writeConfig({ ...config, apiKeys: keys });
+  await persistKeys(config, keys);
   return { id: key.id, name: key.name, tail: key.tail, models: key.models, enabled: key.enabled, createdAt: key.createdAt };
 }
 
