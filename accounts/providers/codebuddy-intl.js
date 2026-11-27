@@ -11,6 +11,11 @@ export const codebuddyIntl = {
     userAgent: "IDE/2.108.1 CodeBuddy/2.108.1",
     oauthUserAgent: "IDE/2.63.2 CodeBuddy/2.63.2",
     auth: "bearer",
+    // 同 codebuddy-cn：`Monthly` 是每月刷满的补量包（refill: true），
+    // 耗尽后 Bonus Pack（refill: false、过期不补）仍可花 —— 月度闸门不适用。
+    // 两个渠道共用 accounts/usage.js 的同一套包分类，标记必须成对声明；
+    // 只加一边会让国际版继续被闸门误伤（测试有 intl 的独立用例钉住）。
+    monthlyGateExempt: true,
     oauth: {
       baseUrl: "https://www.codebuddy.ai",
       stateUrl: "https://www.codebuddy.ai/v2/plugin/auth/state",

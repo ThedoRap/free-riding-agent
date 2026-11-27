@@ -1,4 +1,5 @@
 import { openOAuth } from "./store.js";
+import { getProvider } from "./providers.js";
 import { jwtExpSeconds } from "../util/token.js";
 
 /**
@@ -158,6 +159,17 @@ function quotaCandidatePriority(candidate) {
   return { rank: 2, at: Number.POSITIVE_INFINITY };
 }
 
+/**
+ * 该渠道是否声明了「月度闸门不适用」（渠道常量上的 monthlyGateExempt）。
+ *
+ * 语义：本渠道的月度包是**补量包**（到点刷满），耗尽之后还有别的可烧存量
+ * （如 Bonus Pack）时不能因此把整个账号判成垫底。判据只认渠道声明，
+ * 未声明的渠道（缺省）照旧走闸门 —— 行为一字不变。
+ */
+function isMonthlyGateExempt(account) {
+  return getProvider(account?.provider)?.monthlyGateExempt === true;
+}
+
 function ollamaSessionWeeklyPriority(expiry) {
   const candidates = expiry?.candidates;
   if (!Array.isArray(candidates)) return null;
@@ -226,7 +238,16 @@ function quotaPriority(account) {
     // 若只认 `=== "credits"`，这段「月限额总闸门」会被整段跳过，
     // 让月包已耗尽、只剩 Bonus 的账号继续当可用并优先使用（真实踩过）。
     // percent 分支在上面已经 return，不会串味。
-    if (rank === 0 && expiry.mode !== "percent") {
+    //
+    // ★ 2026-11-27（W-SEL）：闸门按渠道能力开关，默认仍开。
+    //   闸门原本的任务是「订阅型月包耗尽就当用完」，但它对**补量包**型渠道
+    //   是误伤：CodeBuddy 的 Monthly 每月刷满（refill: true），耗尽后
+    //   Bonus Pack（refill: false，独立到期、过期不补）照常能花 —— 线上 23 个号
+    //   Monthly 全是 0，闸门把它们整批打成 rank 3，后面的「按最早到期的过期不补桶
+    //   排」整段被跳过，「到期优先」退化成账号存储顺序（12-01 到期的两个号
+    //   一次没被用过）。判据来自渠道常量（monthlyGateExempt），不在本文件里
+    //   硬编码 provider id；**没有声明标记的渠道行为一字不变**（变异测试钉住）。
+    if (rank === 0 && expiry.mode !== "percent" && !isMonthlyGateExempt(account)) {
       const monthlyCandidates = expiry.candidates
         .filter((candidate) => candidate?.state === "time_limited" && isMonthlyQuotaCandidate(candidate));
       if (monthlyCandidates.length) {

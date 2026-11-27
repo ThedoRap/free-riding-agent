@@ -11,6 +11,14 @@ export const codebuddyCn = {
     userAgent: "CLI/2.108.1 CodeBuddy/2.108.1",
     oauthUserAgent: "CLI/2.63.2 CodeBuddy/2.63.2",
     auth: "bearer",
+    // 月度补量包耗尽 ≠ 账号不可用：`Monthly` 是每月刷满的**补量包**
+    // （usage.js 判 refill: true，实测 500/500），用完之后 Bonus Pack
+    // （refill: false，各自独立到期、过期不补）**照常能花**。
+    // 所以 accounts/selection.js 里那道「月限额总闸门」（月度桶全耗尽 →
+    // 整个账号直接 rank 3、跳过「按最早到期的过期不补桶排」）对本渠道不适用：
+    // 线上 23 个号 Monthly 全是 0，闸门会把它们整批压到最低档，
+    // 「到期优先」退化成账号存储顺序，12-01 到期的两个 Bonus 号一直轮不到。
+    monthlyGateExempt: true,
     oauth: {
       baseUrl: "https://copilot.tencent.com",
       stateUrl: "https://copilot.tencent.com/v2/plugin/auth/state",
