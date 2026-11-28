@@ -779,20 +779,24 @@ function translateStream(res, model, sessionId = "") {
     ...(usage ? { usage } : {}),
   })}\n\n`;
 
+  const reader = res.body.getReader();
+  let cancelled = false;
   const stream = new ReadableStream({
     async start(controller) {
-      const reader = res.body.getReader();
       let buffer = "";
       let toolIndex = 0;
       let finished = false;
       let usage = null;
       // 上游常把 thoughtSignature 放在 functionCall 前的独立 part：暂存给紧随的调用
       let pendingSignature = "";
-      controller.enqueue(encoder.encode(chunk({ role: "assistant", content: "" })));
+      const emit = (text) => {
+        if (!cancelled) controller.enqueue(encoder.encode(text));
+      };
+      emit(chunk({ role: "assistant", content: "" }));
       try {
         for (;;) {
           const { value, done } = await reader.read();
-          if (done) break;
+          if (done || cancelled) break;
           buffer += decoder.decode(value, { stream: true });
           let index;
           while ((index = buffer.indexOf("data:")) >= 0) {
@@ -805,7 +809,7 @@ function translateStream(res, model, sessionId = "") {
             try { json = JSON.parse(payload); } catch { continue; }
             if (json?.error) {
               const msg = json.error?.message || "上游返回错误";
-              controller.enqueue(encoder.encode(chunk({ content: `\n[Antigravity 错误] ${msg}` }, "stop")));
+              emit(chunk({ content: `\n[Antigravity 错误] ${msg}` }, "stop"));
               finished = true;
               break;
             }
@@ -831,7 +835,7 @@ function translateStream(res, model, sessionId = "") {
               if (typeof part?.text === "string" && part.text) {
                 // thought: true 是思考过程，走 reasoning_content
                 const key = part.thought === true ? "reasoning_content" : "content";
-                controller.enqueue(encoder.encode(chunk({ [key]: part.text })));
+                emit(chunk({ [key]: part.text }));
               }
               // 独占一帧的签名 part：暂存给紧随其后的 functionCall
               if (typeof part?.thoughtSignature === "string" && part.thoughtSignature) {
@@ -854,7 +858,7 @@ function translateStream(res, model, sessionId = "") {
                   },
                 };
                 if (signature) toolCall.extra_content = { google: { thought_signature: signature } };
-                controller.enqueue(encoder.encode(chunk({ tool_calls: [toolCall] })));
+                emit(chunk({ tool_calls: [toolCall] }));
                 toolIndex += 1;
               }
             }
@@ -865,22 +869,33 @@ function translateStream(res, model, sessionId = "") {
                 : reason === "MAX_TOKENS" ? "length"
                   : ["SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT"].includes(reason) ? "content_filter"
                     : "stop";
-              controller.enqueue(encoder.encode(chunk({}, finish, usage)));
+              emit(chunk({}, finish, usage));
               finished = true;
             }
           }
           if (finished && reader) break;
         }
-        if (!finished) {
-          controller.enqueue(encoder.encode(chunk({}, toolIndex > 0 ? "tool_calls" : "stop", usage)));
+        if (!cancelled) {
+          if (!finished) {
+            emit(chunk({}, toolIndex > 0 ? "tool_calls" : "stop", usage));
+          }
+          emit("data: [DONE]\n\n");
         }
-        controller.enqueue(encoder.encode("data: [DONE]\n\n"));
       } catch (err) {
-        controller.enqueue(encoder.encode(chunk({ content: `\n[Antigravity 流错误] ${err.message}` }, "stop")));
-        controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+        if (!cancelled) {
+          emit(chunk({ content: `\n[Antigravity 流错误] ${err.message}` }, "stop"));
+          emit("data: [DONE]\n\n");
+        }
       } finally {
-        controller.close();
+        reader.cancel().catch(() => {});
+        if (!cancelled) {
+          try { controller.close(); } catch {}
+        }
       }
+    },
+    cancel(reason) {
+      cancelled = true;
+      return reader.cancel(reason).catch(() => {});
     },
   });
   return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });

@@ -99,7 +99,8 @@ async function solveCaptcha(base) {
     signal: AbortSignal.timeout(20_000),
   });
   if (!challengeRes.ok) throw new Error(`验证码挑战获取失败（HTTP ${challengeRes.status}）`);
-  const payload = await challengeRes.json();
+  const payload = await challengeRes.json().catch(() => null);
+  if (!payload || typeof payload !== "object") throw new Error("验证码挑战响应不是合法 JSON");
   const spec = payload?.challenge;
   const token = payload?.token;
   if (!spec || !token) throw new Error("验证码挑战响应缺少 challenge/token");

@@ -25,11 +25,12 @@ export async function requestState(providerId, fetchFn = directFetch) {
       "X-Product": "SaaS",
     },
     body: "{}",
+    signal: AbortSignal.timeout(20_000),
   });
   if (!res.ok) throw new Error(`state 请求失败：HTTP ${res.status}`);
-  const data = await res.json();
-  if (data.code !== 0 || !data.data?.state || !data.data?.authUrl) {
-    throw new Error(data.msg || "state 响应缺少 state/authUrl");
+  const data = await res.json().catch(() => null);
+  if (!data || data.code !== 0 || !data.data?.state || !data.data?.authUrl) {
+    throw new Error(data?.msg || "state 响应不是合法 JSON 或缺少 state/authUrl");
   }
   return { state: data.data.state, authUrl: data.data.authUrl };
 }
@@ -55,9 +56,11 @@ export async function pollTokenOnce(providerId, state, fetchFn = directFetch) {
       "X-No-Department-Info": "true",
       "X-Product": "SaaS",
     },
+    signal: AbortSignal.timeout(20_000),
   });
   if (!res.ok) return { kind: "failed", message: `HTTP ${res.status}` };
-  const data = await res.json();
+  const data = await res.json().catch(() => null);
+  if (!data) return { kind: "failed", message: "token 响应不是合法 JSON" };
   if (data.code === 0 && data.data?.accessToken) {
     return {
       kind: "success",

@@ -1,7 +1,8 @@
 import { createCipheriv, createHash, createPublicKey, randomBytes, publicEncrypt, constants as cryptoConstants } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { directFetch } from "../net/direct-fetch.js";
+import { directFetch, fetchWithHeadersTimeout } from "../net/direct-fetch.js";
+import { currentUpstreamSignal } from "../net/relay-scope.js";
 
 /**
  * Qoder 双区域（qoder.com.cn / qoder.com）。
@@ -349,16 +350,19 @@ export async function callQoderChat({ token, refreshToken, account, bodyBuffer, 
   // 排队体 + 预算耗尽 → 返回 503 可读 JSON（error.code = qoder_queue_timeout）；
   // 非排队 403 / 非排队 200 JSON 仍按上游原状态与原文还原，交给上层分类。
   const maxRounds = Number(process.env.QODER_QUEUE_MAX_ROUNDS || 3);
-  const budgetSecs = Number(process.env.QODER_QUEUE_BUDGET_SECS || 300);
+  const budgetSecs = Number(process.env.QODER_QUEUE_BUDGET_SECS || 45);
   const totalStart = Date.now();
+  const signal = currentUpstreamSignal();
   // 最近一次排队体：预算耗尽时用它生成可读错误（N 秒 + 上游原因）。
   // 跨 host 共享（预算本来就不随 host 重置）。
   let lastQueueDetail = "";
   for (const host of hosts) {
+    if (signal?.aborted) break;
     const rawUrl = `${host}${CHAT_PATH}`;
     try {
       // eslint-disable-next-line no-constant-condition
       while (true) {
+        if (signal?.aborted) throw signal.reason || new DOMException("Aborted", "AbortError");
         // 预算在主机循环内共享：换 host 不重置排队预算
         if ((Date.now() - totalStart) / 1000 > budgetSecs) {
           // 排队超预算：返回可读的 503，而不是把上游排队 JSON 当错误抛给用户。
@@ -366,7 +370,7 @@ export async function callQoderChat({ token, refreshToken, account, bodyBuffer, 
           if (lastQueueDetail) return queueTimeoutResponse(lastQueueDetail, (Date.now() - totalStart) / 1000);
           throw new Error("Qoder 排队等待超出总预算");
         }
-        let res = await directFetch(rawUrl, {
+        let res = await fetchWithHeadersTimeout(rawUrl, {
           method: "POST",
           headers: cosyHeaders(session, encoded, rawUrl, modelId),
           body: encoded,
@@ -381,7 +385,7 @@ export async function callQoderChat({ token, refreshToken, account, bodyBuffer, 
             lastQueueDetail = detail;
             const waited = (Date.now() - totalStart) / 1000;
             if (queueRoundsLeft(maxRounds, waited + wait, budgetSecs)) {
-              await new Promise((r) => setTimeout(r, wait * 1000 + 1000));
+              await abortableSleep(wait * 1000 + 1000, signal);
               continue; // 同账号同 host 重发；客户端零字节
             }
           }
@@ -399,7 +403,7 @@ export async function callQoderChat({ token, refreshToken, account, bodyBuffer, 
 
         // 形态 C：200 + SSE。排队可能出现在首帧信封 statusCodeValue=403 里。
         if (res.status === 200 && contentType.includes("text/event-stream")) {
-          const probe = await probeQueueInSse(res);
+          const probe = await probeQueueInSse(res, signal);
           // 探测阶段就判定为上游错误：直接按错误状态返回，不透传流
           if (probe.error) return probe.error;
           if (probe.queued) {
@@ -407,7 +411,7 @@ export async function callQoderChat({ token, refreshToken, account, bodyBuffer, 
             lastQueueDetail = probe.raw;
             const waited = (Date.now() - totalStart) / 1000;
             if (wait > 0 && queueRoundsLeft(maxRounds, waited + wait, budgetSecs)) {
-              await new Promise((r) => setTimeout(r, wait * 1000 + 1000));
+              await abortableSleep(wait * 1000 + 1000, signal);
               continue; // 重发；期间客户端未收到任何字节
             }
             // 超预算：排队体返回 503 可读错误（不再把原始 JSON 当 502 交给用户）
@@ -418,17 +422,78 @@ export async function callQoderChat({ token, refreshToken, account, bodyBuffer, 
         }
 
         if (res.status >= 500 && hosts.indexOf(host) < hosts.length - 1) {
+          res.body?.cancel().catch(() => {});
           lastError = new Error(`qoder upstream HTTP ${res.status}`);
           break;
         }
         return res;
       }
     } catch (err) {
+      if (signal?.aborted || err?.name === "AbortError") throw err;
       if (err?.message === "Qoder 排队等待超出总预算") throw err;
       lastError = err;
     }
   }
   throw lastError || new Error("Qoder 上游不可达");
+}
+
+function abortableSleep(ms, signal = currentUpstreamSignal()) {
+  if (signal?.aborted) {
+    return Promise.reject(signal.reason || new DOMException("Aborted", "AbortError"));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal.reason || new DOMException("Aborted", "AbortError"));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener?.("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener?.("abort", onAbort, { once: true });
+  });
+}
+
+async function readWithDeadline(reader, deadline, signal) {
+  if (signal?.aborted) {
+    throw signal.reason || new DOMException("Aborted", "AbortError");
+  }
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) return { done: true, timedOut: true };
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener?.("abort", onAbort);
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(signal.reason || new DOMException("Aborted", "AbortError"));
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve({ done: true, timedOut: true });
+    }, remaining);
+    signal?.addEventListener?.("abort", onAbort, { once: true });
+    reader.read().then(
+      (res) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(res);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      },
+    );
+  });
 }
 
 /**
@@ -445,8 +510,9 @@ function queueRoundsLeft(maxRounds, projectedTotal, budgetSecs) {
 
 /** 读 SSE 流的首个数据帧判断是否排队信封。
  * - 排队：{ queued: true, wait: 秒, raw: 原始帧文本 }（流已被消费）
+ * - 错误：{ queued: false, error: Response }
  * - 非排队：{ queued: false, response: 原样重建的 Response }（内容零丢失续传） */
-async function probeQueueInSse(res) {
+async function probeQueueInSse(res, signal = null) {
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
@@ -456,7 +522,12 @@ async function probeQueueInSse(res) {
   let raw = "";
   const deadline = Date.now() + 15000; // 首帧最多等 15s
   while (Date.now() < deadline) {
-    const { done, value } = await reader.read();
+    const step = await readWithDeadline(reader, deadline, signal);
+    if (step.timedOut) {
+      try { await reader.cancel(); } catch {}
+      break;
+    }
+    const { done, value } = step;
     if (done) break;
     buffer += decoder.decode(value, { stream: true });
     let idx;
@@ -492,10 +563,13 @@ async function probeQueueInSse(res) {
           } catch {}
           const httpStatus = Number(status);
           const resStatus = Number.isInteger(httpStatus) && httpStatus >= 400 && httpStatus <= 599 ? httpStatus : 502;
-          return new Response(typeof outer.body === "string" ? outer.body : data, {
-            status: resStatus,
-            headers: { "content-type": "application/json" },
-          });
+          return {
+            queued: false,
+            error: new Response(typeof outer.body === "string" ? outer.body : data, {
+              status: resStatus,
+              headers: { "content-type": "application/json" },
+            }),
+          };
         }
         // 200 信封但内层带排队标记（防御）
         if (inner && queueWaitSeconds(JSON.stringify(inner)) > 0) {
@@ -620,33 +694,38 @@ function createEnvelopeUnwrapper() {
 async function rebuildSse(frames, reader, decoder, buffer) {
   const unwrapper = createEnvelopeUnwrapper();
   const head = frames.length > 0 ? frames.join("\n") + "\n" : "";
-  let rest = buffer;
+  const rest = buffer;
+  let cancelled = false;
   const stream = new ReadableStream({
     async start(controller) {
       const enc = new TextEncoder();
+      const emit = (text) => {
+        if (text && !cancelled) controller.enqueue(enc.encode(text));
+      };
       let out = "";
       if (head) out += unwrapper.push(head);
       if (rest) out += unwrapper.push(rest);
-      if (out) controller.enqueue(enc.encode(out));
+      emit(out);
       try {
-        while (true) {
+        while (!cancelled) {
           const { done, value } = await reader.read();
-          if (done) break;
+          if (done || cancelled) break;
           const chunk = decoder.decode(value, { stream: true });
-          const decoded = unwrapper.push(chunk);
-          if (decoded) controller.enqueue(enc.encode(decoded));
+          emit(unwrapper.push(chunk));
         }
-        const tail = unwrapper.flush();
-        if (tail) controller.enqueue(enc.encode(tail));
+        if (!cancelled) emit(unwrapper.flush());
       } catch {
         // 上游断开：保持已发内容
+      } finally {
+        reader.cancel().catch(() => {});
+        if (!cancelled) {
+          try { controller.close(); } catch {}
+        }
       }
-      controller.close();
     },
-    cancel() {
-      try {
-        reader.cancel();
-      } catch {}
+    cancel(reason) {
+      cancelled = true;
+      return reader.cancel(reason).catch(() => {});
     },
   });
   return {
@@ -766,6 +845,7 @@ export async function qoderModels(providerId, token, account = {}) {
   const rawUrl = `${cfg.gateway}/algo/api/v2/model/list?Encode=1`;
   const res = await directFetch(rawUrl, {
     headers: { ...cosyHeaders(session, "", rawUrl, ""), accept: "application/json" },
+    signal: AbortSignal.timeout(15_000),
   });
   const json = await res.json().catch(() => null);
   if (!res.ok) throw new Error(`Qoder 模型目录 HTTP ${res.status}`);
@@ -820,8 +900,9 @@ function desktopHeaders(token, uid) {
   });
 }
 
-async function jsonRequest(url, init) {
-  const res = await directFetch(url, init);
+async function jsonRequest(url, init = {}) {
+  const effectiveInit = init.signal ? init : { ...init, signal: AbortSignal.timeout(15_000) };
+  const res = await directFetch(url, effectiveInit);
   const text = await res.text();
   let body = null;
   try {

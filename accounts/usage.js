@@ -75,6 +75,7 @@ export async function queryUsage(providerId, accessToken, {
         Accept: "application/json",
       },
       body: "{}",
+      signal: AbortSignal.timeout(15_000),
     });
   } catch {
     return { ok: false, reason: "upstream_error", message: "上游不可达" };

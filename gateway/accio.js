@@ -192,8 +192,9 @@ function chatHeaders(region, meta, token) {
   return headers;
 }
 
-async function requestJson(url, init) {
-  const res = await directFetch(url, init);
+async function requestJson(url, init = {}) {
+  const effectiveInit = init.signal ? init : { ...init, signal: AbortSignal.timeout(20_000) };
+  const res = await directFetch(url, effectiveInit);
   const text = await res.text();
   let body = null;
   try {
@@ -919,13 +920,16 @@ async function prefetchStreamHead(res, translator) {
 /** 把（已预读的）上游流续着翻译成 OpenAI SSE。 */
 function openAiStreamFromAdk(reader, state) {
   const encoder = new TextEncoder();
+  let cancelled = false;
   return new ReadableStream({
     async start(controller) {
+      const emit = (text) => {
+        if (!cancelled && text) controller.enqueue(encoder.encode(text));
+      };
       try {
-        if (state.headDeltas) controller.enqueue(encoder.encode(state.headDeltas));
+        if (state.headDeltas) emit(state.headDeltas);
         if (state.finished) {
-          controller.enqueue(encoder.encode(tailFrames(state.translator)));
-          controller.close();
+          emit(tailFrames(state.translator));
           return;
         }
         // ── pending 不能盲目透传 ────────────────────────────────────
@@ -937,21 +941,21 @@ function openAiStreamFromAdk(reader, state) {
         if (pendingText) {
           const pendingError = scanPendingForError(pendingText);
           if (pendingError) {
-            controller.enqueue(encoder.encode(streamErrorFrame(pendingError)));
-            controller.close();
+            emit(streamErrorFrame(pendingError));
             return;
           }
-          controller.enqueue(encoder.encode(pendingText));
+          emit(pendingText);
         }
         const decoder = new TextDecoder();
         const buffer = createLineBuffer();
         let failed = null;
         for (;;) {
           const { value, done } = await reader.read();
-          if (done) break;
+          if (done || cancelled) break;
           const text = decoder.decode(value, { stream: true });
           let stop = false;
           for (const line of lineBufferPush(buffer, text)) {
+            if (cancelled) break;
             if (!line.startsWith("data:")) continue;
             const frame = parseAdkFrame(line.slice(5));
             if (!frame) continue; // [DONE] 前上游一般已发过 turn_complete，这里兜底收尾（幂等）
@@ -964,44 +968,48 @@ function openAiStreamFromAdk(reader, state) {
               break;
             }
             const deltas = frameToDeltas(state.translator, frame);
-            if (deltas) controller.enqueue(encoder.encode(deltas));
+            emit(deltas);
             if (frame.turnComplete) {
-              controller.enqueue(encoder.encode(tailFrames(state.translator)));
-              controller.close();
+              emit(tailFrames(state.translator));
               return;
             }
           }
-          if (stop) break;
+          if (stop || cancelled) break;
         }
+        if (cancelled) return;
         // ── 中途失败必须体现为**流内错误**，不能伪装成正常收尾 ──────────
         // 旧实现到这里只会发 finish 帧收尾：客户端拿到的是一条「正常结束、
         // 内容不全」的回答，界面上显示**调用成功**（用户实测反馈）。
         // 现在按 OpenAI 的错误帧下发（`data: {"error":{...}}` + [DONE]），
         // OpenAI 兼容客户端会把这次调用当失败，而不是当成一次短回答。
         if (failed) {
-          controller.enqueue(
-            encoder.encode(
-              `data: ${JSON.stringify({ error: { message: `Accio 上游中途失败：${failed}`, type: "upstream_error", code: "accio_stream_failed" } })}\n\n`
-            )
+          emit(
+            `data: ${JSON.stringify({ error: { message: `Accio 上游中途失败：${failed}`, type: "upstream_error", code: "accio_stream_failed" } })}\n\n`
           );
-          controller.enqueue(encoder.encode("data: [DONE]\n\n"));
-          controller.close();
+          emit("data: [DONE]\n\n");
           return;
         }
         // 上游在 turn_complete 之前就断了、但没报错：把已拿到的内容按正常收尾
         // 下发（与通用层「流中断仍给客户端一个 finish 帧」的取向一致）。
-        controller.enqueue(encoder.encode(tailFrames(state.translator)));
-        controller.close();
+        emit(tailFrames(state.translator));
       } catch (err) {
-        try {
-          controller.error(err);
-        } catch {
-          // 下游已断开：忽略
+        if (!cancelled) {
+          try {
+            controller.error(err);
+          } catch {
+            // 下游已断开：忽略
+          }
+        }
+      } finally {
+        reader.cancel().catch(() => {});
+        if (!cancelled) {
+          try { controller.close(); } catch {}
         }
       }
     },
     cancel() {
-      reader.cancel().catch(() => {});
+      cancelled = true;
+      return reader.cancel().catch(() => {});
     },
   });
 }

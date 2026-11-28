@@ -44,6 +44,7 @@ async function postJson(url, headers, body = {}) {
     method: "POST",
     headers,
     body: JSON.stringify(body),
+    signal: AbortSignal.timeout(25_000),
   });
   const text = await res.text();
   let json = null;
@@ -267,7 +268,10 @@ export async function minimaxSignin(token) {
   const qs = "?timezone_offset=28800&is_desktop=1&client=desktop";
   const base = "https://agent.minimax.cn/minimax-cloud/api/v1/signin";
   try {
-    const statusRes = await directFetch(`${base}/status${qs}`, { headers });
+    const statusRes = await directFetch(`${base}/status${qs}`, {
+      headers,
+      signal: AbortSignal.timeout(25_000),
+    });
     const statusJson = await statusRes.json().catch(() => null);
     const data = statusJson?.data || statusJson || {};
     const today = Array.isArray(data.days) ? data.days.find((day) => day?.is_today) : null;
@@ -285,7 +289,12 @@ export async function minimaxSignin(token) {
         ...(todayPoints != null ? { points: todayPoints } : {}),
       };
     }
-    const claimRes = await directFetch(`${base}/claim${qs}`, { method: "POST", headers, body: "{}" });
+    const claimRes = await directFetch(`${base}/claim${qs}`, {
+      method: "POST",
+      headers,
+      body: "{}",
+      signal: AbortSignal.timeout(25_000),
+    });
     const claimJson = await claimRes.json().catch(() => null);
     const claimCore = claimJson?.data && typeof claimJson.data === "object" ? claimJson.data : claimJson;
     const claimResult = Number(claimCore?.claim_result);
@@ -510,6 +519,7 @@ async function reportZcodeActivation(eventName, token, meta = {}) {
       method: "POST",
       headers: { "Content-Type": "application/json", Accept: "application/json" },
       body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(25_000),
     });
     return res.ok;
   } catch {
@@ -557,7 +567,7 @@ export async function zcodeClaimTask(token, meta = {}) {
 
     const previewRes = await directFetch(
       `${ZCODE_BILLING}/billing/preview?app_version=3.16.2&platform=darwin-arm64`,
-      { headers: zcodeBillingHeaders(token, meta) }
+      { headers: zcodeBillingHeaders(token, meta), signal: AbortSignal.timeout(25_000) }
     );
     const preview = await previewRes.json().catch(() => null);
     const code = Number(preview?.code);
@@ -588,6 +598,7 @@ export async function zcodeClaimTask(token, meta = {}) {
         method: "POST",
         headers: zcodeBillingHeaders(token, meta),
         body: JSON.stringify({ plan_id: planId }),
+        signal: AbortSignal.timeout(25_000),
       });
       const body = await res.json().catch(() => null);
       const bizCode = Number(body?.code);
@@ -789,6 +800,7 @@ export async function probeIntl(token, meta = {}) {
           { role: "user", content: "hi" },
         ],
       }),
+      signal: AbortSignal.timeout(30_000),
     });
     if (res.ok) {
       await res.text().catch(() => {});

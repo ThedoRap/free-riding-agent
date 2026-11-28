@@ -169,9 +169,10 @@ function devinFramesToOpenAI(resBody, model) {
       ...(usage ? { usage } : {}),
     })}\n\n`;
 
+  const reader = resBody.getReader();
+  let cancelled = false;
   const stream = new ReadableStream({
     async start(controller) {
-      const reader = resBody.getReader();
       let buffer = Buffer.alloc(0);
       let finished = false;
       let announcedRole = false;
@@ -180,7 +181,9 @@ function devinFramesToOpenAI(resBody, model) {
       const toolGroups = new Map(); // key → { callId, name, args, index }
       let toolSeq = 0;
 
-      const emit = (text) => controller.enqueue(encoder.encode(text));
+      const emit = (text) => {
+        if (!cancelled) controller.enqueue(encoder.encode(text));
+      };
       const ensureRole = () => {
         if (!announcedRole) {
           announcedRole = true;
@@ -188,7 +191,7 @@ function devinFramesToOpenAI(resBody, model) {
         }
       };
       const finishNow = (reason) => {
-        if (finished) return;
+        if (finished || cancelled) return;
         finished = true;
         ensureRole();
         emit(chunk({}, reason || (sawToolCall ? "tool_calls" : "stop"), usageOut || undefined));
@@ -198,7 +201,7 @@ function devinFramesToOpenAI(resBody, model) {
       try {
         for (;;) {
           const { value, done } = await reader.read();
-          if (done) break;
+          if (done || cancelled) break;
           buffer = Buffer.concat([buffer, Buffer.from(value)]);
           for (;;) {
             const { frame, rest } = readConnectFrame(buffer);
@@ -271,12 +274,21 @@ function devinFramesToOpenAI(resBody, model) {
         }
         finishNow(null);
       } catch (err) {
-        ensureRole();
-        emit(chunk({ content: `\n[流错误] ${err.message}` }, "stop"));
-        finishNow(null);
+        if (!cancelled) {
+          ensureRole();
+          emit(chunk({ content: `\n[流错误] ${err.message}` }, "stop"));
+          finishNow(null);
+        }
       } finally {
-        controller.close();
+        reader.cancel().catch(() => {});
+        if (!cancelled) {
+          try { controller.close(); } catch {}
+        }
       }
+    },
+    cancel(reason) {
+      cancelled = true;
+      return reader.cancel(reason).catch(() => {});
     },
   });
   return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });

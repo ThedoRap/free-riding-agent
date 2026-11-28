@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { directFetch } from "../net/direct-fetch.js";
+import { directFetch, fetchWithHeadersTimeout } from "../net/direct-fetch.js";
 import { extractTaskPoints } from "../util/reward.js";
 import { normalizeBaiduCookie, baiduCookieHeaderForUrl } from "./baidu-cookie.js";
 import { logInfo } from "./logbuf.js";
@@ -79,8 +79,9 @@ function upstreamModelOf(modelId) {
   return MODEL_ALIASES[raw.toLowerCase()] || raw;
 }
 
-async function requestJson(url, init) {
-  const res = await directFetch(url, init);
+async function requestJson(url, init = {}) {
+  const effectiveInit = init.signal ? init : { ...init, signal: AbortSignal.timeout(20_000) };
+  const res = await directFetch(url, effectiveInit);
   const text = await res.text();
   let body = null;
   try {
@@ -162,7 +163,7 @@ export async function callDumateChat({ cookie, bodyBuffer, modelId }) {
   body.model = upstreamModel;
   body.stream = true;
   let token = await getDumateToken(cookie);
-  let res = await directFetch(`${GATEWAY_BASE}/chat/completions`, {
+  let res = await fetchWithHeadersTimeout(`${GATEWAY_BASE}/chat/completions`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -174,8 +175,9 @@ export async function callDumateChat({ cookie, bodyBuffer, modelId }) {
     body: JSON.stringify(body),
   });
   if (res.status === 401) {
+    res.body?.cancel().catch(() => {});
     token = await getDumateToken(cookie, { force: true });
-    res = await directFetch(`${GATEWAY_BASE}/chat/completions`, {
+    res = await fetchWithHeadersTimeout(`${GATEWAY_BASE}/chat/completions`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",

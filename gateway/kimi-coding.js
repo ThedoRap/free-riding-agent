@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { hostname, release } from "node:os";
-import { directFetch } from "../net/direct-fetch.js";
+import { directFetch, fetchWithHeadersTimeout } from "../net/direct-fetch.js";
 import { openAIToResponsesBody, responsesSseToOpenAI } from "./responses-bridge.js";
 
 /**
@@ -214,7 +214,7 @@ export async function callKimiCodeResponsesChat({ token, meta = {}, bodyBuffer, 
     throw new Error("请求体不是合法 JSON");
   }
   chatBody.model = String(modelId || chatBody.model || "");
-  const response = await directFetch(`${kimiCodeBaseUrl(meta)}/responses`, {
+  const response = await fetchWithHeadersTimeout(`${kimiCodeBaseUrl(meta)}/responses`, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${token}`,

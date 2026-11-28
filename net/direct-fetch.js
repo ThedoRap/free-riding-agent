@@ -1,6 +1,14 @@
 import { safeFetch } from "./safe-fetch.js";
 import { currentLoginFetch } from "./login-scope.js";
-import { currentUpstreamFetch } from "./relay-scope.js";
+import { currentUpstreamFetch, currentUpstreamSignal } from "./relay-scope.js";
+
+function withScopedSignal(init, scopeSignal) {
+  if (!scopeSignal) return init;
+  const callerSignal = init?.signal;
+  if (!callerSignal) return { ...init, signal: scopeSignal };
+  if (callerSignal === scopeSignal) return init;
+  return { ...init, signal: AbortSignal.any([callerSignal, scopeSignal]) };
+}
 
 /**
  * 直连 fetcher——与 relays/client.js 并列的两个唯一出站通道之一。
@@ -26,9 +34,30 @@ import { currentUpstreamFetch } from "./relay-scope.js";
 export function directFetch(url, init = {}) {
   const loginOverride = currentLoginFetch();
   if (loginOverride) return loginOverride(url, init);
+  const effectiveInit = withScopedSignal(init, currentUpstreamSignal());
   const upstreamOverride = currentUpstreamFetch();
-  if (upstreamOverride) return upstreamOverride(url, init);
-  return safeFetch(url, init, { allowPrivateBypass: true });
+  if (upstreamOverride) return upstreamOverride(url, effectiveInit);
+  return safeFetch(url, effectiveInit, { allowPrivateBypass: true });
+}
+
+/**
+ * 仅限首字节/响应头阶段的超时包装：一旦 `directFetch` 返回（收到响应头），
+ * 立即清理定时器，避免长耗时 SSE 流在正文传输中途被误杀；同时仍尊重传入信号与作用域信号。
+ */
+export async function fetchWithHeadersTimeout(url, init = {}, timeoutMs = 120_000) {
+  const timeoutController = new AbortController();
+  const timer = setTimeout(() => {
+    const err = new Error("上游首字节超时");
+    err.name = "TimeoutError";
+    err.code = "upstream_timeout";
+    timeoutController.abort(err);
+  }, timeoutMs);
+  const effectiveInit = withScopedSignal(init, timeoutController.signal);
+  try {
+    return await directFetch(url, effectiveInit);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**

@@ -42,12 +42,25 @@ const als = new AsyncLocalStorage();
  * @param {{ relayId?: string|null, provider?: string }} [meta] 作用域元信息，供日志读取。
  */
 export function runWithRelayFetch(fetchFn, fn, meta = {}) {
-  return als.run({ fetchFn: fetchFn || null, relayId: meta.relayId ?? null, provider: meta.provider || "" }, fn);
+  return als.run(
+    {
+      fetchFn: fetchFn || null,
+      relayId: meta.relayId ?? null,
+      provider: meta.provider || "",
+      signal: meta.signal || null,
+    },
+    fn,
+  );
 }
 
 /** 当前异步链路的上游出网覆盖通道；未在作用域内返回 null。 */
 export function currentUpstreamFetch() {
   return als.getStore()?.fetchFn || null;
+}
+
+/** 当前异步链路的客户端/请求中止信号；未在作用域内或未传入时返回 null。 */
+export function currentUpstreamSignal() {
+  return als.getStore()?.signal || null;
 }
 
 /** 当前异步链路绑定的中继 ID；未在作用域内返回 undefined。 */

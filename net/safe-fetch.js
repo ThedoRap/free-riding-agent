@@ -97,10 +97,28 @@ export function checkOutboundUrl(rawUrl, { allowPrivateBypass = false } = {}) {
  * `lookupFn` 是单测注入点：fake-ip 环境（本机所有域名解析到 198.18.0.0/15）
  * 下用真实 DNS 验不了「解析到私网」这一支，测试传假解析结果进来。
  */
+const DNS_CACHE_TTL_MS = 60_000;
+const DNS_CACHE_MAX = 512;
+const publicDnsCache = new Map();
+
+export function clearPublicDnsCacheForTest() {
+  publicDnsCache.clear();
+}
+
 export async function assertResolvedPublicHost(rawUrl, { lookupFn = lookup } = {}) {
   const url = new URL(rawUrl);
   const host = url.hostname.toLowerCase().replace(/\.$/, "");
   if (isIP(host.replace(/^\[|\]$/g, ""))) return;
+
+  const useCache = lookupFn === lookup;
+  const now = Date.now();
+  if (useCache) {
+    const cached = publicDnsCache.get(host);
+    if (cached && cached.expiresAt > now) {
+      return;
+    }
+    if (cached) publicDnsCache.delete(host);
+  }
 
   let addresses;
   try {
@@ -115,6 +133,13 @@ export async function assertResolvedPublicHost(rawUrl, { lookupFn = lookup } = {
     if (entry.family === 6 && isReservedIPv6(entry.address)) {
       throw new SafeFetchError(`域名解析到保留 IPv6 地址：${host}`);
     }
+  }
+  if (useCache && Array.isArray(addresses) && addresses.length > 0) {
+    if (publicDnsCache.size >= DNS_CACHE_MAX) {
+      const oldestKey = publicDnsCache.keys().next().value;
+      if (oldestKey !== undefined) publicDnsCache.delete(oldestKey);
+    }
+    publicDnsCache.set(host, { expiresAt: now + DNS_CACHE_TTL_MS });
   }
 }
 

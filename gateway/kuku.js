@@ -1,4 +1,4 @@
-import { directFetch } from "../net/direct-fetch.js";
+import { directFetch, fetchWithHeadersTimeout } from "../net/direct-fetch.js";
 import { healKukuCookie } from "./kuku-engine.js";
 import { nativeAgentTurn, kukuNeedsAgentPath, exchangeStokenPure } from "./kuku-agent.js";
 
@@ -643,7 +643,7 @@ async function callKukuPlainChat({ cookie: cookie0, body, model, accountId = "",
     session_id: sessionId,
     reply_id: replyId,
   };
-  const res = await directFetch(`${BASE_URL}/wenchain/genflowpro/sse/getchatcontent?${query}`, {
+  const res = await fetchWithHeadersTimeout(`${BASE_URL}/wenchain/genflowpro/sse/getchatcontent?${query}`, {
     method: "POST",
     headers: { ...headers, Accept: "text/event-stream" },
     body: JSON.stringify(payload),

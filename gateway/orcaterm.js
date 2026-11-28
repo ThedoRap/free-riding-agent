@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { directFetch } from "../net/direct-fetch.js";
+import { directFetch, fetchWithHeadersTimeout } from "../net/direct-fetch.js";
 
 /**
  * OrcaTerm（腾讯云遨驰终端）适配器。
@@ -218,7 +218,7 @@ export async function callOrcatermChat({ token, bodyBuffer, modelId, meta = {} }
   const seqId = randomUUID();
   const { send: model, display } = resolveOrcatermModel(modelId || body?.model);
 
-  const res = await directFetch(`${lightaiBase()}/assistant/chat?${ASSISTANT_QUERY}`, {
+  const res = await fetchWithHeadersTimeout(`${lightaiBase()}/assistant/chat?${ASSISTANT_QUERY}`, {
     method: "POST",
     headers: {
       ...lightaiHeaders(token, seqId),
@@ -315,9 +315,10 @@ function translateOrcatermStream(res, model) {
     ...(extra || {}),
   })}\n\n`;
 
+  const reader = res.body.getReader();
+  let cancelled = false;
   const stream = new ReadableStream({
     async start(controller) {
-      const reader = res.body.getReader();
       let buffer = "";
       let finished = false;
       // ACP 信封缓冲：首个正文增量以围栏或 { 开头时置 true，正文全部缓冲
@@ -325,25 +326,28 @@ function translateOrcatermStream(res, model) {
       let envelopeBuffer = "";
       let contentSent = false;
 
+      const emitRaw = (text) => {
+        if (!cancelled) controller.enqueue(encoder.encode(text));
+      };
       const emitContent = (text) => {
         if (!text) return;
         contentSent = true;
-        controller.enqueue(encoder.encode(chunk({ content: text })));
+        emitRaw(chunk({ content: text }));
       };
       const finishOk = () => {
         if (envelopeMode) {
           const unwrapped = unwrapAcpEnvelope(envelopeBuffer);
           emitContent(unwrapped != null ? unwrapped : envelopeBuffer);
         }
-        controller.enqueue(encoder.encode(chunk({}, "stop")));
-        controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+        emitRaw(chunk({}, "stop"));
+        emitRaw("data: [DONE]\n\n");
       };
 
-      controller.enqueue(encoder.encode(chunk({ role: "assistant", content: "" })));
+      emitRaw(chunk({ role: "assistant", content: "" }));
       try {
         for (;;) {
           const { value, done } = await reader.read();
-          if (done) break;
+          if (done || cancelled) break;
           buffer += decoder.decode(value, { stream: true });
           let index;
           while ((index = buffer.indexOf("data:")) >= 0) {
@@ -360,10 +364,8 @@ function translateOrcatermStream(res, model) {
             if (payload.startsWith("[ERROR]")) {
               const message = payload.replace(/^\[ERROR\]:?\s*/, "").slice(0, 300);
               if (!contentSent && !envelopeBuffer) {
-                controller.enqueue(
-                  encoder.encode(chunk({}, "stop", { error: { message, type: "upstream_error" } }))
-                );
-                controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+                emitRaw(chunk({}, "stop", { error: { message, type: "upstream_error" } }));
+                emitRaw("data: [DONE]\n\n");
               } else {
                 finishOk();
               }
@@ -375,7 +377,7 @@ function translateOrcatermStream(res, model) {
             if (json?.type !== "ai") continue;
             // 思考增量（reasoning === true）
             const think = json?.reasoning === true ? String(json?.reasoningContent ?? "") : "";
-            if (think) controller.enqueue(encoder.encode(chunk({ reasoning_content: think })));
+            if (think) emitRaw(chunk({ reasoning_content: think }));
             // 正文增量
             const content = json?.reasoning === true ? "" : String(json?.content ?? "");
             if (content) {
@@ -391,13 +393,22 @@ function translateOrcatermStream(res, model) {
           }
           if (finished) break;
         }
-        if (!finished) finishOk();
+        if (!finished && !cancelled) finishOk();
       } catch (err) {
-        controller.enqueue(encoder.encode(chunk({}, "stop", { error: { message: err?.message || String(err), type: "upstream_error" } })));
-        controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+        if (!cancelled) {
+          emitRaw(chunk({}, "stop", { error: { message: err?.message || String(err), type: "upstream_error" } }));
+          emitRaw("data: [DONE]\n\n");
+        }
       } finally {
-        controller.close();
+        reader.cancel().catch(() => {});
+        if (!cancelled) {
+          try { controller.close(); } catch {}
+        }
       }
+    },
+    cancel(reason) {
+      cancelled = true;
+      return reader.cancel(reason).catch(() => {});
     },
   });
   return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });

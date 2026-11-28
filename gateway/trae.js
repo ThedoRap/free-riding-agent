@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { directFetch } from "../net/direct-fetch.js";
+import { directFetch, fetchWithHeadersTimeout } from "../net/direct-fetch.js";
 import { logWarn } from "./logbuf.js";
 
 /**
@@ -597,7 +597,7 @@ export async function callTraeChat({ token, meta, bodyBuffer, modelId, providerI
   let lastError = null;
   for (const host of region.agentHosts) {
     try {
-      return await directFetch(`${host}${TRAE.chatPath}`, {
+      return await fetchWithHeadersTimeout(`${host}${TRAE.chatPath}`, {
         method: "POST",
         headers: traeHeaders(token, meta, { stream: true }),
         body: JSON.stringify(body),
@@ -643,8 +643,9 @@ export function traeErrorTag(res) {
   return codeStr ? `trae_upstream_error:${codeStr}` : "trae_upstream_error";
 }
 
-async function jsonRequest(url, init) {
-  const res = await directFetch(url, init);
+async function jsonRequest(url, init = {}) {
+  const effectiveInit = init.signal ? init : { ...init, signal: AbortSignal.timeout(20_000) };
+  const res = await directFetch(url, effectiveInit);
   const text = await res.text();
   let body = null;
   try {

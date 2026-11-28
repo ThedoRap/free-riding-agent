@@ -73,7 +73,7 @@ async function loadMapping(credential, meta = {}) {
       signal: AbortSignal.timeout(5000),
     });
     if (!res.ok) throw new Error(`agent-configs HTTP ${res.status}`);
-    const json = await res.json();
+    const json = await res.json().catch(() => null);
     const list = json?.data?.proxyEndpoint?.mapping;
     if (!Array.isArray(list) || list.length === 0) throw new Error("empty mapping");
     if (list.length > MAX_ENTRIES) throw new Error("too many mappings");

@@ -149,12 +149,15 @@ export function responsesSseToOpenAI(resBody, modelId) {
   let sawToolCall = false;
   let announcedRole = false;
 
+  const reader = resBody.getReader();
+  let cancelled = false;
   const stream = new ReadableStream({
     async start(controller) {
-      const reader = resBody.getReader();
       let buffer = "";
       let finished = false;
-      const emit = (text) => controller.enqueue(encoder.encode(text));
+      const emit = (text) => {
+        if (!cancelled) controller.enqueue(encoder.encode(text));
+      };
       const ensureRole = () => {
         if (!announcedRole) {
           announcedRole = true;
@@ -162,7 +165,7 @@ export function responsesSseToOpenAI(resBody, modelId) {
         }
       };
       const finishNow = (reason, usage) => {
-        if (finished) return;
+        if (finished || cancelled) return;
         finished = true;
         ensureRole();
         emit(chunk({}, reason || (sawToolCall ? "tool_calls" : "stop"), usage || undefined));
@@ -172,7 +175,7 @@ export function responsesSseToOpenAI(resBody, modelId) {
       try {
         for (;;) {
           const { value, done } = await reader.read();
-          if (done) break;
+          if (done || cancelled) break;
           buffer += decoder.decode(value, { stream: true });
           let index;
           while ((index = buffer.indexOf("\n\n")) >= 0) {
@@ -272,12 +275,21 @@ export function responsesSseToOpenAI(resBody, modelId) {
         }
         finishNow(null);
       } catch (err) {
-        ensureRole();
-        emit(chunk({ content: `\n[流错误] ${err.message}` }, "stop"));
-        finishNow(null);
+        if (!cancelled) {
+          ensureRole();
+          emit(chunk({ content: `\n[流错误] ${err.message}` }, "stop"));
+          finishNow(null);
+        }
       } finally {
-        controller.close();
+        reader.cancel().catch(() => {});
+        if (!cancelled) {
+          try { controller.close(); } catch {}
+        }
       }
+    },
+    cancel(reason) {
+      cancelled = true;
+      return reader.cancel(reason).catch(() => {});
     },
   });
   return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });

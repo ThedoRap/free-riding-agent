@@ -1,6 +1,6 @@
 import { createServer } from "node:http";
 import { randomBytes, createHash } from "node:crypto";
-import { directFetch } from "../net/direct-fetch.js";
+import { directFetch, fetchWithHeadersTimeout } from "../net/direct-fetch.js";
 import { extractTaskPoints } from "../util/reward.js";
 
 /**
@@ -67,8 +67,9 @@ function desktopHeaders(token) {
   };
 }
 
-async function requestJson(url, init) {
-  const res = await directFetch(url, init);
+async function requestJson(url, init = {}) {
+  const effectiveInit = init.signal ? init : { ...init, signal: AbortSignal.timeout(20_000) };
+  const res = await directFetch(url, effectiveInit);
   const text = await res.text();
   let body = null;
   try {
@@ -89,7 +90,7 @@ export async function callXiaohuanxiongChat({ token, bodyBuffer, modelId }) {
   }
   body.model = modelId;
   body.stream = true;
-  return directFetch(CHAT_URL, {
+  return fetchWithHeadersTimeout(CHAT_URL, {
     method: "POST",
     headers: {
       ...desktopHeaders(token),

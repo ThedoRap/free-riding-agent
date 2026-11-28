@@ -479,6 +479,7 @@ async function doRefresh(providerId, refreshTokenValue, fetchFn, meta = null) {
         method: "POST",
         headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
         body: form.toString(),
+        signal: AbortSignal.timeout(20_000),
       });
       if (!res.ok) {
         // refresh_token 被上游吊销（invalid_grant）→ 凭证永久失效，重试无用。
@@ -491,7 +492,7 @@ async function doRefresh(providerId, refreshTokenValue, fetchFn, meta = null) {
         }
         return null;
       }
-      const data = await res.json();
+      const data = await res.json().catch(() => null);
       if (!data?.access_token) return null;
       return {
         accessToken: data.access_token,
@@ -838,6 +839,7 @@ async function doRefresh(providerId, refreshTokenValue, fetchFn, meta = null) {
         "X-Product": "SaaS",
       },
       body: "{}",
+      signal: AbortSignal.timeout(20_000),
     });
     // ── 失败分类（审计 F2）──────────────────────────────────────
     // 通用分支（codebuddy-cn / codebuddy-intl 唯一走这里）此前 `if (!res.ok)
@@ -855,8 +857,8 @@ async function doRefresh(providerId, refreshTokenValue, fetchFn, meta = null) {
       }
       return null;
     }
-    const data = await res.json();
-    if (data.code !== 0 || !data.data?.accessToken) return null;
+    const data = await res.json().catch(() => null);
+    if (!data || data.code !== 0 || !data.data?.accessToken) return null;
     return {
       accessToken: data.data.accessToken,
       refreshToken: data.data.refreshToken || refreshTokenValue, // 响应给新值则替换，否则保留旧值

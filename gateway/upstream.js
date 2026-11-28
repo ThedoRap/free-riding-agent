@@ -795,6 +795,101 @@ const RELAY_UNSUPPORTED_PROVIDERS = new Set([
   "qoder-intl",
 ]);
 
+function isRequestDisconnected(req) {
+  if (!req) return false;
+  if (req.aborted === true) return true;
+  // Node IncomingMessage 读完请求体后 req.complete=true 且 req.destroyed 会变成 true，
+  // 此时底层 TCP/响应流仍活着；只有 socket/res 也断开才是真正的客户端断连。
+  if (req.complete === true) {
+    if (req.res?.destroyed && !req.res?.writableFinished) return true;
+    if (req.socket?.destroyed) return true;
+    return false;
+  }
+  return req.destroyed === true;
+}
+
+/**
+ * 把入站 IncomingMessage（requestAborted）转成可清理的 AbortController。
+ * 每次上游尝试结束必须调 `dispose()` 摘掉 `close` 监听，避免长循环重试或并发下泄漏。
+ */
+function bindClientAbort(requestAborted) {
+  const controller = new AbortController();
+  const isDisconnected = () => Boolean(controller.signal.aborted || isRequestDisconnected(requestAborted));
+  const abortTarget = (requestAborted?.complete === true && requestAborted?.socket && typeof requestAborted.socket.on === "function")
+    ? requestAborted.socket
+    : requestAborted;
+  let onClose = null;
+  if (requestAborted) {
+    if (isRequestDisconnected(requestAborted)) {
+      controller.abort(new DOMException("Client disconnected", "AbortError"));
+    } else if (typeof abortTarget?.on === "function") {
+      onClose = () => {
+        if (abortTarget !== requestAborted || isRequestDisconnected(requestAborted)) {
+          controller.abort(new DOMException("Client disconnected", "AbortError"));
+        }
+      };
+      abortTarget.on("close", onClose);
+    }
+  }
+  return {
+    controller,
+    signal: controller.signal,
+    isAborted: isDisconnected,
+    dispose() {
+      if (onClose && abortTarget) {
+        abortTarget.removeListener?.("close", onClose);
+      }
+      onClose = null;
+    },
+  };
+}
+
+/**
+ * 统一分类专用通道适配器抛出的异常（单模型/分组、首次/401重试四条路径共用）。
+ * 优先识别客户端断开（499，不冷却不驱逐粘性），其次首字节超时（504）、
+ * 429 额度/限流、402/额度文案、5xx、兜底 502。
+ */
+async function classifySpecialThrownError({
+  err,
+  account,
+  group = null,
+  requestAborted = null,
+  fail,
+  evictBinding,
+}) {
+  const errStatus = Number(err?.status ?? err?.statusCode) || 0;
+  const errMessage = err?.message || err?.msg || "上游不可达";
+  if (isRequestDisconnected(requestAborted)) {
+    return { action: "break", error: fail(499, "client_closed_request", "客户端已断开") };
+  }
+  evictBinding();
+  if (err?.name === "TimeoutError" || err?.code === "upstream_timeout") {
+    setCooldown(account.id, 30_000);
+    return { action: "continue", error: fail(504, "upstream_timeout", "上游响应超时") };
+  }
+  if (errStatus === 429) {
+    const textSaysQuota = QUOTA_TEXT_RE.test(errMessage);
+    if (isQuotaExhaustion429(account, null, err) || textSaysQuota) {
+      setCooldown(account.id, quotaExhaustedCooldownMs(account));
+      logInfo("gateway", `上游 429 额度用完（抛错路径）：${account.id.slice(0, 12)}（冷却至该号额度重置时刻）`);
+      return { action: "continue", error: fail(429, "upstream_quota", errMessage) };
+    }
+    setCooldown(account.id, 60_000);
+    return { action: "continue", error: fail(429, "upstream_rate_limited", errMessage) };
+  }
+  if (errStatus === 402 || (errStatus >= 400 && errStatus < 500 && QUOTA_TEXT_RE.test(errMessage))) {
+    if (group) await recordGroupQuotaExhaustion(account, group);
+    setCooldown(account.id, dailyQuotaCooldownMs(account, nextDayFourAm()));
+    return { action: "continue", error: fail(402, "upstream_quota", errMessage) };
+  }
+  if (errStatus >= 500) {
+    setCooldown(account.id, 60_000);
+    return { action: "continue", error: fail(errStatus, "upstream_unavailable", errMessage) };
+  }
+  setCooldown(account.id, 30_000);
+  return { action: "continue", error: fail(502, "upstream_error", errMessage) };
+}
+
 /**
  * 在「账号中继作用域」内执行一次专用通道调用，并回传实际使用的中继。
  *
@@ -805,23 +900,29 @@ const RELAY_UNSUPPORTED_PROVIDERS = new Set([
  */
 async function callSpecialWithRelay(args, globalRelay) {
   const providerId = args.provider?.id || "";
-  if (RELAY_UNSUPPORTED_PROVIDERS.has(providerId)) {
-    // 不支持中继的渠道：建立「显式直连」作用域，保证内部 directFetch 不被
-    // 外层任何残留作用域影响，同时把「为什么没走中继」记进日志。
-    const response = await runWithRelayFetch(null, () => callSpecialProvider(args), {
-      relayId: null,
-      provider: providerId,
-    });
-    return { response, relay: null };
+  const clientAbort = bindClientAbort(args.requestAborted);
+  try {
+    if (RELAY_UNSUPPORTED_PROVIDERS.has(providerId)) {
+      // 不支持中继的渠道：建立「显式直连」作用域，保证内部 directFetch 不被
+      // 外层任何残留作用域影响，同时把「为什么没走中继」记进日志。
+      const response = await runWithRelayFetch(null, () => callSpecialProvider(args), {
+        relayId: null,
+        provider: providerId,
+        signal: clientAbort.signal,
+      });
+      return { response, relay: null };
+    }
+    const relay = await resolveChatRelay(args.account, globalRelay);
+    const fetchFn = relay ? (url, init) => relayFetch(relay, url, init) : null;
+    const response = await runWithRelayFetch(
+      fetchFn,
+      () => callSpecialProvider(args),
+      { relayId: relay?.id || null, provider: providerId, signal: clientAbort.signal },
+    );
+    return { response, relay };
+  } finally {
+    clientAbort.dispose();
   }
-  const relay = await resolveChatRelay(args.account, globalRelay);
-  const fetchFn = relay ? (url, init) => relayFetch(relay, url, init) : null;
-  const response = await runWithRelayFetch(
-    fetchFn,
-    () => callSpecialProvider(args),
-    { relayId: relay?.id || null, provider: providerId },
-  );
-  return { response, relay };
 }
 
 /**
@@ -858,26 +959,62 @@ async function callSpecialProvider({ provider, token, refreshToken, account, bod
     // requestAborted：入站请求对象（IncomingMessage）。客户端断开时通道要发
     // stop_generation 让上游停生成 —— 从它翻译出真正的 AbortSignal 再交给通道
     // （直接传 IncomingMessage 不行，fetch 会报 "member signal is not of type AbortSignal"）。
-    const abort = new AbortController();
-    if (requestAborted) {
-      const onClose = () => abort.abort();
-      if (requestAborted.destroyed) onClose();
-      else requestAborted.on?.("close", onClose);
+    const aqAbort = bindClientAbort(requestAborted);
+    try {
+      const res = await callAmazonQuickChat({
+        token,
+        bodyBuffer,
+        modelId,
+        meta: account.meta || {},
+        account,
+        signal: aqAbort.signal,
+        // 剥离承载字段**之前**的原始请求体：Anthropic 形入站的
+        // thinking.budget_tokens 只存在于 x_anthropic_thinking 里，而
+        // stripCacheControlBuffer 会把 budget 丢掉（只留 type）。本渠道需要它把
+        // budget 映射成 thinking_effort（见 models/amazonquick.js::quickReasoningEffort）。
+        // 只影响本渠道，其它渠道的行为一个字节不变。
+        rawBodyBuffer: rawBodyBuffer || null,
+      });
+      if (!res?.body) {
+        aqAbort.dispose();
+        return res;
+      }
+      const innerReader = res.body.getReader();
+      let aqCancelled = false;
+      const wrappedBody = new ReadableStream({
+        async pull(controller) {
+          try {
+            const { value, done } = await innerReader.read();
+            if (done || aqCancelled) {
+              aqAbort.dispose();
+              if (!aqCancelled) {
+                try { controller.close(); } catch {}
+              }
+              return;
+            }
+            controller.enqueue(value);
+          } catch (err) {
+            aqAbort.dispose();
+            if (!aqCancelled) {
+              try { controller.error(err); } catch {}
+            }
+          }
+        },
+        cancel(reason) {
+          aqCancelled = true;
+          aqAbort.dispose();
+          return innerReader.cancel(reason).catch(() => {});
+        },
+      });
+      return new Response(wrappedBody, {
+        status: res.status,
+        statusText: res.statusText,
+        headers: res.headers,
+      });
+    } catch (err) {
+      aqAbort.dispose();
+      throw err;
     }
-    return callAmazonQuickChat({
-      token,
-      bodyBuffer,
-      modelId,
-      meta: account.meta || {},
-      account,
-      signal: abort.signal,
-      // 剥离承载字段**之前**的原始请求体：Anthropic 形入站的
-      // thinking.budget_tokens 只存在于 x_anthropic_thinking 里，而
-      // stripCacheControlBuffer 会把 budget 丢掉（只留 type）。本渠道需要它把
-      // budget 映射成 thinking_effort（见 models/amazonquick.js::quickReasoningEffort）。
-      // 只影响本渠道，其它渠道的行为一个字节不变。
-      rawBodyBuffer: rawBodyBuffer || null,
-    });
   }
   if (provider.id === "trae" || provider.id === "trae-intl") {
     // 区域端点由 providerId 决定（trae → CN，trae-intl → 国际）
@@ -1260,12 +1397,7 @@ export async function callChatUpstream(opts) {
       // requestAborted 是入站 HTTP 请求对象（IncomingMessage），不是 AbortSignal；
       // 直接当 signal 传会触发 fetch 的 "member signal is not of type AbortSignal"。
       // 这里用真正的 AbortController，把「客户端断开」翻译成 signal 再交给适配器。
-      const catpawAbort = new AbortController();
-      if (opts.requestAborted) {
-        opts.requestAborted.on?.("close", () => {
-          if (opts.requestAborted.destroyed) catpawAbort.abort();
-        });
-      }
+      const catpawAbort = bindClientAbort(opts.requestAborted);
       try {
         // catpaw 同样是专用通道（chat: null），出站也要吃账号中继作用域，
         // 否则面板上给它绑的中继不生效。
@@ -1287,7 +1419,7 @@ export async function callChatUpstream(opts) {
         clearSoloFailureStreak(account.id);
         return { upstreamResponse, account, modelInfo, provider, relay: catpawRelay };
       } catch (err) {
-        if (catpawAbort.signal.aborted) {
+        if (catpawAbort.isAborted()) {
           lastError = fail(499, "client_closed_request", "客户端已断开");
           break;
         }
@@ -1302,6 +1434,8 @@ export async function callChatUpstream(opts) {
         setCooldown(account.id, 30_000);
         lastError = fail(502, "catpaw_error", err.message || "CatPaw 上游失败");
         continue;
+      } finally {
+        catpawAbort.dispose();
       }
       // callCatpawChat 失败一律抛错（上方 catch 已按账号粒度切号），成功则同步
       // return —— 这里不再有「返回错误 Response」的路径需要单独判 ok。
@@ -1328,8 +1462,15 @@ export async function callChatUpstream(opts) {
       special = outcome.response;
       specialRelay = outcome.relay;
     } catch (err) {
-      setCooldown(account.id, 30_000);
-      lastError = fail(502, "upstream_error", err.message || "上游不可达");
+      const outcome = await classifySpecialThrownError({
+        err,
+        account,
+        requestAborted: opts.requestAborted || null,
+        fail,
+        evictBinding,
+      });
+      lastError = outcome.error;
+      if (outcome.action === "break") break;
       continue;
     }
     // 专用通道（catpaw / minimax / trae / qoder / cline / autoclaw / accio /
@@ -1375,8 +1516,15 @@ export async function callChatUpstream(opts) {
           special = retried.response;
           specialRelay = retried.relay;
         } catch (err) {
-          setCooldown(account.id, 30_000);
-          lastError = fail(502, "upstream_error", err.message || "上游不可达");
+          const outcome = await classifySpecialThrownError({
+            err,
+            account,
+            requestAborted: opts.requestAborted || null,
+            fail,
+            evictBinding,
+          });
+          lastError = outcome.error;
+          if (outcome.action === "break") break;
           continue;
         }
       }
@@ -1533,28 +1681,29 @@ export async function callChatUpstream(opts) {
     let captchaEgress = "";
     const performFetch = async (tokenValue, bodyOverride = null) => {
       captchaHeaders = {};
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), FIRST_BYTE_TIMEOUT_MS);
-      if (opts.requestAborted) {
-        opts.requestAborted.on?.("close", () => {
-          if (opts.requestAborted.destroyed) controller.abort();
-        });
-      }
-      // Z.AI Coding Plan（JWT）通道要求阿里云无痕验证参数，否则上游按风控拒绝。
-      // 用凭据形态判断：JWT 是 3 段点分；API Key 形态（apiKey.secret 或裸 key）不需要验证码。
-      // 取参数走预解池，稳态下是内存命中。
-      const tokenStr = String(tokenValue || "");
-      const isJwt = tokenStr.split(".").length === 3 && !tokenStr.includes(" ");
-      if (account.provider === "zcode-zai" && isJwt) {
-        const egressProxy = captchaEgressProxy(effectiveRelay);
-        if (egressProxy === null) {
-          logWarn("captcha", "本次请求走 HTTP 中继，Chromium 无法使用该通道，跳过验证码");
-        } else {
-          captchaEgress = egressProxy;
-          const verify = await getVerifyParam(egressProxy);
-          if (verify) captchaHeaders = { [CAPTCHA_HEADER]: verify };
+      const clientAbort = bindClientAbort(opts.requestAborted);
+      const timeoutAbort = new AbortController();
+      let timedOut = false;
+      const timeout = setTimeout(() => {
+        timedOut = true;
+        timeoutAbort.abort(new DOMException("Upstream headers timeout", "TimeoutError"));
+      }, FIRST_BYTE_TIMEOUT_MS);
+      try {
+        // Z.AI Coding Plan（JWT）通道要求阿里云无痕验证参数，否则上游按风控拒绝。
+        // 用凭据形态判断：JWT 是 3 段点分；API Key 形态（apiKey.secret 或裸 key）不需要验证码。
+        // 取参数走预解池，稳态下是内存命中。
+        const tokenStr = String(tokenValue || "");
+        const isJwt = tokenStr.split(".").length === 3 && !tokenStr.includes(" ");
+        if (account.provider === "zcode-zai" && isJwt) {
+          const egressProxy = captchaEgressProxy(effectiveRelay);
+          if (egressProxy === null) {
+            logWarn("captcha", "本次请求走 HTTP 中继，Chromium 无法使用该通道，跳过验证码");
+          } else {
+            captchaEgress = egressProxy;
+            const verify = await getVerifyParam(egressProxy);
+            if (verify) captchaHeaders = { [CAPTCHA_HEADER]: verify };
+          }
         }
-      }
         // ZCode 系渠道（bigmodel/zai）：服务端会把开放平台端点改写到
         // zcode.z.ai/api/v1/ultra（并改用 X-Zcode-Authorization）。打旧端点照样
         // 200，但前缀缓存命中率塌到 0~20%（2026-10-25 实测）。映射表由上游下发，
@@ -1566,7 +1715,6 @@ export async function callChatUpstream(opts) {
           fetchUrl = routed.url;
           zcodeAuthHeader = routed.authHeader;
         }
-      try {
         const response = await fetchCodeBuddyWithChannelFallback(doFetch, fetchUrl, {
           method: "POST",
           headers: {
@@ -1582,16 +1730,20 @@ export async function callChatUpstream(opts) {
             Accept: "text/event-stream",
           },
           body: bodyOverride || upstreamBody,
-          signal: controller.signal,
+          signal: AbortSignal.any([clientAbort.signal, timeoutAbort.signal]),
         }, account.provider);
-        clearTimeout(timeout);
         return response;
-      } catch (err) {
-        clearTimeout(timeout);
-        if (controller.signal.aborted && !opts.requestAborted?.aborted) {
-          throw new UpstreamError(504, "upstream_timeout", "上游首字节超时");
+      } catch {
+        if (clientAbort.isAborted()) {
+          throw fail(499, "client_closed_request", "客户端已断开");
         }
-        throw new UpstreamError(502, "upstream_error", "上游不可达");
+        if (timedOut) {
+          throw fail(504, "upstream_timeout", "上游首字节超时");
+        }
+        throw fail(502, "upstream_error", "上游不可达");
+      } finally {
+        clearTimeout(timeout);
+        clientAbort.dispose();
       }
     };
 
@@ -2133,12 +2285,7 @@ async function callGroupUpstream(opts, group) {
         continue;
       }
       // 同上：requestAborted 不是 AbortSignal，先翻译成真正的 controller.signal
-      const catpawAbort = new AbortController();
-      if (opts.requestAborted) {
-        opts.requestAborted.on?.("close", () => {
-          if (opts.requestAborted.destroyed) catpawAbort.abort();
-        });
-      }
+      const catpawAbort = bindClientAbort(opts.requestAborted);
       try {
         // 分组路径同非分组路径：catpaw 也要吃账号中继作用域。
         const catpawRelay = await resolveChatRelay(account, relay);
@@ -2173,7 +2320,7 @@ async function callGroupUpstream(opts, group) {
         };
       } catch (err) {
         // 客户端主动断开：不冷却成员，直接结束整组尝试
-        if (catpawAbort.signal.aborted) {
+        if (catpawAbort.isAborted()) {
           lastError = fail(499, "client_closed_request", "客户端已断开");
           break;
         }
@@ -2212,6 +2359,8 @@ async function callGroupUpstream(opts, group) {
           lastError = fail(status, "catpaw_error", message);
         }
         continue;
+      } finally {
+        catpawAbort.dispose();
       }
     }
     let special;
@@ -2235,34 +2384,16 @@ async function callGroupUpstream(opts, group) {
       special = outcome.response;
       specialRelay = outcome.relay;
     } catch (err) {
-      evictBinding(account);
-      // ── 适配器抛错也可能是限流/额度耗尽（2026-11-04 审计 P1）──────────
-      // 专用通道的适配器（monkeycode 等）没有 Response 可返回，只能抛 Error，
-      // 状态码挂在 err.status / err.statusCode 上。原来这里一律折叠成
-      // 502 + 30 秒，把 429 的语义（尤其是「额度用完」）全丢了。
-      // 现在按抛错里的状态码分流，与 Response 路径同一套判据。
-      const errStatus = Number(err?.status ?? err?.statusCode) || 0;
-      const errMessage = err?.message || err?.msg || "上游不可达";
-      if (errStatus === 429) {
-        const textSaysQuota = QUOTA_TEXT_RE.test(errMessage);
-        if (isQuotaExhaustion429(account, null, err) || textSaysQuota) {
-          setCooldown(account.id, quotaExhaustedCooldownMs(account));
-          lastError = fail(429, "upstream_quota", errMessage);
-          logInfo("gateway", `上游 429 额度用完（抛错路径）：${account.id.slice(0, 12)}（冷却至该号额度重置时刻）`);
-        } else {
-          setCooldown(account.id, 60_000);
-          lastError = fail(429, "upstream_rate_limited", errMessage);
-        }
-        continue;
-      }
-      if (errStatus === 402) {
-        await recordGroupQuotaExhaustion(account, group);
-        setCooldown(account.id, dailyQuotaCooldownMs(account, nextDayFourAm()));
-        lastError = fail(402, "upstream_quota", errMessage);
-        continue;
-      }
-      setCooldown(account.id, 30_000);
-      lastError = fail(502, "upstream_error", errMessage);
+      const outcome = await classifySpecialThrownError({
+        err,
+        account,
+        group,
+        requestAborted: opts.requestAborted || null,
+        fail,
+        evictBinding: () => evictBinding(account),
+      });
+      lastError = outcome.error;
+      if (outcome.action === "break") break;
       continue;
     }
     // 专用通道成员的 401 → 强制续期 → 重试一次（与非分组路径同语义）。
@@ -2302,9 +2433,16 @@ async function callGroupUpstream(opts, group) {
           special = retried.response;
           specialRelay = retried.relay;
         } catch (err) {
-          evictBinding(account);
-          setCooldown(account.id, 30_000);
-          lastError = fail(502, "upstream_error", err.message || "上游不可达");
+          const outcome = await classifySpecialThrownError({
+            err,
+            account,
+            group,
+            requestAborted: opts.requestAborted || null,
+            fail,
+            evictBinding: () => evictBinding(account),
+          });
+          lastError = outcome.error;
+          if (outcome.action === "break") break;
           continue;
         }
       }
@@ -2397,12 +2535,6 @@ async function callGroupUpstream(opts, group) {
     }
     let upstreamBody;
     if (isAnthropic) {
-      let openaiBody;
-      try {
-        openaiBody = JSON.parse(bodyBuffer.toString("utf8"));
-      } catch {
-        throw new UpstreamError(400, "bad_request", "请求体不是合法 JSON");
-      }
       const anthropicBody = buildAnthropicUpstreamBody({
         rawAnthropicBuffer,
         bodyBuffer,
@@ -2447,26 +2579,27 @@ async function callGroupUpstream(opts, group) {
     // 与非分组路径同一套：发一次请求（可换 token 重发），支持 401 后续期重试
     const performFetch = async (tokenValue, bodyOverride = null) => {
       captchaHeaders = {};
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), FIRST_BYTE_TIMEOUT_MS);
-      if (opts.requestAborted) {
-        opts.requestAborted.on?.("close", () => {
-          if (opts.requestAborted.destroyed) controller.abort();
-        });
-      }
-      // Z.AI Coding Plan（JWT）通道要求阿里云无痕验证参数，否则上游按风控拒绝。
-      const tokenStr = String(tokenValue || "");
-      const isJwt = tokenStr.split(".").length === 3 && !tokenStr.includes(" ");
-      if (account.provider === "zcode-zai" && isJwt) {
-        const egressProxy = captchaEgressProxy(effectiveRelay);
-        if (egressProxy === null) {
-          logWarn("captcha", "本次请求走 HTTP 中继，Chromium 无法使用该通道，跳过验证码");
-        } else {
-          captchaEgress = egressProxy;
-          const verify = await getVerifyParam(egressProxy);
-          if (verify) captchaHeaders = { [CAPTCHA_HEADER]: verify };
+      const clientAbort = bindClientAbort(opts.requestAborted);
+      const timeoutAbort = new AbortController();
+      let timedOut = false;
+      const timeout = setTimeout(() => {
+        timedOut = true;
+        timeoutAbort.abort(new DOMException("Upstream headers timeout", "TimeoutError"));
+      }, FIRST_BYTE_TIMEOUT_MS);
+      try {
+        // Z.AI Coding Plan（JWT）通道要求阿里云无痕验证参数，否则上游按风控拒绝。
+        const tokenStr = String(tokenValue || "");
+        const isJwt = tokenStr.split(".").length === 3 && !tokenStr.includes(" ");
+        if (account.provider === "zcode-zai" && isJwt) {
+          const egressProxy = captchaEgressProxy(effectiveRelay);
+          if (egressProxy === null) {
+            logWarn("captcha", "本次请求走 HTTP 中继，Chromium 无法使用该通道，跳过验证码");
+          } else {
+            captchaEgress = egressProxy;
+            const verify = await getVerifyParam(egressProxy);
+            if (verify) captchaHeaders = { [CAPTCHA_HEADER]: verify };
+          }
         }
-      }
         // ZCode 系渠道（bigmodel/zai）：服务端会把开放平台端点改写到
         // zcode.z.ai/api/v1/ultra（并改用 X-Zcode-Authorization）。打旧端点照样
         // 200，但前缀缓存命中率塌到 0~20%（2026-10-25 实测）。映射表由上游下发，
@@ -2478,7 +2611,6 @@ async function callGroupUpstream(opts, group) {
           fetchUrl = routed.url;
           zcodeAuthHeader = routed.authHeader;
         }
-      try {
         const response = await fetchCodeBuddyWithChannelFallback(doFetch, fetchUrl, {
           method: "POST",
           headers: {
@@ -2494,20 +2626,27 @@ async function callGroupUpstream(opts, group) {
             Accept: "text/event-stream",
           },
           body: bodyOverride || upstreamBody,
-          signal: controller.signal,
+          signal: AbortSignal.any([clientAbort.signal, timeoutAbort.signal]),
         }, account.provider);
-        clearTimeout(timeout);
         return response;
       } catch {
-        clearTimeout(timeout);
+        if (clientAbort.isAborted()) {
+          throw fail(499, "client_closed_request", "客户端已断开");
+        }
         evictBinding(account);
         setCooldown(account.id, 30_000);
-        lastError = fail(502, "upstream_error", "上游不可达");
+        lastError = timedOut
+          ? fail(504, "upstream_timeout", "上游首字节超时")
+          : fail(502, "upstream_error", "上游不可达");
         return null;
+      } finally {
+        clearTimeout(timeout);
+        clientAbort.dispose();
       }
     };
 
     let res = await performFetch(token);
+    if (!res) continue;
 
     // ── 3012 风控 / 验证码失效 → 清该出口的桶（2026-11-04）──────────
     // 上游判「unusual activity」时，池里剩下的 token 也已不可信。
@@ -2524,7 +2663,6 @@ async function callGroupUpstream(opts, group) {
         // 读不到 body 就算了，不影响主流程
       }
     }
-    if (!res) continue;
 
     // 401 → 强制续期 → 重试一次（与非分组路径同语义，理由见那边的注释）。
     // 分组路径此前同样是「401 直接判账号失效」，会把可续期的账号永久停用。
@@ -2755,9 +2893,25 @@ async function callCustomUpstream(opts, { channel, modelId, fullId }) {
     }
 
     let res;
+    const clientAbort = bindClientAbort(opts.requestAborted);
     try {
-      res = await doFetch(url, { method: "POST", headers, body: upstreamBody, signal: AbortSignal.timeout(300_000) });
+      res = await doFetch(url, { method: "POST", headers, body: upstreamBody, signal: AbortSignal.any([AbortSignal.timeout(300_000), clientAbort.signal]) });
     } catch (err) {
+      if (clientAbort.isAborted()) {
+        throw withUpstreamContext(
+          new UpstreamError(499, "client_closed_request", "客户端已断开"),
+          {
+            family: "custom",
+            provider: `custom/${channel.id}`,
+            channelName: channel.name || null,
+            accountId: null,
+            accountLabel: `密钥 ${i + 1}`,
+            groupName: null,
+            relayId: null,
+            model: modelId,
+          },
+        );
+      }
       // 自定义渠道也要带诊断（同下面的状态码分支）
       lastError = withUpstreamContext(
         new UpstreamError(502, "custom_channel_error", err.message || "自定义渠道不可达"),
@@ -2773,6 +2927,8 @@ async function callCustomUpstream(opts, { channel, modelId, fullId }) {
         },
       );
       continue;
+    } finally {
+      clientAbort.dispose();
     }
 
     // 中继自己拒绝该目标（白名单是旧实例 / token 不对 / 出口 IP 不在池里）：

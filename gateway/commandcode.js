@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { directFetch } from "../net/direct-fetch.js";
+import { directFetch, fetchWithHeadersTimeout } from "../net/direct-fetch.js";
 
 /**
  * Command Code（commandcode.ai）网关 —— **无状态**单请求协议，
@@ -764,7 +764,7 @@ export async function callCommandcodeChat({ token, bodyBuffer, clientHeaders = n
   // 发正式请求前先确保伪装已就位（best-effort：失败只告警，绝不影响生成）
   await ensureCommandcodeInitialized(apiKey);
   const built = buildCommandcodeRequest(apiKey, body, clientHeaders || {});
-  const res = await directFetch(built.url, {
+  const res = await fetchWithHeadersTimeout(built.url, {
     method: "POST",
     headers: built.headers,
     body: JSON.stringify(built.body),

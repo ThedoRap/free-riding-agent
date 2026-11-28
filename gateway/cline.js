@@ -88,22 +88,37 @@ function rewriteStreamModel(res, model) {
   const decoder = new TextDecoder();
   const encoder = new TextEncoder();
   const swap = (line) => (line.includes('"model"') ? line.replace(/"model"\s*:\s*"[^"]*"/g, `"model":"${model}"`) : line);
+  const reader = res.body.getReader();
+  let cancelled = false;
   const stream = new ReadableStream({
     async start(controller) {
-      const reader = res.body.getReader();
       let buffer = "";
-      for (;;) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        let index;
-        while ((index = buffer.indexOf("\n")) >= 0) {
-          controller.enqueue(encoder.encode(swap(buffer.slice(0, index + 1))));
-          buffer = buffer.slice(index + 1);
+      try {
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done || cancelled) break;
+          buffer += decoder.decode(value, { stream: true });
+          let index;
+          while (!cancelled && (index = buffer.indexOf("\n")) >= 0) {
+            controller.enqueue(encoder.encode(swap(buffer.slice(0, index + 1))));
+            buffer = buffer.slice(index + 1);
+          }
         }
+        if (!cancelled) {
+          if (buffer) controller.enqueue(encoder.encode(swap(buffer)));
+          controller.close();
+        }
+      } catch (err) {
+        if (!cancelled) {
+          try { controller.error(err); } catch {}
+        }
+      } finally {
+        reader.cancel().catch(() => {});
       }
-      if (buffer) controller.enqueue(encoder.encode(swap(buffer)));
-      controller.close();
+    },
+    cancel(reason) {
+      cancelled = true;
+      return reader.cancel(reason).catch(() => {});
     },
   });
   return new Response(stream, { status: res.status, headers: res.headers });
