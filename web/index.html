@@ -12,7 +12,7 @@
   <script>
     try { document.documentElement.dataset.theme = localStorage.getItem("fwg-theme") || "light"; } catch {}
   </script>
-  <link rel="stylesheet" href="/assets/app.css?v=20261128-6" data-route-css="1">
+  <link rel="stylesheet" href="/assets/app.css?v=20261129-1" data-route-css="1">
 </head>
 <body>
   <div class="app">
@@ -163,8 +163,8 @@
        「后端改了、前端行为不变」，我为此误判了好几轮。
        static.js 只改写**相对 import**，改不到这里的绝对路径，
        所以入口这一处必须自己带随版本变化的戳。 -->
-  <!-- ★ 20261128-6：自定义渠道拉取模型 / 测试 Key 支持自定义鉴权头（authHeader）。
-       与 router.js 的 app.css?v=20261128-6 同戳。 -->
-  <script type="module" src="/js/main.js?v=20261128-6"></script>
+  <!-- ★ 20261129-1：自定义渠道拉取模型 / 测试 Key 支持自定义鉴权头（authHeader）。
+       与 router.js 的 app.css?v=20261129-1 同戳。 -->
+  <script type="module" src="/js/main.js?v=20261129-1"></script>
 </body>
 </html>

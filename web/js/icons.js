@@ -100,7 +100,7 @@ export const PROVIDER_META = {
   //   退化成裸 id（用户看到 `opencode-zen-free` 这种内部串）且共用同一 tone。
   "opencode-zen-free": { label: "OpenCode Zen 免费", short: "OCZ-F", tone: "oczf" },
   "kilo-free": { label: "Kilo", short: "KILO", tone: "kl" },
-  lobsterai: { label: "LobsterAI（有道）", short: "LOBSTER", tone: "lb" },
+  lobsterai: { label: "LobsterAI", short: "LOBSTER", tone: "lb" },
   capy: { label: "Capy", short: "CAPY", tone: "cp" },
   amazonquick: { label: "Amazon Quick", short: "QUICK", tone: "aq" },
   opendesign: { label: "OpenDesign", short: "OD", tone: "od" },
@@ -161,7 +161,7 @@ export const FAMILY_META = {
   // ★ 2026-11-22：两个新家族各自独立（不并入 opencode，理由见 models/catalog.js）
   "opencode-zen-free": { label: "OpenCode Zen 免费", short: "OCZ-F", tone: "oczf" },
   kilo: { label: "Kilo", short: "Kilo", tone: "kl" },
-  lobsterai: { label: "LobsterAI（有道）", short: "LobsterAI", tone: "lb" },
+  lobsterai: { label: "LobsterAI", short: "LobsterAI", tone: "lb" },
   capy: { label: "Capy", short: "Capy", tone: "cp" },
   amazonquick: { label: "Amazon Quick", short: "Quick", tone: "aq" },
   opendesign: { label: "OpenDesign", short: "OpenDesign", tone: "od" },

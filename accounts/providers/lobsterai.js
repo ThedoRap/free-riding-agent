@@ -29,7 +29,7 @@
  */
 export const lobsterai = {
   id: "lobsterai",
-  label: "LobsterAI（有道）",
+  label: "LobsterAI",
   family: "lobsterai",
   channel: "lobsterai",
   host: "lobsterai-server.youdao.com",

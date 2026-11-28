@@ -104,7 +104,10 @@ const STYLE_OLD = "/assets/styles.css?v=20261109-ds1";
 // ★ 本次（-20261128-6，自定义渠道拉取模型与刷新支持中继及自定义鉴权头）：
 //     · web/js/pages-v2/accounts.js 拉取模型 / 测试 Key 提交 authHeader
 //     · 与 index.html 的 main.js?v=20261128-6 同戳。
-const STYLE_NEW = "/assets/app.css?v=20261128-6";
+// ★ 本次（-20261129-1，对齐 LobsterAI 渠道展示名，去掉括号后缀）：
+//     · web/js/data/channels.js & web/js/icons.js 统一使用 LobsterAI
+//     · 与 index.html 的 main.js?v=20261129-1 同戳。
+const STYLE_NEW = "/assets/app.css?v=20261129-1";
 
 const ROUTES = {
   overview: {

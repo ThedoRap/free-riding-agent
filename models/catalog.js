@@ -245,9 +245,9 @@ export const FAMILIES = [
   {
     // ★ 2026-11-22 新增：LobsterAI（有道龙虾）。账号渠道，portal 登录 + authCode 换 token。
     id: "lobsterai",
-    label: "LobsterAI（有道）",
+    label: "LobsterAI",
     providers: ["lobsterai"],
-    channelLabels: { lobsterai: "有道" },
+    channelLabels: { lobsterai: "LobsterAI" },
   },
   {
     // ★ 2026-11-24 新增：Capy（capy.ai）。广告赞助免费模型，agent 线程协议。
