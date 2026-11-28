@@ -1,30 +1,49 @@
 # 白嫖 Agent 网关（Freeload Agent Gateway）
 
-把多个 AI 订阅客户端的**免费额度**聚合成一套统一的 OpenAI / Anthropic 兼容 API。
+把多个 AI 订阅客户端与免费池的**可用额度**聚合成一套统一的 OpenAI / Anthropic 兼容 API。
 
-单进程 Node.js 服务，零框架依赖，同时提供管理台、`/api/*`（控制面）与 `/v1/*`（数据面）。
+单进程 Node.js 服务（≥ 18），轻量运行时（无重型 Web 框架，管理台零构建原生 ES 模块），同端口同时承载 Web 管理台、`/api/*`（控制面）与 `/v1/*`（数据面）。
 
-日常启动、账号登录、模型分组、额度查询、自动任务与 API 调用见 [使用指南](./USAGE.md)。
-渠道目录 47 个条目（`web/js/data/channels.js` 的 `PROVIDERS`，含自定义渠道；后端 `accounts/providers.js` 的 `PROVIDERS` 注册 49 项）、模型表 48 张（`models/catalog.js` 的 `PROVIDER_MODELS` 键数，按 provider 拆成 `models/catalog/` 下 44 个文件）、约 6.8 万行代码，全部通过**协议逆向**实现——不依赖任何官方 SDK。
+- **规模**：47 个前端渠道目录条目（含自定义渠道）/ 49 个后端注册 provider / 48 张模型表（`models/catalog/` 44 个文件）/ 37 个支持实时拉取上游模型 / 23 个自动任务 / 443 个源码脚本约 **13.6 万行** JS，全部通过协议逆向实现。
+- **扩展阅读**：日常启动、登录、分组、额度与 API 调用见 [使用指南](./USAGE.md)；更多设计文档见 [docs/](./docs/)。
+
+## 目录
+
+- [技术方向](#技术方向)
+- [架构](#架构)
+- [支持的渠道](#支持的渠道)
+- [网关能力](#网关能力)
+- [快速开始](#快速开始)
+- [协议与模型](#协议与模型)
+- [管理台](#管理台)
+- [部署](#部署)
+- [中继](#中继)
+- [自动任务](#自动任务)
+- [调用记录](#调用记录)
+- [CLI & 环境变量](#cli)
+- [本地数据与安全](#本地数据与安全)
+- [项目结构 & 测试](#项目结构)
+- [已知限制](#已知限制)
 
 ## 技术方向
 
-这个项目的核心难点不是「转发 HTTP」，而是**把各家客户端私有的登录态与协议还原成可编程接口**。三件事贯穿全仓：
+这个项目的核心难点不是「转发 HTTP」，而是**把各家客户端私有的登录态、长连接会话与工具协议还原成可编程接口**。三件事贯穿全仓：
 
 **① 凭据获取（登录态逆向）**
 
-这 47 个渠道目录条目（口径同上，含自定义渠道）的登录方式分七类，每类都有自己的坑：
+这 47 个渠道目录条目（含自定义渠道）的登录方式涵盖九类：
 
 | 形态 | 渠道 | 关键实现 |
 |---|---|---|
 | 手机验证码 | AutoClaw, KimiWork, Loomy, DuMate, KukuAI | 纯 HTTP：手机号加密 + 会话（`lt`/`reqid`/`msgid`）+ 提交；KimiWork 可选用服务端浏览器过易盾滑块 |
 | 扫码 | CodeArts, OfficeAce, OrcaTerm, KimiWork, DuMate, KukuAI | 取 `qrcode` → 轮询 `status`（华为云还会校验发起 IP） |
 | 设备码 | Grok, Muse, KimiCode, Cline | OAuth Device Flow，轮询换 token；KimiCode 还需桌面端身份头 |
-| OAuth 粘贴回调 | Codex, Claude, Devin, AntiGravity, Accio | 浏览器授权后把整条回调链接粘回面板（`127.0.0.1` 打不开是正常的） |
+| OAuth 粘贴回调 | Codex, Claude, Devin, AntiGravity, Accio, LobsterAI, Amazon Quick | 浏览器授权后把整条回调链接或授权码粘回面板（`127.0.0.1` 打不开是正常的）；Amazon Quick 支持三段式 PKCE 发现与回调 |
 | 网页授权 + 本机回调 | Trae, Qoder, 小浣熊, TeleAgent, ZCode | 构造授权 URL → 本机端口接 code → 换 ticket/JWT |
 | 纯 HTTP 协议 | DuMate, KukuAI, CodeArts, OfficeAce, OrcaTerm, MonkeyCode, Cline, Accio, AntiGravity | 直接调公开登录接口，不起浏览器：百度通行证 / 华为云 authui / 腾讯云 auth-api / WorkOS 设备码 / 阿里 ICBU / Google OAuth |
 | 受控浏览器（兜底） | DuMate, KukuAI, MonkeyCode, KimiWork, MiniMax | 仅在上面 HTTP 链路被风控挡住时用：Xvfb + CDP 画面转发，人工在弹窗里操作 |
-| Key/Token 导入 | 全部 | 从客户端配置、剪贴板或环境变量读取 |
+| Cookie / 隧道会话 | Capy, Doubao Work | Capy 粘贴 Clerk `__client` 后自动注册设备并建纯文本 WS 设备隧道；豆包工作模式粘贴 Cookie |
+| 免密钥 / Key 导入 | Kilo Free, OpenCode Zen Free, OpenDesign, CodeBuddy, Ollama 等 | 免密钥免费池零账号启动即用；其余渠道支持 Key / Token 直接导入 |
 
 登录态落地后加密存储（`store/`，AES-256-GCM + scrypt 派生密钥），
 `accounts/refresh.js` 按渠道能力自动续期：
@@ -36,18 +55,21 @@
 上游协议五花八门，网关把它们统一成 OpenAI + Anthropic 双协议：
 
 - `protocol/` — 双协议互转（OpenAI ↔ Anthropic，含 `tool_calls` / `thinking` / cache 字段映射）
-- `gateway/<渠道>.js` — 每个渠道一份适配器：请求体整形、SSE 帧解析、usage 归一
+- `gateway/<渠道>.js` — 每个渠道一份适配器：请求体整形、SSE/WS 帧解析、usage 归一
 - 非标形态举例：Trae 的 SOLO 自定义 SSE、Devin 的 Connect-RPC protobuf、
   Qoder 的 COSY 签名、CodeBuddy 的 `X-Conversation-*` 身份头、
   MonkeyCode 的 WebSocket 任务流、Command Code 的 NDJSON、
-  CatPaw 的 nocode 两段式 + history 轮询
+  CatPaw 的 nocode 两段式 + history 轮询、
+  Capy 的 agent 子线程协议 + 设备/实时双 WS 隧道 + `capy2api.tools.v1` 文本工具协议、
+  Amazon Quick 的 AWS EventStream 二进制帧 WebSocket
 
 **③ 可用性调度（选号与容错）**
-`gateway/upstream.js` 是数据面核心（2000+ 行）：
+`gateway/upstream.js` 是数据面核心（3000+ 行）：
 
 - **选号**：按额度到期紧迫度 + 粘性（会话/模型/provider 三重锁定）挑账号
 - **容错**：401 自愈（续期后原地重试）、402/429 分型冷却、5xx 退避、400 参数修复重试
 - **冷却**：按渠道语义分流（日额度 → 冷却到该号自己的重置时刻；短时限流 → retry-after）
+- **出网统一作用域**：通过 `net/login-scope.js`、`net/relay-scope.js` 与 `directFetchStrict` 严格隔离登录、推理、OAuth 续期三条路径（OAuth refresh 永远直连）
 
 ## 架构
 
@@ -219,8 +241,13 @@ ZCode 的 5 个档位是独立渠道（不是同一渠道的模型）：
 | **MonkeyCode 国内 / 国际** | 邮箱密码登录（含 `@cap.js` 工作量证明） | WebSocket 任务流 → ACP 事件翻 OpenAI chunk |
 | **Command Code** | API Key | NDJSON 流 |
 | **CatPaw（美团妙手）** | Passport OAuth 或粘贴 token | nocode 两段式 + history 轮询转 SSE |
-| **任意自定义渠道** | 填 baseUrl + Key | OpenAI / Anthropic 兼容 |
-| **OpenDesign（Cloud）** | 控制台 API Key（`sk-amr-…`） | `https://amr-link.open-design.ai/v1`（OpenAI 兼容，实测可用） |
+| **LobsterAI（有道龙虾）** | Portal 网页登录 + 粘贴本机回调链接 | `/api/proxy/v1/chat/completions` 裸 SSE + 每日签到 |
+| **Capy（capy.ai）** | 粘贴 Clerk `__client`（支持先选中继再完成登录）；自动注册设备 + 纯文本设备隧道 + 自举模板线程 | thread 子线程协议 + 实时 WS（25s ping / 40s JWT 续票）+ `capy2api.tools.v1`（3 个零消耗一方模型：`deepseek-v4.1-flash-ads`、`glm-5.3-flash-ads`、`particle/particle-1`） |
+| **Amazon Quick（AWS AIDP）** | 三段式粘贴 PKCE 授权（发现 → 授权 → 回调）或导入凭证 | AWS EventStream 二进制帧 WebSocket 转 OpenAI / Anthropic |
+| **Doubao Work（豆包工作模式）** | 粘贴网页 Cookie | `brief_list` 实时模型目录 + SSE 聊天 + 每日签到/权益领取 |
+| **Kilo Free / OpenCode Zen Free** | 免密钥免费池：无账号、无 Key，启动自动就绪占位账号 | OpenAI 兼容公共免费池（实时刷新目录） |
+| **OpenDesign（Cloud）** | 控制台 API Key（`sk-amr-…`）+ 控制台 Cookie/`vela_ctrl_` 查额度 | `https://amr-link.open-design.ai/v1`（OpenAI 兼容，含官网倍率抓取） |
+| **任意自定义渠道** | 填 Base URL + 多把 Key + 可选中继 + 鉴权头（支持 `custom` 自定义头名） | OpenAI / Anthropic 兼容 + 生图 + 搜索透传 |
 
 ### 各渠道能力矩阵
 
@@ -228,28 +255,26 @@ ZCode 的 5 个档位是独立渠道（不是同一渠道的模型）：
 |---|---|
 | **自动续期**（23 个） | minimax, xiaohuanxiong, cline-free/pass, autoclaw-cn/global, trae/trae-intl, qoder-cn/intl, accio/accio-cn, codearts, antigravity, orcaterm, codex, claude, grok, kimicode, muse, kimiwork, officeace, museweb |
 | **重登续期**（3 个） | loomy, monkeycode, monkeycode-intl（无可用的 refresh 端点，只能重新登录） |
-| **签到/自动任务**（21 个） | autoclaw-cn/global, catpaw, codearts, codebuddy-cn/intl, dumate, kuku, loomy, minimax, officeace, qoder-cn/intl, teleagent, trae, xiaohuanxiong, zcode 全 5 档 |
-| **额度查询** | codebuddy, catpaw, loomy, trae, opencode, qoder，以及各渠道内置的用量接口 |
-| **纯 token 续期** | orcaterm（JWT 解码判断过期时间） |
+| **签到/自动任务**（23 项） | autoclaw-cn/global, catpaw, codearts, codebuddy-cn/intl, doubao-work, dumate, kuku, lobsterai, loomy, minimax, officeace, qoder-cn/intl, teleagent, trae, xiaohuanxiong, zcode 全 5 档（含 CodeBuddy CN 成长/猫猫旅行/开盒与小浣熊桌面奖励） |
+| **额度查询** | codebuddy, catpaw, loomy, trae, opencode, qoder, opendesign, ollama 等内置用量接口，以及 Capy 设备在线/模型状态摘要 |
+| **免密钥免费池** | `kilo-free`, `opencode-zen-free`（无需账号与凭据，自动接入目录与选号池） |
 
 
 ## 网关能力
 
-- **OpenAI + Anthropic 双协议**：`/v1/chat/completions`、`/v1/messages`、`/v1/models`，均支持 SSE 流式
+- **OpenAI + Anthropic 双协议**：`/v1/chat/completions`、`/v1/messages`、`/v1/messages/count_tokens`、`/v1/models`、`/v1/images/generations`、`/v1/images/edits`、`/v1/search`，均支持 SSE 流式；HTTP 服务放开长思考连接超时（`requestTimeout = 0`，单回合支持 30 分钟内持续思考生成）并支持客户端断开联动中止上游
 - **只允许手动跨渠道聚合**：多渠道同名模型不自动合并；在「模型分组」里手动添加成员后才可跨渠道调用
 - **手动模型分组**：把不同渠道的不同模型 id 汇聚成分组名（对外直接用分组名）；支持成员顺序、权重（1–100）、
-  `sticky` / `round_robin` / `weighted` 三种策略，以及逐渠道测试
-- **多 API Key**：每个 Key 可单独限制可用模型
-- **面板登录**：用户名 + 密码（scrypt 哈希 + 签名会话 Cookie）
-- **中继**：Cloudflare / Vercel / Deno、自定义 URL、VPS SSH 自动安装、出口 IP 池、账号级中继/IP 绑定
-- **调用记录**：JSONL 元数据日志 + 管理台表格
-- **控制台日志**：任务执行记录、定时计划、进程系统日志；任务日志落盘 `task-log.jsonl`
-- **自动任务**：各渠道签到/补偿/套餐领取/积分/旅行；普通任务可配每天执行时间，
-  CodeBuddy 猫猫旅行按每个账号的上游到家时间自动领取与再派出
-- **浅色 / 深色主题**
+  `sticky` / `round_robin` / `weighted` 三种策略、到期优先（WorkBuddy 奖励包/限免池）、以及逐渠道测试
+- **多 API Key**：每个 Key 可单独限制可用模型（`/v1/models` 与调用均隔离校验）
+- **面板登录**：用户名 + 密码（scrypt 哈希 + 签名会话 Cookie + 登录 IP 限速）
+- **中继与代理**：Cloudflare / Vercel / Deno、自定义 URL、VPS SSH 自动安装、出口 IP 池、SOCKS5 / Clash（mihomo 订阅托管）、账号级中继与「登录出网通道」绑定
+- **调用记录**：按天分片 JSONL 元数据日志 + 用量/热力图汇总 + 行点击详情弹窗
+- **控制台日志**：任务执行记录、定时计划与开关配置、进程内实时系统日志（SSE）
+- **自动任务**：23 项自动任务（签到 / 补偿 / 套餐领取 / 积分 / 成长任务 / 开盒 / 权益领取）；CodeBuddy 猫猫旅行按每个账号的上游到家时间自动领取与再派出
+- **浅色 / 深色主题**：默认浅色，`Ctrl+K` 全局快捷跳转，桌面宽屏自适应 + 移动端底部抽屉弹窗
 
-运行时依赖仅 `ssh2`（VPS 密码登录）与 `playwright-core`（网页内远程浏览器登录）；
-Node.js >= 18，单进程同时提供管理台、`/api/*` 与 `/v1/*`。
+核心运行时依赖：`ws`、`ssh2`、`qrcode`、`playwright-core`、`puppeteer-core`（见 [package.json](./package.json)，浏览器能力按需动态加载）；Node.js >= 18，单进程同时提供管理台、`/api/*` 与 `/v1/*`。
 
 ---
 
@@ -306,7 +331,11 @@ export GATEWAY_API_KEY="your-key-at-least-16-chars"
 - **KimiWork**：账号页 → KimiWork → 手机号 + 短信验证码（可选「浏览器辅助」在窗口内过易盾滑块），或扫码登录；也可粘贴 cookie。
 - **MuseWeb**：账号页 → MuseWeb → 填邮箱收 OTP 验证码，或粘贴 `muse.ai` 网页 Cookie。
 - **Command Code**：账号页 → Command Code → 粘贴 API Key。
-- **自定义渠道**：账号页 → 自定义渠道，填写渠道类型（对话 / 生图 / 搜索）、Base URL、端点路径、鉴权头和模型 id。
+- **Capy（capy.ai）**：账号页 → Capy → 若部署在受限地区，先在弹窗顶部「登录出网通道」选中美国等境外中继 → 打开 `capy.ai/sign-in` 登录后，按 `F12 → Application → Cookies` 复制 `__client` 粘贴完成登录；网关会自动注册设备、启动纯文本设备隧道并自举模板线程。
+- **LobsterAI（有道龙虾）**：账号页 → LobsterAI → 打开官方 Portal 登录后，把回调链接粘回面板即可入池。
+- **Amazon Quick**：账号页 → Amazon Quick → 依次点「获取官方发现链接」→ 打开授权页登录 → 粘贴回调链接完成换票（也支持凭证直接导入）。
+- **Doubao Work（豆包工作模式）**：账号页 → Doubao → 粘贴网页登录 Cookie 导入。
+- **自定义渠道**：账号页 → 自定义渠道，填写渠道类型（对话 / 生图 / 搜索）、Base URL、端点路径、鉴权头（支持自定义头名）、出网中继与模型 id（支持一键拉取上游 `/models` 与逐把测试 Key）。
 
 也可以使用 CLI：
 
@@ -421,7 +450,11 @@ curl "http://127.0.0.1:8787/v1/search?q=anthropic&count=5" \
 | Codex / Claude / Grok / Devin | `codex` / `cx`，`claude` / `cl`，`grok`，`devin` |
 | KimiCode | `kimicode` / `kimi` / `km` / `kc` |
 | Muse / MuseWeb | `muse` / `mu`，`museweb` |
-| KimiWork | `kimiwork` |
+| KimiWork | `kimiwork` / `kw` |
+| Capy | `capy`（含 `deepseek/deepseek-v4.1-flash-ads`、`zai/glm-5.3-flash-ads`、`particle/particle-1`） |
+| LobsterAI / Amazon Quick / Ollama | `lobsterai`，`amazonquick`，`ollama` |
+| 豆包工作模式 / OpenDesign | `doubao-work` / `dbw`，`opendesign` |
+| 免密钥免费池 | `kilo-free`，`opencode-zen-free` |
 | 自定义 | `custom/<channelId>/<model>` |
 | 手动分组 | `<分组名>`（唯一跨渠道聚合方式）；`group/<名称>` 为兼容别名 |
 | 裸 id | 仅默认 provider 钉死或全局唯一时可用；多渠道同名会拒绝 |
@@ -452,23 +485,12 @@ deepseek-v4.1-flash = [
 
 ### 自动刷新上游模型
 
-「模型」页右上角有「刷新上游模型」，会用已添加账号实时拉取：
+「模型」页支持全量「刷新上游」、按渠道单独刷新及**每天定时自动刷新**，目前 **37 个渠道**接入了上游实时目录同步，所有刷新请求自动继承「账号绑定中继 → 全局默认中继 → 直连」：
 
-- CodeBuddy CN / International：`/v3/config`（读取 `data.models`，解析 `credits: x0.79 credits` 同步倍率）
-- OpenCode Zen / Go：`/zen/v1/models`、`/zen/go/v1/models`
-- Ollama Cloud：`/api/tags`（Bearer API Key）
-- 小浣熊：`/api/web/llm/v2/model_catalog`（含上游倍率）
-- Loomy：`/api/v1/models`（名称里的 `x0.8` 会解析为倍率）
-- Trae Work：`get_detail_param`（解析 `display_contact_config.consumption_rate` 同步倍率）
-- Qoder：`/algo/api/v2/model/list?Encode=1`（COSY 签名，解析 `price_factor` 同步倍率）
-- CatPaw：`/api/agent/maas/model-types`（解析 `extendedInfo.rateMultiplier` 同步倍率）
-- Cline Free / Pass：`/ai/cline/recommended-models`（公开接口，Free 池标记免费）
-- AutoClaw：`/autoclaw-proxy/proxy/autoclaw/v1/models`，失败时回退 `autoclaw-model-config`
-- 免费标记：OpenCode 的 `*-free` / `big-pickle` 会同步为“免费”；Loomy 从名称 `(xN)` 解析倍率；小浣熊使用上游 `billing_effective_multiplier`
+- **OpenAI / 通用网关类**：OpenCode Zen / Go（自动抓取实时定价倍率并剔除仅 `/responses` 模型）、OpenDesign（含官网倍率抓取）、Kilo Free / OpenCode Zen Free（公共免费池）、Cline Free / Pass（`/ai/cline/recommended-models`）、Loomy（解析 `(xN)` 倍率）、Ollama Cloud（`/api/tags`）、自定义渠道（同步回写并保留手工补充的模型 id）
+- **自研 / 私有目录接口**：CodeBuddy CN / International（`/v3/config` 同步 credits 倍率）、Capy（`/app/models` 纳入一方 `Free` 与 `Free with ads` 零消耗模型，自动放行 `particle/particle-1`）、LobsterAI（`/api/models/available` 带能力头）、豆包工作模式（`brief_list`）、小浣熊（`model_catalog`）、Trae Work（`get_detail_param`）、Qoder（COSY 签名 `model/list`）、CatPaw（`model-types`）、AutoClaw、KukuAI、MonkeyCode、Command Code（同步实时定价表）、KimiWork / KimiCode、MiniMax、Accio、OfficeAce、CodeArts（三源目录）、ZCode
 
-ZCode / MiniMax / DuMate / TeleAgent 上游没有公开模型列表接口，刷新时会明确跳过并继续使用内置目录。
-
-OpenCode 刷新会剔除 GPT / Grok / Muse / Gemini 等仅支持 `/responses` 的模型；Claude 模型会自动标记为 Anthropic `/messages` 协议（Zen 和 Go 都适用），避免出现“列表里有但调用 400”的条目。
+只有上游明确不提供公开列表接口的渠道（如 `dumate`）才会跳过并继续使用内置目录。
 
 ### 账号状态自动维护
 
@@ -500,16 +522,20 @@ curl "$ANTHROPIC_BASE_URL/v1/messages" \
 | 页面 | 功能 |
 |---|---|
 | 总览 | 运行状态、账号/模型/中继统计、快捷入口、最近错误 |
-| 账号 | CodeBuddy / ZCode / Loomy / MiniMax / CatPaw / 小浣熊 / Trae Work / Qoder / OpenCode Zen/Go / Ollama / DuMate / TeleAgent / AutoClaw CN/Global / Cline Free/Pass / Codex / Claude / Grok / Kimi / Muse / Devin / 自定义渠道；登录、导入、编辑、任务、中继/IP 绑定；用量与积分管理页对齐 |
-| 中继 | Cloudflare / Vercel / Deno、自定义 URL、VPS SSH 安装、IP 池、测试/启停/删除 |
-| 模型 | 200+ 渠道独立模型、渠道徽章、倍率、搜索、复制、刷新上游 |
-| 分组管理 | 手动汇聚不同渠道的模型；新建、编辑、删除、成员顺序/权重、逐渠道测试，对外直接使用分组裸名 |
-| 调用记录 | 时间、协议、模型、账号、中继/IP、状态、耗时、TTFB、tokens、错误 |
-| 控制台日志 | 任务执行记录、定时任务计划与最近自动执行日期、进程内系统日志；支持渠道/任务/状态/触发方式过滤和自动刷新 |
-| 积分管理 | 按 provider 聚合余额、套餐、额度窗口；可一键刷新全部 |
-| 设置 | API Key、默认中继、默认 provider、面板登录、Loomy 签名、模型暴露模式 |
+| 账号 | 全部 47 类渠道条目与自定义渠道 CRUD；内置纯 HTTP / OAuth / 设备码 / 扫码 / 短信 / Cookie / 远程浏览器登录、凭据探测、单号任务与中继/IP 绑定 |
+| 中继 | Cloudflare / Vercel / Deno、自定义 URL、Clash 订阅托管（mihomo SOCKS5 节点池）、VPS SSH 安装与 IP 池、健康探测 |
+| 模型 | 48 张渠道模型表与动态目录、渠道徽章、倍率、标签/关键词搜索、复制模型 id、单渠道/全量刷新、每日定时刷新 |
+| 分组管理 | 手动汇聚不同渠道的模型；新建、编辑、删除、成员顺序/权重、`sticky` / `round_robin` / `weighted` 调度与逐渠道测试 |
+| 调用记录 | 按天分片浏览与检索（family / 状态 / 模型 / 日期范围）、4 档视口自适应列表、点击详情弹窗、统计汇总与 365 天热力图 |
+| 积分管理 | 按 provider 聚合余额、套餐、额度窗口、有效期与 Capy 设备隧道状态；支持一键刷新 |
+| 任务计划 | 各渠道自动签到/活跃/成长/开盒/旅行任务的开关、执行时间与手动执行入口 |
+| 任务日志 | 落盘 `task-log.jsonl` 的执行记录查询与详情弹窗 |
+| 系统日志 | 进程内 SSE 实时日志流与关键字/级别过滤 |
+| Key 管理 | 多 API Key 创建、尾号管理与逐 Key 可用模型白名单限制 |
+| 实验室 | 测试面板、Purge / 精简提示词策略探测与对话调试 |
+| 设置 | 网关密钥、默认中继、默认 provider、面板登录（scrypt + Cookie）、Loomy 签名、输出复读守卫、仅暴露手动分组开关 |
 
-管理台由 `serve` 的同一个 Node 进程在 `/` 提供，原生 HTML/CSS/JS，无构建、无 CDN、深色/浅色双主题（默认浅色）、移动端可用。
+管理台由 `serve` 的同一个 Node 进程在 `/` 提供，原生 HTML/CSS/JS，无构建、无 CDN、深色/浅色双主题（默认浅色）、`Ctrl+K` 全局快捷跳转，PC 宽屏与移动端自适应。
 
 ### 面板登录
 
@@ -635,9 +661,9 @@ server {
         proxy_cache off;
         proxy_set_header Connection "";
 
-        # 长回答：读超时给足
-        proxy_read_timeout 600s;
-        proxy_send_timeout 600s;
+        # 长回答 / 深度思考（如 20 分钟推理，网关自身 requestTimeout=0）：读超时按需给足
+        proxy_read_timeout 1800s;
+        proxy_send_timeout 1800s;
 
         proxy_set_header Host              $host;
         proxy_set_header X-Real-IP         $remote_addr;
@@ -749,6 +775,8 @@ tar czf gateway-backup-$(date +%F).tar.gz -C ~/.freeload-agent .
 | 管理台打不开 | 检查 `--host`；非回环地址会警告 |
 | 流式回答卡住不动 | 反代没关缓冲。Nginx 加 `proxy_buffering off`；Caddy 加 `flush_interval -1` |
 | 登录窗口弹不出来 | 服务器没装 Chromium 或没 Xvfb。装 `chromium` + `xvfb`，或改用纯 HTTP 登录 |
+| Capy 登录提示 `region` 限制或模型列表为空 | 在面板「登录出网通道」选中美国等支持地区的中继（如 SOCKS5 节点）后完成登录，刷新模型也会自动沿用该中继 |
+| 深度思考长回合中断 | 检查反代 `proxy_read_timeout`（建议 ≥ `1800s`）及客户端自身超时（客户端断开会记为 `499 client_aborted`）；网关默认允许 30 分钟长回合且带 WS 心跳保活 |
 | 账号全部 503 | 都在冷却。看「账号」页的冷却倒计时 |
 | 重启后账号丢失 | 数据目录没持久化。Docker 要挂 `/data`，或设 `FREELOAD_GATEWAY_HOME` |
 
@@ -762,6 +790,10 @@ tar czf gateway-backup-$(date +%F).tar.gz -C ~/.freeload-agent .
 | Cloudflare | Worker (ES module) | Account ID + Workers Scripts 权限 API Token，workers.dev 子域 |
 | Vercel | Edge Function + rewrite | Vercel API Token |
 | Deno | Deno Deploy `main.ts` | Deno Deploy Token + Org Domain |
+
+### Clash 订阅托管 / SOCKS5 节点池
+
+支持在管理台「中继」页导入 Clash 订阅，由内置 `mihomo` 托管生成本地 SOCKS5 监听端口（`clash-subscriptions.json`），可直接被「登录出网通道」、账号绑定中继、模型刷新与自定义渠道复用（如 Capy 等限区站点）。
 
 ### 自定义中继
 
@@ -820,8 +852,8 @@ OAuth 的 state/token/refresh 永远直连上游，不走中继。
 
 ## 自动任务
 
-任务开关和时间在「账号」页对应的账号类型下面配置。每个任务可单独设置每天执行时间（`TASK_TIMEZONE` 控制时区），
-调度器每分钟检查一次，每个任务每天只自动执行一次。定义在 `server/services/task-definitions.js`，共 17 个：
+任务开关和时间在「任务计划」页及「账号」页对应渠道下配置。每个任务可单独设置每天执行时间（`TASK_TIMEZONE` 控制时区），
+调度器每分钟检查一次，每个任务每天只自动执行一次。定义在 `server/services/task-definitions.js`，共 23 个：
 
 | # | 任务 | 渠道 | 实现要点 |
 |---|---|---|---|
@@ -832,19 +864,24 @@ OAuth 的 state/token/refresh 永远直连上游，不走中继。
 | 5 | 新人奖励 / 活动 | CatPaw | Passport OAuth 体系 |
 | 6 | 套餐领取 / 续签检查 | ZCode（5 档通用） | 先 `billing/preview` → 免验证码 `billing/claim`；要求人机验证时明确返回 |
 | 7 | 每日积分 | 小浣熊 | `setting_info`，可选账单入账校验 |
-| 8 | 桌面端登录奖励 | 小浣熊 | 只算真实增量（`max(0, total - previous)`） |
-| 9 | 每日签到 | Trae | `checkin_credits/status` + `claim` |
-| 10 | 每日签到 / 活动 | Qoder 国内 + 国际 | 活动平台 `CLAIM_BENEFIT` |
-| 11 | 每日签到 | DuMate | `points/loginBonusInfo` + `points/loginBonus` |
-| 12 | 每日签到 | TeleAgent | `checkDayTask` + `checkTask?type=daily_login` |
-| 13 | 每日签到 | AutoClaw CN + Global | `autoclaw-task-complete`，`task_id=daily_signin` |
-| 14 | 每日积分 | KukuAI | |
-| 15 | 每日积分刷新 | Loomy | 无独立签到接口，靠 `POST {integration}/api/v1/points/first-login` 刷新赠送积分 |
-| 16 | 每日福利 | CodeArts | `delivery` → `claim` → `confirm` 活动交付 |
-| 17 | 每日奖励 | OfficeAce | `POST /v1/subscription/bonus/claim`，上游按天幂等 |
+| 8 | 每日签到 | Trae | `checkin_credits/status` + `claim` |
+| 9 | 每日签到 / 活动 | Qoder 国内 + 国际 | 活动平台 `CLAIM_BENEFIT` |
+| 10 | 每日签到 | DuMate | `points/loginBonusInfo` + `points/loginBonus` |
+| 11 | 每日签到 | 豆包工作模式（`doubao-work`） | Cookie 会话签到 |
+| 12 | 每日权益自动领 | 豆包工作模式（`doubao-work`） | 自动领取可用每日权益 |
+| 13 | 每日签到 | TeleAgent | `checkDayTask` + `checkTask?type=daily_login` |
+| 14 | 每日签到 | AutoClaw CN + Global | `autoclaw-task-complete`，`task_id=daily_signin` |
+| 15 | 每日积分 | KukuAI | 百度系积分接口 |
+| 16 | 每日签到 | LobsterAI（有道龙虾） | 有道账号每日签到 |
+| 17 | 每日积分刷新 | Loomy | 无独立签到接口，靠 `POST {integration}/api/v1/points/first-login` 刷新赠送积分 |
+| 18 | 每日福利 | CodeArts | `delivery` → `claim` → `confirm` 活动交付 |
+| 19 | 每日奖励 | OfficeAce | `POST /v1/subscription/bonus/claim`，上游按天幂等 |
+| 20 | 成长任务（模拟客户端事件） | CodeBuddy CN | 按客户端行为事件推进成长任务树并领 Credit |
+| 21 | 猫猫旅行领取与再派出 | CodeBuddy CN | 按上游到家时间自动领取并重新派出（`workbuddy-travel-scheduler.json`） |
+| 22 | Buddy 开盒 | CodeBuddy CN | 有可用次数与能量时自动开盒 |
+| 23 | 桌面端登录奖励 | 小浣熊 | 只算真实增量（`max(0, total - previous)`） |
 
-**没有签到任务的渠道**：Accio（上游无此活动，桌面端全包检索无「签到 / checkin」），
-以及 CPA 五渠道（Codex / Claude / Grok / Muse / Devin，上游不提供积分体系）。
+**没有签到任务的渠道**：Accio、Capy、Amazon Quick、免密钥免费池（`kilo-free` / `opencode-zen-free`），以及 CPA 渠道（Codex / Claude / Grok / Muse / Devin）。
 
 也可以在账号卡片点「任务」手动执行单个账号，手动执行不受计划时间限制。任务结果写入账号的 `lastTasks`，
 并追加到 `~/.freeload-agent/task-log.jsonl`，在「控制台日志」页查看执行状态、耗时、触发方式。
@@ -989,36 +1026,35 @@ free-riding-agent/
 ├── templates/            # 中继源码模板
 ├── relays/               # 中继客户端、探测、选择
 ├── server/               # HTTP 入口、/api/*、静态资源、鉴权
-└── web/                  # 管理台（原生 ES 模块，无框架）
+└── web/                  # 管理台（13 个页面，原生 ES 模块，无框架）
 ```
 
-代码规模：约 **6.8 万行** JS（gateway 33k / web 13k / server 9k / accounts 4.4k / 其余 8k）。
+代码规模：443 个跟踪 `.js/.mjs` 脚本约 **13.6 万行**（含 `gateway` 56k / `web` 29k / `server` 15k / `scripts` 13k / `accounts` 6.9k / `rtk` 3.8k / 其余约 12k）。
 
 ---
 
 ## 测试
 
 ```bash
-npm test
+npm test                     # 运行全部单元与端到端回归测试（node --test）
+npm run check:regression     # 23 项纯函数 / 布局 / 版本戳 / 护栏检查
+npm run check:staged         # 提交前防误加工程/测试/敏感信息校验
+npm run check                # 全套前端契约 + CSS + 生命周期 + 回归测试总检
 ```
 
-当前结果（215 条）：
-
-```
-tests 215
-pass 212
-fail 3     # 积分制选号 3 条：Bonus 优先级排序，已知未修
-```
-
-测试覆盖：请求变换、SSE 聚合与帧解析、模型路由与分组、账号选号/粘性/冷却/熔断、
+测试覆盖：请求变换、SSE/WS 聚合与帧解析、模型路由与分组、账号选号/粘性/冷却/熔断、
 token 续期、OAuth 与设备码流程、OpenAI ↔ Anthropic 双向转换、`/v1/messages` 入站、
-`/v1/models` 聚合、中继部署与探测、请求日志、静态资源缓存、渠道续期能力审计。
+`/v1/models` 聚合、生图与搜索透传、中继部署/SOCKS5/探测、请求日志分片、静态资源缓存与版本戳一致、渠道续期能力审计。
 
 测试不访问真实上游；真实登录、真实聊天和真实中继部署需要你自己的凭据。
 
 ---
 
 ## 已知限制
+
+- **Capy（capy.ai）**：需使用支持地区的出口（如在面板「登录出网通道」选择美国 SOCKS5 节点）；设备隧道刻意采用**纯文本虚拟策略**（读写/bash 一律拒绝云端越权操作，仅响应 `context_scan`/`volume_*`/`worktree_ensure` 等建线程所需握手与虚拟工作区校验），工具调用经由 `capy2api.tools.v1` 文本协议交回客户端执行。支持单回合 30 分钟内深度思考与实时 WebSocket 自动续票重连。
+- **Amazon Quick**：采用三段式粘贴 PKCE 授权与 AWS EventStream WebSocket；不支持通过仅转发 HTTP 的中继传输 WebSocket。
+- **免密钥免费池（Kilo Free / OpenCode Zen Free）**：依赖公共匿名配额，受上游全局限流与波动影响。
 
 - **ZCode**：支持 API Key（Z.AI / BigModel）和官方 CLI 轮询登录。套餐领取会先尝试免验证码直领；被上游要求人机验证时会明确返回，需要在官方客户端完成。
 - **Loomy**：支持短信验证码、微信扫码（服务端取二维码并长轮询，已绑手机号直接入池；未绑定时用短信完成绑定）和密码登录；已内置官方客户端签名常量，无需用户配置，也可用 `LOOMY_AK_ID` / `LOOMY_AK_SECRET` 覆盖。也可粘贴 session。微信授权回调域固定为 `loomy.xunfei.cn`，本项目走微信长轮询取 code，不需要浏览器或复制回调链接。
@@ -1044,7 +1080,6 @@ token 续期、OAuth 与设备码流程、OpenAI ↔ Anthropic 双向转换、`/
   · **MonkeyCode 国内 / 国际**（`gateway/monkeycode-login.js`）：邮箱密码登录。唯一障碍是上游 `@cap.js` 的工作量证明验证码，那是**算力题不是识图题**，算法完全公开（SHA-256 hex 前缀匹配），在 Node 里几秒算完 50 道，无需渲染也无需 wasm。`POST /api/accounts/monkeycode/login` 直接收邮箱密码。
 - **网页内远程登录（兜底）**：`gateway/remote-login.js` 在服务器上（Xvfb 虚拟屏幕）跑一个 headful Chromium，用 CDP `Page.captureScreenshot` 推画面、`Input.dispatch*` 回放前端的点击与键盘。用于登录链路本身必须执行页面 JS 的渠道：Cookie 型渠道登录完由服务端**直接读同一个浏览器上下文**的 Cookie；回环回调型 OAuth（Accio / CodeArts / Antigravity）因为浏览器与网关同机，上游 302 回来的 code 能被网关自己收下——这正是「服务器部署自动回调走不通」的根因。需要 `DISPLAY`（部署层用 `deploy/dumate-browser-setup.sh` 提供 Xvfb + x11vnc）；缺失时报错会区分「没装浏览器」与「有浏览器但没图形显示」。`GET /api/accounts/remote/capabilities` 可查当前环境的就绪状态与支持的渠道。
 - **曾经的浏览器依赖已消除**：早期版本里 DuMate / KukuAI / CodeArts / OfficeAce / OrcaTerm / Accio / AntiGravity / MonkeyCode 都只能靠受控浏览器登录。后来逐一找到可直连的 HTTP 接口，现在它们的主路径全部是纯 HTTP（见「支持的渠道 · 六」）。仍保留浏览器方案的两处：KimiWork 的易盾滑块（行为验证，HTTP 绕不过），以及各渠道的兜底入口。
-- **成长任务**：只实现 CodeBuddy 签到/补偿/International 活跃；其余 17 个成长任务未实现。
 - **VPS 中继**：要求远端 Python 3、root 或免密 sudo、SSH 密码登录；不会自动修改防火墙/安全组。SSH 目标必须是公网地址，localhost / 私有 / 保留地址会被拒绝。
-- 模型目录为静态清单，上游新增模型时需要更新 `models/catalog.js`。
+- **动态模型刷新**：37 个渠道支持「刷新上游」实时更新并持久落盘动态模型表；上游未提供公开列表接口的少数渠道仍使用 `models/catalog/` 静态清单。
 - Windows 文件权限位为尽力而为；token 本身是加密落盘的。
