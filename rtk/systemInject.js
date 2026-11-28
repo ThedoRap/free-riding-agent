@@ -63,20 +63,27 @@ function injectOpenAISystem(body, prompt) {
 }
 
 /** Anthropic 形：body.system 为 string 或 parts 数组。
- * 数组形态插在最后一个 cache_control 块之前——提示词落在缓存前缀内，不额外触发前缀重写。 */
+ * 数组形态优先追加到最后一个带 cache_control 的文本块尾部（保留断点且绝不插到首块 Purge 框架之前）。 */
 function injectAnthropicSystem(body, prompt) {
   if (typeof body.system === "string" && body.system.length > 0) {
-    body.system = `${body.system}${SEP}${prompt}`;
+    body.system = appendSegment(body.system, prompt);
     return true;
   }
   if (Array.isArray(body.system)) {
-    const block = { type: "text", text: prompt };
     let lastCacheIdx = -1;
     for (let i = body.system.length - 1; i >= 0; i--) {
       if (body.system[i]?.cache_control) { lastCacheIdx = i; break; }
     }
-    if (lastCacheIdx >= 0) body.system.splice(lastCacheIdx, 0, block);
-    else body.system.push(block);
+    if (lastCacheIdx >= 0) {
+      const target = body.system[lastCacheIdx];
+      if (target && typeof target.text === "string") {
+        target.text = appendSegment(target.text, prompt);
+      } else {
+        body.system.splice(lastCacheIdx, 0, { type: "text", text: prompt });
+      }
+      return true;
+    }
+    body.system.push({ type: "text", text: prompt });
     return true;
   }
   body.system = prompt;

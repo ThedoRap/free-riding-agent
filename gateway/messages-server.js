@@ -324,8 +324,12 @@ export async function handleMessages(req, res, deps) {
       const saver = await saverSettingsFor(req, deps);
       const flags = [];
       if (saver.caveman) {
-        const used = injectCaveman(parsed, "anthropic", saver.caveman);
-        if (used) flags.push(`CAVEMAN:${used}`);
+        if (purgeDecision.apply) {
+          logWarn("gateway", "[RTK] Purge 生效，跳过 Caveman（避免其禁客套/安全警告条款与 Purge 冲突）");
+        } else {
+          const used = injectCaveman(parsed, "anthropic", saver.caveman);
+          if (used) flags.push(`CAVEMAN:${used}`);
+        }
       }
       if (saver.ponytail) {
         const used = injectPonytail(parsed, "anthropic", saver.ponytail);
