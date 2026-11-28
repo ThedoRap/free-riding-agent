@@ -324,12 +324,14 @@ export async function capyOrganizations(session, signal) {
 }
 
 /**
- * 判断是否为当前账号可用的、免费（广告赞助）的 Capy 模型（参考实现 Model.FirstParty）。
- * 逐条件照抄，一个都不能少 —— 少一条就会把付费模型当成免费的暴露出去，
- * 调用时直接扣用户额度。
+ * 判断是否为当前账号可用的、零消耗（Free 或 Free with ads）的 Capy 一方免费模型（参考实现 Model.FirstParty）。
+ *
+ * 逐条保留严格守卫 —— 少一条就会把付费模型当成免费的暴露出去，调用时直接扣用户额度。
+ * ★ 2026-11-28：不限制 `m.ads === true` —— 上游既有「Free with ads」(ads: true)，
+ *   也有纯免费模型（如 `particle/particle-1`，ads: null，auth:"capy" + pricing 全 0 + route.kind:"capy"）。
  */
 export function isFirstPartyModel(m) {
-  if (!m || m.ads !== true) return false;
+  if (!m || typeof m !== "object") return false;
   if (m.auth !== "capy" || m.byok) return false;
   if (m.unavailable != null) return false;
   const r = m.route;
@@ -337,6 +339,7 @@ export function isFirstPartyModel(m) {
   for (const key of ["input", "output", "cacheRead"]) {
     if (typeof m.pricing?.[key] !== "number" || m.pricing[key] !== 0) return false;
   }
+  if (typeof m.pricing?.cacheWrite === "number" && m.pricing.cacheWrite !== 0) return false;
   return true;
 }
 
