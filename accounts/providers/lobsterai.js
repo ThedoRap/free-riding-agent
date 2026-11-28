@@ -69,10 +69,12 @@ export const lobsterai = {
   callbackPath: "/auth/callback",
   // ── 客户端身份
   //
-  // UA 刻意照抄参考实现的 `LobsterAI/0.1.0` 而不跟真版本走：
-  // 那个值是实测可用的，同时改两处会让「服务端行为变了」无法归因是哪一处导致的。
-  // 版本号走 `X-LobsterAI-Client-Version` 头（用真值，动态拉取 + 兜底）。
-  userAgent: "LobsterAI/0.1.0",
+  // ★ 2026-11-29 纠正：此前沿用了 Go 参考实现里的 `LobsterAI/0.1.0`，
+  //   但实证显示该固定 UA 与时间戳 keyfrom 会触发服务端 40302 TEMP_RESTRICTED
+  //   （「勿通过第三方反向代理或插件转接」）。官方客户端及 opencode-lobster-auth
+  //   实测均使用 `LobsterAI/<动态版本号>`。默认回退为已知版本号，运行时由
+  //   `gateway/lobsterai.js` 按实时 clientVersion 动态拼出 `LobsterAI/<version>`。
+  userAgent: "LobsterAI/2026.11.20",
   /**
    * `X-LobsterAI-Client-Capabilities` 必须声明这两项，各自解决一个具体问题
    * （参考实现 2026-09-17 用真实凭据实测）：

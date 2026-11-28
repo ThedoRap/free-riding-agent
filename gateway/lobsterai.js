@@ -34,29 +34,50 @@ const TIMEOUT = 30_000;
  */
 let versionCache = { at: 0, value: "" };
 const VERSION_TTL_MS = 12 * 60 * 60 * 1000;
+const DEFAULT_KEYFROM = "official";
+
+/**
+ * 归一化渠道标记（firstKeyfrom / latestKeyfrom）：
+ * 官方客户端与 opencode-lobster-auth 均为 `"official"`；旧版误传 13 位毫秒时间戳
+ * 会被上游识别为第三方反代指纹，此处自动规整回 `"official"`。
+ */
+function normalizeKeyfrom(value) {
+  const s = String(value ?? "").trim();
+  if (!s || /^\d{10,}$/.test(s)) return DEFAULT_KEYFROM;
+  return s;
+}
+
+/** 构造与官方客户端一致的 `User-Agent: LobsterAI/<version>`。 */
+function resolveUserAgent(cfg, clientVersion = "") {
+  const v = String(clientVersion || "").trim();
+  if (v) return `LobsterAI/${v}`;
+  return cfg?.userAgent || `LobsterAI/${cfg?.fallbackClientVersion || "2026.11.20"}`;
+}
 
 /**
  * 匿名请求头（换 token / 续期用 —— 这两个端点**不带** Authorization）。
  */
-function anonymousHeaders(cfg) {
-  return {
+function anonymousHeaders(cfg, clientVersion = "") {
+  const headers = {
     Accept: "application/json",
     "Content-Type": "application/json",
-    "User-Agent": cfg.userAgent,
+    "User-Agent": resolveUserAgent(cfg, clientVersion),
   };
+  if (clientVersion) headers["X-LobsterAI-Client-Version"] = clientVersion;
+  return headers;
 }
 
 /**
  * 带鉴权的请求头（对话 / 模型 / 余额）。
  *
- * `X-LobsterAI-Client-Version` 用真值；`X-LobsterAI-Client-Capabilities`
- * 必须带（见文件头第③条）。
+ * `X-LobsterAI-Client-Version` 与 `User-Agent` 同步使用真实版本号；
+ * `X-LobsterAI-Client-Capabilities` 必须带（见文件头第③条）。
  */
 export function lobsteraiHeaders(cfg, token, clientVersion = "") {
   const headers = {
     Accept: "text/event-stream",
     "Content-Type": "application/json",
-    "User-Agent": cfg.userAgent,
+    "User-Agent": resolveUserAgent(cfg, clientVersion),
     "X-LobsterAI-Client-Capabilities": cfg.clientCapabilities,
     Authorization: `Bearer ${token}`,
   };
@@ -158,12 +179,12 @@ export async function lobsteraiClientVersion(fetchFn) {
 /**
  * 生成一次登录会话。
  *
- * `uuid` 与 `firstKeyfrom` 由**客户端**生成（服务端响应里没有），
- * 并且必须贯穿整个账号生命周期：exchange 时提交、之后每次续期原样回传。
- * 丢了就只能让用户重新登录 —— 这是本渠道最容易漏的一处。
+ * `uuid` 与 `firstKeyfrom` 需随凭据持久化并在续期时原样回传。
+ * ★ 2026-11-29 纠正：官方客户端与 opencode-lobster-auth 的 `firstKeyfrom` /
+ *   `latestKeyfrom` 均为渠道标识 `"official"`，而非毫秒时间戳。
  */
-export function createLobsteraiLoginSession(nowMs = Date.now()) {
-  return { uuid: randomUUID(), firstKeyfrom: String(nowMs) };
+export function createLobsteraiLoginSession() {
+  return { uuid: randomUUID(), firstKeyfrom: DEFAULT_KEYFROM };
 }
 
 /**
@@ -202,10 +223,11 @@ export function buildLobsteraiLoginUrl(port, state, cfg = CFG()) {
  */
 export async function exchangeLobsteraiAuthCode(code, session, clientVersion, fetchFn) {
   const cfg = CFG();
-  const latestKeyfrom = String(Date.now());
+  const firstKeyfrom = normalizeKeyfrom(session?.firstKeyfrom);
+  const latestKeyfrom = DEFAULT_KEYFROM;
   const body = {
     authCode: String(code || ""),
-    firstKeyfrom: session.firstKeyfrom,
+    firstKeyfrom,
     latestKeyfrom,
     uuid: session.uuid,
     version: clientVersion,
@@ -214,7 +236,7 @@ export async function exchangeLobsteraiAuthCode(code, session, clientVersion, fe
   try {
     res = await fetchFn(`${cfg.apiBase}${cfg.endpoints.exchange}`, {
       method: "POST",
-      headers: anonymousHeaders(cfg),
+      headers: anonymousHeaders(cfg, clientVersion),
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(cfg.requestTimeoutMs || TIMEOUT),
     });
@@ -276,43 +298,35 @@ export async function refreshLobsteraiToken(account, fetchFn) {
   const meta = account?.meta || {};
   const refreshToken = account?.refreshToken || meta.refreshToken || "";
   const uuid = str(meta, "uuid");
-  const firstKeyfrom = str(meta, "firstKeyfrom");
+  const rawFirstKeyfrom = str(meta, "firstKeyfrom");
   if (!isUsableRefreshToken(refreshToken)) {
     throw Object.assign(new Error("LobsterAI 无可用 refresh_token，需要重新登录"), { invalid: true });
   }
   // uuid / firstKeyfrom 缺失时无法续期 —— 这是结构性缺失，不是临时故障
-  if (!uuid || !firstKeyfrom) {
+  if (!uuid || !rawFirstKeyfrom) {
     throw Object.assign(
       new Error("LobsterAI 凭据缺少 uuid/firstKeyfrom，无法续期（需重新登录一次以补齐）"),
       { invalid: true },
     );
   }
-  // ★ 2026-11-22 二修（第二轮审查 P1-新B）：`latestKeyfrom` 用**凭据里存的原值**，
-  //   不是当前时刻。
-  //
-  //   第一版每次续期都 `String(Date.now())` 并写回 meta —— 与唯一在生产验证过的
-  //   实现（lobsterai2api 的 Go 版）**相反**：Go 的 `RefreshToken`
-  //   只改 token 与过期时间，`LatestKeyfrom` 永久停留在登录那一刻，续期时原样回发。
-  //   参考实现（lobsterai.ts:296-299、:437-442）明确记录了这个反直觉之处，
-  //   并警告「若服务端对该字段有校验，自作聪明地更新会让续期失败」——
-  //   而这个失败若落成 40100，就会把健康账号判成 credential_invalid。
-  //
-  //   语义上「刷新即活动、理应更新」更直觉，但**直觉不能替代实测**：
-  //   没有任何证据表明上游要求更新，却有一个生产验证过的实现说不要更新。
-  //   所以照 Go 做。若将来拿真实凭据实测确认可更新，再改并留记录。
-  const latestKeyfrom = str(meta, "latestKeyfrom") || firstKeyfrom;
+  // ★ 2026-11-29 修正（对标 opencode-lobster-auth）：
+  //   旧版误沿用 Go 实现里的 13 位毫秒时间戳，属于反代指纹；此处通过 normalizeKeyfrom
+  //   把旧时间戳统一规整为 `"official"`，非时间戳渠道标识（若有）仍原样回发。
+  const firstKeyfrom = normalizeKeyfrom(rawFirstKeyfrom);
+  const latestKeyfrom = normalizeKeyfrom(str(meta, "latestKeyfrom") || rawFirstKeyfrom);
+  const version = await lobsteraiClientVersion(fetchFn);
   const body = {
     refreshToken,
     firstKeyfrom,
     latestKeyfrom,
     uuid,
-    version: await lobsteraiClientVersion(fetchFn),
+    version,
   };
   let res;
   try {
     res = await fetchFn(`${cfg.apiBase}${cfg.endpoints.refresh}`, {
       method: "POST",
-      headers: anonymousHeaders(cfg),   // ★ 续期不带 Authorization
+      headers: anonymousHeaders(cfg, version),   // ★ 续期不带 Authorization，但 UA/版本头与官方一致
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(cfg.requestTimeoutMs || TIMEOUT),
     });
@@ -376,27 +390,40 @@ export function isTerminalRefreshFailure(httpStatus, businessCode) {
   if (httpStatus === 429) return false;
   const code = Number(businessCode);
   if (!Number.isFinite(code)) return false;
+  // 40302 为临时限制（TEMP_RESTRICTED），并非永久封号
+  if (code === 40302) return false;
   // 40100 / 40101 / 40102：会话或令牌失效
   if (code === 40100 || code === 40101 || code === 40102) return true;
-  // 403xx 段：无权限 / 被封
+  // 403xx 段：无权限 / 永久封禁
   if (code >= 40300 && code < 40400) return true;
   return false;
+}
+
+/** 解析上游时间串（无偏移量时按北京时间 UTC+08:00 处理，避免 UTC 服务器差 8 小时）。 */
+function parseLobsteraiTimestampMs(raw) {
+  let s = String(raw || "").trim();
+  if (!s) return NaN;
+  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(s)) s = s.replace(" ", "T");
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(s) && !/(?:Z|[+-]\d{2}:?\d{2})$/.test(s)) {
+    const withSeconds = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(s) ? `${s}:00` : s;
+    s = `${withSeconds}+08:00`;
+  }
+  return Date.parse(s);
 }
 
 /**
  * 拉模型清单。
  *
- * `GET /api/models/available`（Bearer）。响应是统一信封，`data` 里是模型数组。
- * 字段名按参考实现的实测：模型 id 在 `model` 或 `id`，展示名在 `name`/`displayName`。
- * 这里做**宽容读取**（多种字段名都认）——因为上游字段名没有公开文档，
- * 参考实现也是从实测归纳的，宽容读取比赌一个名字安全。
+ * `GET /api/models/available?firstKeyfrom=official&latestKeyfrom=official`（Bearer）。
+ * 过滤 `accessible === false` 的未开放条目。
  *
  * @returns {Promise<Array<{id:string,name:string}>>}
  */
 export async function lobsteraiModels(account, token, fetchFn) {
   const cfg = CFG();
   const version = await lobsteraiClientVersion(fetchFn);
-  const res = await fetchFn(`${cfg.apiBase}${cfg.endpoints.models}`, {
+  const query = new URLSearchParams({ firstKeyfrom: DEFAULT_KEYFROM, latestKeyfrom: DEFAULT_KEYFROM });
+  const res = await fetchFn(`${cfg.apiBase}${cfg.endpoints.models}?${query.toString()}`, {
     method: "GET",
     headers: { ...lobsteraiHeaders(cfg, token, version), Accept: "application/json" },
     signal: AbortSignal.timeout(cfg.requestTimeoutMs || TIMEOUT),
@@ -411,7 +438,7 @@ export async function lobsteraiModels(account, token, fetchFn) {
     : [];
   const out = [];
   for (const item of list) {
-    if (!item || typeof item !== "object") continue;
+    if (!item || typeof item !== "object" || item.accessible === false) continue;
     const id = str(item, "model") || str(item, "id") || str(item, "modelId");
     if (!id) continue;
     out.push({ id, name: str(item, "name") || str(item, "displayName") || id });
@@ -468,7 +495,7 @@ export async function lobsteraiBalance(account, token, fetchFn) {
     if (remaining === null) continue;
     const expiresAt = str(item, "expiresAt") || str(item, "expireAt");
     const group = str(item, "label") || str(item, "type") || str(item, "name") || "credit";
-    const expiresMs = expiresAt ? Date.parse(String(expiresAt).replace(" ", "T")) : NaN;
+    const expiresMs = expiresAt ? parseLobsteraiTimestampMs(expiresAt) : NaN;
     const active = !(Number.isFinite(expiresMs) && Date.now() >= expiresMs);
     parsed.push({ group, remaining, expiresAt, active });
     if (active) groupFace.set(group, Math.max(groupFace.get(group) ?? 0, remaining));
@@ -508,6 +535,27 @@ export async function lobsteraiBalance(account, token, fetchFn) {
   };
 }
 
+const KIMI_FIXED_SAMPLING_FIELDS = ["temperature", "top_p", "n", "presence_penalty", "frequency_penalty"];
+
+/** 对 Kimi 家族做与官方/opencode-lobster-auth 一致的请求体兼容修正。 */
+function applyLobsteraiModelCompat(body, modelId) {
+  const model = String(modelId || "");
+  if (/^kimi-/i.test(model)) {
+    for (const field of KIMI_FIXED_SAMPLING_FIELDS) delete body[field];
+  }
+  if (/^kimi-k3(?:$|[-.])/i.test(model) && Array.isArray(body.messages)) {
+    for (const msg of body.messages) {
+      if (msg?.role !== "assistant" || !Array.isArray(msg.tool_calls) || msg.tool_calls.length === 0) continue;
+      if (!("reasoning_content" in msg)) msg.reasoning_content = "";
+    }
+  }
+  if (/^kimi-k3$/i.test(model)) {
+    delete body.thinking;
+    delete body.reasoningEffort;
+    body.reasoning_effort = "max";
+  }
+}
+
 /**
  * 聊天（流式）。
  *
@@ -515,8 +563,7 @@ export async function lobsteraiBalance(account, token, fetchFn) {
  *   所以这里不做信封解析，直接把 Response 交回上游处理（与其它渠道的
  *   `callXxxChat` 返回形态一致）。
  *
- * 请求体透传客户端原始 body，仅替换 model 与强制 stream:true
- * （chat 端点只支持 SSE）。
+ * 请求体透传客户端原始 body，仅替换 model、强制 stream:true 并应用 Kimi 兼容修正。
  */
 export async function callLobsteraiChat({ token, bodyBuffer, modelId, account, fetchFn }) {
   const cfg = CFG();
@@ -528,6 +575,7 @@ export async function callLobsteraiChat({ token, bodyBuffer, modelId, account, f
   }
   body.model = modelId;
   body.stream = true;
+  applyLobsteraiModelCompat(body, modelId);
   const version = await lobsteraiClientVersion(fetchFn);
   return fetchFn(`${cfg.apiBase}${cfg.endpoints.chat}`, {
     method: "POST",
@@ -676,14 +724,18 @@ async function fetchLobsteraiActivityContextResult(token, slot, fetchFn, clientV
   const parsed = await readLobsteraiJson(res);
   if (!parsed.ok) return parsed;
   const data = parsed.data;
-  // 真实响应把 claimedToday 放在 data.state 下（同时兼容顶层回退）
+  // 真实响应把 claimedToday / rewardCredits 放在 data.state 下（同时兼容顶层回退）
   const state = (data.state && typeof data.state === "object") ? data.state : {};
-  const actions = Array.isArray(data.actions) ? data.actions.map((a) => String(a)) : [];
+  const actions = Array.isArray(data.actions) ? data.actions.map((a) => String(a).toLowerCase().trim()) : [];
+  const rewardCredits = Number(state.rewardCredits);
+  const configRevision = Number(data.configRevision);
   return {
     ok: true,
     context: {
       claimedToday: state.claimedToday === true || data.claimedToday === true,
       actions,
+      rewardCredits: Number.isFinite(rewardCredits) && rewardCredits > 0 ? rewardCredits : 0,
+      configRevision: Number.isFinite(configRevision) && configRevision >= 0 ? configRevision : slot.configRevision,
     },
   };
 }
@@ -742,7 +794,7 @@ export async function claimLobsteraiCheckin(token, fetchFn) {
       method: "POST",
       headers: { ...lobsteraiHeaders(cfg, token, version), Accept: "application/json" },
       body: JSON.stringify({
-        configRevision: slot.configRevision,
+        configRevision: context.configRevision ?? slot.configRevision,
         // 客户端幂等键（对齐 sigin.py:63 的 uuid4）：服务端据此去重。
         idempotencyKey: randomUUID(),
         payload: {},
@@ -753,11 +805,18 @@ export async function claimLobsteraiCheckin(token, fetchFn) {
     return { status: "failed", message: `签到请求失败：${err?.message || err}` };
   }
   const parsed = await readLobsteraiJson(res);
-  if (!parsed.ok) return { status: "failed", message: parsed.message };
+  if (!parsed.ok) {
+    // 51104：并发或重复签到时服务端返回「活动奖励已领取」，幂等按已签到处理
+    if (parsed.code === 51104) return { status: "already", message: parsed.message || "今天已签到" };
+    return { status: "failed", message: parsed.message };
+  }
 
-  // 积分字段三级回退（对齐 sigin.py:65-66）：不同活动/版本用不同字段名
+  // 积分字段四级回退：creditsGranted → rewardCredits → credits → context.rewardCredits
   const result = (parsed.data.result && typeof parsed.data.result === "object") ? parsed.data.result : {};
-  const credits = Number(result.creditsGranted ?? result.rewardCredits ?? result.credits ?? parsed.data.creditsGranted);
+  const rawCredits = Number(
+    result.creditsGranted ?? result.rewardCredits ?? result.credits ?? parsed.data.creditsGranted,
+  );
+  const credits = Number.isFinite(rawCredits) && rawCredits > 0 ? rawCredits : context.rewardCredits;
   return {
     status: "claimed",
     ...(Number.isFinite(credits) && credits > 0 ? { credits } : {}),

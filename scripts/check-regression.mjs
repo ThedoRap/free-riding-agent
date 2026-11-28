@@ -1294,17 +1294,17 @@ async function checkPureFunctions() {
         out.push(["带 source=electron", url.includes("source=electron")]);
         out.push(["带 state", url.includes("state=STATE_TEST")]);
 
-        // ③ 客户端能力头必须声明两项（缺 kimi-k3-agentic-v1 → 少一个模型；
-        //    缺 thinking-level-control-v1 → reasoning_effort:"off" 500）
-        const headers = m.lobsteraiHeaders({ userAgent: "UA", clientCapabilities: "c1,c2" }, "TOKEN", "2026.11.20");
+        // ③ 客户端能力头与版本化 UA（必须用 LobsterAI/<version>，LobsterAI/0.1.0 会触发 40302）
+        const headers = m.lobsteraiHeaders({ userAgent: "LobsterAI/2026.11.20", clientCapabilities: "c1,c2" }, "TOKEN", "2026.11.20");
         out.push(["带 Bearer", headers.Authorization === "Bearer TOKEN"]);
         out.push(["带客户端能力头", headers["X-LobsterAI-Client-Capabilities"] === "c1,c2"]);
         out.push(["带客户端版本头", headers["X-LobsterAI-Client-Version"] === "2026.11.20"]);
+        out.push(["UA 为真实版本号且不再是 LobsterAI/0.1.0", headers["User-Agent"] === "LobsterAI/2026.11.20"]);
 
-        // ④ 登录会话的 uuid 必须是 UUID 形态（服务端会校验；随便一个串过不了）
+        // ④ 登录会话的 uuid 必须是 UUID 形态，firstKeyfrom 必须为 official
         const session = m.createLobsteraiLoginSession(1700000000000);
         out.push(["会话 uuid 是 UUID 形态", /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(session.uuid)]);
-        out.push(["会话 firstKeyfrom 是毫秒时间戳串", session.firstKeyfrom === "1700000000000"]);
+        out.push(["会话 firstKeyfrom 是 official（非时间戳）", session.firstKeyfrom === "official"]);
 
         // ⑤ 续期必须拒绝「缺 uuid/firstKeyfrom」的凭据 —— 否则会拿着注定失败的
         //    请求去打上游，再被判成「账号失效」（用户被迫重新登录）
@@ -1318,7 +1318,7 @@ async function checkPureFunctions() {
         }
         out.push(["缺 uuid/firstKeyfrom 时拒绝续期并标 invalid", rejected]);
 
-        // ⑥ 渠道常量必须与实测一致（端点、能力串、回调路径）
+        // ⑥ 渠道常量必须与实测一致（端点、能力串、回调路径、非 0.1.0 UA）
         const providersMod = await import(`file://${join(ROOT, "accounts/providers.js").replace(/\\/g, "/")}`);
         const cfg = providersMod.getProvider("lobsterai");
         out.push(["渠道已注册", Boolean(cfg)]);
@@ -1326,13 +1326,13 @@ async function checkPureFunctions() {
         out.push(["chat 端点正确", cfg?.chat?.baseUrl === "https://lobsterai-server.youdao.com/api/proxy/v1/chat/completions"]);
         out.push(["能力串含两项", cfg?.clientCapabilities === "kimi-k3-agentic-v1,thinking-level-control-v1"]);
         out.push(["回调路径正确", cfg?.callbackPath === "/auth/callback"]);
+        out.push(["渠道默认 UA 非反代指纹 0.1.0", cfg?.userAgent !== "LobsterAI/0.1.0"]);
 
-        // ⑥b 续期终态判定必须「宁可重试，不要误杀」（审查 P1-2）。
-        //     第一版把任何信封失败都判 invalid → 上游一次 502 就批量杀号。
-        //     实测判据：5xx/429 不判死；40100/40101/40102/403xx 判死；其它不判死。
+        // ⑥b 续期终态判定必须「宁可重试，不要误杀」（审查 P1-2 + 40302 临时限制）。
         out.push(["5xx 不判死（上游故障可重试）", m.isTerminalRefreshFailure(502, -1) === false]);
         out.push(["504 不判死", m.isTerminalRefreshFailure(504, -1) === false]);
         out.push(["429 不判死（限流可重试）", m.isTerminalRefreshFailure(429, 0) === false]);
+        out.push(["40302 TEMP_RESTRICTED 临时限流不判死", m.isTerminalRefreshFailure(403, 40302) === false]);
         out.push(["40100 判死（会话已过期）", m.isTerminalRefreshFailure(200, 40100) === true]);
         out.push(["40102 判死（令牌无效）", m.isTerminalRefreshFailure(200, 40102) === true]);
         out.push(["403xx 判死（无权限/被封）", m.isTerminalRefreshFailure(200, 40300) === true]);
@@ -1366,10 +1366,17 @@ async function checkPureFunctions() {
         out.push(["余额面值按同组最大值推断（(100×2)+50=250）", bal.total === 250]);
         out.push(["余额读到嵌套 user.uid", bal.uid === "u-1"]);
 
-        // ⑥c3 续期必须用 meta 里存的 latestKeyfrom，不得用当前时刻
-        //      （第二轮审查 P1-新B：Go 实现永不更新该字段）
+        // ⑥c3 续期对旧版 13 位时间戳 firstKeyfrom/latestKeyfrom 自动归一化为 official，
+        //      同时保留非时间戳渠道标识并携带真实版本 UA
         let seenBody = null;
+        let seenRefreshUa = "";
+        let seenCustomBody = null;
         const captureFetch = async (url, init) => {
+          const u = String(url);
+          if (u.includes("api-overmind")) {
+            return { ok: true, status: 200, json: async () => ({ code: 0, data: { value: { version: "2026.11.20" } } }) };
+          }
+          seenRefreshUa = init?.headers?.["User-Agent"] || init?.headers?.["user-agent"] || "";
           seenBody = JSON.parse(init.body);
           return { ok: true, status: 200, json: async () => ({ code: 40100, message: "x", data: null }) };
         };
@@ -1379,7 +1386,19 @@ async function checkPureFunctions() {
             captureFetch,
           );
         } catch { /* 上游拒绝无所谓，只看请求体 */ }
-        out.push(["续期回发 meta 里的 latestKeyfrom（非当前时刻）", seenBody?.latestKeyfrom === "1700000000123"]);
+        out.push(["续期将旧时间戳 firstKeyfrom 归一化为 official", seenBody?.firstKeyfrom === "official"]);
+        out.push(["续期将旧时间戳 latestKeyfrom 归一化为 official", seenBody?.latestKeyfrom === "official"]);
+        out.push(["续期 UA 带真实版本号而非 0.1.0", seenRefreshUa.startsWith("LobsterAI/") && seenRefreshUa !== "LobsterAI/0.1.0"]);
+        try {
+          await m.refreshLobsteraiToken(
+            { refreshToken: "r".repeat(40), meta: { uuid: "u-1", firstKeyfrom: "official", latestKeyfrom: "partner-x" } },
+            async (url, init) => {
+              if (!String(url).includes("api-overmind")) seenCustomBody = JSON.parse(init.body);
+              return { ok: true, status: 200, json: async () => ({ code: 40100, message: "x", data: null }) };
+            },
+          );
+        } catch { /* 上游拒绝无所谓，只看请求体 */ }
+        out.push(["续期保留非时间戳渠道标识", seenCustomBody?.latestKeyfrom === "partner-x"]);
 
         // ⑥c4 quota-service 的 lobsterai 分支必须把 balance 映射到 credits
         //      （第二轮审查 MN1 变异：把 `credits: b.balance` 改成 `credits: b.total`
@@ -1593,6 +1612,81 @@ async function checkPureFunctions() {
           ctxBody: { code: 0, data: { state: { claimedToday: true }, actions: ["check_in"] } },
         }));
         out.push(["嵌套 data.state.claimedToday=true 判为 already", alreadyOut.status === "already"]);
+
+        const dup51104Out = await m.claimLobsteraiCheckin("tok", makeCheckinFetch({
+          slotBody: { code: 0, data: { slotState: "available", activity: { activityCode: "act-1", configRevision: 2 } } },
+          ctxBody: { code: 0, data: { state: { claimedToday: false }, actions: ["check_in"] } },
+          checkinBody: { code: 51104, message: "活动奖励已领取", data: null },
+        }));
+        out.push(["check_in 返回 51104 幂等判为 already", dup51104Out.status === "already"]);
+
+        let modelsUrl = "";
+        const modelsList = await m.lobsteraiModels({}, "tok", async (u) => {
+          const s = String(u);
+          if (s.includes("api-overmind")) return mkRes(200, { code: 0, data: { value: { version: "2026.11.20" } } });
+          modelsUrl = s;
+          return mkRes(200, {
+            code: 0,
+            data: {
+              models: [
+                { modelId: "deepseek-v4-pro", name: "DeepSeek V4 Pro", accessible: true },
+                { modelId: "locked-model", name: "Locked", accessible: false },
+              ],
+            },
+          });
+        });
+        out.push(["模型列表带 firstKeyfrom=official&latestKeyfrom=official",
+          /firstKeyfrom=official/.test(modelsUrl) && /latestKeyfrom=official/.test(modelsUrl)]);
+        out.push(["模型列表过滤 accessible=false",
+          modelsList.length === 1 && modelsList[0].id === "deepseek-v4-pro"]);
+
+        let chatUa = "";
+        let chatBody1 = null;
+        await m.callLobsteraiChat({
+          token: "tok",
+          modelId: "kimi-k2.8-preview",
+          bodyBuffer: Buffer.from(JSON.stringify({ messages: [{ role: "user", content: "hi" }], temperature: 0.7, top_p: 0.5 })),
+          account: {},
+          fetchFn: async (u, init) => {
+            if (String(u).includes("api-overmind")) return mkRes(200, { code: 0, data: { value: { version: "2026.11.20" } } });
+            chatUa = init.headers["User-Agent"] || init.headers["user-agent"] || "";
+            chatBody1 = JSON.parse(init.body);
+            return mkRes(200, {});
+          },
+        });
+        out.push(["Kimi 家族聊天剥离 temperature/top_p", chatBody1 && !("temperature" in chatBody1) && !("top_p" in chatBody1)]);
+        out.push(["聊天 UA 带版本号而非 LobsterAI/0.1.0", chatUa.startsWith("LobsterAI/") && chatUa !== "LobsterAI/0.1.0"]);
+
+        let chatBody2 = null;
+        await m.callLobsteraiChat({
+          token: "tok",
+          modelId: "kimi-k3.1-pro",
+          bodyBuffer: Buffer.from(JSON.stringify({
+            messages: [{ role: "assistant", tool_calls: [{ id: "1", type: "function", function: { name: "x", arguments: "{}" } }] }],
+          })),
+          account: {},
+          fetchFn: async (u, init) => {
+            if (String(u).includes("api-overmind")) return mkRes(200, { code: 0, data: { value: { version: "2026.11.20" } } });
+            chatBody2 = JSON.parse(init.body);
+            return mkRes(200, {});
+          },
+        });
+        out.push(["kimi-k3.1-pro 工具历史缺 reasoning_content 时补空串", chatBody2?.messages?.[0]?.reasoning_content === ""]);
+
+        let chatBody3 = null;
+        await m.callLobsteraiChat({
+          token: "tok",
+          modelId: "kimi-k3",
+          bodyBuffer: Buffer.from(JSON.stringify({ messages: [{ role: "user", content: "hi" }], thinking: { type: "enabled" }, reasoning_effort: "low" })),
+          account: {},
+          fetchFn: async (u, init) => {
+            if (String(u).includes("api-overmind")) return mkRes(200, { code: 0, data: { value: { version: "2026.11.20" } } });
+            chatBody3 = JSON.parse(init.body);
+            return mkRes(200, {});
+          },
+        });
+        out.push(["kimi-k3 强制 reasoning_effort=max 且删 thinking",
+          chatBody3?.reasoning_effort === "max" && !("thinking" in chatBody3)]);
 
         // ⑥d 中继白名单必须包含三个 youdao 域名（审查 P1-5：漏加时绑中继的部署
         //     聊天全 400 invalid target、续期永远失败）
@@ -2031,7 +2125,7 @@ if (LIST_MODE) {
   console.log("  pure:credit-stats 纯函数 credit-stats（12 条，积分/token 分组 + 多账号差分）");
   console.log("  pure:credit-gate 纯函数 credit-gate（6 条，非积分单位不得进统计）");
   console.log("  pure:refresh-buttons 纯函数 refresh-buttons（9 条，刷新按钮状态机）");
-  console.log("  pure:lobsterai 纯函数 lobsterai（90 条：信封 message 字段/URL 编码/能力头/续期三字段与终态判定/余额逐笔/签到嵌套与报错透传/白名单/名单注册）");
+  console.log("  pure:lobsterai 纯函数 lobsterai（103 条：信封 message 字段/URL 编码/能力头与版本化 UA/keyfrom 归一化/40302 容错/余额逐笔/模型参数兼容/签到嵌套与 51104/白名单/名单注册）");
   console.log("  pure:keyless   纯函数 keyless（35 条，免密钥渠道登记 / 空凭据不发 Authorization / 免费目录过滤）");
   console.log("  pure:logos     纯函数 logos（8 条，品牌色/几何兜底/彩色 SVG 分支）");
   console.log("  pure:purge     纯函数 purge（26 条，两档分层 + 9 类反拒绝辨析 / boost 段数与内容幂等 / 去重含抗漂移 / 数组不膨胀 / 注入层不被自削）");
