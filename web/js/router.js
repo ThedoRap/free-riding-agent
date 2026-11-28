@@ -101,7 +101,10 @@ const STYLE_OLD = "/assets/styles.css?v=20261109-ds1";
 // ★ 本次（-20261128-4，Capy 登录中继修复）：
 //     · capy-login.js 提交完成登录请求时携带 currentLoginRelayId()
 //     · 与 index.html 的 main.js?v=20261128-4 同戳。
-const STYLE_NEW = "/assets/app.css?v=20261128-4";
+// ★ 本次（-20261128-5，Capy 官方 favicon 替换）：
+//     · web/assets/providers/capy.svg 替换为 https://capy.ai/favicon.svg 并登记进 COLOR_SVG
+//     · 与 index.html 的 main.js?v=20261128-5 同戳。
+const STYLE_NEW = "/assets/app.css?v=20261128-5";
 
 const ROUTES = {
   overview: {

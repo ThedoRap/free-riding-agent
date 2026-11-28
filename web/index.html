@@ -12,7 +12,7 @@
   <script>
     try { document.documentElement.dataset.theme = localStorage.getItem("fwg-theme") || "light"; } catch {}
   </script>
-  <link rel="stylesheet" href="/assets/app.css?v=20261128-4" data-route-css="1">
+  <link rel="stylesheet" href="/assets/app.css?v=20261128-5" data-route-css="1">
 </head>
 <body>
   <div class="app">
@@ -163,8 +163,8 @@
        「后端改了、前端行为不变」，我为此误判了好几轮。
        static.js 只改写**相对 import**，改不到这里的绝对路径，
        所以入口这一处必须自己带随版本变化的戳。 -->
-  <!-- ★ 20261128-4：Capy 登录携带当前中继（capy-login.js）与 SOCKS5 Host 头修复。
-       与 router.js 的 app.css?v=20261128-4 同戳。 -->
-  <script type="module" src="/js/main.js?v=20261128-4"></script>
+  <!-- ★ 20261128-5：Capy logo 替换为官方 https://capy.ai/favicon.svg（走 <img> 原色渲染）。
+       与 router.js 的 app.css?v=20261128-5 同戳。 -->
+  <script type="module" src="/js/main.js?v=20261128-5"></script>
 </body>
 </html>

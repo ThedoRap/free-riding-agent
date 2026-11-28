@@ -52,10 +52,9 @@ const IMAGE = {
   kilo: "kilo.svg",
   // ★ 2026-11-22：LobsterAI（有道）官方图标（102×102 PNG，彩色）。
   "lobsterai": "lobsterai.png",
-  // ★ 2026-11-24：Capy 官方 favicon（capy.ai/_marketing/favicon/favicon.svg）。
-  //   原文件内嵌 <style> + 明暗两套 <svg>（prefers-color-scheme 切换）；mask 不认
-  //   媒体查询、两套会叠影，所以只保留 light 那一套并统一成单色剪影。
-  //   单色 → 走默认 mask 上色，**不**登记进 COLOR_SVG。
+  // ★ 2026-11-28：Capy 官方 favicon（https://capy.ai/favicon.svg）。
+  //   使用原版双色 SVG（黑描边 + 白色面部，内含 light/dark 媒体查询），
+  //   登记进 COLOR_SVG 走 <img> 原色渲染，避免被单色 mask 压成纯橙色剪影。
   capy: "capy.svg",
   kuku: "kuku.png",
   monkeycode: "monkeycode.png",
@@ -106,7 +105,7 @@ const IMAGE = {
  *   扫描 SVG 源码找硬编码 fill 颜色，规则脆弱（渐变、CSS 变量、内联 style 都漏）。
  *   显式登记更可靠：新增彩色 SVG 时手动加进来，一行的事。
  */
-const COLOR_SVG = new Set(["kilo"]);
+const COLOR_SVG = new Set(["kilo", "capy"]);
 
 const BRAND = {
   codebuddy: "#4f8cff",
