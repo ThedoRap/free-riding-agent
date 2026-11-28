@@ -98,7 +98,11 @@ const STYLE_OLD = "/assets/styles.css?v=20261109-ds1";
 //     · 1520px+ 五张定宽表按比例自适应铺满，消灭宽屏右侧空白；账号 7 格数据带单行合并
 //     · 调用记录 4 档预算自适应 + 点击/键盘回车查看详情弹窗；弹窗防误关/叠层 inert/移动端 Bottom Sheet
 //     · 与 index.html 的 main.js?v=20261128-2 同戳。
-const STYLE_NEW = "/assets/app.css?v=20261128-2";
+// ★ 本次（-20261128-3，UI 深度优化）：
+//     · index.html 首屏直载 app.css 消除 FOUC、侧栏导航分组、Ctrl+K 快速跳转、
+//       复制微交互反馈、任务日志详情弹窗、系统日志关键词过滤与深浅色对比度收口
+//     · 与 index.html 的 main.js?v=20261128-3 同戳。
+const STYLE_NEW = "/assets/app.css?v=20261128-3";
 
 const ROUTES = {
   overview: {

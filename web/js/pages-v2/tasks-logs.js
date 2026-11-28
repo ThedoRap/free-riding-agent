@@ -23,9 +23,10 @@
  */
 
 import { apiGet, errorMessage } from "../core/api.js";
-import { esc } from "../dom.js";
+import { esc, copyText, flashCopied } from "../dom.js";
 import { toast } from "../toast.js";
 import { icon } from "../icons.js";
+import { openModal } from "../components/modal.js";
 import { statusGroup, taskLabel, triggerLabel, matches } from "../console-utils.js";
 // ★ UI-3b H1：账号列走全站唯一脱敏实现；数字列用正文字体 + tabular-nums（基座 .num）。
 import { maskIdentifier } from "../ui.js";
@@ -51,6 +52,7 @@ const state = {
 let container = null;
 let bindAbort = null;
 let autoTimer = null;
+let renderedRows = [];
 
 // ════════════════════════════════════════════════════════════
 // 行渲染（旧 logRow L89-104）
@@ -76,9 +78,9 @@ function statusTag(status) {
   return `<span class="badge is-quiet">${text}</span>`;
 }
 
-function logRow(row, schedule) {
+function logRow(row, schedule, idx) {
   const g = statusGroup(row.status);
-  return `<tr data-log-row="${esc(String(row.id ?? row.ts ?? ""))}" class="is-${esc(g)}">
+  return `<tr data-log-row="${esc(String(row.id ?? row.ts ?? ""))}" data-tlog-idx="${idx}" tabindex="0" class="is-${esc(g)}" title="点击查看任务执行详情">
     <td class="tiny nowrap tlog-time num">${esc(String(row.ts || "").slice(0, 19).replace("T", " "))}</td>
     <td><span class="tag tlog-trigger">${esc(triggerLabel(row.trigger))}</span></td>
     <td class="tlog-task-cell">
@@ -91,6 +93,52 @@ function logRow(row, schedule) {
     <td class="col-num num">${row.latencyMs != null ? `${esc(String(row.latencyMs))}ms` : "—"}</td>
     <td class="tlog-msg-cell" title="${esc(row.message || row.error || "")}"><div class="tlog-msg">${esc(row.message || row.error || "")}</div></td>
   </tr>`;
+}
+
+function openTaskLogDetailModal(row) {
+  if (!row) return;
+  const label = taskLabel(row.task, state.schedule);
+  const msg = String(row.message || row.error || "");
+  const timeText = String(row.ts || "").slice(0, 19).replace("T", " ") || "—";
+  const accountMasked = maskIdentifier(row.accountLabel || row.accountId || "", { empty: "—" });
+  const detailItems = [
+    ["执行时间", timeText, true],
+    ["触发方式", triggerLabel(row.trigger), false],
+    ["任务标识", row.task || "—", true],
+    ["渠道", row.provider || "—", true],
+    ["账号", row.accountId ? `${accountMasked} (${row.accountId})` : accountMasked, true],
+    ["积分变化", row.points != null ? String(row.points) : "—", true],
+    ["耗时", row.latencyMs != null ? `${row.latencyMs}ms` : "—", true],
+    ["原始状态", String(row.status || "—"), true],
+  ];
+  const modal = openModal(
+    `<div class="logs-detail-head">
+      <div class="logs-detail-model">${esc(label)}</div>
+      ${statusTag(row.status)}
+    </div>
+    <div class="logs-detail-grid">
+      ${detailItems.map(([k, v, isMono]) => `<div class="logs-detail-item"><div class="logs-detail-k">${esc(k)}</div><div class="logs-detail-v${isMono ? " mono num" : ""}">${esc(v)}</div></div>`).join("")}
+    </div>
+    ${msg ? `<div class="logs-detail-err" style="margin-top:var(--space-4)">
+      <div class="logs-detail-err__head">
+        <span>返回信息</span>
+        <button type="button" class="btn btn--sm btn--ghost" data-copy-tlog-msg>${icon("copy", 13)} 复制</button>
+      </div>
+      <pre class="logs-detail-err__pre">${esc(msg)}</pre>
+    </div>` : ""}`,
+    {
+      title: "任务执行详情",
+      subtitle: `${label} · ${timeText}`,
+      size: "md",
+    }
+  );
+  modal.overlay.querySelector("[data-copy-tlog-msg]")?.addEventListener("click", async (event) => {
+    const btn = event.currentTarget;
+    if (await copyText(msg)) {
+      flashCopied(btn);
+      toast.success("已复制任务日志信息");
+    }
+  });
 }
 
 // ════════════════════════════════════════════════════════════
@@ -130,6 +178,7 @@ function view() {
   const pages = totalPages(allLogs.length);
   const page = Math.min(Math.max(1, state.page), pages);
   const pageLogs = allLogs.slice((page - 1) * state.pageSize, page * state.pageSize);
+  renderedRows = pageLogs;
 
   const providers = [...new Set(state.logs.map((r) => r.provider).filter(Boolean))].sort();
   const tasks = [...new Set(state.logs.map((r) => r.task).filter(Boolean))].sort();
@@ -223,12 +272,12 @@ function view() {
                 <th>时间</th><th>触发</th><th>任务 / 渠道</th><th>账号</th><th>状态</th>
                 <th class="col-num">积分</th><th class="col-num">耗时</th><th>信息</th>
               </tr></thead>
-              <tbody>${pageLogs.map((row) => logRow(row, state.schedule)).join("")}</tbody>
+              <tbody>${pageLogs.map((row, idx) => logRow(row, state.schedule, idx)).join("")}</tbody>
             </table>
           </div>
         </div>`}
     ${allLogs.length > state.pageSize ? `<div class="card__foot">
-      <div class="row" style="gap:var(--space-2);align-items:center;flex-wrap:wrap">
+      <div class="row tlog-foot-row" style="gap:var(--space-2);align-items:center;flex-wrap:wrap">
         <button class="btn btn--sm btn--ghost" type="button" data-console-page="prev" ${page <= 1 ? "disabled" : ""} aria-label="上一页">上一页</button>
         <span class="tiny muted tlog-pager">第 <span class="num">${page}</span> / ${pages} 页 · 共 <span class="num">${allLogs.length}</span> 条</span>
         <button class="btn btn--sm btn--ghost" type="button" data-console-page="next" ${page >= pages ? "disabled" : ""} aria-label="下一页">下一页</button>
@@ -301,6 +350,22 @@ export async function render(target) {
       paint();
       return;
     }
+    const rowEl = e.target.closest("tr[data-tlog-idx]");
+    if (rowEl && !e.target.closest("button, a, input, select") && !window.getSelection?.()?.toString()) {
+      const row = renderedRows[Number(rowEl.dataset.tlogIdx)];
+      if (row) openTaskLogDetailModal(row);
+    }
+  }, sig);
+
+  target.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" && e.key !== " ") return;
+    const rowEl = e.target.closest("tr[data-tlog-idx]");
+    if (!rowEl || e.target !== rowEl) return;
+    const row = renderedRows[Number(rowEl.dataset.tlogIdx)];
+    if (row) {
+      e.preventDefault();
+      openTaskLogDetailModal(row);
+    }
   }, sig);
 
   target.addEventListener("change", (e) => {
@@ -325,6 +390,7 @@ export function destroy() {
   if (autoTimer) clearInterval(autoTimer);
   autoTimer = null;
   if (bindAbort) { bindAbort.abort(); bindAbort = null; }
+  renderedRows = [];
   container = null;
 }
 

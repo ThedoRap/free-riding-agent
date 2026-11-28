@@ -28,7 +28,7 @@
  */
 
 import { apiGet, apiPut, errorMessage } from "../core/api.js";
-import { esc, copyText } from "../dom.js";
+import { esc, copyText, flashCopied } from "../dom.js";
 import { toast } from "../toast.js";
 import { gatewayBaseUrl, gatewayOpenAIBaseUrl } from "../endpoint-url.js";
 import { urlBreakHtml } from "../ui.js";
@@ -455,7 +455,10 @@ export async function render(target) {
     const copyEl = e.target.closest("[data-copy-text]");
     if (copyEl) {
       const label = copyEl.dataset.copyLabel || "地址";
-      if (await copyText(copyEl.dataset.copyText)) toast.success(`已复制${label}`);
+      if (await copyText(copyEl.dataset.copyText)) {
+        flashCopied(copyEl);
+        toast.success(`已复制${label}`);
+      }
     }
   }, sig);
 

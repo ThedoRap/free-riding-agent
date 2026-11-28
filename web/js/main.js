@@ -64,7 +64,10 @@ function setSidebar(state, meta) {
   if (stateEl) stateEl.textContent = state === "ok" ? "服务运行中" : state === "warn" ? "连接不稳定" : "连接中断";
   if (metaEl) metaEl.textContent = meta;
   if (global) {
-    global.innerHTML = `<span class="status-dot ${state === "ok" ? "" : "bad"}"></span><span>${state === "ok" ? "运行中" : "异常"}</span>`;
+    global.classList.toggle("is-ok", state === "ok");
+    global.classList.toggle("is-warn", state === "warn");
+    global.classList.toggle("is-bad", state === "bad");
+    global.innerHTML = `<span class="status-dot ${state === "ok" ? "" : state === "warn" ? "warn" : "bad"}"></span><span>${state === "ok" ? "运行中" : state === "warn" ? "待鉴权" : "异常"}</span>`;
   }
 }
 
@@ -220,6 +223,131 @@ function showBootError(err) {
   });
 }
 
+const CMD_ITEMS = [
+  { id: "route:overview", group: "工作台", title: "总览", meta: "#/overview · 运行状态与接入端点", keywords: "overview 总览 首页 status endpoint" },
+  { id: "route:accounts", group: "工作台", title: "账号", meta: "#/accounts · 各渠道账号与登录授权", keywords: "accounts 账号 渠道 登录" },
+  { id: "route:relays", group: "工作台", title: "中继", meta: "#/relays · VPS / Cloudflare / Vercel / SOCKS / Clash", keywords: "relays 中继 代理 clash" },
+  { id: "route:models", group: "工作台", title: "模型", meta: "#/models · 模型目录与计费倍率", keywords: "models 模型 目录" },
+  { id: "route:groups", group: "工作台", title: "分组管理", meta: "#/groups · 跨渠道聚合与权重路由", keywords: "groups 分组 路由" },
+  { id: "route:logs", group: "观测与任务", title: "调用记录", meta: "#/logs · 请求明细、统计与耗时", keywords: "logs 调用记录 请求 统计" },
+  { id: "route:quotas", group: "观测与任务", title: "额度管理", meta: "#/quotas · 账号余额、套餐与用量窗口", keywords: "quotas 额度 余额 积分" },
+  { id: "route:tasks-schedule", group: "观测与任务", title: "任务计划", meta: "#/tasks-schedule · 定时执行策略", keywords: "tasks-schedule 任务计划 定时" },
+  { id: "route:tasks-logs", group: "观测与任务", title: "任务日志", meta: "#/tasks-logs · 定时与手动任务执行记录", keywords: "tasks-logs 任务日志 签到" },
+  { id: "route:system-logs", group: "观测与任务", title: "系统日志", meta: "#/system-logs · 实时控制台日志流", keywords: "system-logs 系统日志 终端" },
+  { id: "route:apikeys", group: "安全与配置", title: "Key 管理", meta: "#/apikeys · /v1/* 访问密钥与权限", keywords: "apikeys key 密钥 鉴权" },
+  { id: "route:lab", group: "安全与配置", title: "实验室", meta: "#/lab · 实验性策略与白名单", keywords: "lab 实验室 token" },
+  { id: "route:settings", group: "安全与配置", title: "设置", meta: "#/settings · 路由策略与面板登录", keywords: "settings 设置 密码 端点" },
+  { id: "act:toggle-theme", group: "快捷操作", title: "切换浅色 / 深色主题", meta: "即时切换界面配色主题", keywords: "theme dark light 主题 深色 浅色" },
+  { id: "act:refresh", group: "快捷操作", title: "刷新当前页面", meta: "重新拉取当前视图数据", keywords: "refresh reload 刷新" },
+];
+
+let cmdModal = null;
+
+function openCommandPalette() {
+  if (cmdModal) {
+    cmdModal.close();
+    return;
+  }
+  const modal = openModal(
+    `<div class="cmd-palette">
+      <div class="cmd-search-wrap">
+        ${icon("search", 15)}
+        <input class="input cmd-search" type="search" placeholder="搜索页面或操作…" autocomplete="off" data-autofocus aria-label="搜索页面或操作">
+      </div>
+      <div class="cmd-list" role="listbox" aria-label="快捷结果"></div>
+    </div>`,
+    {
+      title: "快速跳转与操作",
+      subtitle: "输入页面名称、关键词或操作，↑↓ 选择，回车直达",
+      size: "sm",
+      onClose: () => {
+        if (cmdModal === modal) cmdModal = null;
+      },
+    }
+  );
+  cmdModal = modal;
+
+  const input = modal.overlay.querySelector(".cmd-search");
+  const listEl = modal.overlay.querySelector(".cmd-list");
+  let activeIdx = 0;
+  let visible = CMD_ITEMS.slice();
+
+  const runItem = (item) => {
+    if (!item) return;
+    modal.close();
+    if (item.id.startsWith("route:")) {
+      const route = item.id.slice(6);
+      window.location.hash = `#/${route}`;
+    } else if (item.id === "act:toggle-theme") {
+      document.getElementById("theme-toggle")?.click();
+    } else if (item.id === "act:refresh") {
+      document.getElementById("global-refresh")?.click();
+    }
+  };
+
+  const renderList = () => {
+    const q = String(input?.value || "").trim().toLowerCase();
+    visible = q
+      ? CMD_ITEMS.filter((it) => `${it.title} ${it.group} ${it.meta} ${it.keywords}`.toLowerCase().includes(q))
+      : CMD_ITEMS.slice();
+    if (visible.length === 0) {
+      activeIdx = 0;
+      listEl.innerHTML = `<div class="cmd-empty">没有匹配的页面或操作</div>`;
+      return;
+    }
+    if (activeIdx >= visible.length) activeIdx = 0;
+    if (activeIdx < 0) activeIdx = visible.length - 1;
+    let lastGroup = "";
+    const parts = [];
+    visible.forEach((item, idx) => {
+      if (item.group !== lastGroup) {
+        lastGroup = item.group;
+        parts.push(`<div class="cmd-group">${esc(lastGroup)}</div>`);
+      }
+      const isAct = idx === activeIdx;
+      parts.push(`<button type="button" class="cmd-item${isAct ? " is-active" : ""}" role="option" aria-selected="${isAct ? "true" : "false"}" data-cmd-idx="${idx}">
+        <span class="cmd-item__title">${esc(item.title)}</span>
+        <span class="cmd-item__meta">${esc(item.meta)}</span>
+      </button>`);
+    });
+    listEl.innerHTML = parts.join("");
+    listEl.querySelector(".cmd-item.is-active")?.scrollIntoView({ block: "nearest" });
+  };
+
+  input?.addEventListener("input", () => {
+    activeIdx = 0;
+    renderList();
+  });
+  input?.addEventListener("keydown", (event) => {
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      if (visible.length) {
+        activeIdx = (activeIdx + 1) % visible.length;
+        renderList();
+      }
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      if (visible.length) {
+        activeIdx = (activeIdx - 1 + visible.length) % visible.length;
+        renderList();
+      }
+    } else if (event.key === "Enter") {
+      if (visible.length) {
+        event.preventDefault();
+        runItem(visible[activeIdx]);
+      }
+    }
+  });
+  listEl?.addEventListener("click", (event) => {
+    const btn = event.target.closest("[data-cmd-idx]");
+    if (!btn) return;
+    runItem(visible[Number(btn.dataset.cmdIdx)]);
+  });
+
+  renderList();
+  input?.focus();
+}
+
 document.addEventListener("DOMContentLoaded", () => {
   const themeToggle = document.getElementById("theme-toggle");
   const moonIcon = `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/></svg>`;
@@ -252,6 +380,38 @@ document.addEventListener("DOMContentLoaded", () => {
       }, 700);
     });
   }
+
+  const cmdBtn = document.getElementById("cmd-palette-btn");
+  const cmdKbd = document.getElementById("cmd-palette-kbd");
+  if (cmdKbd && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || "")) {
+    cmdKbd.textContent = "⌘K";
+  }
+  cmdBtn?.addEventListener("click", () => {
+    if (isNavOpen()) setNavOpen(false);
+    openCommandPalette();
+  });
+  // ★ 与 app.css 统一加载门，防止任何其它 modal 打开时误唤出 cmd-palette，也关闭移动端导航
+  document.addEventListener("keydown", (event) => {
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
+      if (document.querySelector(".login-modal") || (!cmdModal && document.body.classList.contains("modal-open"))) return;
+      event.preventDefault();
+      if (isNavOpen()) setNavOpen(false);
+      openCommandPalette();
+    }
+  });
+
+  const backToTop = document.getElementById("back-to-top");
+  const syncScrollUi = () => {
+    const y = window.scrollY || document.documentElement.scrollTop || 0;
+    document.documentElement.classList.toggle("is-scrolled", y > 8);
+    if (backToTop) backToTop.hidden = y <= 480;
+  };
+  window.addEventListener("scroll", syncScrollUi, { passive: true });
+  syncScrollUi();
+  backToTop?.addEventListener("click", () => {
+    const reduced = typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    window.scrollTo({ top: 0, behavior: reduced ? "auto" : "smooth" });
+  });
   const navToggle = document.getElementById("mobile-nav-toggle");
   const mainNav = document.getElementById("main-nav");
   const shellSide = document.getElementById("shell-side");

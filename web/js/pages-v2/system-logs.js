@@ -34,7 +34,8 @@
  */
 
 import { subscribeSse } from "../core/api.js";
-import { esc } from "../dom.js";
+import { esc, copyText } from "../dom.js";
+import { toast } from "../toast.js";
 import { icon } from "../icons.js";
 import { levelMatches } from "../console-utils.js";
 
@@ -51,9 +52,17 @@ const SSE_URL = "/api/system-logs/events?since=0";
 
 const state = {
   level: "all",
+  query: "",
   follow: true,
   paused: false,
 };
+
+function entryMatches(entry) {
+  if (!levelMatches(entry.level, state.level)) return false;
+  if (!state.query) return true;
+  const hay = `${entry.source || ""} ${entry.level || ""} ${entry.message || ""}`.toLowerCase();
+  return hay.includes(state.query.toLowerCase());
+}
 
 let container = null;
 let bindAbort = null;
@@ -205,7 +214,7 @@ function redrawTerminal() {
     updateTermCounters();
     return;
   }
-  const visible = termHistory.filter((entry) => levelMatches(entry.level, state.level));
+  const visible = termHistory.filter(entryMatches);
   els.body.innerHTML = visible.length === 0
     ? `<div class="term-empty">当前筛选下没有日志。</div>`
     : visible.map(termLineHtml).join("");
@@ -232,10 +241,10 @@ function scheduleTermFlush() {
     const overflow = termHistory.length - TERM_MAX_LINES;
     if (overflow > 0) termHistory.splice(0, overflow);
 
-    const visible = pending.filter((entry) => levelMatches(entry.level, state.level));
-    const empty = els.body.querySelector(".term-empty");
-    if (empty) empty.remove();
+    const visible = pending.filter(entryMatches);
     if (visible.length > 0) {
+      const empty = els.body.querySelector(".term-empty");
+      if (empty) empty.remove();
       const stick = state.follow && termAtBottom();
       els.body.insertAdjacentHTML("beforeend", visible.map(termLineHtml).join(""));
       let excess = els.body.querySelectorAll(".term-line").length - TERM_MAX_LINES;
@@ -367,6 +376,7 @@ function systemShell() {
       <option value="warn">警告 + 错误</option>
       <option value="error">仅错误</option>
     </select>
+    <input class="input term-toolbar__search" id="term-search" type="search" value="${esc(state.query)}" placeholder="过滤来源或关键词…" aria-label="过滤系统日志">
     <label class="term-toolbar__follow">
       <input type="checkbox" id="term-follow" checked aria-label="自动滚动到最新日志"> 自动滚动
     </label>
@@ -445,6 +455,7 @@ export async function render(target) {
    */
   pauseBadgeQueued = false;
   state.paused = false;
+  state.query = "";
 
   bindAbort?.abort();
   bindAbort = new AbortController();
@@ -452,6 +463,13 @@ export async function render(target) {
 
   paint();
   redrawTerminal();
+
+  target.addEventListener("input", (e) => {
+    if (e.target.id === "term-search") {
+      state.query = e.target.value.trim();
+      redrawTerminal();
+    }
+  }, sig);
 
   target.addEventListener("change", (e) => {
     if (e.target.id === "term-level") {
@@ -465,7 +483,7 @@ export async function render(target) {
     }
   }, sig);
 
-  target.addEventListener("click", (e) => {
+  target.addEventListener("click", async (e) => {
     if (e.target.closest("[data-term-pause]")) {
       state.paused = !state.paused;
       if (state.paused) {
@@ -485,6 +503,17 @@ export async function render(target) {
       termTotalSeen = 0;
       refreshPauseButton();
       redrawTerminal();
+      return;
+    }
+    const line = e.target.closest(".term-line");
+    if (line && !window.getSelection?.()?.toString()) {
+      const time = line.querySelector(".term-time")?.textContent || "";
+      const source = line.querySelector(".term-source")?.textContent || "";
+      const level = line.querySelector(".term-level")?.textContent || "";
+      const msg = line.querySelector(".term-msg")?.textContent || "";
+      if (await copyText(`[${time}] [${source}] [${level}] ${msg}`)) {
+        toast.info("已复制该行日志");
+      }
     }
   }, sig);
 
@@ -513,6 +542,7 @@ export function destroy() {
   termFlushQueued = false;
   pauseBadgeQueued = false;   // 同 render：rAF 节流标志必须一起清，见那里的注释
   state.paused = false;
+  state.query = "";
   container = null;
 }
 

@@ -86,3 +86,24 @@ export async function copyText(text) {
     return false;
   }
 }
+
+const copiedStates = new WeakMap();
+
+/** 复制成功后的短暂视觉确认反馈，并在结束后恢复图标与状态类。 */
+export function flashCopied(el, { durationMs = 1400 } = {}) {
+  if (!el || typeof el.classList === "undefined") return;
+  const prev = copiedStates.get(el);
+  if (prev?.timer) clearTimeout(prev.timer);
+  const iconOnly = el.textContent.trim() === "" && Boolean(el.querySelector("svg"));
+  const origHtml = prev?.origHtml ?? (iconOnly ? el.innerHTML : null);
+  el.classList.add("is-copied");
+  if (iconOnly && origHtml !== null) {
+    el.innerHTML = '<svg class="icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m20 6-11 11-5-5"/></svg>';
+  }
+  const timer = setTimeout(() => {
+    el.classList.remove("is-copied");
+    if (iconOnly && origHtml !== null && el.isConnected) el.innerHTML = origHtml;
+    copiedStates.delete(el);
+  }, durationMs);
+  copiedStates.set(el, { timer, origHtml });
+}

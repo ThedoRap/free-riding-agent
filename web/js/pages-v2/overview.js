@@ -359,9 +359,12 @@ export async function render(target) {
     if (retry) { await refresh(); return; }
     const copyEl = e.target.closest("[data-copy-text]");
     if (copyEl) {
-      const { copyText } = await import("../dom.js");
+      const { copyText, flashCopied } = await import("../dom.js");
       const label = copyEl.dataset.copyLabel || "端点";
-      if (await copyText(copyEl.dataset.copyText)) toast.success(`已复制${label}`);
+      if (await copyText(copyEl.dataset.copyText)) {
+        flashCopied(copyEl);
+        toast.success(`已复制${label}`);
+      }
     }
   }, sig);
 
