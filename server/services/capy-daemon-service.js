@@ -29,6 +29,7 @@ import { createCapySession, capyEnrollDevice, createDeviceJam, ensureTemplateJam
 import { startDeviceDaemon } from "../../gateway/capy-device.js";
 import { readAccounts, keyringKey, openOAuth, mergeAccountMetaFields } from "../../accounts/store.js";
 import { directFetch } from "../../net/direct-fetch.js";
+import { loginFetchByRelayId } from "../../net/login-scope.js";
 
 /** 自举用的兜底模型：账号还没拉过模型目录时用它（参考实现 README 的实测 id）。 */
 const CAPY_FALLBACK_MODEL = "deepseek/deepseek-v4.1-flash-ads";
@@ -37,10 +38,11 @@ const daemons = new Map();   // accountId → { stop, status }
 const bootstrapping = new Set();
 
 /** 账号凭据 → session（`__client` cookie 在 oauth.accessToken 里）。 */
-function sessionOf(account) {
+async function sessionOf(account) {
   const cookie = openOAuth(keyringKey(), account.oauth)?.accessToken || "";
   if (!cookie) return null;
-  return { session: createCapySession({ cookie, fetchFn: directFetch }), cookie };
+  const relayFetchFn = account.relayId ? await loginFetchByRelayId(account.relayId) : null;
+  return { session: createCapySession({ cookie, fetchFn: relayFetchFn || directFetch }), cookie };
 }
 
 async function writeState(accountId, patch) {
@@ -116,7 +118,7 @@ export async function startForAccount(accountOrRef) {
     await writeState(accountId, { online: false, lastError: "账号不存在" });
     return null;
   }
-  const made = sessionOf(account);
+  const made = await sessionOf(account);
   if (!made) {
     await writeState(accountId, { online: false, lastError: "缺少 __client 凭据" });
     return null;

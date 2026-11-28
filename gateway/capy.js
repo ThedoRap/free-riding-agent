@@ -145,13 +145,29 @@ export function createCapySession({ cookie, fetchFn, sessionId = "" }) {
     accept: "application/json",
   });
 
-  /** 发现 active 的 Clerk session id。 */
+function clerkErrorDetail(raw) {
+  try {
+    const parsed = JSON.parse(raw);
+    const first = Array.isArray(parsed?.errors) ? parsed.errors[0] : null;
+    const detail = first?.message || first?.code || parsed?.message || "";
+    return detail ? String(detail).slice(0, 120) : "";
+  } catch {
+    return "";
+  }
+}
+
+/** 发现 active 的 Clerk session id。 */
   async function discoverSession(signal) {
     const u = `${CAPY.clerkBase}/v1/client?_clerk_api_version=${CAPY.clerkApiVersion}&_clerk_js_version=${CAPY.clerkJsVersion}`;
     const res = await fetchFn(u, { method: "GET", headers: clerkHeaders(), signal });
     const raw = await res.text();
     if (res.status !== 200) {
-      throw new CapyError(res.status, "查询 Clerk 会话失败", { body: raw.slice(0, 200) });
+      const detail = clerkErrorDetail(raw);
+      throw new CapyError(
+        res.status,
+        detail ? `查询 Clerk 会话失败（HTTP ${res.status}：${detail}）` : `查询 Clerk 会话失败（HTTP ${res.status}）`,
+        { body: raw.slice(0, 200) },
+      );
     }
     let out;
     try { out = JSON.parse(raw); } catch {
@@ -178,7 +194,11 @@ export function createCapySession({ cookie, fetchFn, sessionId = "" }) {
       const res = await fetchFn(u, { method: "POST", headers: clerkHeaders(), signal });
       const raw = await res.text();
       if (res.status !== 200) {
-        throw new CapyError(res.status, "Clerk 会话不可用（cookie 过期或已登出）");
+        const detail = clerkErrorDetail(raw);
+        throw new CapyError(
+          res.status,
+          detail ? `Clerk 会话不可用（HTTP ${res.status}：${detail}）` : "Clerk 会话不可用（cookie 过期或已登出）",
+        );
       }
       let out;
       try { out = JSON.parse(raw); } catch { out = null; }

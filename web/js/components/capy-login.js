@@ -19,6 +19,7 @@
 import { apiPost } from "../api.js";
 import { toast } from "../toast.js";
 import { patchLoginState, loginStateOf, persistLoginFlow, clearPersistedLoginFlow } from "../accounts/login-actions.js";
+import { currentLoginRelayId } from "./login-ui.js";
 import { legacyDom } from "./dom-adapter.js";
 
 const state = { flowId: "", authUrl: "" };
@@ -85,7 +86,11 @@ export async function completeCapyLogin(onSuccess, ctx) {
   const btn = dom.get("[data-cy-complete]", card);
   if (btn) btn.disabled = true;
   try {
-    const data = await apiPost("/api/accounts/capy/complete", { flowId, clientCookie });
+    const data = await apiPost("/api/accounts/capy/complete", {
+      flowId,
+      clientCookie,
+      relayId: currentLoginRelayId(),
+    });
     /**
      * ★ 如实回报隧道状态（2026-11-24 审查 P0-2）。
      *   原来无条件写「设备隧道已建立」—— 而后端在 daemon 起不来时也返回 ok，

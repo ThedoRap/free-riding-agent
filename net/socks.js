@@ -178,8 +178,16 @@ export async function socksFetch(url, init = {}, proxyUrl) {
         ? () => tls.connect({ socket, servername: target.hostname })
         : () => socket;
       const mod = isHttps ? https : http;
-      const headers = { ...(init.headers || {}) };
-      if (init.body != null && !headers["content-length"] && !headers["Content-Length"]) {
+      const headers = init.headers instanceof Headers
+        ? Object.fromEntries(init.headers.entries())
+        : Array.isArray(init.headers)
+          ? Object.fromEntries(init.headers)
+          : { ...(init.headers || {}) };
+      if (!Object.keys(headers).some((k) => k.toLowerCase() === "host")) {
+        headers.host = target.host;
+      }
+      const hasContentLength = Object.keys(headers).some((k) => k.toLowerCase() === "content-length");
+      if (init.body != null && !hasContentLength) {
         headers["content-length"] = Buffer.byteLength(init.body);
       }
       const req = mod.request(target.href, {

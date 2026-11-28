@@ -1197,7 +1197,15 @@ export async function capyCompleteHandler(params, ctx, body) {
 
   try {
     const { directFetch } = await import("../../net/direct-fetch.js");
-    const { createCapySession, capyMe, capyOrganizations, capyEnrollDevice, capyModels, CAPY } = await import("../../gateway/capy.js");
+    const {
+      createCapySession,
+      capyMe,
+      capyOrganizations,
+      capyEnrollDevice,
+      capyModels,
+      isFirstPartyModel,
+      CAPY,
+    } = await import("../../gateway/capy.js");
     const session = createCapySession({ cookie, fetchFn: directFetch });
     const signal = AbortSignal.timeout(45_000);
 
@@ -1206,11 +1214,20 @@ export async function capyCompleteHandler(params, ctx, body) {
     if (orgs.length === 0) return err(400, "no_org", "该 Capy 账号下没有组织");
     const org = orgs[0];
 
-    const device = await capyEnrollDevice(session, { hostname: "freeload-gateway", signal });
-    const free = await capyModels(session, org.id, { signal });
+    const allModels = await capyModels(session, org.id, { freeOnly: false, signal });
+    const free = allModels.filter(isFirstPartyModel);
     if (free.length === 0) {
+      const regionBlocked = allModels.some((m) => m?.ads === true && m?.unavailable === "region");
+      if (regionBlocked) {
+        return err(
+          400,
+          "capy_region_blocked",
+          "Capy 免费广告模型在当前出口地区不可用（region 限制）：请在「登录出网通道」选择美国等支持的境外中继节点后重试",
+        );
+      }
       return err(400, "no_free_model", "该账号没有可用的免费广告模型（Capy 可能调整了免费策略）");
     }
+    const device = await capyEnrollDevice(session, { hostname: "freeload-gateway", signal });
 
     const { importAccount } = await import("../services/accounts-service.js");
     const account = await importAccount({
