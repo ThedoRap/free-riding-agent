@@ -704,6 +704,10 @@ export function lastStepMeta(events) {
  * @param {string} opts.model        模型 id
  * @param {string} [opts.reasoning]  推理档位
  * @param {string} [opts.templateJam] 指定模板线程（缺省自动找）
+ * @param {number} [opts.timeoutMs]  回合总超时（缺省 TURN_DEFAULTS.timeoutMs）
+ * @param {number} [opts.pollMs]     轮询起点（缺省 TURN_DEFAULTS.pollMs）
+ * @param {number} [opts.queueTimeoutMs] 排队判定窗口（缺省 TURN_DEFAULTS.queueTimeoutMs）
+ * @param {number} [opts.stallMs]    停滞判定窗口（缺省 TURN_DEFAULTS.stallMs）
  * @param {Function} [opts.onDelta]  文本增量回调（realtime 通道给；签名 (text) => void）
  * @param {Function} [opts.onReason] 思考增量回调
  * @param {Function} [opts.openRealtime] 可选：`(jamId) => { close():void }`，由调用方注入 realtime 订阅
@@ -717,6 +721,8 @@ export async function runTurn(session, org, opts) {
   const signal = opts.signal;
   const timeoutMs = opts.timeoutMs || TURN_DEFAULTS.timeoutMs;
   const pollBase = opts.pollMs || TURN_DEFAULTS.pollMs;
+  const queueTimeoutMs = opts.queueTimeoutMs || TURN_DEFAULTS.queueTimeoutMs;
+  const stallMs = opts.stallMs || TURN_DEFAULTS.stallMs;
 
   const deadline = Date.now() + timeoutMs;
   const parent = await ensureTemplateJam(session, org, { preferred: opts.templateJam, signal });
@@ -749,6 +755,7 @@ export async function runTurn(session, org, opts) {
     let lastProgress = Date.now();
     let lastEventCount = -1;
     let lastChars = -1;
+    let lastLlmEvents = -1;
     let jamChecks = 0;
     let polls = 0;
     let lastEvents = [];
@@ -779,16 +786,41 @@ export async function runTurn(session, org, opts) {
       events = filterSince(events, turnStarted);
 
       const chars = rt?.chars?.() ?? -1;
-      if (events.length !== lastEventCount || chars !== lastChars) {
+      const rtSnapNow = rt?.snapshot?.() || null;
+      const llmEvents = rtSnapNow?.llmEvents ?? -1;
+      /**
+       * 进度：REST 事件数、正文 chars、以及 realtime 的 llmEvents（任何 llm-event，
+       * 含 reasoning-delta）三者任一变化都算「上游还在干活」。
+       * 不看 llmEvents 的话，纯思考超过 stallMs 会被误判 turn_stalled。
+       */
+      if (events.length !== lastEventCount || chars !== lastChars || llmEvents !== lastLlmEvents) {
         lastEventCount = events.length;
         lastChars = chars;
+        lastLlmEvents = llmEvents;
         lastProgress = Date.now();
-      } else if (Date.now() - lastProgress > TURN_DEFAULTS.stallMs) {
-        throw new CapyError(504, `回合 ${Math.round(TURN_DEFAULTS.stallMs / 1000)} 秒没有任何进展（可能卡在工具重试）`, { code: "turn_stalled" });
+      } else if (Date.now() - lastProgress > stallMs) {
+        throw new CapyError(504, `回合 ${Math.round(stallMs / 1000)} 秒没有任何进展（可能卡在工具重试）`, { code: "turn_stalled" });
       }
 
-      const produced = chars > 0 || countAssistantSince(events, turnStarted) > 0;
-      if (!produced && Date.now() - turnStarted > TURN_DEFAULTS.queueTimeoutMs) {
+      /**
+       * ── 排队判定的三个口径（2026-11-28 capyq；有意偏离参考实现 turn.go:335）
+       *
+       * ① 为什么思考增量算「已开始输出」：参考实现只把正文（chars）和 committed
+       *    assistant 事件当输出证据，于是「模型正在思考」和「上游还在排队」在
+       *    runTurn 眼里完全一样。但 reasoning-delta 是**上游已经开跑**的直接证据 ——
+       *    用户看到的 41s 请求、11s 首字，那 11s 就是思考增量在流。只要收到过任何
+       *    llm-event（llmEvents > 0），就不是排队，必须继续等。
+       * ② 为什么只有 realtime open 时才判排队：realtime 没传 / 没连上 / 已断开时，
+       *    我们**看不见**上游是否在思考，也就没有「零证据」可言。此时下排队结论是
+       *    在猜（且猜错会中断一个正在思考的回合）。跳过排队判定，交给停滞判定
+       *    （stallMs）与回合总超时（timeoutMs）兜底 —— 那两个是「时间到」而不是
+       *    「看着像排队」。
+       * ③ 与参考实现的差异是有意的：turn.go:335 只数正文；这里只偏离「排队/停滞」
+       *    两个判定的口径，协议字段、事件形状、usage 口径一律照旧，不要「对齐」回去。
+       */
+      const produced = chars > 0 || llmEvents > 0 || countAssistantSince(events, turnStarted) > 0;
+      const rtOpen = rtSnapNow?.open === true;
+      if (!produced && rtOpen && Date.now() - turnStarted > queueTimeoutMs) {
         throw new CapyError(429, "上游排队中：迟迟没有开始输出，稍后重试", { code: "upstream_queued" });
       }
       const native = countNativeToolUse(events, turnStarted);

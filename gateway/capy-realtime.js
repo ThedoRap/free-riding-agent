@@ -4,8 +4,17 @@
  * ── 为什么需要它（参考实现 realtime.go 头注释）
  *   REST `/events` 只在 assistant **committed** 时给完整结果，拿不到「首字」和
  *   生成速度；实时通道给的是 llm-event 增量（text-delta / tool-input-delta /
- *   step-finish）。本仓用它做两件事：① 真流式下发正文增量；② 记录首字延迟。
+ *   step-finish）。本仓用它做三件事：① 真流式下发正文增量；② 记录首字延迟；
+ *   ③ 给 `runTurn` 的「排队 / 停滞」判定提供「上游是否已经在生成」的证据 ——
+ *   任何 llm-event（含 reasoning-delta / step-start）都算已开始生成，而不只是正文。
  *   连接失败不影响正确性 —— runTurn 会退回纯轮询，只是首字要等整段落地。
+ *
+ * ── 为什么「是否在生成」不能只看正文（2026-11-28 capyq）
+ *   思考模式下模型先吐 `reasoning-delta`，正文（text-delta / tool-call）和 REST
+ *   committed 都可能晚几十秒。只数正文会让「正在思考」被误判成「上游排队」或
+ *   「回合停滞」（参考实现 turn.go:335 也是只数正文，这里是有意偏离）。
+ *   所以额外暴露 `llmEvents`（所有 llm-event 帧的计数）与 `open`（连接状态）：
+ *   只有连接**确实打开**时，「没见到任何 llm-event」才能作为排队证据。
  *
  * ── 协议
  *   wss://realtime-production.cloud.capy.ai/realtime   （Origin: https://capy.ai）
@@ -137,7 +146,8 @@ export function jsonStringFieldPrefix(buf, field) {
  *
  * @param {object} p
  * @param {string} p.jwt         有效 JWT（60s；回合内不续期 —— 回合超时上限 360s，
- *                               订阅只用来加速首字，过期后自然静默，不影响轮询）
+ *                               订阅过期后自然静默，不影响轮询；它同时是
+ *                               「上游是否在生成」的证据来源，见文件头）
  * @param {string} p.jamId
  * @param {Function} [p.onDelta]   正文增量 (text) => void
  * @param {Function} [p.onReason]  思考增量 (text) => void
@@ -151,6 +161,8 @@ export function subscribeRealtime({ jwt, jamId, onDelta, onReason }) {
     let firstAt = 0;
     let lastAt = 0;
     let chars = 0;
+    let llmEvents = 0;
+    let open = false;
     let closed = false;
     let sawStep = false;
     let sawDelta = false;
@@ -171,15 +183,17 @@ export function subscribeRealtime({ jwt, jamId, onDelta, onReason }) {
     };
 
     ws.on("open", () => {
+      open = true;
       ws.send(JSON.stringify({ type: "auth", token: jwt }));
       ws.send(JSON.stringify({ type: "subscribe", scopes: [`jam:${jamId}`] }));
     });
     ws.on("error", (err) => {
+      open = false;
       if (closed) return;
       closed = true;
       reject(new Error(`realtime 连接失败：${err?.message || err}`));
     });
-    ws.on("close", () => { closed = true; });
+    ws.on("close", () => { open = false; closed = true; });
 
     ws.on("message", (raw) => {
       let frame;
@@ -189,6 +203,9 @@ export function subscribeRealtime({ jwt, jamId, onDelta, onReason }) {
       if (delta?.type !== "llm-event") return;
       const event = delta.event;
       if (!event) return;
+      // 任何 llm-event 都是「上游已经开始生成」的证据（含 reasoning-delta /
+      // step-start / 将来的未知类型）；正文类事件另由 chars 计数。
+      llmEvents += 1;
       const kind = String(event.type || "");
       const id = String(event.id || "");
 
@@ -282,6 +299,13 @@ export function subscribeRealtime({ jwt, jamId, onDelta, onReason }) {
         sawDelta,
         firstAt,
         ttftMs: firstAt ? firstAt - startedAt : null,
+        // 以下三个供 runTurn 的排队/停滞判定使用（见文件头）：
+        //   llmEvents —— 所有 llm-event 帧的累计数（任何类型都算「已在生成」）
+        //   open      —— 当前连接是否处于 open（error/close 后为 false）
+        //   lastAt    —— 最近一次 mark() 的时间（即最近一次收到带内容/收尾的事件；0 = 还没收到）
+        llmEvents,
+        open,
+        lastAt,
       }),
     };
   });
