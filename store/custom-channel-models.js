@@ -22,9 +22,15 @@ export function normalizeModelBase(baseUrl) {
   return base;
 }
 
-function authHeaders(protocol, apiKey, auth) {
+function authHeaders(protocol, apiKey, auth, authHeader = "") {
   const headers = { Accept: "application/json" };
   if (!apiKey) return headers;
+  const customHeader = String(authHeader || "").trim();
+  if (auth === "custom" && customHeader) {
+    if (protocol === "anthropic") headers["anthropic-version"] = "2023-06-01";
+    headers[customHeader] = apiKey;
+    return headers;
+  }
   if (protocol === "anthropic") {
     headers["anthropic-version"] = "2023-06-01";
     if (auth === "bearer") headers.Authorization = `Bearer ${apiKey}`;
@@ -84,7 +90,7 @@ async function resolveCustomFetch(relayId, globalRelayId = null) {
  * NODE_ENV=test 时对本地 mock 放行）。这里只做一次前置格式校验，便于给出明确报错。
  * @returns {Promise<{ ok: true, models: string[] } | { ok: false, error: string }>}
  */
-export async function fetchRemoteModels({ baseUrl, protocol = "openai", auth = "bearer", apiKey = null, relayId = null, globalRelayId = null } = {}) {
+export async function fetchRemoteModels({ baseUrl, protocol = "openai", auth = "bearer", authHeader = "", apiKey = null, relayId = null, globalRelayId = null } = {}) {
   const base = normalizeModelBase(baseUrl);
   if (!base) return { ok: false, error: "缺少 baseUrl" };
 
@@ -97,7 +103,7 @@ export async function fetchRemoteModels({ baseUrl, protocol = "openai", auth = "
   try {
     res = await doFetch(url, {
       method: "GET",
-      headers: authHeaders(protocol === "anthropic" ? "anthropic" : "openai", apiKey, auth),
+      headers: authHeaders(protocol === "anthropic" ? "anthropic" : "openai", apiKey, auth, authHeader),
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
   } catch (err) {
@@ -143,7 +149,7 @@ export async function fetchRemoteModels({ baseUrl, protocol = "openai", auth = "
  *
  * @returns {Promise<{ok:true, models:number} | {ok:false, error:string}>}
  */
-export async function testCustomChannelKey({ baseUrl, protocol = "openai", auth = "bearer", apiKey, relayId = null, globalRelayId = null } = {}) {
+export async function testCustomChannelKey({ baseUrl, protocol = "openai", auth = "bearer", authHeader = "", apiKey, relayId = null, globalRelayId = null } = {}) {
   const key = String(apiKey || "").trim();
   if (!key) return { ok: false, error: "这把 key 是空的" };
   const base = normalizeModelBase(baseUrl);
@@ -159,7 +165,7 @@ export async function testCustomChannelKey({ baseUrl, protocol = "openai", auth 
   try {
     res = await doFetch(`${base}/models`, {
       method: "GET",
-      headers: authHeaders(protocol === "anthropic" ? "anthropic" : "openai", key, auth),
+      headers: authHeaders(protocol === "anthropic" ? "anthropic" : "openai", key, auth, authHeader),
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
   } catch (err) {

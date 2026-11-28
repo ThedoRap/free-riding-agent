@@ -188,6 +188,7 @@ export async function modelsHandler(body) {
     baseUrl: input.baseUrl !== undefined ? input.baseUrl : stored?.baseUrl,
     protocol: input.protocol !== undefined ? input.protocol : stored?.protocol,
     auth: input.auth !== undefined ? input.auth : stored?.auth,
+    authHeader: input.authHeader !== undefined ? String(input.authHeader || "").trim() : (stored?.authHeader || ""),
     // 出网通道：表单显式传的优先，其次已保存渠道上绑定的中继。
     // 被墙的上游必须靠中继才拉得到目录，否则「填对地址也一直失败」。
     relayId: input.relayId !== undefined ? input.relayId : (stored?.relayId || null),
@@ -259,6 +260,7 @@ export async function testKeyHandler(body) {
     baseUrl,
     protocol: input.protocol !== undefined ? input.protocol : stored?.protocol,
     auth: input.auth !== undefined ? input.auth : stored?.auth,
+    authHeader: input.authHeader !== undefined ? String(input.authHeader || "").trim() : (stored?.authHeader || ""),
     apiKey,
     // 与 modelsHandler 同口径：测试也要走聊天实际用的那条出网通道
     relayId: input.relayId !== undefined ? input.relayId : (stored?.relayId || null),

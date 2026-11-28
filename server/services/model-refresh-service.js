@@ -5,6 +5,10 @@ import { opencodeRateFor, opencodeZenRateFor } from "../../models/opencode-rates
 import { fetchOpenCodeRates } from "../../gateway/opencode-pricing.js";
 import { saveDynamicProviderModels, readDynamicModels } from "../../store/dynamic-models-store.js";
 import { directFetch } from "../../net/direct-fetch.js";
+import { runWithRelayFetch } from "../../net/relay-scope.js";
+import { getRelay } from "../../store/relays-store.js";
+import { relayFetch } from "../../relays/client.js";
+import { readConfig } from "../../config/settings-store.js";
 
 /**
  * 从各上游的模型列表接口刷新模型 id/名称/倍率。
@@ -511,6 +515,16 @@ async function fetchTraeModels(token, meta) {
   return parseTraeModels(json);
 }
 
+async function resolveRefreshRelay(relayId, relayIp = null) {
+  const globalRelayId = String((await readConfig().catch(() => null))?.defaultRelayId || "").trim();
+  const effectiveId = String(relayId || "").trim() || globalRelayId;
+  if (!effectiveId) return { fetchFn: null, relayId: null };
+  const relay = await getRelay(effectiveId).catch(() => null);
+  if (!relay || relay.enabled === false || relay.mock === true) return { fetchFn: null, relayId: null };
+  const effectiveRelay = relayIp ? { ...relay, ip: relayIp } : relay;
+  return { fetchFn: (url, init) => relayFetch(effectiveRelay, url, init), relayId: effectiveRelay.id };
+}
+
 async function tokenForAccount(providerId) {
   const accounts = await readAccounts();
   const account = accounts.find(
@@ -542,167 +556,172 @@ export async function refreshProviderModels(providerId, { forceRates = false } =
     models = await fetchOpenCodeZenFreeModels();
   } else {
     const { token, account } = await tokenForAccount(providerId);
-    if (providerId === "codebuddy-cn" || providerId === "codebuddy-intl") {
-      models = await fetchCodeBuddyModels(providerId, token, account);
-    } else if (providerId === "opencode-zen" || providerId === "opencode-go") {
-      // 定价倍率**实时抓取定价页优先**（用户要求：刷新时自动对比重算，不靠写死的
-      // 数据）；抓取失败（网络/超时/页面布局变化）回落到生成文件并如实标注来源，
-      // 绝不因定价页不可达让整个模型刷新失败。30 分钟进程内缓存防重复抓取，
-      // 面板的显式刷新按钮传 forceRates 绕过。
-      const plan = providerId === "opencode-zen" ? "zen" : "go";
-      const pricing = await fetchOpenCodeRates({ plan, force: forceRates });
-      ratesOutcome = { source: pricing.source, error: pricing.error || null };
-      models = await fetchOpenCodeModels(providerId, token, pricing.rateFor);
-    } else if (providerId === "opendesign") {
-      // OpenDesign：GET https://amr-link.open-design.ai/v1/models（Bearer Key）。
-      // 该渠道常量里的 Accept 是 SSE，拉目录时必须显式换成 JSON（见 gateway/opendesign.js）。
-      const { opendesignModels } = await import("../../gateway/opendesign.js");
-      const ids = await opendesignModels(token);
-      // 倍率必须一起带上：applyDynamicProviderModels 会整表替换，只给 id 的话
-      // 刷新后模型页会全部显示「倍率未公布」（实测踩过）。
-      const { openDesignRateMap } = await import("../../gateway/opendesign-pricing.js");
-      const pricing = await openDesignRateMap({ force: forceRates }).catch(() => ({ map: {}, source: "bundled", error: "抓取失败" }));
-      ratesOutcome = { source: pricing.source, error: pricing.error || null };
-      models = ids.map((m) => ({
-        id: m.id,
-        name: m.name || m.id,
-        ...(pricing.map[m.id] !== undefined ? { rateMultiplier: pricing.map[m.id] } : {}),
-      }));
-    } else if (providerId === "xiaohuanxiong") {
-      models = await fetchXiaohuanxiongModels(token);
-    } else if (providerId === "lobsterai") {
-      // LobsterAI：通道里已实现带客户端能力头的拉取（缺能力头会少 kimi-k3），
-      // 所以这里复用 gateway/lobsterai.js 的实现而不是重写一份请求。
-      const { lobsteraiModels } = await import("../../gateway/lobsterai.js");
-      models = await lobsteraiModels(account, token, directFetch);
-    } else if (providerId === "capy") {
-      // Capy：复用通道的会话/换票与 FirstParty 过滤（少一条过滤就会把付费模型暴露出去）。
-      // 上下文/输出上限来自 limits；reasoning 档位来自 efforts。
-      const { createCapySession, capyModels } = await import("../../gateway/capy.js");
-      const session = createCapySession({ cookie: token, fetchFn: directFetch });
-      const org = String(account?.meta?.orgId || "").trim();
-      if (!org) throw new Error("该 Capy 账号缺少组织信息，请重新登录");
-      const free = await capyModels(session, org, { signal: AbortSignal.timeout(30_000) });
-      models = free.map((m) => ({
-        id: String(m.id),
-        name: String(m.name || m.id),
-        ...(m.limits?.context ? { context_length: Number(m.limits.context) } : {}),
-        ...(m.limits?.output ? { max_output_tokens: Number(m.limits.output) } : {}),
-        ...(Array.isArray(m.efforts) && m.efforts.length ? { reasoning_levels: m.efforts } : {}),
-        ...(m.defaultEffort ? { reasoning_effort: m.defaultEffort } : {}),
-      }));
-    } else if (providerId === "loomy") {
-      models = await fetchLoomyModels(token);
-    } else if (providerId === "catpaw") {
-      models = await fetchCatPawModels(token);
-    } else if (providerId === "trae") {
-      models = await fetchTraeModels(token, account.meta || {});
-    } else if (providerId === "qoder-cn" || providerId === "qoder-intl") {
-      const { qoderModels } = await import("../../gateway/qoder.js");
-      models = await qoderModels(providerId, token, account);
-    } else if (providerId === "autoclaw-cn" || providerId === "autoclaw-global") {
-      const { autoclawModels } = await import("../../gateway/autoclaw.js");
-      models = await autoclawModels(providerId, token);
-    } else if (providerId === "kuku") {
-      const { kukuModels } = await import("../../gateway/kuku.js");
-      // accountId：目录刷新同样会触发 STOKEN 自愈，结果要写回账号（N4）
-      models = await kukuModels(token, { accountId: account?.id || "" });
-    } else if (providerId === "monkeycode" || providerId === "monkeycode-intl") {
-      const { monkeycodeModels } = await import("../../gateway/monkeycode.js");
-      models = await monkeycodeModels(providerId, token, account.meta || {});
-    } else if (providerId === "commandcode") {
-      const { commandcodeModels } = await import("../../gateway/commandcode.js");
-      models = await commandcodeModels(token);
-      // 定价倍率：实时抓取 commandcode.ai/models 定价表（30 分钟缓存），
-      // 失败回落生成文件 models/commandcode-rates.js；逐 id 匹配，查不到不加字段。
-      const { resolveCommandCodeRate, fetchCommandCodeRates } = await import("../../gateway/commandcode-pricing.js");
-      let ratesSource = "bundled";
-      try {
-        const rates = await fetchCommandCodeRates();
-        ratesSource = rates.source;
-      } catch {
-        // 回落内置表（resolveCommandCodeRate 内部处理）
+    const resolved = await resolveRefreshRelay(account?.relayId, account?.relayIp);
+    await runWithRelayFetch(resolved.fetchFn, async () => {
+      if (providerId === "codebuddy-cn" || providerId === "codebuddy-intl") {
+        models = await fetchCodeBuddyModels(providerId, token, account);
+      } else if (providerId === "opencode-zen" || providerId === "opencode-go") {
+        // 定价倍率**实时抓取定价页优先**（用户要求：刷新时自动对比重算，不靠写死的
+        // 数据）；抓取失败（网络/超时/页面布局变化）回落到生成文件并如实标注来源，
+        // 绝不因定价页不可达让整个模型刷新失败。30 分钟进程内缓存防重复抓取，
+        // 面板的显式刷新按钮传 forceRates 绕过。
+        const plan = providerId === "opencode-zen" ? "zen" : "go";
+        const pricing = await fetchOpenCodeRates({ plan, force: forceRates });
+        ratesOutcome = { source: pricing.source, error: pricing.error || null };
+        models = await fetchOpenCodeModels(providerId, token, pricing.rateFor);
+      } else if (providerId === "opendesign") {
+        // OpenDesign：GET https://amr-link.open-design.ai/v1/models（Bearer Key）。
+        // 该渠道常量里的 Accept 是 SSE，拉目录时必须显式换成 JSON（见 gateway/opendesign.js）。
+        const { opendesignModels } = await import("../../gateway/opendesign.js");
+        const ids = await opendesignModels(token);
+        // 倍率必须一起带上：applyDynamicProviderModels 会整表替换，只给 id 的话
+        // 刷新后模型页会全部显示「倍率未公布」（实测踩过）。
+        const { openDesignRateMap } = await import("../../gateway/opendesign-pricing.js");
+        const pricing = await openDesignRateMap({ force: forceRates }).catch(() => ({ map: {}, source: "bundled", error: "抓取失败" }));
+        ratesOutcome = { source: pricing.source, error: pricing.error || null };
+        models = ids.map((m) => ({
+          id: m.id,
+          name: m.name || m.id,
+          ...(pricing.map[m.id] !== undefined ? { rateMultiplier: pricing.map[m.id] } : {}),
+        }));
+      } else if (providerId === "xiaohuanxiong") {
+        models = await fetchXiaohuanxiongModels(token);
+      } else if (providerId === "lobsterai") {
+        // LobsterAI：通道里已实现带客户端能力头的拉取（缺能力头会少 kimi-k3），
+        // 所以这里复用 gateway/lobsterai.js 的实现而不是重写一份请求。
+        const { lobsteraiModels } = await import("../../gateway/lobsterai.js");
+        models = await lobsteraiModels(account, token, directFetch);
+      } else if (providerId === "capy") {
+        // Capy：复用通道的会话/换票与 FirstParty 过滤（少一条过滤就会把付费模型暴露出去）。
+        // 上下文/输出上限来自 limits；reasoning 档位来自 efforts。
+        const { createCapySession, capyModels, isFirstPartyModel } = await import("../../gateway/capy.js");
+        const session = createCapySession({ cookie: token, fetchFn: directFetch });
+        const org = String(account?.meta?.orgId || "").trim();
+        if (!org) throw new Error("该 Capy 账号缺少组织信息，请重新登录");
+        const all = await capyModels(session, org, { freeOnly: false, signal: AbortSignal.timeout(30_000) });
+        const free = all.filter(isFirstPartyModel);
+        if (free.length === 0 && all.some((m) => m?.ads === true && m?.unavailable === "region")) {
+          throw new Error("Capy 免费广告模型在当前出口地区不可用（region 限制），请为该账号绑定美国等支持的境外中继后重试");
+        }
+        models = free.map((m) => ({
+          id: String(m.id),
+          name: String(m.name || m.id),
+          ...(m.limits?.context ? { context_length: Number(m.limits.context) } : {}),
+          ...(m.limits?.output ? { max_output_tokens: Number(m.limits.output) } : {}),
+          ...(Array.isArray(m.efforts) && m.efforts.length ? { reasoning_levels: m.efforts } : {}),
+          ...(m.defaultEffort ? { reasoning_effort: m.defaultEffort } : {}),
+        }));
+      } else if (providerId === "loomy") {
+        models = await fetchLoomyModels(token);
+      } else if (providerId === "catpaw") {
+        models = await fetchCatPawModels(token);
+      } else if (providerId === "trae") {
+        models = await fetchTraeModels(token, account.meta || {});
+      } else if (providerId === "qoder-cn" || providerId === "qoder-intl") {
+        const { qoderModels } = await import("../../gateway/qoder.js");
+        models = await qoderModels(providerId, token, account);
+      } else if (providerId === "autoclaw-cn" || providerId === "autoclaw-global") {
+        const { autoclawModels } = await import("../../gateway/autoclaw.js");
+        models = await autoclawModels(providerId, token);
+      } else if (providerId === "kuku") {
+        const { kukuModels } = await import("../../gateway/kuku.js");
+        // accountId：目录刷新同样会触发 STOKEN 自愈，结果要写回账号（N4）
+        models = await kukuModels(token, { accountId: account?.id || "" });
+      } else if (providerId === "monkeycode" || providerId === "monkeycode-intl") {
+        const { monkeycodeModels } = await import("../../gateway/monkeycode.js");
+        models = await monkeycodeModels(providerId, token, account.meta || {});
+      } else if (providerId === "commandcode") {
+        const { commandcodeModels } = await import("../../gateway/commandcode.js");
+        models = await commandcodeModels(token);
+        // 定价倍率：实时抓取 commandcode.ai/models 定价表（30 分钟缓存），
+        // 失败回落生成文件 models/commandcode-rates.js；逐 id 匹配，查不到不加字段。
+        const { resolveCommandCodeRate, fetchCommandCodeRates } = await import("../../gateway/commandcode-pricing.js");
+        let ratesSource = "bundled";
+        try {
+          const rates = await fetchCommandCodeRates();
+          ratesSource = rates.source;
+        } catch {
+          // 回落内置表（resolveCommandCodeRate 内部处理）
+        }
+        models = await Promise.all(
+          models.map(async (m) => {
+            const rate = (await resolveCommandCodeRate(m.id)) || (await resolveCommandCodeRate(m.name));
+            return rate
+              ? {
+                  ...m,
+                  rateMultiplier: rate.rateMultiplier,
+                  costMultiplier: rate.costMultiplier,
+                  blendedPerMTok: rate.blendedPerMTok,
+                  tokenPrices: rate.tokenPrices,
+                }
+              : m;
+          })
+        );
+        ratesOutcome = { source: ratesSource, error: null };
+      } else if (providerId === "kimiwork") {
+        const { kimiworkModels } = await import("../../gateway/kimiwork.js");
+        models = await kimiworkModels(token, account.meta || {});
+      } else if (providerId === "kimicode") {
+        // KimiCode：GET api.kimi.com/coding/v1/models（桌面端同款，见 gateway/kimi-coding.js）
+        const { kimiCodingModels } = await import("../../gateway/kimi-coding.js");
+        models = await kimiCodingModels(token, account.meta || {});
+      } else if (["zcode-zai", "zcode-bigmodel", "zcode-start-plan", "zcode-offpeak", "zcode-highspeed"].includes(providerId)) {
+        // API Key 通道实拉平台目录；套餐平面没有独立目录接口，zcodeModels
+        // 内部会回落到该套餐的静态模型表。旧条件只含前两个，套餐刷新直接
+        // 落入「上游返回空模型列表」。
+        const { zcodeModels } = await import("../../gateway/zcode-models.js");
+        models = await zcodeModels(providerId, token);
+      } else if (providerId === "minimax") {
+        const { minimaxModels } = await import("../../gateway/minimax-models.js");
+        models = await minimaxModels(token);
+      } else if (providerId === "ollama") {
+        const { ollamaModels } = await import("../../gateway/ollama.js");
+        models = await ollamaModels(token, { fetchFn: resolved.fetchFn || undefined });
+      } else if (providerId === "accio" || providerId === "accio-cn") {
+        // Accio 双渠道：POST /api/llm/config（v2 回落），body {token, supportAutoModel:true}
+        // （gateway/accio.js accioModels，与 上游 models.rs 同源）
+        const { accioModels } = await import("../../gateway/accio.js");
+        models = await accioModels(token, providerId);
+      } else if (providerId === "officeace") {
+        // OfficeAce：GET {网关基址}/v2/models，只用网关 Basic（不需控制面签名）。
+        // 之前报「上游没有公开模型列表接口」是**事实错误**（上游实测 models.rs
+        // 走的就是它），只是我们没实现；实现后不再落入 unsupported 分支。
+        const { officeAceModels } = await import("../../gateway/officeace.js");
+        models = await officeAceModels(token, account.meta || {});
+      } else if (providerId === "codearts") {
+        // CodeArts 三源目录（agent detail + builtin + benefit 网关）。实现一直在
+        // gateway/codearts.js::codeartsCatalog，但**从未接线**——于是面板永远只有
+        // 静态兜底表，上游给的每模型倍率（credit[].ratio）也一直没进倍率列。
+        const { codeartsCatalog, readCredential } = await import("../../gateway/codearts.js");
+        const credential = readCredential(account);
+        if (!credential) throw new Error("CodeArts 凭据缺失，请重新登录");
+        // 注意返回形状是 { models, warnings }，不是裸数组（三个源各自可能部分失败，
+        // warnings 用来留痕）。取 models，别把整个对象当数组往下传。
+        const catalog = await codeartsCatalog(credential);
+        models = catalog?.models;
+        if (!Array.isArray(models) || models.length === 0) {
+          throw new Error(catalog?.warnings?.[0] || "CodeArts 目录为空");
+        }
+      } else if (providerId === "doubao-work") {
+        // 豆包工作模式：POST /alice/slot/action_bar_v3/brief_list（官方模型目录，
+        // 2026-11-15 实测接线；query 须带 chat 页 web_id 设备上下文）。token 即该
+        // 账号的 Cookie 串。live 条目已带 rateMultiplier/desc/reasoning_effort。
+        const { doubaoWorkLiveModels } = await import("../../gateway/doubao-work.js");
+        const live = await doubaoWorkLiveModels(token, account.meta || {});
+        models = live.map((m) => ({
+          id: m.id,
+          name: m.name || m.id,
+          ...(m.rateMultiplier !== null ? { rateMultiplier: m.rateMultiplier } : {}),
+          desc: [
+            `model_item_key=${m.key}`,
+            `item_id=${m.itemId}`,
+            m.window ? `窗口 ${Math.round(m.window / 1000)}k` : "",
+            m.ratio ? `倍率 ${m.ratio}` : "",
+            `思考 ${m.reasoningEffort}`,
+          ].filter(Boolean).join(" · "),
+        }));
       }
-      models = await Promise.all(
-        models.map(async (m) => {
-          const rate = (await resolveCommandCodeRate(m.id)) || (await resolveCommandCodeRate(m.name));
-          return rate
-            ? {
-                ...m,
-                rateMultiplier: rate.rateMultiplier,
-                costMultiplier: rate.costMultiplier,
-                blendedPerMTok: rate.blendedPerMTok,
-                tokenPrices: rate.tokenPrices,
-              }
-            : m;
-        })
-      );
-      ratesOutcome = { source: ratesSource, error: null };
-    } else if (providerId === "kimiwork") {
-      const { kimiworkModels } = await import("../../gateway/kimiwork.js");
-      models = await kimiworkModels(token, account.meta || {});
-    } else if (providerId === "kimicode") {
-      // KimiCode：GET api.kimi.com/coding/v1/models（桌面端同款，见 gateway/kimi-coding.js）
-      const { kimiCodingModels } = await import("../../gateway/kimi-coding.js");
-      models = await kimiCodingModels(token, account.meta || {});
-    } else if (["zcode-zai", "zcode-bigmodel", "zcode-start-plan", "zcode-offpeak", "zcode-highspeed"].includes(providerId)) {
-      // API Key 通道实拉平台目录；套餐平面没有独立目录接口，zcodeModels
-      // 内部会回落到该套餐的静态模型表。旧条件只含前两个，套餐刷新直接
-      // 落入「上游返回空模型列表」。
-      const { zcodeModels } = await import("../../gateway/zcode-models.js");
-      models = await zcodeModels(providerId, token);
-    } else if (providerId === "minimax") {
-      const { minimaxModels } = await import("../../gateway/minimax-models.js");
-      models = await minimaxModels(token);
-    } else if (providerId === "ollama") {
-      const { ollamaModels } = await import("../../gateway/ollama.js");
-      const { loginFetchByRelayId } = await import("../../net/login-scope.js");
-      const fetchFn = await loginFetchByRelayId(account.relayId);
-      models = await ollamaModels(token, { fetchFn: fetchFn || undefined });
-    } else if (providerId === "accio" || providerId === "accio-cn") {
-      // Accio 双渠道：POST /api/llm/config（v2 回落），body {token, supportAutoModel:true}
-      // （gateway/accio.js accioModels，与 上游 models.rs 同源）
-      const { accioModels } = await import("../../gateway/accio.js");
-      models = await accioModels(token, providerId);
-    } else if (providerId === "officeace") {
-      // OfficeAce：GET {网关基址}/v2/models，只用网关 Basic（不需控制面签名）。
-      // 之前报「上游没有公开模型列表接口」是**事实错误**（上游实测 models.rs
-      // 走的就是它），只是我们没实现；实现后不再落入 unsupported 分支。
-      const { officeAceModels } = await import("../../gateway/officeace.js");
-      models = await officeAceModels(token, account.meta || {});
-    } else if (providerId === "codearts") {
-      // CodeArts 三源目录（agent detail + builtin + benefit 网关）。实现一直在
-      // gateway/codearts.js::codeartsCatalog，但**从未接线**——于是面板永远只有
-      // 静态兜底表，上游给的每模型倍率（credit[].ratio）也一直没进倍率列。
-      const { codeartsCatalog, readCredential } = await import("../../gateway/codearts.js");
-      const credential = readCredential(account);
-      if (!credential) throw new Error("CodeArts 凭据缺失，请重新登录");
-      // 注意返回形状是 { models, warnings }，不是裸数组（三个源各自可能部分失败，
-      // warnings 用来留痕）。取 models，别把整个对象当数组往下传。
-      const catalog = await codeartsCatalog(credential);
-      models = catalog?.models;
-      if (!Array.isArray(models) || models.length === 0) {
-        throw new Error(catalog?.warnings?.[0] || "CodeArts 目录为空");
-      }
-    } else if (providerId === "doubao-work") {
-      // 豆包工作模式：POST /alice/slot/action_bar_v3/brief_list（官方模型目录，
-      // 2026-11-15 实测接线；query 须带 chat 页 web_id 设备上下文）。token 即该
-      // 账号的 Cookie 串。live 条目已带 rateMultiplier/desc/reasoning_effort。
-      const { doubaoWorkLiveModels } = await import("../../gateway/doubao-work.js");
-      const live = await doubaoWorkLiveModels(token, account.meta || {});
-      models = live.map((m) => ({
-        id: m.id,
-        name: m.name || m.id,
-        ...(m.rateMultiplier !== null ? { rateMultiplier: m.rateMultiplier } : {}),
-        desc: [
-          `model_item_key=${m.key}`,
-          `item_id=${m.itemId}`,
-          m.window ? `窗口 ${Math.round(m.window / 1000)}k` : "",
-          m.ratio ? `倍率 ${m.ratio}` : "",
-          `思考 ${m.reasoningEffort}`,
-        ].filter(Boolean).join(" · "),
-      }));
-    }
+    }, { relayId: resolved.relayId, provider: providerId });
   }
   if (!models || models.length === 0) throw new Error("上游返回空模型列表");
   const previousCount = (PROVIDER_MODELS[providerId] || []).length;
@@ -772,6 +791,7 @@ export async function refreshCustomChannelModels() {
   const enabled = channels.filter((channel) => channel.enabled !== false);
   if (enabled.length === 0) return [];
   const { fetchRemoteModels } = await import("../../store/custom-channel-models.js");
+  const globalRelayId = String((await readConfig().catch(() => null))?.defaultRelayId || "").trim() || null;
   const results = [];
   let changed = false;
   for (const channel of enabled) {
@@ -782,7 +802,10 @@ export async function refreshCustomChannelModels() {
         baseUrl: channel.baseUrl,
         protocol: channel.protocol,
         auth: channel.auth,
+        authHeader: channel.authHeader || "",
         apiKey,
+        relayId: channel.relayId || null,
+        globalRelayId,
       });
     } catch (err) {
       outcome = { ok: false, error: err.message || String(err) };

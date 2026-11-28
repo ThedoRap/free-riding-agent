@@ -1280,6 +1280,7 @@ async function testChannelKey(el) {
   }
   const baseUrl = container?.querySelector("#ch-base")?.value.trim();
   const auth = container?.querySelector("#ch-auth")?.value;
+  const authHeader = container?.querySelector("#ch-auth-header")?.value.trim() || "";
   const keepTail = row.dataset.keyKeep || "";
   const typed = row.querySelector(".channel-key-input")?.value.trim() || "";
   if (!keepTail && !typed) {
@@ -1300,6 +1301,7 @@ async function testChannelKey(el) {
       baseUrl,
       protocol: draft.protocol || "openai",
       auth,
+      ...(authHeader ? { authHeader } : {}),
       relayId: container?.querySelector("#ch-relay")?.value || "",
       ...(keepTail ? { apiKeyTail: keepTail } : { apiKey: typed }),
     });
@@ -1324,6 +1326,7 @@ async function fetchChannelModels(el) {
   const draft = state.channelDraft || {};
   const baseUrl = container?.querySelector("#ch-base")?.value.trim();
   const auth = container?.querySelector("#ch-auth")?.value;
+  const authHeader = container?.querySelector("#ch-auth-header")?.value.trim() || "";
   const apiKey = collectChannelKeys(container).find((k) => k.apiKey)?.apiKey || "";
   const hint = container?.querySelector("#ch-models-hint");
   if (!baseUrl) {
@@ -1339,6 +1342,7 @@ async function fetchChannelModels(el) {
       baseUrl,
       protocol: draft.protocol || "openai",
       auth,
+      ...(authHeader ? { authHeader } : {}),
       relayId: container?.querySelector("#ch-relay")?.value || "",
       ...(apiKey ? { apiKey } : {}),
     });
