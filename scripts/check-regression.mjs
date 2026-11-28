@@ -1524,6 +1524,76 @@ async function checkPureFunctions() {
         out.push(["槽位查询带 platform=win32", /platform=win32/.test(seenUrl)]);
         out.push(["槽位查询带 containerApiVersion", /containerApiVersion=2/.test(seenUrl)]);
 
+        // ⑥c10 签到槽位/上下文嵌套字段 + 失败原因透传 + check_in JSON Accept（2026-11-28）
+        //       真实接口把 activityCode/configRevision 放在 data.activity 下、
+        //       claimedToday 放在 data.state 下；之前只读顶层 + 错误吞成「活动槽位查询失败」。
+        const mkRes = (status, body) => ({
+          ok: status >= 200 && status < 300,
+          status,
+          text: async () => JSON.stringify(body),
+          json: async () => body,
+        });
+        const nestedSlot = await m.fetchLobsteraiActivitySlot("tok", async () => mkRes(200, {
+          code: 0,
+          message: "success",
+          data: {
+            slotState: "available",
+            activity: { activityCode: "daily-check-in-evergreen", configRevision: 7 },
+          },
+        }), "2026.11.20");
+        out.push(["槽位读取嵌套 data.activity.activityCode", nestedSlot?.activityCode === "daily-check-in-evergreen"]);
+        out.push(["槽位读取嵌套 data.activity.configRevision", nestedSlot?.configRevision === 7]);
+
+        const nestedCtx = await m.fetchLobsteraiActivityContext(
+          "tok",
+          { slotState: "available", activityCode: "daily-check-in-evergreen", configRevision: 7 },
+          async () => mkRes(200, { code: 0, message: "success", data: { state: { claimedToday: true }, actions: ["check_in"] } }),
+          "2026.11.20",
+        );
+        out.push(["上下文读取嵌套 data.state.claimedToday", nestedCtx?.claimedToday === true]);
+
+        const makeCheckinFetch = ({ slotStatus = 200, slotBody, ctxBody, checkinBody, onCheckinHeaders }) => async (u, init = {}) => {
+          const targetUrl = String(u);
+          if (targetUrl.includes("api-overmind")) return mkRes(200, { code: 0, data: { value: { version: "2026.11.20" } } });
+          if (targetUrl.includes("/slot")) return mkRes(slotStatus, slotBody);
+          if (targetUrl.includes("/context")) return mkRes(200, ctxBody);
+          if (targetUrl.includes("/actions/check_in")) {
+            if (onCheckinHeaders) onCheckinHeaders(init.headers || {});
+            return mkRes(200, checkinBody);
+          }
+          return mkRes(404, { code: 404, message: "unexpected url" });
+        };
+
+        const restrictedOut = await m.claimLobsteraiCheckin("tok", makeCheckinFetch({
+          slotStatus: 403,
+          slotBody: { code: 40302, message: "账号暂时无法使用相关服务，预计于 2026-11-29 08:08:01 恢复", data: null },
+        }));
+        out.push(["槽位 40302 风控提示不被吞成笼统文案",
+          restrictedOut.status === "failed" && /账号暂时无法使用相关服务/.test(restrictedOut.message)]);
+
+        const expiredOut = await m.claimLobsteraiCheckin("tok", makeCheckinFetch({
+          slotStatus: 401,
+          slotBody: { code: 40100, message: "登录已过期，请重新登录", data: null },
+        }));
+        out.push(["槽位 40100 保留登录已过期（供 tasks-service 触发自动续期）",
+          expiredOut.status === "failed" && /登录已过期/.test(expiredOut.message)]);
+
+        let checkinAccept = "";
+        const claimedOut = await m.claimLobsteraiCheckin("tok", makeCheckinFetch({
+          slotBody: { code: 0, data: { slotState: "available", activity: { activityCode: "act-1", configRevision: 2 } } },
+          ctxBody: { code: 0, data: { state: { claimedToday: false }, actions: ["check_in"] } },
+          checkinBody: { code: 0, data: { result: { creditsGranted: 100 } } },
+          onCheckinHeaders: (h) => { checkinAccept = h.Accept || h.accept || ""; },
+        }));
+        out.push(["嵌套响应完整走通签到链路并返 claimed + credits", claimedOut.status === "claimed" && claimedOut.credits === 100]);
+        out.push(["check_in POST 声明 Accept application/json", checkinAccept === "application/json"]);
+
+        const alreadyOut = await m.claimLobsteraiCheckin("tok", makeCheckinFetch({
+          slotBody: { code: 0, data: { slotState: "available", activity: { activityCode: "act-1", configRevision: 2 } } },
+          ctxBody: { code: 0, data: { state: { claimedToday: true }, actions: ["check_in"] } },
+        }));
+        out.push(["嵌套 data.state.claimedToday=true 判为 already", alreadyOut.status === "already"]);
+
         // ⑥d 中继白名单必须包含三个 youdao 域名（审查 P1-5：漏加时绑中继的部署
         //     聊天全 400 invalid target、续期永远失败）
         const policySrc = readFileSync(join(ROOT, "templates/target-policy.js"), "utf8");
@@ -1961,7 +2031,7 @@ if (LIST_MODE) {
   console.log("  pure:credit-stats 纯函数 credit-stats（12 条，积分/token 分组 + 多账号差分）");
   console.log("  pure:credit-gate 纯函数 credit-gate（6 条，非积分单位不得进统计）");
   console.log("  pure:refresh-buttons 纯函数 refresh-buttons（9 条，刷新按钮状态机）");
-  console.log("  pure:lobsterai 纯函数 lobsterai（82 条：信封 message 字段/URL 编码/能力头/续期三字段与终态判定/余额逐笔/白名单/名单注册）");
+  console.log("  pure:lobsterai 纯函数 lobsterai（90 条：信封 message 字段/URL 编码/能力头/续期三字段与终态判定/余额逐笔/签到嵌套与报错透传/白名单/名单注册）");
   console.log("  pure:keyless   纯函数 keyless（35 条，免密钥渠道登记 / 空凭据不发 Authorization / 免费目录过滤）");
   console.log("  pure:logos     纯函数 logos（8 条，品牌色/几何兜底/彩色 SVG 分支）");
   console.log("  pure:purge     纯函数 purge（26 条，两档分层 + 9 类反拒绝辨析 / boost 段数与内容幂等 / 去重含抗漂移 / 数组不膨胀 / 注入层不被自削）");

@@ -579,10 +579,42 @@ export const lobsteraiFallbackModels = [
 // ─────────────────────────────────────────────────────────────────────
 
 /**
- * 查签到槽位。
- * @returns {Promise<{slotState:string, activityCode:string, configRevision:number}|null>}
+ * 读取响应 JSON 并解析统一信封（兼容 mock 的 res.json() 与真实 Response 的 res.text()）。
+ * 失败时保留 HTTP 状态码、业务码与上游可读文案，避免被笼统错误提示吞掉。
  */
-export async function fetchLobsteraiActivitySlot(token, fetchFn, clientVersion = "") {
+async function readLobsteraiJson(res) {
+  let json = null;
+  if (typeof res?.text === "function") {
+    const text = await res.text().catch(() => "");
+    if (text) {
+      try {
+        json = JSON.parse(text);
+      } catch {
+        const snippet = text.trim().slice(0, 100).replace(/\s+/g, " ");
+        return {
+          ok: false,
+          status: Number(res?.status) || 0,
+          code: -1,
+          message: `HTTP ${res.status} 非 JSON 响应${snippet ? `：${snippet}` : ""}`,
+        };
+      }
+    }
+  } else if (typeof res?.json === "function") {
+    json = await res.json().catch(() => null);
+  }
+  const envelope = parseLobsteraiEnvelope(json);
+  if (!envelope.ok) {
+    const status = Number(res?.status) || 0;
+    const message = (status >= 400 && envelope.code === -1)
+      ? `HTTP ${status}（${envelope.message}）`
+      : envelope.message;
+    return { ok: false, status, code: envelope.code, message };
+  }
+  return { ok: true, status: Number(res?.status) || 200, data: envelope.data };
+}
+
+/** 内部：查询签到槽位并返回结构化成功/失败，供对外函数与签到主流程复用。 */
+async function fetchLobsteraiActivitySlotResult(token, fetchFn, clientVersion = "") {
   const cfg = CFG();
   const version = clientVersion || await lobsteraiClientVersion(fetchFn);
   const query = new URLSearchParams({
@@ -591,19 +623,68 @@ export async function fetchLobsteraiActivitySlot(token, fetchFn, clientVersion =
     containerApiVersion: cfg.slotContainerApiVersion,
     platform: cfg.slotPlatform,
   });
-  const res = await fetchFn(`${cfg.apiBase}${cfg.endpoints.activitySlot}?${query.toString()}`, {
-    method: "GET",
-    headers: { ...lobsteraiHeaders(cfg, token, version), Accept: "application/json" },
-    signal: AbortSignal.timeout(cfg.requestTimeoutMs || TIMEOUT),
-  });
-  const json = await res.json().catch(() => null);
-  const envelope = parseLobsteraiEnvelope(json);
-  if (!envelope.ok) return null;
-  const data = envelope.data;
+  let res;
+  try {
+    res = await fetchFn(`${cfg.apiBase}${cfg.endpoints.activitySlot}?${query.toString()}`, {
+      method: "GET",
+      headers: { ...lobsteraiHeaders(cfg, token, version), Accept: "application/json" },
+      signal: AbortSignal.timeout(cfg.requestTimeoutMs || TIMEOUT),
+    });
+  } catch (err) {
+    return { ok: false, status: 0, code: -1, message: err?.message || String(err) };
+  }
+  const parsed = await readLobsteraiJson(res);
+  if (!parsed.ok) return parsed;
+  const data = parsed.data;
+  // 真实响应把 activityCode / configRevision 放在 data.activity 下（同时兼容顶层回退）
+  const activity = (data.activity && typeof data.activity === "object") ? data.activity : {};
   return {
-    slotState: str(data, "slotState"),
-    activityCode: str(data, "activityCode"),
-    configRevision: Number(data.configRevision) || 0,
+    ok: true,
+    slot: {
+      slotState: str(data, "slotState"),
+      activityCode: str(activity, "activityCode") || str(data, "activityCode"),
+      configRevision: Number(activity.configRevision ?? data.configRevision) || 0,
+    },
+  };
+}
+
+/**
+ * 查签到槽位。
+ * @returns {Promise<{slotState:string, activityCode:string, configRevision:number}|null>}
+ */
+export async function fetchLobsteraiActivitySlot(token, fetchFn, clientVersion = "") {
+  const result = await fetchLobsteraiActivitySlotResult(token, fetchFn, clientVersion);
+  return result.ok ? result.slot : null;
+}
+
+/** 内部：查询活动上下文并返回结构化成功/失败，保留上游失败原因。 */
+async function fetchLobsteraiActivityContextResult(token, slot, fetchFn, clientVersion = "") {
+  const cfg = CFG();
+  const version = clientVersion || await lobsteraiClientVersion(fetchFn);
+  const query = new URLSearchParams({ configRevision: String(slot.configRevision) });
+  const url = `${cfg.apiBase}${cfg.endpoints.activityContext}/${encodeURIComponent(slot.activityCode)}/context?${query.toString()}`;
+  let res;
+  try {
+    res = await fetchFn(url, {
+      method: "GET",
+      headers: { ...lobsteraiHeaders(cfg, token, version), Accept: "application/json" },
+      signal: AbortSignal.timeout(cfg.requestTimeoutMs || TIMEOUT),
+    });
+  } catch (err) {
+    return { ok: false, status: 0, code: -1, message: err?.message || String(err) };
+  }
+  const parsed = await readLobsteraiJson(res);
+  if (!parsed.ok) return parsed;
+  const data = parsed.data;
+  // 真实响应把 claimedToday 放在 data.state 下（同时兼容顶层回退）
+  const state = (data.state && typeof data.state === "object") ? data.state : {};
+  const actions = Array.isArray(data.actions) ? data.actions.map((a) => String(a)) : [];
+  return {
+    ok: true,
+    context: {
+      claimedToday: state.claimedToday === true || data.claimedToday === true,
+      actions,
+    },
   };
 }
 
@@ -612,21 +693,8 @@ export async function fetchLobsteraiActivitySlot(token, fetchFn, clientVersion =
  * @returns {Promise<{claimedToday:boolean, actions:string[]}|null>}
  */
 export async function fetchLobsteraiActivityContext(token, slot, fetchFn, clientVersion = "") {
-  const cfg = CFG();
-  const version = clientVersion || await lobsteraiClientVersion(fetchFn);
-  const query = new URLSearchParams({ configRevision: String(slot.configRevision) });
-  const url = `${cfg.apiBase}${cfg.endpoints.activityContext}/${encodeURIComponent(slot.activityCode)}/context?${query.toString()}`;
-  const res = await fetchFn(url, {
-    method: "GET",
-    headers: { ...lobsteraiHeaders(cfg, token, version), Accept: "application/json" },
-    signal: AbortSignal.timeout(cfg.requestTimeoutMs || TIMEOUT),
-  });
-  const json = await res.json().catch(() => null);
-  const envelope = parseLobsteraiEnvelope(json);
-  if (!envelope.ok) return null;
-  const data = envelope.data;
-  const actions = Array.isArray(data.actions) ? data.actions.map((a) => String(a)) : [];
-  return { claimedToday: data.claimedToday === true, actions };
+  const result = await fetchLobsteraiActivityContextResult(token, slot, fetchFn, clientVersion);
+  return result.ok ? result.context : null;
 }
 
 /**
@@ -642,14 +710,26 @@ export async function claimLobsteraiCheckin(token, fetchFn) {
   const cfg = CFG();
   const version = await lobsteraiClientVersion(fetchFn);
 
-  const slot = await fetchLobsteraiActivitySlot(token, fetchFn, version);
-  if (!slot) return { status: "failed", message: "活动槽位查询失败" };
+  const slotResult = await fetchLobsteraiActivitySlotResult(token, fetchFn, version);
+  if (!slotResult.ok) {
+    return {
+      status: "failed",
+      message: slotResult.message ? `活动槽位查询失败：${slotResult.message}` : "活动槽位查询失败",
+    };
+  }
+  const slot = slotResult.slot;
   if (slot.slotState !== "available" || !slot.activityCode) {
     return { status: "inactive", message: `无可用活动（slotState=${slot.slotState || "空"}）` };
   }
 
-  const context = await fetchLobsteraiActivityContext(token, slot, fetchFn, version);
-  if (!context) return { status: "failed", message: "活动上下文查询失败" };
+  const contextResult = await fetchLobsteraiActivityContextResult(token, slot, fetchFn, version);
+  if (!contextResult.ok) {
+    return {
+      status: "failed",
+      message: contextResult.message ? `活动上下文查询失败：${contextResult.message}` : "活动上下文查询失败",
+    };
+  }
+  const context = contextResult.context;
   if (context.claimedToday) return { status: "already", message: "今天已签到" };
   if (!context.actions.includes("check_in")) {
     return { status: "inactive", message: "当前不可签到" };
@@ -660,7 +740,7 @@ export async function claimLobsteraiCheckin(token, fetchFn) {
   try {
     res = await fetchFn(url, {
       method: "POST",
-      headers: lobsteraiHeaders(cfg, token, version),
+      headers: { ...lobsteraiHeaders(cfg, token, version), Accept: "application/json" },
       body: JSON.stringify({
         configRevision: slot.configRevision,
         // 客户端幂等键（对齐 sigin.py:63 的 uuid4）：服务端据此去重。
@@ -672,13 +752,12 @@ export async function claimLobsteraiCheckin(token, fetchFn) {
   } catch (err) {
     return { status: "failed", message: `签到请求失败：${err?.message || err}` };
   }
-  const json = await res.json().catch(() => null);
-  const envelope = parseLobsteraiEnvelope(json);
-  if (!envelope.ok) return { status: "failed", message: envelope.message };
+  const parsed = await readLobsteraiJson(res);
+  if (!parsed.ok) return { status: "failed", message: parsed.message };
 
   // 积分字段三级回退（对齐 sigin.py:65-66）：不同活动/版本用不同字段名
-  const result = (envelope.data.result && typeof envelope.data.result === "object") ? envelope.data.result : {};
-  const credits = Number(result.creditsGranted ?? result.rewardCredits ?? result.credits ?? envelope.data.creditsGranted);
+  const result = (parsed.data.result && typeof parsed.data.result === "object") ? parsed.data.result : {};
+  const credits = Number(result.creditsGranted ?? result.rewardCredits ?? result.credits ?? parsed.data.creditsGranted);
   return {
     status: "claimed",
     ...(Number.isFinite(credits) && credits > 0 ? { credits } : {}),
