@@ -48,13 +48,13 @@ export const CAPY = {
 
 /** 回合默认参数（参考实现 turn.go / config 默认值） */
 export const TURN_DEFAULTS = {
-  timeoutMs: 360_000,      // 回合总超时
+  timeoutMs: 30 * 60_000,  // 回合总超时（30 分钟：容纳超长深度思考）
   pollMs: 700,             // 轮询起点（失败时翻倍，封顶 4s）
   pollMaxMs: 4_000,
   queueTimeoutMs: 30_000,  // 这么久还没开始输出 → 判排队
   maxNativeToolUse: 8,     // 原生工具尝试上限（纯文本策略下它们都会被拒）
   maxSteps: 12,            // 步骤上限，防死循环
-  stallMs: 180_000,        // 这么久没有任何进展 → 中止
+  stallMs: 300_000,        // 这么久没有任何进展 → 中止（5 分钟纯静默兜底）
   templateTtlMs: 10 * 60_000,
 };
 

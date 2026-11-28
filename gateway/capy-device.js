@@ -76,6 +76,13 @@ export function respondInvoke(method, path, req, { lookupResult } = {}) {
       return [200, { kind: "volume_trees", trees: [] }];
     case "volume_reconcile":
       return [200, { kind: "volume_reconcile" }];
+    case "worktree_ensure":
+      return [200, {
+        kind: "worktree_ensure",
+        root: String(req?.params?.root || req?.params?.workspaceRoot || "/workspace"),
+        repos: [],
+        created: false,
+      }];
     case "write":
     case "edit":
     case "apply_patch":

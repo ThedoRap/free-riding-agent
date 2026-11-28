@@ -606,6 +606,11 @@ export function createHttpServer({ port, host }) {
     }
   });
 
+  // 长流式回合（例如 20 分钟深度思考）不能被 Node 默认 5 分钟 requestTimeout 强断；
+  // 仅保留请求头超时防止慢速攻击。
+  server.requestTimeout = 0;
+  server.headersTimeout = 60_000;
+
   async function handleApi(req, res, requestUrl, pathname, ctxInfo) {
     // guard：同源（写 + SSE）与鉴权（GATEWAY_API_KEY / 多 API Key / 面板会话）
     const config = await readConfig();
