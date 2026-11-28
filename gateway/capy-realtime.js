@@ -153,23 +153,50 @@ export function jsonStringFieldPrefix(buf, field) {
  * @param {Function} [p.onReason]  思考增量 (text) => void
  * @returns {Promise<{close:()=>void, chars:()=>number, snapshot:()=>object}>}
  */
-export function subscribeRealtime({ jwt, jamId, onDelta, onReason }) {
+export function subscribeRealtime({
+  jwt,
+  getToken = null,
+  jamId,
+  onDelta,
+  onReason,
+  pingIntervalMs = 25_000,
+  reauthIntervalMs = 40_000,
+  reconnectMs = 1_500,
+}) {
   return new Promise((resolve, reject) => {
-    const ws = realtimeSocketFactory
-      ? realtimeSocketFactory(REALTIME_URL, { origin: "https://capy.ai", handshakeTimeout: 10_000 })
-      : new WebSocket(REALTIME_URL, { origin: "https://capy.ai", handshakeTimeout: 10_000 });
     let firstAt = 0;
     let lastAt = 0;
     let chars = 0;
     let llmEvents = 0;
+    let hintEvents = 0;
     let open = false;
     let closed = false;
+    let settled = false;
+    let everOpened = false;
+    let stoppedByCaller = false;
+    let runEnded = false;
+    let runEndStatus = "";
+    let turnOutcome = "";
     let sawStep = false;
     let sawDelta = false;
+    let currentWs = null;
+    let pingTimer = null;
+    let reauthTimer = null;
+    let reconnectTimer = null;
     const usage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0 };
     const streamText = new Map();   // 块 id → 已累计文本
     const toolArgs = new Map();     // 工具 id → 已累计入参
     const startedAt = Date.now();
+
+    const clearConnTimers = () => {
+      if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
+      if (reauthTimer) { clearInterval(reauthTimer); reauthTimer = null; }
+    };
+    const clearAllTimers = () => {
+      clearTimeout(readyTimer);
+      clearConnTimers();
+      if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+    };
 
     const mark = () => {
       const now = Date.now();
@@ -182,25 +209,74 @@ export function subscribeRealtime({ jwt, jamId, onDelta, onReason }) {
       try { onDelta?.(text); } catch { /* 回调异常不该打断订阅 */ }
     };
 
-    ws.on("open", () => {
-      open = true;
-      ws.send(JSON.stringify({ type: "auth", token: jwt }));
-      ws.send(JSON.stringify({ type: "subscribe", scopes: [`jam:${jamId}`] }));
-    });
-    ws.on("error", (err) => {
-      open = false;
-      if (closed) return;
-      closed = true;
-      reject(new Error(`realtime 连接失败：${err?.message || err}`));
-    });
-    ws.on("close", () => { open = false; closed = true; });
+    const api = {
+      close: () => {
+        stoppedByCaller = true;
+        closed = true;
+        open = false;
+        clearAllTimers();
+        try { currentWs?.close(); } catch { /* 已关闭 */ }
+      },
+      chars: () => chars,
+      snapshot: () => ({
+        chars,
+        usage: { ...usage },
+        sawDelta,
+        firstAt,
+        ttftMs: firstAt ? firstAt - startedAt : null,
+        // 以下字段供 runTurn 的排队/停滞/结束判定使用（见文件头）：
+        //   llmEvents —— 所有 llm-event 帧（含 turn-start）的累计数
+        //   hintEvents —— hint 帧计数（表变更提醒，证明隧道与上游仍在活跃）
+        //   open      —— 当前连接是否处于 open（error/close 后为 false）
+        //   lastAt    —— 最近一次 mark() 的时间（0 = 还没收到）
+        //   runEnded / runEndStatus / turnOutcome —— 上游生命周期结束信号
+        llmEvents,
+        hintEvents,
+        open,
+        lastAt,
+        runEnded,
+        runEndStatus,
+        turnOutcome,
+      }),
+    };
 
-    ws.on("message", (raw) => {
+    // open 之前先把 resolve 挂上：订阅成功与否不影响 runTurn 的正确性，
+    // 真正的失败（首次握手/鉴权）由 error 事件在 10s 握手超时内报出来。
+    const readyTimer = setTimeout(() => {
+      if (!closed && !settled) {
+        settled = true;
+        resolve(api);
+      }
+    }, 1500);
+    if (typeof readyTimer.unref === "function") readyTimer.unref();
+
+    const handleMessage = (raw) => {
       let frame;
       try { frame = JSON.parse(String(raw)); } catch { return; }
+      if (frame?.type === "hint") {
+        hintEvents += 1;
+        return;
+      }
       if (frame?.type !== "delta") return;
       const delta = frame.delta;
-      if (delta?.type !== "llm-event") return;
+      if (!delta) return;
+      if (delta.type === "turn-start") {
+        llmEvents += 1;
+        mark();
+        return;
+      }
+      if (delta.type === "turn-end") {
+        turnOutcome = String(delta.outcome || "");
+        mark();
+        return;
+      }
+      if (delta.type === "run-end") {
+        runEnded = true;
+        runEndStatus = String(delta.status || "");
+        mark();
+        return;
+      }
+      if (delta.type !== "llm-event") return;
       const event = delta.event;
       if (!event) return;
       // 任何 llm-event 都是「上游已经开始生成」的证据（含 reasoning-delta /
@@ -277,37 +353,94 @@ export function subscribeRealtime({ jwt, jamId, onDelta, onReason }) {
         default:
           break;
       }
-    });
-
-    // open 之前先把 resolve 挂上：订阅成功与否不影响 runTurn 的正确性，
-    // 真正的失败（握手/鉴权）由 error 事件在 10s 握手超时内报出来。
-    const readyTimer = setTimeout(() => {
-      if (!closed) resolve(api);
-    }, 1500);
-    ws.once("open", () => { clearTimeout(readyTimer); resolve(api); });
-
-    const api = {
-      close: () => {
-        closed = true;
-        clearTimeout(readyTimer);
-        try { ws.close(); } catch { /* 已关闭 */ }
-      },
-      chars: () => chars,
-      snapshot: () => ({
-        chars,
-        usage: { ...usage },
-        sawDelta,
-        firstAt,
-        ttftMs: firstAt ? firstAt - startedAt : null,
-        // 以下三个供 runTurn 的排队/停滞判定使用（见文件头）：
-        //   llmEvents —— 所有 llm-event 帧的累计数（任何类型都算「已在生成」）
-        //   open      —— 当前连接是否处于 open（error/close 后为 false）
-        //   lastAt    —— 最近一次 mark() 的时间（即最近一次收到带内容/收尾的事件；0 = 还没收到）
-        llmEvents,
-        open,
-        lastAt,
-      }),
     };
+
+    const scheduleReconnect = () => {
+      if (stoppedByCaller || !everOpened || runEnded || typeof getToken !== "function" || reconnectTimer) return;
+      reconnectTimer = setTimeout(async () => {
+        reconnectTimer = null;
+        if (stoppedByCaller || runEnded) return;
+        const freshJwt = await Promise.resolve().then(() => getToken()).catch(() => "");
+        if (stoppedByCaller || runEnded) return;
+        if (!freshJwt) {
+          scheduleReconnect();
+          return;
+        }
+        connect(freshJwt);
+      }, reconnectMs);
+      if (typeof reconnectTimer.unref === "function") reconnectTimer.unref();
+    };
+
+    const connect = (currentJwt) => {
+      if (stoppedByCaller) return;
+      clearConnTimers();
+      const ws = realtimeSocketFactory
+        ? realtimeSocketFactory(REALTIME_URL, { origin: "https://capy.ai", handshakeTimeout: 10_000 })
+        : new WebSocket(REALTIME_URL, { origin: "https://capy.ai", handshakeTimeout: 10_000 });
+      currentWs = ws;
+
+      ws.on("open", () => {
+        if (stoppedByCaller || currentWs !== ws) return;
+        open = true;
+        everOpened = true;
+        ws.send(JSON.stringify({ type: "auth", token: currentJwt }));
+        ws.send(JSON.stringify({ type: "subscribe", scopes: [`jam:${jamId}`] }));
+
+        if (pingIntervalMs > 0 && typeof ws.ping === "function") {
+          pingTimer = setInterval(() => {
+            if (stoppedByCaller || ws.readyState !== 1) return;
+            try { ws.ping(); } catch { /* noop */ }
+          }, pingIntervalMs);
+          if (typeof pingTimer.unref === "function") pingTimer.unref();
+        }
+        if (reauthIntervalMs > 0 && typeof getToken === "function") {
+          reauthTimer = setInterval(async () => {
+            if (stoppedByCaller || ws.readyState !== 1) return;
+            const nextJwt = await Promise.resolve().then(() => getToken()).catch(() => "");
+            if (stoppedByCaller || !nextJwt || ws.readyState !== 1) return;
+            try { ws.send(JSON.stringify({ type: "auth", token: nextJwt })); } catch { /* noop */ }
+          }, reauthIntervalMs);
+          if (typeof reauthTimer.unref === "function") reauthTimer.unref();
+        }
+
+        if (!settled) {
+          settled = true;
+          clearTimeout(readyTimer);
+          resolve(api);
+        }
+      });
+
+      ws.on("error", (err) => {
+        if (currentWs !== ws) return;
+        open = false;
+        clearConnTimers();
+        if (!everOpened && !settled) {
+          settled = true;
+          closed = true;
+          clearAllTimers();
+          reject(new Error(`realtime 连接失败：${err?.message || err}`));
+        }
+      });
+
+      ws.on("close", () => {
+        if (currentWs !== ws) return;
+        open = false;
+        clearConnTimers();
+        if (stoppedByCaller || runEnded) {
+          closed = true;
+          return;
+        }
+        if (everOpened && typeof getToken === "function") {
+          scheduleReconnect();
+        } else {
+          closed = true;
+        }
+      });
+
+      ws.on("message", handleMessage);
+    };
+
+    connect(jwt);
   });
 }
 
@@ -321,7 +454,8 @@ export function subscribeRealtime({ jwt, jamId, onDelta, onReason }) {
  */
 export function realtimeOpener(session, { onDelta, onReason } = {}) {
   return async (jamId) => {
-    const jwt = await session.token();
-    return subscribeRealtime({ jwt, jamId, onDelta, onReason });
+    const getToken = () => session.token();
+    const jwt = await getToken();
+    return subscribeRealtime({ jwt, getToken, jamId, onDelta, onReason });
   };
 }

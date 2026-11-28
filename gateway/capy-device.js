@@ -139,7 +139,12 @@ export function startDeviceDaemon(p) {
   const state = { online: false, lastError: "", sessions: 0, stopped: false };
   let ws = null;
   let reconnectTimer = null;
+  let heartbeatTimer = null;
   const results = new Map();   // invocationId → 结果信封
+
+  const clearHeartbeat = () => {
+    if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
+  };
 
   const remember = (id, envelope) => {
     if (!id) return;
@@ -153,6 +158,7 @@ export function startDeviceDaemon(p) {
 
   const connect = () => {
     if (state.stopped) return;
+    clearHeartbeat();
     let sock;
     try {
       sock = new WS(TUNNEL_URL, { headers: { authorization: `Bearer ${token}` }, origin: "https://capy.ai", handshakeTimeout: 15_000 });
@@ -164,21 +170,41 @@ export function startDeviceDaemon(p) {
     ws = sock;
     const streams = new Map();   // streamId → { path, method, chunks: Buffer[] }
     let readySent = false;
+    let lastActivity = Date.now();
 
     const sendJson = (v) => { if (sock.readyState === 1) sock.send(JSON.stringify(v)); };
 
     sock.on("open", () => {
+      lastActivity = Date.now();
       sendJson(helloFrame({ deviceId, hostname, workspace }));
+      if (typeof sock.ping === "function") {
+        heartbeatTimer = setInterval(() => {
+          if (state.stopped || ws !== sock) return;
+          if (Date.now() - lastActivity > 65_000) {
+            state.lastError = "设备隧道心跳超时，正在重连";
+            clearHeartbeat();
+            try { sock.terminate?.() ?? sock.close(); } catch { /* noop */ }
+            return;
+          }
+          if (sock.readyState === 1) {
+            try { sock.ping(); } catch { /* noop */ }
+          }
+        }, 30_000);
+        if (typeof heartbeatTimer.unref === "function") heartbeatTimer.unref();
+      }
     });
+    sock.on("pong", () => { lastActivity = Date.now(); });
     sock.on("error", (err) => {
       state.lastError = err?.message || String(err);
     });
     sock.on("close", () => {
       state.online = false;
+      clearHeartbeat();
       if (ws === sock) ws = null;
       scheduleReconnect();
     });
     sock.on("message", (raw) => {
+      lastActivity = Date.now();
       const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
       // 先按控制帧（JSON 文本）解析；不是带 type 的 JSON 就当数据帧
       let ctrl = null;
@@ -257,6 +283,7 @@ export function startDeviceDaemon(p) {
   return {
     stop: () => {
       state.stopped = true;
+      clearHeartbeat();
       if (reconnectTimer) clearTimeout(reconnectTimer);
       try { ws?.close(); } catch { /* 已关闭 */ }
       state.online = false;

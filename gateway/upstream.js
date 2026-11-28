@@ -925,6 +925,53 @@ async function callSpecialWithRelay(args, globalRelay) {
   }
 }
 
+/** 带客户端断开中止信号的流式响应包装：首包抛出与流结束/取消时自动清理监听器。 */
+async function runWithAbortableStream(requestAborted, fn) {
+  const abort = bindClientAbort(requestAborted);
+  try {
+    const res = await fn(abort.signal);
+    if (!res?.body) {
+      abort.dispose();
+      return res;
+    }
+    const innerReader = res.body.getReader();
+    let cancelled = false;
+    const wrappedBody = new ReadableStream({
+      async pull(controller) {
+        try {
+          const { value, done } = await innerReader.read();
+          if (done || cancelled) {
+            abort.dispose();
+            if (!cancelled) {
+              try { controller.close(); } catch {}
+            }
+            return;
+          }
+          controller.enqueue(value);
+        } catch (err) {
+          abort.dispose();
+          if (!cancelled) {
+            try { controller.error(err); } catch {}
+          }
+        }
+      },
+      cancel(reason) {
+        cancelled = true;
+        abort.dispose();
+        return innerReader.cancel(reason).catch(() => {});
+      },
+    });
+    return new Response(wrappedBody, {
+      status: res.status,
+      statusText: res.statusText,
+      headers: res.headers,
+    });
+  } catch (err) {
+    abort.dispose();
+    throw err;
+  }
+}
+
 /**
  * 需要专用上游形态的 provider（非通用 OpenAI/Anthropic 转发）。
  * 返回 Response 或 null（走通用链路）。
@@ -948,7 +995,10 @@ async function callSpecialProvider({ provider, token, refreshToken, account, bod
     // 轮询事件 + 删线程，通道内部已翻成 OpenAI 响应（流式/非流式都处理）。
     // token 是 Clerk 的 __client cookie；meta 带 orgId（路由必需）。
     // 出网走 directFetch：自动吃登录/上游两个中继作用域（capy.ai 是境外站）。
-    return callCapyChat({ cookie: token, bodyBuffer, modelId, meta: account.meta || {}, fetchFn: directFetch });
+    // 传入 requestAborted：客户端断开时立即中止轮询并在 finally 中清理远端子线程。
+    return runWithAbortableStream(requestAborted, (signal) =>
+      callCapyChat({ cookie: token, bodyBuffer, modelId, meta: account.meta || {}, fetchFn: directFetch, signal })
+    );
   }
   if (provider.id === "amazonquick") {
     // Amazon Quick（AWS AIDP）：不是 chat 端点，是 WebSocket 会话 + 一条 thread 的回合
@@ -959,62 +1009,22 @@ async function callSpecialProvider({ provider, token, refreshToken, account, bod
     // requestAborted：入站请求对象（IncomingMessage）。客户端断开时通道要发
     // stop_generation 让上游停生成 —— 从它翻译出真正的 AbortSignal 再交给通道
     // （直接传 IncomingMessage 不行，fetch 会报 "member signal is not of type AbortSignal"）。
-    const aqAbort = bindClientAbort(requestAborted);
-    try {
-      const res = await callAmazonQuickChat({
+    return runWithAbortableStream(requestAborted, (signal) =>
+      callAmazonQuickChat({
         token,
         bodyBuffer,
         modelId,
         meta: account.meta || {},
         account,
-        signal: aqAbort.signal,
+        signal,
         // 剥离承载字段**之前**的原始请求体：Anthropic 形入站的
         // thinking.budget_tokens 只存在于 x_anthropic_thinking 里，而
         // stripCacheControlBuffer 会把 budget 丢掉（只留 type）。本渠道需要它把
         // budget 映射成 thinking_effort（见 models/amazonquick.js::quickReasoningEffort）。
         // 只影响本渠道，其它渠道的行为一个字节不变。
         rawBodyBuffer: rawBodyBuffer || null,
-      });
-      if (!res?.body) {
-        aqAbort.dispose();
-        return res;
-      }
-      const innerReader = res.body.getReader();
-      let aqCancelled = false;
-      const wrappedBody = new ReadableStream({
-        async pull(controller) {
-          try {
-            const { value, done } = await innerReader.read();
-            if (done || aqCancelled) {
-              aqAbort.dispose();
-              if (!aqCancelled) {
-                try { controller.close(); } catch {}
-              }
-              return;
-            }
-            controller.enqueue(value);
-          } catch (err) {
-            aqAbort.dispose();
-            if (!aqCancelled) {
-              try { controller.error(err); } catch {}
-            }
-          }
-        },
-        cancel(reason) {
-          aqCancelled = true;
-          aqAbort.dispose();
-          return innerReader.cancel(reason).catch(() => {});
-        },
-      });
-      return new Response(wrappedBody, {
-        status: res.status,
-        statusText: res.statusText,
-        headers: res.headers,
-      });
-    } catch (err) {
-      aqAbort.dispose();
-      throw err;
-    }
+      })
+    );
   }
   if (provider.id === "trae" || provider.id === "trae-intl") {
     // 区域端点由 providerId 决定（trae → CN，trae-intl → 国际）

@@ -54,7 +54,7 @@ export const TURN_DEFAULTS = {
   queueTimeoutMs: 30_000,  // 这么久还没开始输出 → 判排队
   maxNativeToolUse: 8,     // 原生工具尝试上限（纯文本策略下它们都会被拒）
   maxSteps: 12,            // 步骤上限，防死循环
-  stallMs: 120_000,        // 这么久没有任何进展 → 中止
+  stallMs: 180_000,        // 这么久没有任何进展 → 中止
   templateTtlMs: 10 * 60_000,
 };
 
@@ -676,6 +676,37 @@ export function extractAnswer(events) {
   return { text: answer, usage, stopReason: stop, steps, ok, reasoning: reasoning.join("\n\n") };
 }
 
+/** 原始事件列表的轻量进度签名（覆盖 streaming 增长、message 状态变更、tool_result 等）。 */
+export function eventsProgressSig(rawEvents) {
+  let blockLen = 0;
+  const states = [];
+  for (const ev of rawEvents || []) {
+    if (!ev || typeof ev !== "object") continue;
+    states.push(`${ev.id || ""}:${ev.kind || ""}:${ev.state || ""}`);
+    if (typeof ev.payload?.text === "string") blockLen += ev.payload.text.length;
+    for (const b of ev.payload?.blocks || []) {
+      if (!b) continue;
+      if (typeof b.text === "string") blockLen += b.text.length;
+      if (b.args) blockLen += JSON.stringify(b.args).length;
+    }
+  }
+  return `${states.length}|${blockLen}|${states.join(",")}`;
+}
+
+/** 回合确认已结束但 extractAnswer 无结果时，兜底取最后一条 committed 的 message_user 文本。 */
+export function extractFallbackMessageUser(events) {
+  let fallback = "";
+  for (const ev of events || []) {
+    if (ev?.kind !== "assistant" || ev.state !== "committed" || !ev.payload) continue;
+    for (const b of ev.payload.blocks || []) {
+      if (b?.type === "tool_use" && b.toolName === "message_user" && b.args && String(b.args.text || "").trim()) {
+        fallback = String(b.args.text);
+      }
+    }
+  }
+  return fallback;
+}
+
 /** 取最后一步的上下文构成 / 真实上游模型 / 路由。 */
 export function lastStepMeta(events) {
   let contextTokens = null;
@@ -753,21 +784,46 @@ export async function runTurn(session, org, opts) {
 
     let interval = pollBase;
     let lastProgress = Date.now();
-    let lastEventCount = -1;
+    let lastEventSig = "";
     let lastChars = -1;
     let lastLlmEvents = -1;
+    let lastHintEvents = -1;
     let jamChecks = 0;
+    let lastJamStatus = "";
+    let checkedAfterRunEnd = false;
+    let endedPolls = 0;
     let polls = 0;
-    let lastEvents = [];
+
+    const buildResult = (extracted, events) => {
+      const meta = lastStepMeta(events);
+      const rtSnap = rt?.snapshot?.() || null;
+      const reasoning = extracted.reasoning || rtSnap?.reasoning || "";
+      return {
+        jamId,
+        text: extracted.text,
+        reasoning,
+        usage: extracted.usage,
+        // realtime 的 step-finish 带更全的 usage（含 cache write）
+        realtimeUsage: rtSnap?.usage || null,
+        stopReason: extracted.stopReason,
+        steps: extracted.steps,
+        providerModel: meta.providerModel,
+        route: meta.route,
+        contextTokens: meta.contextTokens,
+        polls,
+        ttftMs: rtSnap?.ttftMs ?? null,
+        transport: rtSnap?.sawDelta ? "realtime" : "poll",
+      };
+    };
 
     for (;;) {
       if (Date.now() > deadline) throw new CapyError(504, `上游回合超时（${Math.round(timeoutMs / 1000)}s）`, { code: "turn_timeout" });
       await sleep(interval, signal);
 
       polls += 1;
-      let events;
+      let rawEvents;
       try {
-        events = await allEvents(session, org, jamId, signal);
+        rawEvents = await allEvents(session, org, jamId, signal);
       } catch (err) {
         if (statusOf(err) === 404) throw new CapyError(502, "线程已被上游回收", { code: "jam_gone" });
         interval = Math.min(interval * 2, TURN_DEFAULTS.pollMaxMs);
@@ -781,25 +837,33 @@ export async function runTurn(session, org, opts) {
        *   参考实现 turn.go:323 的 `EventError(events)` 用的就是**过滤前**的 events，
        *   只有 `ExtractAnswerSince` 才做时间过滤。照抄这个顺序。
        */
-      const pause = eventError(events);
+      const pause = eventError(rawEvents);
       if (pause) throw new CapyError(409, pause.message || pause.code, { code: pause.code, retryable: pause.retryable });
-      events = filterSince(events, turnStarted);
+      const events = filterSince(rawEvents, turnStarted);
 
       const chars = rt?.chars?.() ?? -1;
       const rtSnapNow = rt?.snapshot?.() || null;
       const llmEvents = rtSnapNow?.llmEvents ?? -1;
+      const hintEvents = rtSnapNow?.hintEvents ?? -1;
+      const rtOpen = rtSnapNow?.open === true;
+      const eventSig = eventsProgressSig(rawEvents);
       /**
-       * 进度：REST 事件数、正文 chars、以及 realtime 的 llmEvents（任何 llm-event，
-       * 含 reasoning-delta）三者任一变化都算「上游还在干活」。
-       * 不看 llmEvents 的话，纯思考超过 stallMs 会被误判 turn_stalled。
+       * 进度：原始事件签名（含 streaming 增长 / message / tool_result）、正文 chars、
+       * realtime 的 llmEvents（含 reasoning-delta / turn-start）与 hintEvents
+       * 任一变化都算「上游还在干活」。
        */
-      if (events.length !== lastEventCount || chars !== lastChars || llmEvents !== lastLlmEvents) {
-        lastEventCount = events.length;
+      if (eventSig !== lastEventSig || chars !== lastChars || llmEvents !== lastLlmEvents || hintEvents !== lastHintEvents) {
+        lastEventSig = eventSig;
         lastChars = chars;
         lastLlmEvents = llmEvents;
+        lastHintEvents = hintEvents;
         lastProgress = Date.now();
       } else if (Date.now() - lastProgress > stallMs) {
-        throw new CapyError(504, `回合 ${Math.round(stallMs / 1000)} 秒没有任何进展（可能卡在工具重试）`, { code: "turn_stalled" });
+        throw new CapyError(
+          504,
+          `回合 ${Math.round(stallMs / 1000)} 秒没有任何进展（rt=${rtOpen ? "open" : "closed"}, events=${events.length}, llm=${llmEvents}）`,
+          { code: "turn_stalled" },
+        );
       }
 
       /**
@@ -819,7 +883,6 @@ export async function runTurn(session, org, opts) {
        *    两个判定的口径，协议字段、事件形状、usage 口径一律照旧，不要「对齐」回去。
        */
       const produced = chars > 0 || llmEvents > 0 || countAssistantSince(events, turnStarted) > 0;
-      const rtOpen = rtSnapNow?.open === true;
       if (!produced && rtOpen && Date.now() - turnStarted > queueTimeoutMs) {
         throw new CapyError(429, "上游排队中：迟迟没有开始输出，稍后重试", { code: "upstream_queued" });
       }
@@ -840,34 +903,35 @@ export async function runTurn(session, org, opts) {
 
       const extracted = extractAnswer(events);
       if (extracted.ok) {
-        lastEvents = events;
-        const meta = lastStepMeta(events);
-        const rtSnap = rt?.snapshot?.() || null;
-        const reasoning = extracted.reasoning || rtSnap?.reasoning || "";
-        return {
-          jamId,
-          text: extracted.text,
-          reasoning,
-          usage: extracted.usage,
-          // realtime 的 step-finish 带更全的 usage（含 cache write）
-          realtimeUsage: rtSnap?.usage || null,
-          stopReason: extracted.stopReason,
-          steps: extracted.steps,
-          providerModel: meta.providerModel,
-          route: meta.route,
-          contextTokens: meta.contextTokens,
-          polls,
-          ttftMs: rtSnap?.ttftMs ?? null,
-          transport: rtSnap?.sawDelta ? "realtime" : "poll",
-        };
+        return buildResult(extracted, events);
       }
 
       jamChecks += 1;
-      if (jamChecks % 3 === 0) {
+      const shouldCheckJam = jamChecks % 3 === 0 || (rtSnapNow?.runEnded === true && !checkedAfterRunEnd);
+      if (shouldCheckJam) {
+        if (rtSnapNow?.runEnded === true) checkedAfterRunEnd = true;
         const jam = await getJam(session, org, jamId, signal).catch(() => null);
         const st = String(jam?.runStatus || "").toLowerCase();
+        if (st) lastJamStatus = st;
         if (st === "error" || st === "cancelled" || st === "failed") {
           throw new CapyError(502, `上游回合状态异常：${jam.runStatus}`, { code: "turn_failed" });
+        }
+      }
+
+      if (lastJamStatus === "working") {
+        endedPolls = 0;
+      } else {
+        const messageAnswered = rawEvents.some((e) => e?.kind === "message" && e?.state === "answered");
+        const turnDoneSignal = rtSnapNow?.runEnded === true || (lastJamStatus === "idle" && messageAnswered);
+        if (turnDoneSignal) {
+          endedPolls += 1;
+          if (endedPolls >= 2) {
+            const fallback = extractFallbackMessageUser(events);
+            if (fallback) {
+              return buildResult({ ...extracted, ok: true, text: fallback }, events);
+            }
+            throw new CapyError(502, "上游回合已结束但未返回有效正文", { code: "empty_turn" });
+          }
         }
       }
       interval = pollBase;
