@@ -277,7 +277,7 @@ function clerkErrorDetail(raw) {
     if (res.status < 200 || res.status >= 300) {
       let parsed = null;
       try { parsed = JSON.parse(raw); } catch { /* 非 JSON 错误体 */ }
-      throw new CapyError(res.status, parsed?.message || `HTTP ${res.status}`, {
+      throw new CapyError(res.status, parsed?.message || `HTTP ${res.status}（${method} ${path}）`, {
         tag: parsed?._tag || "",
         body: raw.slice(0, 200),
       });
@@ -360,9 +360,14 @@ export async function capyModels(session, org, { freeOnly = true, signal } = {})
  * ★ 这是 thread 模式能脱离桌面端的关键：设备身份是**纯 HTTP 注册**得来的，
  *   不需要装过 Capy 桌面端。注册后网关用这个令牌连设备隧道扮演设备（见 capy-device.js）。
  */
-export async function capyEnrollDevice(session, { name = "freeload-gateway", hostname = "", os = "linux", arch = "x64", signal } = {}) {
+export async function capyEnrollDevice(
+  session,
+  { name = "freeload-gateway", hostname = "", os = "darwin", arch = "arm64", org = "", machineId = "", signal } = {},
+) {
+  const effectiveMachineId = String(machineId || "").trim() || randomUUID();
   const raw = await session.do("POST", "/app/devices/enroll", {
-    body: { name, hostname, os, arch, heldOrgIds: [], deviceIds: [] },
+    org: org || undefined,
+    body: { name, hostname, os, arch, machineId: effectiveMachineId, heldOrgIds: [], deviceIds: [] },
     signal,
   });
   const first = Array.isArray(raw) ? raw[0] : null;

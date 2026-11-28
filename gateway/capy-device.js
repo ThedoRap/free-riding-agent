@@ -39,6 +39,7 @@
  *     执行命令」不在可选范围内，连配置项都不给。
  */
 
+import WebSocket from "ws";
 import { logInfo, logWarn } from "./logbuf.js";
 
 export const TUNNEL_URL = "wss://device-tunnel-production.cloud.capy.ai/tunnel";
@@ -100,13 +101,13 @@ export function respondInvoke(method, path, req, { lookupResult } = {}) {
 }
 
 /** 设备 hello 帧（纯函数，单测覆盖）。 */
-export function helloFrame({ deviceId, hostname, workspace, clientVersion = "desktop 0.9.2" }) {
+export function helloFrame({ deviceId, hostname, workspace, os = "darwin", clientVersion = "desktop 0.9.2" }) {
   return {
     type: "hello",
     contractVersion: 2,
     deviceId,
     hostname,
-    os: "linux",
+    os,
     workspaces: [{
       root: workspace, repos: [], branch: "", dirty: false,
       insertions: 0, deletions: 0, missing: false,
@@ -132,7 +133,7 @@ export function helloFrame({ deviceId, hostname, workspace, clientVersion = "des
 export function startDeviceDaemon(p) {
   const { token, deviceId, hostname = "freeload-gateway", workspace = "/workspace", onReady, WebSocketImpl } = p;
   if (!token || !deviceId) throw new Error("启动设备守护进程需要 token 与 deviceId");
-  const WS = WebSocketImpl;
+  const WS = WebSocketImpl || WebSocket;
   if (!WS) throw new Error("缺少 WebSocket 实现（需要 ws 依赖）");
 
   const state = { online: false, lastError: "", sessions: 0, stopped: false };

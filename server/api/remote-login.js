@@ -1227,7 +1227,7 @@ export async function capyCompleteHandler(params, ctx, body) {
       }
       return err(400, "no_free_model", "该账号没有可用的免费广告模型（Capy 可能调整了免费策略）");
     }
-    const device = await capyEnrollDevice(session, { hostname: "freeload-gateway", signal });
+    const device = await capyEnrollDevice(session, { hostname: "freeload-gateway", org: org.id, signal });
 
     const { importAccount } = await import("../services/accounts-service.js");
     const account = await importAccount({

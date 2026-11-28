@@ -127,7 +127,7 @@ export async function startForAccount(accountOrRef) {
   // 没有设备凭据（手工导入的账号可能没有）：注册一台
   if (!meta.deviceToken || !meta.deviceId) {
     try {
-      const d = await capyEnrollDevice(made.session, { hostname: "freeload-gateway" });
+      const d = await capyEnrollDevice(made.session, { hostname: "freeload-gateway", org: String(meta.orgId || "").trim() });
       /**
        * ★ 键名必须统一（审查 P0-2 第二处）：enroll 返回的是 `{ deviceId, token, machineId }`，
        *   而下面读的是 `meta.deviceToken`。第一版 `meta = { ...meta, ...d }` 把 `token`
