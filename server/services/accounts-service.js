@@ -95,6 +95,35 @@ function accountStatusFor(a, oauth, probe) {
   return "unknown";
 }
 
+/** 提取用于面板展示的凭据尾号（避免 CodeArts JSON 封包露出 `B"}}` 或 OfficeAce 露出 `.com`）。 */
+function displayTokenTail(provider, accessToken, meta = null) {
+  const raw = String(accessToken || "").trim();
+  if (provider === "codearts") {
+    let cred = meta?.codeartsCredential || null;
+    if (raw.startsWith("{")) {
+      try {
+        const parsed = JSON.parse(raw);
+        cred = parsed?.credential || parsed || cred;
+      } catch { /* fallback to meta */ }
+    }
+    return tokenTail(String(cred?.accessKeyId || cred?.securityToken || ""));
+  }
+  if (provider === "officeace") {
+    if (raw.startsWith("{")) {
+      try {
+        const parsed = JSON.parse(raw);
+        return tokenTail(String(parsed?.modelAppKey || parsed?.key || ""));
+      } catch { /* fallback */ }
+    }
+    const at = raw.lastIndexOf("@");
+    const body = at > 0 ? raw.slice(0, at) : raw;
+    const sep = body.indexOf("||");
+    const key = sep >= 0 ? body.slice(0, sep) : body;
+    return tokenTail(key || body);
+  }
+  return tokenTail(accessToken);
+}
+
 function accountForApi(a) {
   const oauth = openOAuth(keyringKey(), a.oauth);
   const probe = a.lastProbe || null;
@@ -131,7 +160,7 @@ function accountForApi(a) {
     odWorkspaceId: meta.family === "opendesign" ? (a.meta?.workspaceId || null) : null,
     providerLabel: getProvider(a.provider)?.label || a.provider,
     label: a.label || "",
-    accessTokenTail: tokenTail(oauth.accessToken),
+    accessTokenTail: displayTokenTail(a.provider, oauth.accessToken, a.meta),
     hasRefreshToken: Boolean(oauth.refreshToken),
     // 「可续期」不等于「有 refresh_token」：Loomy 走密码重新登录续期，
     // 没有 refresh_token 也能自动续（见上方 isReloginRenewable）。
