@@ -1365,6 +1365,17 @@ async function checkPureFunctions() {
         out.push(["余额逐笔按 creditsRemaining 累加", Array.isArray(bal.expiring) && bal.expiring.length === 3]);
         out.push(["余额面值按同组最大值推断（(100×2)+50=250）", bal.total === 250]);
         out.push(["余额读到嵌套 user.uid", bal.uid === "u-1"]);
+        out.push(["余额分组 items 正确聚合",
+          Array.isArray(bal.items) && bal.items.length === 2
+          && bal.items[0].label === "每日登录奖励" && bal.items[0].remaining === 192.73 && bal.items[0].count === 2
+          && bal.items[1].label === "任务奖励" && bal.items[1].remaining === 50]);
+        const { summarizeQuota } = await import("../server/services/quota-service.js");
+        const lobSum = summarizeQuota({
+          新用户赠送: { used: 0, total: 300, balance: 300 },
+          每日登录奖励: { used: 0, total: 100, balance: 100 },
+        }, "lobsterai");
+        out.push(["lobsterai 多桶积分正确求和且标记为仅余额",
+          lobSum.remaining === 400 && lobSum.hasTrueTotal === false && lobSum.balanceOnly === true]);
 
         // ⑥c3 续期对旧版 13 位时间戳 firstKeyfrom/latestKeyfrom 自动归一化为 official，
         //      同时保留非时间戳渠道标识并携带真实版本 UA
@@ -1629,7 +1640,23 @@ async function checkPureFunctions() {
             code: 0,
             data: {
               models: [
-                { modelId: "deepseek-v4-pro", name: "DeepSeek V4 Pro", accessible: true },
+                {
+                  modelId: "deepseek-v4-pro",
+                  modelName: "DeepSeek-V4.1-Pro",
+                  costMultiplier: 0.26,
+                  contextWindow: 400000,
+                  supportsImage: true,
+                  limitedFreeActive: false,
+                  description: "分时计价",
+                  accessible: true,
+                },
+                {
+                  modelId: "free-flash",
+                  modelName: "Free-Flash",
+                  costMultiplier: 0.5,
+                  limitedFreeActive: true,
+                  accessible: true,
+                },
                 { modelId: "locked-model", name: "Locked", accessible: false },
               ],
             },
@@ -1638,7 +1665,14 @@ async function checkPureFunctions() {
         out.push(["模型列表带 firstKeyfrom=official&latestKeyfrom=official",
           /firstKeyfrom=official/.test(modelsUrl) && /latestKeyfrom=official/.test(modelsUrl)]);
         out.push(["模型列表过滤 accessible=false",
-          modelsList.length === 1 && modelsList[0].id === "deepseek-v4-pro"]);
+          modelsList.length === 2 && modelsList[0].id === "deepseek-v4-pro"]);
+        out.push(["模型列表解析 modelName/costMultiplier/contextWindow/supportsImage",
+          modelsList[0].name === "DeepSeek-V4.1-Pro"
+          && modelsList[0].rateMultiplier === 0.26
+          && modelsList[0].contextWindow === 400000
+          && modelsList[0].supportsImages === true]);
+        out.push(["限免模型 rateMultiplier=0 且 isFree=true",
+          modelsList[1].rateMultiplier === 0 && modelsList[1].isFree === true]);
 
         let chatUa = "";
         let chatBody1 = null;

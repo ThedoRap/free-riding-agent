@@ -441,7 +441,27 @@ export async function lobsteraiModels(account, token, fetchFn) {
     if (!item || typeof item !== "object" || item.accessible === false) continue;
     const id = str(item, "model") || str(item, "id") || str(item, "modelId");
     if (!id) continue;
-    out.push({ id, name: str(item, "name") || str(item, "displayName") || id });
+    const name = str(item, "modelName") || str(item, "name") || str(item, "displayName") || id;
+    const isFree = item.limitedFreeActive === true;
+    const rawRate = item.costMultiplier ?? item.rateMultiplier ?? item.multiplier;
+    const parsedRate = rawRate !== null && rawRate !== undefined && rawRate !== "" ? Number(rawRate) : NaN;
+    const rateMultiplier = isFree ? 0 : (Number.isFinite(parsedRate) && parsedRate >= 0 ? parsedRate : undefined);
+    const contextWindow = Number(item.contextWindow);
+    const supportsImages = item.supportsImage === true || item.supportsImages === true;
+    const subPriority = item.subscriptionPriority === true;
+    const tagText = str(item.customTag, "text");
+    const rawDesc = str(item, "description");
+    const desc = [tagText, rawDesc].filter((s, i, arr) => s && arr.indexOf(s) === i).join(" · ");
+    out.push({
+      id,
+      name,
+      ...(rateMultiplier !== undefined ? { rateMultiplier } : {}),
+      ...(isFree ? { isFree: true } : {}),
+      ...(Number.isFinite(contextWindow) && contextWindow > 0 ? { contextWindow } : {}),
+      ...(supportsImages ? { supportsImages: true } : {}),
+      ...(subPriority ? { subPriority: true } : {}),
+      ...(desc ? { desc } : {}),
+    });
   }
   return out;
 }
@@ -507,20 +527,50 @@ export async function lobsteraiBalance(account, token, fetchFn) {
   const balance = topTotal ?? (parsed.length ? parsed.reduce((sum, x) => sum + x.remaining, 0) : null);
   // 面值合计 = 每组「该组面值 × 该组有效包数」（没有面值可推时给 null，不编造）
   let total = null;
+  const bucketMap = new Map();
   if (parsed.length) {
     const byGroup = new Map();
     for (const item of parsed) {
       if (!item.active) continue;
       byGroup.set(item.group, (byGroup.get(item.group) ?? 0) + 1);
+      let bucket = bucketMap.get(item.group);
+      if (!bucket) {
+        bucket = { label: item.group, remaining: 0, count: 0, earliestPosMs: NaN, earliestAnyMs: NaN };
+        bucketMap.set(item.group, bucket);
+      }
+      bucket.remaining += item.remaining;
+      bucket.count += 1;
+      const ms = item.expiresAt ? parseLobsteraiTimestampMs(item.expiresAt) : NaN;
+      if (Number.isFinite(ms)) {
+        if (!Number.isFinite(bucket.earliestAnyMs) || ms < bucket.earliestAnyMs) bucket.earliestAnyMs = ms;
+        if (item.remaining > 0 && (!Number.isFinite(bucket.earliestPosMs) || ms < bucket.earliestPosMs)) {
+          bucket.earliestPosMs = ms;
+        }
+      }
     }
     let sum = 0;
     for (const [group, count] of byGroup) sum += (groupFace.get(group) ?? 0) * count;
     total = sum > 0 ? sum : null;
   }
 
+  const round2 = (n) => Math.round(n * 100) / 100;
+  const itemsOut = [...bucketMap.values()].map((b) => {
+    const rem = round2(b.remaining);
+    const faceTotal = round2((groupFace.get(b.label) ?? 0) * b.count);
+    const ms = Number.isFinite(b.earliestPosMs) ? b.earliestPosMs : b.earliestAnyMs;
+    return {
+      label: b.label,
+      remaining: rem,
+      total: faceTotal > 0 ? faceTotal : rem,
+      count: b.count,
+      resetAt: Number.isFinite(ms) ? new Date(ms).toISOString() : null,
+    };
+  });
+
   return {
     balance,
     total,
+    items: itemsOut,
     /**
      * 会过期的桶（前 5 条最早到期）。
      *

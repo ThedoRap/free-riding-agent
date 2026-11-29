@@ -559,6 +559,7 @@ export function applyDynamicProviderModels(providerId, models) {
     ...(model.maxInputTokens > 0 ? { maxInputTokens: Number(model.maxInputTokens) } : {}),
     ...(model.maxOutputTokens > 0 ? { maxOutputTokens: Number(model.maxOutputTokens) } : {}),
     ...(model.supportsImages ? { supportsImages: true } : {}),
+    ...(model.subPriority ? { subPriority: true } : {}),
     ...(model.accessLevel ? { accessLevel: String(model.accessLevel) } : {}),
     ...(model.locked === true ? { locked: true } : {}),
   }));

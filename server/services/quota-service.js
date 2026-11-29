@@ -196,7 +196,7 @@ export function windowRank(name) {
  * codebuddy 的「Monthly」是补量包刷新周期 —— 用正则会把它们误判成窗口。
  * 显式白名单是唯一不会误伤的做法。
  */
-const SUM_ALL_FAMILIES = new Set(["codebuddy", "trae", "xiaohuanxiong"]);
+const SUM_ALL_FAMILIES = new Set(["codebuddy", "trae", "xiaohuanxiong", "lobsterai"]);
 
 /**
  * 多行是**同一份额度的时间窗口**的渠道：绝不加总，剩余比例取最紧的那个。
@@ -609,7 +609,7 @@ export function summarizeQuota(quotas, family = null, totalsOverride = null) {
       used: sumUsed,
       hasTotal: true,
       hasTrueTotal,
-      balanceOnly: false,
+      balanceOnly: !hasTrueTotal && all.length > 0,
       // 多行同权时 primaryName 没有单一含义 —— 如实标成「合计」，
       // 让前端不去暗示「这是某一项的余额」。
       primaryName: "合计",
@@ -1629,6 +1629,31 @@ export function buildMuseWebCreditDetails(q) {
   };
 }
 
+function buildLobsteraiQuotas(b) {
+  const quotas = {};
+  for (const it of Array.isArray(b?.items) ? b.items : []) {
+    const label = String(it.label || "").trim() || "积分";
+    const rem = round2(Number(it.remaining) || 0);
+    const note = it.count > 1 ? `${label} ${rem}（${it.count} 笔）` : `${label} ${rem}`;
+    quotas[label] = { used: 0, total: rem, balance: rem, resetAt: it.resetAt || null, note };
+  }
+  const itemsSum = round2(Object.values(quotas).reduce((s, q) => s + (Number(q.balance) || 0), 0));
+  if (b?.balance != null && Number.isFinite(Number(b.balance))) {
+    if (Object.keys(quotas).length === 0) {
+      quotas["可用积分"] = {
+        used: 0,
+        total: round2(b.balance),
+        balance: round2(b.balance),
+        resetAt: b.expiring?.[0]?.expiresAt || null,
+      };
+    } else if (round2(b.balance - itemsSum) > 0.01) {
+      const diff = round2(b.balance - itemsSum);
+      quotas["其他积分"] = { used: 0, total: diff, balance: diff, resetAt: null, note: `其他积分 ${diff}` };
+    }
+  }
+  return quotas;
+}
+
 const DAILY_QUOTA_NAME_RE = /今日|每日|当天|日结|daily/i;
 // ★ 2026-11-17：标签统一后月度窗口叫「月窗口」（原来是「月限额」）。
 //   正则必须同时认两套，否则改名当天所有月度窗口会被判成 kind="window"，
@@ -1945,7 +1970,7 @@ export async function queryAllQuotas() {
           plan: "LobsterAI",
           credits: b.balance,
           total: b.total,
-          quotas: {},
+          quotas: buildLobsteraiQuotas(b),
           // 过期提醒：只保留前 5 条最早到期的
           ...(Array.isArray(b.expiring) && b.expiring.length
             ? { expiry: b.expiring.map((x) => ({ remaining: x.remaining, expiresAt: x.expiresAt })) }
