@@ -191,7 +191,9 @@ export async function refreshToken(providerId, refreshTokenValue, fetchFn = dire
   // 个结果），不会用同一枚一次性 rt 打两次上游。下次续期时 rt 已换成新值 ——
   // 那本来就是一个新的「此刻有效的材料」，键换新正是期望行为（旧值已被消费，
   // 再拿旧值去请求只会得到「已被使用」）。
-  const identity = refreshTokenValue
+  const usedRt = usedRefreshTokenOf(providerId, refreshTokenValue, meta);
+  const identity = usedRt
+    || refreshTokenValue
     || (meta?.loginid ? String(meta.loginid) : "")
     || (meta?.accessToken ? `at:${String(meta.accessToken).slice(-24)}` : "")
     || (meta?.encPassword ? String(meta.encPassword).slice(-24) : "");
@@ -267,7 +269,7 @@ export function classifyOneshotRefreshReuse({
   const saysReused =
     /(?:has|had|was|were|been)(?:\s+already)?(?:\s+been)?\s+used|already\s+been\s+used|已被使用|已经被使用/.test(text);
   const reuse =
-    /sts5\.1806/.test(text)
+    /sts5\.180[67]/.test(text)
     || /refresh[_ ]?token[_ ]?reused|token[_ ]?reused/.test(text)
     || (hasRefreshTokenContext && saysReused);
   if (!reuse) return "other";
@@ -394,6 +396,18 @@ async function adoptStoredCredentialAfterOneshotReuse(providerId, usedRefreshTok
     // meta 还是旧的一次性 rt → 下次续期照旧 STS5.1806（2026-10-27 线上实锤）。
     ...(providerId === "codearts" && stored?.meta?.codeartsCredential
       ? { metaPatch: { codeartsCredential: stored.meta.codeartsCredential } }
+      : {}),
+    // OfficeAce 控制面短期材料也在 meta 里：采用库里的 rt 时同步带回控制面 AK/SK/STS。
+    ...(providerId === "officeace" && stored?.meta?.accessKeyId
+      ? {
+          metaPatch: {
+            accessKeyId: stored.meta.accessKeyId,
+            secretAccessKey: stored.meta.secretAccessKey || "",
+            securityToken: stored.meta.securityToken || "",
+            projectId: stored.meta.projectId || "",
+            expiresAt: stored.meta.expiresAt || "",
+          },
+        }
       : {}),
     // 供调用方/测试区分「本次没有真的打上游换到新凭据」
     adoptedStored: true,

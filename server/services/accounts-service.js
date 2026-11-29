@@ -522,11 +522,12 @@ export async function refreshAccount(id) {
     err.code = "refresh_failed";
     throw err;
   }
-  // oauth 与 metaPatch 一起落：只写 oauth 会让 CodeArts 的 meta 副本停在
-  // 已消费的 refresh token 上，下一轮刷新必 STS5.1806。
-  applyRefreshResult(account, refreshed);
-  account.status = "valid";
-  await writeAccounts(accounts);
+  // oauth 与 metaPatch 一起锁内落盘：并发维护/请求路径续期下不覆盖已轮换的 rt。
+  await updateAccountLocked(account.id, (live) => {
+    applyRefreshResult(live, refreshed);
+    live.status = "valid";
+    if (live.lastRefreshError) delete live.lastRefreshError;
+  });
 }
 
 /** 查询用量（当前仅 CodeBuddy 支持；ZCode/Loomy 返回明确提示） */

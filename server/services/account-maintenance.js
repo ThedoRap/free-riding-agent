@@ -146,6 +146,7 @@ export function shouldThrottleAmazonQuickRefresh(account, now = Date.now()) {
 const REFRESH_LEAD_MS = {
   antigravity: 15 * 60_000,
   officeace: 30 * 60_000,
+  codearts: 30 * 60_000,
   // Kimi 系 token 寿命只有十几分钟（线上实测 life=0.3h），提前量不能按比例取
   // 25%，与请求路径的临期判据（< 5 分钟）对齐。
   kimicode: 5 * 60_000,
@@ -183,6 +184,13 @@ export function effectiveExpiryMs(account, oauth) {
   // 只有当账号确实带控制面材料时才参与判断（别让别的渠道误用同名 meta 字段）
   const hasControlPlane = Boolean(account?.meta?.dpopKeyPair) && Boolean(account?.meta?.accessKeyId);
   if (hasControlPlane && Number.isFinite(controlExpiry)) times.push(controlExpiry);
+  // CodeArts：真实临时凭据到期也在 meta.codeartsCredential.expiresAt
+  if (account?.provider === "codearts" && account?.meta?.codeartsCredential?.accessKeyId) {
+    const caExpiry = account.meta.codeartsCredential.expiresAt
+      ? new Date(account.meta.codeartsCredential.expiresAt).getTime()
+      : NaN;
+    if (Number.isFinite(caExpiry)) times.push(caExpiry);
+  }
   if (!times.length) return NaN;
   return Math.min(...times);
 }

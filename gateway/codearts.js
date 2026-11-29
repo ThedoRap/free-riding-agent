@@ -2,6 +2,7 @@ import { createHash, createHmac, randomBytes, randomUUID, webcrypto } from "node
 import { directFetch } from "../net/direct-fetch.js";
 import { loginExchangeErrorText } from "./login-error-text.js";
 import { logWarn } from "./logbuf.js";
+import { jwtExpSeconds } from "../util/token.js";
 
 /**
  * CodeArts（华为云 AI 代码助手 / snap-access）上游适配器。
@@ -308,9 +309,11 @@ async function tokenRequest(form, context) {
     // 4xx 是上游对**这次请求/这份凭据**的明确答复，原样透出（刷新令牌被拒就是
     // 400 STS5.1806，重试没有意义）；5xx 与网络类的才按 502。
     let detail = text.slice(0, 300);
+    let upstreamCode = "";
     try {
       const json = JSON.parse(text);
-      detail = json?.error_description || json?.error || json?.message || detail;
+      upstreamCode = String(json?.error_code || json?.error || "").trim();
+      detail = json?.error_description || json?.error_msg || json?.error || json?.message || detail;
     } catch {
       // 保留截断原文
     }
@@ -323,7 +326,10 @@ async function tokenRequest(form, context) {
       logWarn("login", `CodeArts 换码被拒（原始报文：${text.slice(0, 400)}）`);
       throw new Error(loginExchangeErrorText("codearts", text));
     }
-    throw new Error(`CodeArts 令牌请求被拒（HTTP ${res.status}）：${detail}`);
+    const err = new Error(`CodeArts 令牌请求被拒（HTTP ${res.status}）：${detail}`);
+    if (upstreamCode) err.upstreamCode = upstreamCode;
+    err.httpStatus = res.status;
+    throw err;
   }
   let payload;
   try {
@@ -359,6 +365,15 @@ export async function refreshCodeartsCredential(credential) {
   if (!credentialCanRefresh(credential)) {
     throw new Error("CodeArts 凭据缺少 refresh token 或 PKCE verifier，无法续期，请重新登录");
   }
+  const rt = String(credential.refreshToken).trim();
+  const rtExp = jwtExpSeconds(rt);
+  if (rtExp > 0 && rtExp * 1000 <= Date.now()) {
+    const expiredAt = new Date(rtExp * 1000).toISOString().slice(0, 16).replace("T", " ");
+    const err = new Error(`CodeArts refresh_token 已于 ${expiredAt} UTC 过期（华为云 STS 刷新令牌最长有效期 30 天），需重新登录`);
+    err.code = "credential_invalid";
+    err.upstreamCode = "REFRESH_EXPIRED";
+    throw err;
+  }
   const context = {
     dpopPrivateKeyJwk: credential.dpopPrivateKeyJwk,
     dpopPublicKeyJwk: credential.dpopPublicKeyJwk,
@@ -368,7 +383,7 @@ export async function refreshCodeartsCredential(credential) {
       ["client_id", CLIENT_ID],
       ["code_verifier", String(credential.pkceVerifier).trim()],
       ["grant_type", "refresh_token"],
-      ["refresh_token", String(credential.refreshToken).trim()],
+      ["refresh_token", rt],
     ],
     context
   );
@@ -412,11 +427,17 @@ export async function refreshCodearts(meta) {
       metaPatch: { codeartsCredential: fresh },
     };
   } catch (err) {
-    // refresh token 被上游吊销（一次性令牌换第二次必拒）→ 凭证永久失效
+    // refresh token 被上游吊销（一次性令牌换第二次必拒）或 30 天过期 → 凭证永久失效
     const message = err?.message || String(err);
-    if (/STS5\.1806|refresh token|400/.test(message)) {
-      const wrapped = new Error(`CodeArts refresh_token 已失效（${message.slice(0, 120)}），需重新登录`);
+    const upstreamCode = String(err?.upstreamCode || "");
+    if (err?.code === "credential_invalid"
+      || /STS5\.180[467]|invalid_grant|refresh[_ ]?token|refresh code/i.test(`${upstreamCode} ${message}`)) {
+      const reason = /expired|已于 .* 过期/i.test(message)
+        ? `CodeArts refresh_token 已过期（${message.slice(0, 120)}），需重新登录`
+        : `CodeArts refresh_token 已失效（${message.slice(0, 120)}），需重新登录`;
+      const wrapped = new Error(reason);
       wrapped.code = "credential_invalid";
+      if (upstreamCode) wrapped.upstreamCode = upstreamCode;
       throw wrapped;
     }
     throw err;

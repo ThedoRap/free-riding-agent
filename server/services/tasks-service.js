@@ -1,4 +1,4 @@
-import { readAccounts, writeAccounts, keyringKey, openOAuth, applyRefreshResult } from "../../accounts/store.js";
+import { readAccounts, writeAccounts, updateAccountLocked, keyringKey, openOAuth, applyRefreshResult } from "../../accounts/store.js";
 import { providerMeta } from "../../accounts/providers.js";
 import { refreshToken, refreshMeta } from "../../accounts/refresh.js";
 import { isTokenExpired } from "../../accounts/selection.js";
@@ -66,19 +66,14 @@ async function ensureToken(account, accounts) {
   if (isTokenExpired(account.oauth) && oauth.refreshToken) {
     const refreshed = await refreshToken(account.provider, oauth.refreshToken, undefined, refreshMeta(account, oauth.accessToken));
     if (refreshed) {
-      // oauth 与 metaPatch 必须一起落：CodeArts 的凭据块在 meta 里，只写 oauth
-      // 会留下已被消费的旧 refresh token → 下次刷新 STS5.1806。
-      applyRefreshResult(account, refreshed);
-      // refreshToken 的网络往返期间，其它账号可能已被并发写过（维护服务 /
-      // 请求路径 401 强刷）。旧快照整写会把它们冲掉——重读后只合并本账号。
-      const latest = await readAccounts();
-      const target = latest.find((a) => a.id === account.id);
-      if (target) {
-        target.oauth = account.oauth;
-        if (account.meta) target.meta = account.meta;
-        if (account.status === "valid") target.status = "valid";
-        await writeAccounts(latest);
-      }
+      // 锁内合并：防止并发刷新把刚轮换出的一次性 refresh_token 覆盖回旧值
+      await updateAccountLocked(account.id, (live) => {
+        applyRefreshResult(live, refreshed);
+        live.status = "valid";
+        if (live.lastRefreshError) delete live.lastRefreshError;
+        account.oauth = live.oauth;
+        if (live.meta) account.meta = live.meta;
+      });
       return refreshed.accessToken;
     }
   }
@@ -183,17 +178,14 @@ async function runTasksForAccountScoped(account, { tasks = null, trigger = "manu
         meta,
       );
       if (!next?.accessToken) return null;
-      // 写回账号库：与「手动刷新」走同一条落盘路径，避免两套语义
-      const accounts = await readAccounts();
-      const live = accounts.find((a) => a.id === target.id);
-      if (live) {
+      // 锁内重读合并写回账号库：并发轮换下不覆盖刚换出的新 refresh_token
+      await updateAccountLocked(target.id, (live) => {
         applyRefreshResult(live, next);
-        await writeAccounts(accounts);
-        // 同步本地快照：后续任务再续期时用的是新的 refresh_token，
-        // 否则会拿已被轮换作废的旧值去刷。
+        live.status = "valid";
+        if (live.lastRefreshError) delete live.lastRefreshError;
         target.oauth = live.oauth;
         if (live.meta) target.meta = live.meta;
-      }
+      });
       renewedCredential = { accessToken: next.accessToken };
       logInfo("tasks", `任务前自动续期成功：${target.provider}/${target.label || target.id.slice(0, 8)}`);
       return next.accessToken;

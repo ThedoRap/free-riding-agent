@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { directFetch } from "../net/direct-fetch.js";
+import { jwtExpSeconds } from "../util/token.js";
 
 /**
  * OfficeAce（华为云果办 / OfficeClaw / jiuwenclaw）适配器。
@@ -119,6 +120,14 @@ export async function refreshOfficeAceCredential(stored) {
   if (!refreshToken) {
     throw new Error("OfficeAce 账号没有 refresh token，只能重新登录授权");
   }
+  const rtExp = jwtExpSeconds(refreshToken);
+  if (rtExp > 0 && rtExp * 1000 <= Date.now()) {
+    const expiredAt = new Date(rtExp * 1000).toISOString().slice(0, 16).replace("T", " ");
+    const err = new Error(`OfficeAce refresh_token 已于 ${expiredAt} UTC 过期（最长有效期 30 天），需重新登录`);
+    err.code = "credential_invalid";
+    err.upstreamCode = "REFRESH_EXPIRED";
+    throw err;
+  }
   const dpop = stored?.dpopKeyPair;
   if (!dpop?.privateKeyJwk || !dpop?.publicKeyJwk) {
     throw new Error("OfficeAce 缺少 DPoP 私钥，无法续期，请重新登录");
@@ -150,10 +159,13 @@ export async function refreshOfficeAceCredential(stored) {
     payload = null;
   }
   if (!res.ok) {
+    const upstreamCode = String(payload?.error_code || payload?.error || "").trim();
     const detail = payload?.error_description || payload?.error_msg || payload?.error || text.slice(0, 120);
     const err = new Error(`OfficeAce 续期被拒（HTTP ${res.status}）：${detail}`);
-    // 一次性令牌被拒（重放/吊销）→ 永久失效，重试无用
-    if (res.status === 400 || res.status === 401 || res.status === 403 || /STS5\.1806|has been used/i.test(detail)) {
+    if (upstreamCode) err.upstreamCode = upstreamCode;
+    // 一次性令牌被拒（重放/过期/吊销）→ 永久失效，重试无用
+    if (res.status === 400 || res.status === 401 || res.status === 403
+      || /STS5\.180[467]|has been used|expired|invalid_grant/i.test(`${upstreamCode} ${detail}`)) {
       err.code = "credential_invalid";
     }
     throw err;
@@ -221,6 +233,7 @@ export async function refreshOfficeAce(meta, refreshTokenValue) {
     if (err?.code === "credential_invalid") {
       const wrapped = new Error(`OfficeAce 控制面凭据已失效（${err.message.slice(0, 120)}），需重新登录`);
       wrapped.code = "credential_invalid";
+      if (err.upstreamCode) wrapped.upstreamCode = err.upstreamCode;
       throw wrapped;
     }
     throw err;
@@ -236,6 +249,35 @@ function encodeForm(value) {
   return encodeURIComponent(String(value));
 }
 
+/** 按模型返回上游 max_tokens 硬上限（对齐 officeace2api 实测值；0 表示不额外钳制）。 */
+export function officeAceMaxTokensCeiling(modelId) {
+  const m = String(modelId || "").toLowerCase();
+  if (m.startsWith("glm-5")) return 131_072;
+  if (m.startsWith("deepseek")) return 393_216;
+  return 0;
+}
+
+/** 净化并整形 OfficeAce 聊天请求体（对齐 officeace2api/src/upstream.mjs）。 */
+export function sanitizeOfficeAceChatBody(body, modelId) {
+  const effectiveModel = String(modelId || body?.model || "");
+  body.model = effectiveModel;
+  body.stream = true;
+  if (/^glm-5/i.test(effectiveModel)) {
+    delete body.thinking;
+    delete body.enable_thinking;
+    delete body.reasoning_effort;
+    delete body.stream_options;
+  } else {
+    body.stream_options = { ...(body.stream_options || {}), include_usage: true };
+  }
+  const adjusted = applyReasoningAllowance(body.max_tokens);
+  if (adjusted !== undefined) {
+    const ceiling = officeAceMaxTokensCeiling(effectiveModel);
+    body.max_tokens = ceiling > 0 ? Math.min(adjusted, ceiling) : adjusted;
+  }
+  return body;
+}
+
 export async function callOfficeAceChat({ token, bodyBuffer, modelId, meta = {} }) {
   let body;
   try {
@@ -248,12 +290,7 @@ export async function callOfficeAceChat({ token, bodyBuffer, modelId, meta = {} 
   const base = normalizeOfficeAceBase(meta.baseUrl || cred.base);
   if (!base) throw new Error("OfficeAce 缺少模型网关基址（model_api_url_base）");
 
-  body.model = modelId || body.model;
-  // 上游恒流式：非流式客户端请求由网关聚合
-  body.stream = true;
-  body.stream_options = { ...(body.stream_options || {}), include_usage: true };
-  const adjusted = applyReasoningAllowance(body.max_tokens);
-  if (adjusted !== undefined) body.max_tokens = adjusted;
+  sanitizeOfficeAceChatBody(body, modelId || body.model);
 
   const res = await directFetch(`${base}/chat/completions`, {
     method: "POST",
@@ -268,10 +305,18 @@ export async function callOfficeAceChat({ token, bodyBuffer, modelId, meta = {} 
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(300_000),
   });
-  if (res.status === 401 || res.status === 403) {
+  if (res.status === 401) {
     const err = new Error(`OfficeAce 鉴权失败（HTTP ${res.status}）`);
     err.code = "credential_invalid";
     throw err;
+  }
+  if (res.status === 403) {
+    const text = await res.clone().text().catch(() => "");
+    if (/APIG\.1009|AppKey|AppSecret|Unauthorized|invalid/i.test(text)) {
+      const err = new Error(`OfficeAce 鉴权失败（HTTP 403）：${text.slice(0, 120)}`);
+      err.code = "credential_invalid";
+      throw err;
+    }
   }
   return res;
 }

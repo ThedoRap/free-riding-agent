@@ -448,6 +448,7 @@ async function persistRenewedCredential(cred, fresh) {
       secretAccessKey: fresh.secretKey,
       securityToken: fresh.securityToken,
       sts: fresh.securityToken,
+      expiresAt: new Date(fresh.expiresAt).toISOString(),
       credentialRenewedAt: new Date(fresh.expiresAt).toISOString(),
     });
   } catch {
