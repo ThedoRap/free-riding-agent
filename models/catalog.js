@@ -29,6 +29,7 @@ import { xiaohuanxiongModels } from './catalog/xiaohuanxiong.js';
 import { traeModels } from './catalog/trae.js';
 import { qoderCnModels } from './catalog/qoder-cn.js';
 import { qoderIntlModels } from './catalog/qoder-intl.js';
+import { qwenworkModels } from './catalog/qwenwork.js';
 import { opencodeGoModels } from './catalog/opencode-go.js';
 import { opencodeZenModels } from './catalog/opencode-zen.js';
 import { opendesignModels } from './catalog/opendesign.js';
@@ -82,6 +83,7 @@ export const PROVIDER_MODELS = {
   trae: traeModels,
   "qoder-cn": qoderCnModels,
   "qoder-intl": qoderIntlModels,
+  qwenwork: qwenworkModels,
   "opencode-go": opencodeGoModels,
   "opencode-zen": opencodeZenModels,
   opendesign: opendesignModels,
@@ -178,6 +180,12 @@ export const FAMILIES = [
     label: "Qoder",
     providers: ["qoder-cn", "qoder-intl"],
     channelLabels: { "qoder-cn": "国内版", "qoder-intl": "国际版" },
+  },
+  {
+    id: "qwenwork",
+    label: "QwenWork",
+    providers: ["qwenwork"],
+    channelLabels: { qwenwork: "千问办公" },
   },
   {
     id: "cline",
@@ -414,6 +422,9 @@ const PREFIX_ALIASES = {
   qdcn: "qoder-cn",
   "qoder-intl": "qoder-intl",
   qdintl: "qoder-intl",
+  qwenwork: "qwenwork",
+  qwen: "qwenwork",
+  qw: "qwenwork",
   dumate: "dumate",
   "doubao-work": "doubao-work",
   doubao: "doubao-work",

@@ -36,6 +36,7 @@ import { callAmazonQuickChat } from "./amazonquick-chat.js";
 import { callTraeChat, wrapTraeResponse } from "./trae.js";
 import { wrapOpenDesignResponse } from "./opendesign-stream.js";
 import { callQoderChat } from "./qoder.js";
+import { callQwenworkChat } from "./qwenwork.js";
 import { callDumateChat } from "./dumate.js";
 import { callDoubaoWorkChat } from "./doubao-work.js";
 import { callTeleagentChat } from "./teleagent.js";
@@ -1033,6 +1034,9 @@ async function callSpecialProvider({ provider, token, refreshToken, account, bod
   }
   if (provider.id === "qoder-cn" || provider.id === "qoder-intl") {
     return callQoderChat({ token, refreshToken, account, bodyBuffer, modelId, providerId: provider.id });
+  }
+  if (provider.id === "qwenwork") {
+    return callQwenworkChat({ token, account, bodyBuffer, modelId });
   }
   if (provider.id === "dumate") {
     return callDumateChat({ cookie: token, bodyBuffer, modelId });

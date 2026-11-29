@@ -36,7 +36,7 @@
  * 下一个人看到「Free/Pass 没统一」时，不应以为是漏改。
  */
 
-/** 47 个 provider 的扁平清单，每项带所属渠道 */
+/** 48 个 provider 的扁平清单，每项带所属渠道 */
 export const PROVIDERS = [
   { family: "codebuddy", familyLabel: "CodeBuddy", provider: "codebuddy-cn", label: "国内版", oauth: true },
   { family: "codebuddy", familyLabel: "CodeBuddy", provider: "codebuddy-intl", label: "国际版", oauth: true },
@@ -50,6 +50,7 @@ export const PROVIDERS = [
   { family: "trae", familyLabel: "Trae Work", provider: "trae-intl", label: "国际版" },
   { family: "qoder", familyLabel: "Qoder", provider: "qoder-cn", label: "国内版" },
   { family: "qoder", familyLabel: "Qoder", provider: "qoder-intl", label: "国际版" },
+  { family: "qwenwork", familyLabel: "QwenWork", provider: "qwenwork", label: "千问办公" },
   { family: "dumate", familyLabel: "DuMate", provider: "dumate", label: "百度搭子" },
   // 豆包「工作模式」：扫码（Passport get_qrcode）+ 粘贴 Cookie 双方式。
   // 扫码走登录卡（qr-poll），Cookie 走弹层自动并排的导入卡 —— 见 auth-modal.js。
@@ -155,7 +156,7 @@ export const CUSTOM_FAMILIES = new Set(["custom"]);
  */
 export const KEYLESS_PROVIDERS = new Set(["kilo-free", "opencode-zen-free"]);
 
-/** 47 provider 的 id 清单（顺序即声明顺序，用于遍历/校验） */
+/** 48 provider 的 id 清单（顺序即声明顺序，用于遍历/校验） */
 export const PROVIDER_IDS = PROVIDERS.map((p) => p.provider);
 
 /**

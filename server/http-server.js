@@ -321,6 +321,8 @@ export function registerApiRoutes(router) {
   router.addRoute("POST", "/api/accounts/qoder/start", (p, ctx, body) => loginApi.qoderStartHandler(body));
   router.addRoute("GET", "/api/accounts/qoder/poll/:flowId", (p) => loginApi.qoderPollHandler(p));
   router.addRoute("POST", "/api/accounts/qoder/pat", (p, ctx, body) => loginApi.qoderPatHandler(body));
+  router.addRoute("POST", "/api/accounts/qwenwork/start", () => loginApi.qwenworkStartHandler());
+  router.addRoute("GET", "/api/accounts/qwenwork/poll/:flowId", (p) => loginApi.qwenworkPollHandler(p));
   router.addRoute("GET", "/api/relays", () => relaysApi.listHandler());
   router.addRoute("POST", "/api/relays", (p, ctx, body) => relaysApi.createHandler(body));
   // ── Clash 订阅（必须在 /api/relays/:id 之前注册，否则 "clash" 会被 :id 吃掉）──

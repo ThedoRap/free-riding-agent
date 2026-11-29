@@ -107,7 +107,10 @@ const STYLE_OLD = "/assets/styles.css?v=20261109-ds1";
 // ★ 本次（-20261129-1，对齐 LobsterAI 渠道展示名，去掉括号后缀）：
 //     · web/js/data/channels.js & web/js/icons.js 统一使用 LobsterAI
 //     · 与 index.html 的 main.js?v=20261129-1 同戳。
-const STYLE_NEW = "/assets/app.css?v=20261129-1";
+// ★ 本次（-20261129-2，新增 QwenWork 渠道与官方图标）：
+//     · web/js/data/channels.js、icons.js、channel-logos.js、auth-builders.js、login-actions.js
+//     · 与 index.html 的 main.js?v=20261129-2 同戳。
+const STYLE_NEW = "/assets/app.css?v=20261129-2";
 
 const ROUTES = {
   overview: {

@@ -718,6 +718,42 @@ function buildDumate({ provider, flow = {} }) {
 }
 
 /** ⑨ 通用兜底（不是 `return ""`，是显式的通用卡 —— 保证任何 provider 都有一张卡） */
+function buildQwenwork({ provider, flow = {} }) {
+  const name = displayName(provider);
+  const hasAuthUrl = Boolean(flow.authUrl);
+  const isDone = flow.status === "success" || flow.tone === "success";
+  const isPending = flow.status === "pending";
+  const step = Number.isFinite(flow.step) ? flow.step : (isDone ? 2 : hasAuthUrl ? 1 : 0);
+
+  if (isDone) {
+    return loginCardShell({
+      title: `${name} · 授权登录`,
+      desc: "授权已完成，账号已加入账号池",
+      kind: "login",
+      body: `${stepList(["打开授权页", "浏览器完成登录", "等待网关入池"], 2)}
+        ${authStatusLine(flow)}
+        ${hintBox({ lines: ["凭据已保存，可以直接关闭本窗口", "需要更换账号时，点下方「再登录一次」重新发起授权"] })}`,
+      actions: `${primaryBtn("完成并关闭", "login-cancel", `data-provider="${provider}"`)}
+        ${ghostBtn("再登录一次", "login-start", `data-provider="${provider}"`)}`,
+    });
+  }
+
+  return loginCardShell({
+    title: `${name} · 授权登录`,
+    desc: "在浏览器完成千问办公登录，网关自动轮询入池（无需复制回调链接）",
+    kind: "login",
+    body: `${stepList(["打开授权页", "浏览器完成登录", "等待网关入池"], step)}
+      ${hasAuthUrl ? openLink("打开授权页", flow.authUrl, `data-provider="${provider}"`) : ""}
+      ${authStatusLine(flow)}
+      ${hintBox({ lines: [
+        "授权完成后浏览器会尝试跳转 qwenwork-cn://，提示打不开是正常现象",
+        "凭证由服务端自动轮询入池，无需回来粘贴任何内容",
+      ] })}`,
+    actions: `${primaryBtn(hasAuthUrl ? "重新打开授权页" : "打开授权页", "login-start", `data-provider="${provider}"`)}
+      ${isPending ? ghostBtn("取消", "login-cancel", `data-provider="${provider}"`) : ""}`,
+  });
+}
+
 function buildGeneric({ provider, flow = {} }) {
   const name = displayName(provider);
   return loginCardShell({
@@ -1409,6 +1445,7 @@ const KIND_BY_PROVIDER = {
   // ⑧ 平台二选一
   "zcode-bigmodel": "platform", "zcode-zai": "platform",
   "qoder-cn": "platform", "qoder-intl": "platform",
+  qwenwork: "qwenwork",
   "trae": "platform", "trae-intl": "platform",
   "catpaw": "platform",
   // 登录修复批 L6：dumate 走专用卡（服务器浏览器 + 粘贴 Cookie 切换 + 关闭窗口）
@@ -1430,6 +1467,7 @@ const BUILDERS = {
   baidu: buildBaiduLogin,
   dumate: buildDumate,
   platform: buildPlatformChoice,
+  qwenwork: buildQwenwork,
   generic: buildGeneric,
   // C2b-2：6 个专用 builder（元素齐 + 带旧锚点）
   monkeycode: buildMonkeycode,

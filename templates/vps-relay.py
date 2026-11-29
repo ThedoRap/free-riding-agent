@@ -54,6 +54,7 @@ ALLOWED_HOSTS = {
     "api.commandcode.ai", "commandcode.ai",
     "gateway.qoder.com.cn", "api1.qoder.sh", "api2.qoder.sh", "api3.qoder.sh",
     "openapi.qoder.com.cn", "openapi.qoder.sh",
+    "gateway.qwenwork.cn", "qwenwork.cn",
     "trae-api-cn.mchost.guru", "api5-normal.mchost.guru",
     "core-normal.trae.ai", "grow-normal.trae.ai", "icube-normal.trae.ai",
     "api.trae.cn", "api.trae.com.cn", "www.trae.cn", "www.trae.ai",

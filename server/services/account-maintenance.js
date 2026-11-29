@@ -151,6 +151,8 @@ const REFRESH_LEAD_MS = {
   // 25%，与请求路径的临期判据（< 5 分钟）对齐。
   kimicode: 5 * 60_000,
   kimiwork: 5 * 60_000,
+  // QwenWork：refresh_token 仅在 access_token 仍有效期内可换票，过期太久服务端直接作废，提前 24h 续期。
+  qwenwork: 24 * 60 * 60_000,
 };
 
 export function shouldThrottleRefreshLead(account, now = Date.now(), oauth = null) {

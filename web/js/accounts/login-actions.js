@@ -41,6 +41,7 @@ export const START_ENDPOINTS = Object.freeze({
   // 组 3：qoder 用 realm 区分国内外
   "qoder-cn": { path: "/api/accounts/qoder/start", body: () => ({ realm: "cn" }) },
   "qoder-intl": { path: "/api/accounts/qoder/start", body: () => ({ realm: "intl" }) },
+  qwenwork: { path: "/api/accounts/qwenwork/start", body: () => ({}) },
   // 组 4：zcode 用 kind 区分平台
   "zcode-bigmodel": { path: "/api/accounts/zcode/start", body: (p) => ({ kind: p }) },
   "zcode-zai": { path: "/api/accounts/zcode/start", body: (p) => ({ kind: p }) },
@@ -87,6 +88,7 @@ export const QR_POLL_PROVIDERS = new Set(["doubao-work"]);
 export function pollPathOf(provider, flowId, web = false) {
   const enc = encodeURIComponent(flowId);
   if (provider === "qoder-cn" || provider === "qoder-intl") return `/api/accounts/qoder/poll/${enc}`;
+  if (provider === "qwenwork") return `/api/accounts/qwenwork/poll/${enc}`;
   if (provider.startsWith("zcode-")) return `/api/accounts/zcode/${enc}`;
   if (provider === "catpaw") return `/api/accounts/catpaw/${enc}`;
   if (provider === "loomy") return `/api/accounts/loomy/wechat/${enc}`;
@@ -105,6 +107,7 @@ export function needsPoll(provider, data) {
   if (data?.autoCallback === false) return false;
   return (
     provider === "qoder-cn" || provider === "qoder-intl" ||
+    provider === "qwenwork" ||
     provider.startsWith("zcode-") ||
     provider === "catpaw" || provider === "minimax" || provider === "xiaohuanxiong" ||
     provider === "dumate" || provider === "teleagent" ||
@@ -1154,7 +1157,9 @@ export async function startProviderLogin(provider) {
               ? "登录后把回调链接（或授权码）粘回下方"
               : ["grok", "kimicode", "muse"].includes(provider)
                 ? "在授权页输入设备码，网关后台自动轮询"
-                : "等待浏览器授权…",
+                : provider === "qwenwork"
+                  ? "在浏览器完成千问办公登录，网关后台自动轮询入池…"
+                  : "等待浏览器授权…",
     });
 
     // 服务器端窗口型登录（Dumate）：不打开本机标签页

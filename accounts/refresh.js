@@ -94,6 +94,7 @@ const NATIVE_REFRESH_PROVIDERS = new Set([
   "trae-intl",
   "qoder-cn",
   "qoder-intl",
+  "qwenwork",
   "accio",
   "accio-cn",
   "codearts",
@@ -585,6 +586,10 @@ async function doRefresh(providerId, refreshTokenValue, fetchFn, meta = null) {
   if (providerId === "qoder-cn" || providerId === "qoder-intl") {
     const { refreshQoder } = await import("../gateway/qoder.js");
     return refreshQoder(providerId, refreshTokenValue);
+  }
+  if (providerId === "qwenwork") {
+    const { refreshQwenwork } = await import("../gateway/qwenwork.js");
+    return refreshQwenwork(refreshTokenValue, D);
   }
   if (providerId === "accio" || providerId === "accio-cn") {
     // Accio 的 accessToken/refreshToken 是不透明串，正常导入即可续期；

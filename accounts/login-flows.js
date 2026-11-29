@@ -897,6 +897,26 @@ export async function importQoderPatFlow(pat, realm = "cn") {
   };
 }
 
+// ── QwenWork（OAuth Device Flow + PKCE） ─────────────────────────────────
+
+export async function startQwenworkLoginFlow() {
+  const { startQwenworkLogin } = await import("../gateway/qwenwork.js");
+  return startQwenworkLogin();
+}
+
+export async function pollQwenworkLoginFlow(flowId) {
+  const { pollQwenworkLogin } = await import("../gateway/qwenwork.js");
+  const result = await pollQwenworkLogin(flowId);
+  if (result.status === "pending") return result;
+  return {
+    ...result,
+    account: {
+      provider: "qwenwork",
+      ...result.account,
+    },
+  };
+}
+
 // ── Loomy：短信 / 微信扫码（全自动入池） ─────────────────────────────────
 //
 // 账号服务的 HMAC AK/SK 是官方客户端内置常量，已固化在

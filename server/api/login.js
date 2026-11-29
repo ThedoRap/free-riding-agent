@@ -14,6 +14,8 @@ import {
   startQoderLoginFlow,
   pollQoderLoginFlow,
   importQoderPatFlow,
+  startQwenworkLoginFlow,
+  pollQwenworkLoginFlow,
   startLoomySms,
   verifyLoomySms,
   startLoomyWechatLogin,
@@ -758,6 +760,27 @@ export async function qoderPatHandler(body) {
   } catch (e) {
     return err(400, "qoder_pat_failed", e.message || "Qoder PAT 导入失败");
   }
+}
+
+/** POST /api/accounts/qwenwork/start */
+export async function qwenworkStartHandler() {
+  try {
+    const data = await startQwenworkLoginFlow();
+    startLoginPolling({
+      flowId: data.flowId,
+      poll: pollQwenworkLoginFlow,
+      intervalMs: 2000,
+      label: "QwenWork",
+    });
+    return { ok: true, data };
+  } catch (e) {
+    return err(502, "qwenwork_login_failed", e.message || "QwenWork 登录初始化失败");
+  }
+}
+
+/** GET /api/accounts/qwenwork/poll/:flowId */
+export async function qwenworkPollHandler(params) {
+  return pollResultHandler(params.flowId, "qwenwork_login_failed", "QwenWork 登录失败");
 }
 
 /** 读取服务端后台轮询结果；前端只负责展示，不再自己打上游。 */

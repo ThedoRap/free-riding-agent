@@ -1911,6 +1911,10 @@ export async function queryAllQuotas() {
       else if (base.family === "xiaohuanxiong") result = await withTimeout(() => xhxQuota(token));
       else if (base.family === "trae") result = await withTimeout(() => traeQuota(token, account.meta || {}));
       else if (base.family === "qoder") result = await withTimeout(() => qoderQuota(account, token));
+      else if (base.family === "qwenwork") {
+        const { qwenworkBalance } = await import("../../gateway/qwenwork.js");
+        result = await withTimeout(() => qwenworkBalance(token, account));
+      }
       else if (base.family === "officeace") {
         const { officeAceBalance } = await import("../../gateway/officeace.js");
         result = await withTimeout(() => officeAceBalance(token, { ...(account.meta || {}), accountId: account.id }));

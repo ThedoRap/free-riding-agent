@@ -33,6 +33,7 @@ const SUPPORTED = new Set([
   "trae",
   "qoder-cn",
   "qoder-intl",
+  "qwenwork",
   "codebuddy-cn",
   "codebuddy-intl",
   "cline-free",
@@ -69,7 +70,7 @@ const SUPPORTED = new Set([
  * 说清楚是被验证过的而不是没实现。
  */
 const UNSUPPORTED_REASONS = {
-  dumate: "已探测：/apis/{v1,v2}/models、/apis/v2/model/list、/api/dumate/*/model/list 全部 404（api not registered），上游没有公开模型列表接口；继续使用内置 3 个模型",
+  dumate: "已探测：/apis/{v1,v2}/models、/apis/v2/model/list、/api/dumate/*/model/list 全部 404（api not registered），上游没有公开模型列表接口；继续使用内置 25 个模型清单",
   // doubao-work 曾被列在这里（误信 doubao2api「model_item_key 来自客户端缓存」），
   // 2026-11-15 实测 /alice/slot/action_bar_v3/brief_list 就是模型目录接口，已移出。
 };
@@ -620,6 +621,9 @@ export async function refreshProviderModels(providerId, { forceRates = false } =
       } else if (providerId === "qoder-cn" || providerId === "qoder-intl") {
         const { qoderModels } = await import("../../gateway/qoder.js");
         models = await qoderModels(providerId, token, account);
+      } else if (providerId === "qwenwork") {
+        const { qwenworkModels } = await import("../../gateway/qwenwork.js");
+        models = await qwenworkModels(token, account);
       } else if (providerId === "autoclaw-cn" || providerId === "autoclaw-global") {
         const { autoclawModels } = await import("../../gateway/autoclaw.js");
         models = await autoclawModels(providerId, token);

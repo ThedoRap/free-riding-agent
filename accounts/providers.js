@@ -32,6 +32,7 @@ import { trae } from "./providers/trae.js";
 import { traeIntl } from "./providers/trae-intl.js";
 import { qoderCn } from "./providers/qoder-cn.js";
 import { qoderIntl } from "./providers/qoder-intl.js";
+import { qwenwork } from "./providers/qwenwork.js";
 import { teleagent } from "./providers/teleagent.js";
 import { autoclawCn } from "./providers/autoclaw-cn.js";
 import { autoclawGlobal } from "./providers/autoclaw-global.js";
@@ -89,6 +90,7 @@ export const PROVIDERS = {
   "trae-intl": traeIntl,
   "qoder-cn": qoderCn,
   "qoder-intl": qoderIntl,
+  qwenwork,
   teleagent,
   "autoclaw-cn": autoclawCn,
   "autoclaw-global": autoclawGlobal,

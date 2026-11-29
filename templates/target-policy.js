@@ -83,6 +83,8 @@ export const ALLOWED_TARGET_HOSTS = [
   "api3.qoder.sh",
   "openapi.qoder.com.cn",
   "openapi.qoder.sh",
+  "gateway.qwenwork.cn",           // QwenWork（千问办公）
+  "qwenwork.cn",
   "trae-api-cn.mchost.guru",      // Trae CN
   "api5-normal.mchost.guru",
   "core-normal.trae.ai",          // Trae Intl

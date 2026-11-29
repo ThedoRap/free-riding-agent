@@ -72,9 +72,9 @@ const MODEL_ALIASES = Object.freeze({
   "qwen3.8-flash": "qwen38-flash",
 });
 
-/** 把请求里的模型名归一成上游真实路由名（不认识的原样返回）。 */
+/** 把请求里的模型名归一成上游真实路由名（剥离 [1M] 后缀；不认识的原样返回）。 */
 function upstreamModelOf(modelId) {
-  const raw = String(modelId || "").trim();
+  const raw = String(modelId || "").replace(/\[1M\]$/i, "").trim();
   if (!raw) return raw;
   return MODEL_ALIASES[raw.toLowerCase()] || raw;
 }
@@ -272,7 +272,7 @@ export async function dumateCheckin(cookie) {
 export async function dumateModels() {
   const err = new Error(
     "DuMate 上游未提供模型列表接口（/apis/*/models 与 /api/dumate/*/model/list 均为 404）；"
-    + "继续使用内置的实测模型表（model-text / glm-5 / deepseek-v41-flash / kimi-k31 / glm-53 系列 / 自动三档 dm-auto-model、视觉 model-mm）"
+    + "继续使用内置的 25 个模型清单（对齐 dumate2api）"
   );
   err.code = "model_refresh_unsupported";
   throw err;
