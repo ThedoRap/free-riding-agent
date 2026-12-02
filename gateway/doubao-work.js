@@ -7,6 +7,9 @@ import { logInfo, logWarn } from "./logbuf.js";
 import { signAid, DOUBAO_APP_KEY } from "./doubao-aid-sign.js";
 import { execSandboxTool } from "./doubao-task-toolbox.js";
 import {
+  rewriteSystemForDoubao, isDoubaoModerationText, createModerationGate,
+} from "./doubao-moderation.js";
+import {
   convertMessagesWithTools, toolChoiceInstruction, buildArtifactDirective, buildArtifactFewshot,
   parseToolCallsXml, filterToolCalls, stripToolCallBlocks,
   createToolCallStreamFilter,
@@ -322,6 +325,95 @@ function homeDir(workspace) {
   if (!workspace) return "";
   const idx = workspace.indexOf("\\Doubao");
   return idx > 0 ? workspace.slice(0, idx) : "";
+}
+
+/**
+ * 只改 system 消息文本（豆包审核口径，见 doubao-moderation.js）。
+ *
+ * ★ 范围硬约束：user / assistant / tool 一律原样返回 —— 审核误伤只发生在
+ *   调用方 system 提示词里，改历史内容会破坏上下文语义。
+ *
+ * 供验收/调试直接调用（沿用本文件 doubaoWorkConversationCount 的口径）。
+ *
+ * @returns {{ messages: Array, hits: string[] }}
+ */
+export function rewriteSystemMessages(msgs) {
+  const out = [];
+  const hits = [];
+  for (const m of msgs || []) {
+    if (m?.role !== "system") { out.push(m); continue; }
+    const content = m.content;
+    if (typeof content === "string") {
+      const r = rewriteSystemForDoubao(content);
+      hits.push(...r.hits);
+      out.push(r.text === content ? m : { ...m, content: r.text });
+      continue;
+    }
+    if (Array.isArray(content)) {
+      let changed = false;
+      const parts = content.map((p) => {
+        if (p && typeof p === "object" && typeof p.text === "string") {
+          const r = rewriteSystemForDoubao(p.text);
+          hits.push(...r.hits);
+          if (r.text !== p.text) {
+            changed = true;
+            return { ...p, text: r.text };
+          }
+        }
+        return p;
+      });
+      out.push(changed ? { ...m, content: parts } : m);
+      continue;
+    }
+    if (content && typeof content === "object" && typeof content.text === "string") {
+      const r = rewriteSystemForDoubao(content.text);
+      hits.push(...r.hits);
+      out.push(r.text === content.text ? m : { ...m, content: { ...content, text: r.text } });
+      continue;
+    }
+    out.push(m);
+  }
+  return { messages: out, hits };
+}
+
+/** system 消息文本总长（诊断用；不含 prompt 正文）。 */
+function systemCharsOf(msgs) {
+  let n = 0;
+  for (const m of msgs || []) {
+    if (m?.role === "system") n += messageText(m.content).length;
+  }
+  return n;
+}
+
+/** 内容审核拦截的统一错误文案（非流式 JSON 与流式错误帧共用）。 */
+const DOUBAO_MODERATION_MESSAGE =
+  "豆包内容审核拦截了本次请求（命中《豆包使用规范》）。同一渠道换号重试无效；" +
+  "若由 agent 工具的 system 提示词触发，请在 gateway/doubao-moderation.js 的改写表补充等价改写。";
+
+/**
+ * 审核拦截的统一诊断日志：模型、改写是否命中、system 字符数、整条 prompt 字符数。
+ * ★ 只记长度与条目名，**不记 prompt 正文**（prompt 里有调用方的私有提示词）。
+ */
+function logModerationHit(where, { modelName, systemRewriteHits, systemChars, promptChars }) {
+  const hits = systemRewriteHits.length ? [...new Set(systemRewriteHits)].join(",") : "无";
+  logWarn("doubao-work", `内容审核拦截（${where}）：模型=${modelName} 改写命中=${hits} system字符=${systemChars} prompt字符=${promptChars}`);
+}
+
+/**
+ * 审核拦截的非流式响应：422 + `x-refused: content`。
+ * 422 而不是 401/403/429：后者在编排层是「换号 / 冷却」语义，而这个错误
+ * 换号重试没有意义（gateway/upstream.js 先看 x-refused 再按状态码分流）。
+ */
+function moderationResponse() {
+  return new Response(JSON.stringify({
+    error: { type: "api_error", code: "doubao_content_flagged", message: DOUBAO_MODERATION_MESSAGE },
+  }), {
+    status: 422,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "x-refused": "content",
+    },
+  });
 }
 
 /**
@@ -944,13 +1036,17 @@ export async function callDoubaoWorkChat({ cookie, bodyBuffer, modelId, meta = {
   const toolMode = toolsArr.length > 0;
   let toolPromptMsgs = null;
   let artifactInstr = "";
+  /** system 改写表命中记录（条目名，可重复）：只用于日志，不含 prompt 正文。 */
+  const systemRewriteHits = [];
   if (toolMode) {
     // 产物类任务（画图/生成文件）强指令+few-shot：豆包默认走平台内置生成心智零调用
     // （实测 384 工具下 reasoning 读到指令仍谎称完成）。指令与示例连体放任务后
     // （末尾近因），system 后不插——flash 模型对开头的长协议注意力不足。
     artifactInstr = buildArtifactDirective(toolsArr, lastUserText);
     const fewshot = artifactInstr ? buildArtifactFewshot(toolsArr) : null;
-    const { prompt, dropped } = convertMessagesWithTools(body.messages, toolsArr);
+    // convertMessagesWithTools 在 system 进 `[system]:` 段之前做豆包审核口径改写
+    const { prompt, dropped, systemRewrites } = convertMessagesWithTools(body.messages, toolsArr);
+    systemRewriteHits.push(...systemRewrites);
     if (dropped && process.env.DOUBAO_WORK_TASK_DEBUG) {
       console.error(`[tool-calling] 历史超长丢旧段 dropped=${dropped}`);
     }
@@ -994,8 +1090,18 @@ export async function callDoubaoWorkChat({ cookie, bodyBuffer, modelId, meta = {
   const upstreamConversationId = toolMode ? "" : priorConversationId;
   const deepThink = resolveDeepThink(body, model);
 
+  // ★ 无 tools 路径：system 文本进上游 body 之前做豆包审核口径改写。
+  //   toolMode 的 system 已在 convertMessagesWithTools 里改过（历史压成单条
+  //   user 文本，此处只保留原样）。
+  let messagesForUpstream = upstreamMessagesFlat;
+  if (!toolMode) {
+    const rewritten = rewriteSystemMessages(upstreamMessagesFlat);
+    messagesForUpstream = rewritten.messages;
+    systemRewriteHits.push(...rewritten.hits);
+  }
+
   const chatBody = buildDoubaoWorkBody({
-    messages: upstreamMessagesFlat,
+    messages: messagesForUpstream,
     model,
     conversationId: upstreamConversationId,
     sectionId: priorSession?.sectionId || "",
@@ -1003,6 +1109,13 @@ export async function callDoubaoWorkChat({ cookie, bodyBuffer, modelId, meta = {
     reasoningEffort: body.reasoning_effort || "",
     deepThink,
   });
+  /** 上游整条 prompt 字符数（诊断用，不记正文）。 */
+  const promptChars = chatBody?.messages?.[0]?.content_block?.[0]?.content?.text_block?.text?.length || 0;
+  /** 调用方 system 文本总长（原始口径，诊断命中用）。 */
+  const systemChars = systemCharsOf(body.messages);
+  if (systemRewriteHits.length) {
+    logInfo("doubao-work", `system 审核改写命中：渠道=doubao-work 条目=${[...new Set(systemRewriteHits)].join(",")} 次数=${systemRewriteHits.length}`);
+  }
 
   const chatUrl = buildUpstreamUrl(CHAT_URL, {
     cookie,
@@ -1068,6 +1181,8 @@ export async function callDoubaoWorkChat({ cookie, bodyBuffer, modelId, meta = {
         onFinish: (et, b) => { acc.endType = et; acc.brief = b; },
       });
       if (!acc.text && acc.brief) acc.text = acc.brief;
+      // 重试这一路也可能是审核文案：交给调用方转 422，不能当正文交付。
+      if (isDoubaoModerationText(acc.text)) return { flagged: true };
       const tc = filterToolCalls(parseToolCallsXml(acc.text, toolsArr), toolsArr);
       return tc ? acc : null; // 重试仍不调工具→保留首轮结果
     } catch {
@@ -1168,6 +1283,13 @@ export async function callDoubaoWorkChat({ cookie, bodyBuffer, modelId, meta = {
       clearTimeout(overallTimer);
     }
     if (!text && brief) text = brief;
+    // ★ 内容审核拦截不是正文：上游 200 + 正常流里回一句「该内容涉嫌违反…」，
+    //   原样透传会让客户端把整段流程当成功。这里转成结构化错误（422 + x-refused），
+    //   由编排层按「拒绝重试」处置（upstream.js 先看 x-refused，不会触发冷却）。
+    if (isDoubaoModerationText(text)) {
+      logModerationHit("非流式", { modelName, systemRewriteHits, systemChars, promptChars });
+      return moderationResponse();
+    }
     if (!text && streamErr) {
       const codeNum = Number(streamErr.code);
       const status = (codeNum === 710022004 || streamErr.verify) ? 429
@@ -1208,6 +1330,11 @@ export async function callDoubaoWorkChat({ cookie, bodyBuffer, modelId, meta = {
       // 产物任务拒调重试：首轮零 tool_calls → 带纠正反馈重打一次
       if (!toolCallsOut && artifactRetry) {
         const acc2 = await retryUpstreamForToolCall(text);
+        if (acc2?.flagged) {
+          // 重试那一路撞审核：按审核拦截收尾，不能退回「首轮结果」当成功。
+          logModerationHit("非流式·拒调重试", { modelName, systemRewriteHits, systemChars, promptChars });
+          return moderationResponse();
+        }
         if (acc2) {
           text = acc2.text;
           reasoning = acc2.reasoning || reasoning;
@@ -1217,6 +1344,11 @@ export async function callDoubaoWorkChat({ cookie, bodyBuffer, modelId, meta = {
       }
       const stripped = stripToolCallBlocks(text);
       messageContent = stripped || (toolCallsOut ? "" : text);
+      // 拒调重试的第二次上游回复也可能是审核文案：同样不能当正文交付。
+      if (isDoubaoModerationText(text)) {
+        logModerationHit("非流式·拒调重试", { modelName, systemRewriteHits, systemChars, promptChars });
+        return moderationResponse();
+      }
     }
     const payload = {
       id,
@@ -1283,6 +1415,7 @@ export async function callDoubaoWorkChat({ cookie, bodyBuffer, modelId, meta = {
     let endType = 0;
     let convId = priorConversationId;
     let ended = false;
+    let flagged = false;
     let streamErr = null;
     let lastWriteAt = Date.now();
     let lastActivityAt = Date.now();
@@ -1318,13 +1451,39 @@ export async function callDoubaoWorkChat({ cookie, bodyBuffer, modelId, meta = {
     try {
       await write(chatChunk(id, created, { role: "assistant", content: "" }, null, modelName, convId));
       const toolFilter = toolMode ? createToolCallStreamFilter() : null;
+      /**
+       * ★ 内容审核前缀闸门：只缓冲正文最前面几个字符（reasoning 不进闸门）。
+       *   命中「该内容涉嫌违反…」时这句文案不下发，改成流内错误帧；
+       *   未命中则把缓冲原样放行，正常回复内容与顺序逐字不变。
+       */
+      const gate = createModerationGate();
+      const emitText = async (s) => {
+        if (!s) return;
+        const vis = toolFilter ? toolFilter.push(s) : s;
+        if (!vis) return;
+        wrote = true;
+        if (!ended) await write(chatChunk(id, created, { content: vis }, null, modelName, convId));
+      };
       await pumpDoubaoStream(res.body, {
         onText: async (t) => {
           lastActivityAt = Date.now();
-          const vis = toolFilter ? toolFilter.push(t) : t;
-          if (!vis) return;
-          wrote = true;
-          if (!ended) await write(chatChunk(id, created, { content: vis }, null, modelName, convId));
+          if (flagged) return;
+          const state = gate.push(t);
+          if (state === "buffer") return;
+          if (state === "flagged") {
+            // 命中审核文案：这句不下发，按本文件已有的「流内错误」写法收尾
+            // （OpenAI 形 error 帧 + [DONE]）。先写完再中止上游，避免心跳
+            // 在收尾前插一帧 stop 把错误覆盖掉。
+            flagged = true;
+            ended = true;
+            clearInterval(heartbeat);
+            logModerationHit("流式", { modelName, systemRewriteHits, systemChars, promptChars });
+            await write(`data: ${JSON.stringify({ error: { type: "api_error", code: "doubao_content_flagged", message: DOUBAO_MODERATION_MESSAGE } })}\n\n`);
+            await write("data: [DONE]\n\n");
+            upstreamAbort.abort(new Error("豆包内容审核拦截"));
+            return;
+          }
+          await emitText(gate.release());
         },
         onReasoning: async (t) => {
           lastActivityAt = Date.now();
@@ -1341,6 +1500,8 @@ export async function callDoubaoWorkChat({ cookie, bodyBuffer, modelId, meta = {
         onIncomplete: () => logWarn("doubao-work", "上游流未收到收尾事件就结束（正文可能不完整）"),
       });
       if (ended) return;
+      // 闸门里可能还扣着流末尾的最后几个字符：按正常正文放行。
+      await emitText(gate.release());
       if (streamErr && !wrote) {
         await write(`data: ${JSON.stringify({ error: { type: "api_error", code: streamErr.restriction ? "model_restricted" : "upstream_stream_error", message: streamErr.message } })}\n\n`);
         await write("data: [DONE]\n\n");
@@ -1369,6 +1530,13 @@ export async function callDoubaoWorkChat({ cookie, bodyBuffer, modelId, meta = {
         }
       }
       if (!wrote && brief) {
+        // 收尾事件里的 brief 也是正文兜底：同样不能把审核文案当正常回答下发。
+        if (isDoubaoModerationText(brief)) {
+          logModerationHit("流式 brief", { modelName, systemRewriteHits, systemChars, promptChars });
+          await write(`data: ${JSON.stringify({ error: { type: "api_error", code: "doubao_content_flagged", message: DOUBAO_MODERATION_MESSAGE } })}\n\n`);
+          await write("data: [DONE]\n\n");
+          return;
+        }
         wrote = true;
         await write(chatChunk(id, created, { content: brief }, null, modelName, convId));
       }
@@ -1378,8 +1546,12 @@ export async function callDoubaoWorkChat({ cookie, bodyBuffer, modelId, meta = {
       await write(chatChunk(id, created, {}, "stop", modelName, convId));
       await write("data: [DONE]\n\n");
     } catch (err) {
-      await write(`data: ${JSON.stringify({ error: { type: "api_error", code: "upstream_stream_error", message: String(err?.message || err) } })}\n\n`);
-      await write("data: [DONE]\n\n");
+      // 命中审核文案后我们会主动 abort 上游，读到这里的异常是预期内的：
+      // 错误帧已经发过，不能再补一帧把客户端状态弄乱。
+      if (!ended) {
+        await write(`data: ${JSON.stringify({ error: { type: "api_error", code: "upstream_stream_error", message: String(err?.message || err) } })}\n\n`);
+        await write("data: [DONE]\n\n");
+      }
     } finally {
       clearTimeout(overallTimer);
       clearInterval(heartbeat);

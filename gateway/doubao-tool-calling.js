@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { rewriteSystemForDoubao } from "./doubao-moderation.js";
 
 /**
  * 豆包渠道的文本仿真工具循环（OpenAI tools → 提示词注入 → <tool_call> 解析）。
@@ -466,13 +467,21 @@ export function convertMessagesWithTools(messages, tools, maxToolRounds = TOOL_M
   const parts = [];
   let firstUserMsg = null;
   let injected = false;
+  const systemRewrites = [];
 
   for (const msg of messages || []) {
     const role = msg?.role || "";
     const content = msg?.content ?? "";
     if (role === "system") {
       const sysText = contentToText(content);
-      if (sysText) { parts.push(`[system]: ${sysText}\n\n${toolSystem}`); injected = true; }
+      if (sysText) {
+        // 只改 system 文本：豆包会把这句英文安全条款整段判违规（见 doubao-moderation.js）。
+        // user / tool / assistant 一律不经过这里。
+        const rewritten = rewriteSystemForDoubao(sysText);
+        if (rewritten.hits.length) systemRewrites.push(...rewritten.hits);
+        parts.push(`[system]: ${rewritten.text}\n\n${toolSystem}`);
+        injected = true;
+      }
       continue;
     }
     if (role === "tool") {
@@ -516,5 +525,5 @@ export function convertMessagesWithTools(messages, tools, maxToolRounds = TOOL_M
   }
 
   const prompt = finalParts.join("\n\n");
-  return { prompt, dropped, currentTask: firstUserMsg || "" };
+  return { prompt, dropped, currentTask: firstUserMsg || "", systemRewrites };
 }
