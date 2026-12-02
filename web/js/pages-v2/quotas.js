@@ -111,7 +111,20 @@ function clampPct(pct) {
  *   `Number(null) === 0`，于是调用方明确传的「不画条」哨兵被当成 0% 画了一条
  *   红条（仅余额渠道一屏几十条无意义的红细条）。
  */
-function meter({ label, value, pct, tone = "", title = "", badge = "", main = false }) {
+function formatRowExpiry(raw, { isWindow = false, prefix = "" } = {}) {
+  if (!raw) return "";
+  const ms = typeof raw === "number" ? raw : Date.parse(raw);
+  if (!Number.isFinite(ms) || ms <= 0) return "";
+  const formatted = formatDateTime(ms);
+  if (!formatted || formatted === "—") return "";
+  return `${prefix || (isWindow ? "重置" : "到期")} ${formatted}`;
+}
+
+function isWindowRow(row) {
+  return Boolean(row?.q?.percent) || /窗口|周限额|月限额|滚动/.test(String(row?.displayName || row?.name || ""));
+}
+
+function meter({ label, value, pct, tone = "", title = "", badge = "", sub = "", main = false }) {
   const safePct = pct == null ? null : clampPct(pct);
   const cls = tone || toneOf(safePct);
   const bar = safePct === null
@@ -123,6 +136,7 @@ function meter({ label, value, pct, tone = "", title = "", badge = "", main = fa
       <span class="qmeter__value ${cls === "danger" ? "is-bad" : cls === "warn" ? "is-warn" : ""}">${value}</span>
     </div>
     ${bar}
+    ${sub ? `<div class="qmeter__sub">${esc(sub)}</div>` : ""}
   </div>`;
 }
 
@@ -384,7 +398,11 @@ export function accountLine(item, ctx = {}) {
     const sourceNotes = [];
     for (const row of rows) {
       const clean = noteWithoutDate(row.q?.note);
-      if (clean && !sourceNotes.includes(clean)) sourceNotes.push(clean);
+      if (!clean) continue;
+      const withExp = row.resetAt > 0 && planRows.length === 0
+        ? `${clean}（到期 ${formatDateTime(row.resetAt)}）`
+        : clean;
+      if (!sourceNotes.includes(withExp)) sourceNotes.push(withExp);
     }
     if (sourceNotes.length) metaBits.push(...sourceNotes.map((n) => `<span class="qcard__src">${esc(n)}</span>`));
     /**
@@ -415,6 +433,9 @@ export function accountLine(item, ctx = {}) {
         ${metaBits.length ? `<div class="qcard__meta">${metaBits.join("")}</div>` : ""}
       </article>`;
     }
+    const expiringRows = rows.filter((r) => r.resetAt > 0);
+    const earliestTs = expiringRows[0]?.resetAt || item.expiry?.[0]?.expiresAt || null;
+    const balanceSub = formatRowExpiry(earliestTs, { prefix: expiringRows.length > 1 ? "最近到期" : "到期" });
     return `<article class="qcard">
       <div class="qcard__head">${nameHtml}${plan}</div>
       <div class="qcard__meters">
@@ -423,6 +444,7 @@ export function accountLine(item, ctx = {}) {
           value: esc(fmtNumber(t.remaining)),
           pct: null,
           tone: "",
+          sub: balanceSub,
           main: true,
         })}
       </div>
@@ -447,11 +469,27 @@ export function accountLine(item, ctx = {}) {
   const meters = [];
   if (head.bar) {
     const mainLabel = t.dailyQuota ? "每日额度" : t.percentMode ? "主窗口" : "积分";
+    let mainSub = "";
+    if (t.percentMode) {
+      const primaryRow = rows.find((r) => (t.primaryWindow && r.displayName === t.primaryWindow) || r.isPrimary);
+      mainSub = formatRowExpiry(primaryRow?.resetAt, { isWindow: true });
+    } else if (t.dailyQuota) {
+      const dailyRow = rows.find((r) => r.displayName === "每日积分" || /每日|今日/.test(r.name));
+      mainSub = formatRowExpiry(dailyRow?.resetAt, { isWindow: true });
+    } else {
+      const expiringRows = rows.filter((r) => r.resetAt > 0);
+      if (expiringRows.length > 1) {
+        const now = Date.now();
+        const earliest = expiringRows.find((r) => r.resetAt > now) || expiringRows[0];
+        mainSub = formatRowExpiry(earliest?.resetAt, { prefix: "最近到期" });
+      }
+    }
     meters.push(meter({
       label: mainLabel,
       value: `${head.value} <span class="qmeter__pct">${fmtPercent(head.pct)}</span>`,
       pct: head.pct,
       tone: head.tone,
+      sub: mainSub,
       main: true,
     }));
   }
@@ -462,14 +500,16 @@ export function accountLine(item, ctx = {}) {
     const view = quotaRowView(row);
     // 百分比轴的 value 本身就是「N%」，再挂一个百分比后缀就成了「100% 100%」。
     const showPct = view.bar && !row.q?.percent;
+    const rowSub = formatRowExpiry(row.resetAt, { isWindow: isWindowRow(row) });
     meters.push(meter({
       label: view.label,
       value: `${esc(view.value)}${showPct ? ` <span class="qmeter__pct">${fmtPercent(view.pct)}</span>` : ""}`,
       // ★ 返工 P1-1：余额型行 pct 为 null → 不画条（不再出现红色 0% 细条）
       pct: view.pct,
       tone: view.tone,
-      title: row.q?.note || "",
+      title: row.q?.note || rowSub,
       badge: row.isPrimary ? ` <span class="tag tag-primary">主口径</span>` : "",
+      sub: rowSub,
     }));
   }
   const hiddenCount = rows.filter((row) => !seenLabels.has(row.displayName)).length;

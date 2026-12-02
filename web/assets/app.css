@@ -2471,6 +2471,12 @@ tr:hover > .acc-chevron { color: var(--color-ink-2); }
 }
 .qmeter__fill.danger { background: var(--color-danger); }
 .qmeter__fill.warn { background: var(--color-warning); }
+.qmeter__sub {
+  font-size: var(--font-xs);
+  color: var(--color-ink-3);
+  font-variant-numeric: tabular-nums;
+  line-height: var(--lh-tight);
+}
 
 /* ── 渠道分组卡 ── */
 .qgroup__head {
