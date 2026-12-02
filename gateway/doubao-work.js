@@ -217,7 +217,7 @@ const MODEL_ALIASES = {
 
 const MODEL_BY_ID = new Map(DOUBAO_WORK_MODELS.map((m) => [m.id, m]));
 
-/** 解析用户传来的 model → 模型元数据（未知 id 回落到默认模型）。 */
+/** 解析用户传来的 model → 模型元数据（未知 id 透传为上游 model_item_key，仅空值回落默认模型）。 */
 function resolveModel(modelId) {
   const raw = String(modelId || "").trim();
   const hit = MODEL_BY_ID.get(raw);
@@ -226,10 +226,42 @@ function resolveModel(modelId) {
     const byKey = DOUBAO_WORK_MODELS.find((m) => m.key === MODEL_ALIASES[raw]);
     if (byKey) return byKey;
   }
-  // 也允许直接用 model_item_key 调用
   const byKey = DOUBAO_WORK_MODELS.find((m) => m.key === raw);
   if (byKey) return byKey;
+  if (Array.isArray(liveModelsCache.models)) {
+    const liveHit = liveModelsCache.models.find((m) => m.id === raw || m.key === raw);
+    if (liveHit) {
+      return {
+        id: liveHit.id,
+        key: liveHit.key || liveHit.id,
+        itemId: liveHit.itemId || "10001",
+        memory: liveHit.memory_profile || WORK_MODE.memoryProfile,
+        window: String(liveHit.context_length || WORK_MODE.totalWindow),
+        name: liveHit.name || liveHit.id,
+        reasoningEffort: liveHit.reasoning_effort || WORK_MODE.reasoningEffort,
+      };
+    }
+  }
+  if (raw) {
+    return {
+      id: raw,
+      key: raw,
+      itemId: "10001",
+      memory: WORK_MODE.memoryProfile,
+      window: WORK_MODE.totalWindow,
+      name: raw,
+      reasoningEffort: WORK_MODE.reasoningEffort,
+    };
+  }
   return DOUBAO_WORK_MODELS.find((m) => m.default) || DOUBAO_WORK_MODELS[0];
+}
+
+function resolveDeepThink(body, model) {
+  const eff = String(body?.reasoning_effort || "").trim().toLowerCase();
+  if (eff === "off" || eff === "none" || eff === "disabled") return 0;
+  if (body?.thinking?.type === "disabled" || body?.enable_thinking === false) return 0;
+  if (model?.deepThink === 0) return 0;
+  return 10001;
 }
 
 // ════════════════════════════════════════════════════════════
@@ -302,7 +334,15 @@ function homeDir(workspace) {
  * @param {boolean} [p.flatten]      首轮是否把历史压成一段
  * @param {string} [p.reasoningEffort] 请求级思考强度（0–4）
  */
-export function buildDoubaoWorkBody({ messages = [], model, conversationId = "", flatten = true, reasoningEffort = "", workMode = true }) {
+export function buildDoubaoWorkBody({
+  messages = [],
+  model,
+  conversationId = "",
+  sectionId = "",
+  flatten = true,
+  reasoningEffort = "",
+  deepThink = 10001,
+} = {}) {
   if (!Array.isArray(messages) || messages.length === 0) {
     throw new Error("messages 不能为空");
   }
@@ -334,15 +374,10 @@ export function buildDoubaoWorkBody({ messages = [], model, conversationId = "",
   }
 
   const msgId = uuid();
-  /**
-   * 临时会话标识。
-   * ★ 2026-11-23：格式改为 `local_` + 32 位 **hex**（参考实现的正则
-   *   `/^local_[a-f0-9]{32}$/`）。原来是 16 位十进制数字。
-   *   上游用这个 id 在 SSE_ACK 里回执、并在 `/im/chain/recent_conv` 里认领
-   *   会话归属 —— 格式不符时认领会失败，临时会话永远清不掉。
-   */
   const localConv = `local_${randomHex(32)}`;
   const effort = normalizeEffortLevel(reasoningEffort || model?.reasoningEffort || WORK_MODE.reasoningEffort);
+  const dt = Number(deepThink) === 0 ? 0 : 10001;
+  const nowMs = Date.now();
 
   const block = {
     block_type: 10000,
@@ -353,131 +388,79 @@ export function buildDoubaoWorkBody({ messages = [], model, conversationId = "",
     block_id: uuid(),
     parent_id: "",
     meta_info: [],
-    extra_info: [],
     append_fields: [],
   };
 
-  const body = {
+  const generalTaskParam = {
+    action: 0,
+    thread_local_message_id: [msgId],
+    client_option: { enable_sandbox: false, os: "linux", shared_folder_path: [] },
+    runtime_type: 2,
+    agent_task_param: { runtime_type: 2 },
+    agent_task_param_change: { runtime_changed: true, device_changed: false, sandbox_auth_type_changed: false },
+    need_modify_conversation: false,
+    task_input_json: "{\"project_context\":{}}",
+  };
+
+  return {
     client_meta: {
       local_conversation_id: localConv,
       conversation_id: conversationId,
       bot_id: WORK_MODE.botId,
-      last_section_id: "",
-      /**
-       * ★ 2026-11-23：改回 0。
-       *   参考实现（lib/protocol.mjs upstreamBody）、本文件下方 buildDoubaoWorkBody
-       *   自己的注释（unique_key 那行）都写 `last_message_index=0`。
-       *   我上一版写 null 是凭记忆改的，属于「偏离参考实现且无依据」——
-       *   在实验只能改一个变量的前提下不该出现。
-       */
-      last_message_index: 0,
-      /**
-       * ★ 2026-11-23：清空权限位。
-       *   原来填了三个 location 权限（客户端面上报口径）。参考实现用空数组，
-       *   而我们现在走的是 **Web 面（aid=497858）**—— Web 面不存在这三个位，
-       *   带着等于自证「我是客户端但我用 Web 身份」。
-       */
+      last_section_id: sectionId,
+      last_message_index: null,
       local_permissions: [],
     },
     messages: [{ local_message_id: msgId, message_status: 0, content_block: [block] }],
     user_context: [],
-  };
-
-  /**
-   * ── 请求体形态：全参（2026-11-23 从极简切回，附历史权衡）
-   *
-   * ── 11-05 那次 A/B 说了什么、以及它为什么不能作为当前依据
-   *   注释原文：「极简形态 scan/client cookie 均 200+『OK』；同刻全参形态
-   *   （general_task_param+agent_task_param+need_deep_think=10001+三处 effort/
-   *   mode_id）恒空响应/『出了点问题』——致害字段就在全参形态里」。
-   *
-   *   问题在于：那次 A/B 的 URL 是**写死 aid=1044603** 的极简路径（已删除），
-   *   而 1044603 是错的身份面。错面下「全参恒空、极简 200」这个对照只能说明
-   *   「在错面上，极简比全参少踩一个坑」，不能说明「全参本身有害」。
-   *   更关键的是：极简形态的「赢」只是 200 + 一个 "OK" 文本 ——
-   *   本渠道从没在这种形态下产出过真正的回答。
-   *
-   * ── 现在为什么用全参
-   *   参考实现（magpie-doubao-work-auth）在**对的 aid** 上跑的是全参形态，
-   *   且它的字段集比我们 11-05 那版更完整（多了 conversation_init_option.
-   *   need_ack_conversation、aggregate_params.provider_id、ext.is_finish）。
-   *   在「身份面」已修正的前提下，全参才是与参考实现可比的对照组。
-   *
-   * ── 若要再回极简，先看这里
-   *   全参下的关键字段差异（相对极简）：
-   *     · need_deep_think=0 → 保持 0（不用 10001）
-   *     · conversation_mode=1 → **2**（在 callChat 的 chatBody 里覆盖）
-   *     · conversation_init_ext 仅 model_item_key → 补 mode_id/effort/agent_mode
-   *     · aggregate_params 三字段空串 → 填实值 + provider_id
-   *     · 不发 general_task_param / agent_task_param（本链路本来就不发）
-   *     · last_message_index=0、local_permissions 空
-   */
-  //   - unique_key=local_conversation_id、local_permissions 空、last_message_index=0
-  const option = {
-    send_message_scene: "",
-    create_time_ms: Math.floor(Date.now() * 1000),
-    collect_id: "",
-    is_audio: false,
-    agent_mode: 1,
-    tts_switch: false,
-    need_deep_think: 0,
-    click_clear_context: false,
-    from_suggest: false,
-    is_regen: false,
-    is_replace: false,
-    is_from_click_option: false,
-    is_from_click_softlink: false,
-    disable_sse_cache: false,
-    select_text_action: "",
-    is_select_text: false,
-    resend_for_regen: false,
-    scene_type: 0,
-    unique_key: localConv,
-    start_seq: 0,
-    need_create_conversation: conversationId === "",
-    regen_query_id: [],
-    edit_query_id: [],
-    regen_instruction: "",
-    no_replace_for_regen: false,
-    message_from: 0,
-    shared_app_name: "",
-    shared_app_id: "",
-    sse_recv_event_options: { support_chunk_delta: true },
-    support_lazy_fetch_stream: true,
-    is_ai_playground: false,
-    is_old_user: true,
-    recovery_option: {
-      is_recovery: false,
-      req_create_time_sec: Math.floor(Date.now() / 1000),
-      append_sse_event_scene: 0,
+    option: {
+      create_time_ms: nowMs,
+      need_create_conversation: conversationId === "",
+      conversation_init_option: { need_ack_conversation: true },
+      need_deep_think: dt,
+      is_audio: false,
+      answer_with_suggest: false,
+      agent_mode: 1,
+      tts_switch: false,
+      is_regen: false,
+      is_replace: false,
+      unique_key: uuid(),
+      start_seq: 0,
+      sse_recv_event_options: { support_chunk_delta: true },
+      recovery_option: {
+        is_recovery: false,
+        req_create_time_sec: Math.floor(nowMs / 1000),
+        append_sse_event_scene: 0,
+      },
+      message_storage_type: 0,
+      conversation_mode: 2,
+      model_config: {
+        model_item_key: model.key,
+        model_extra_params: {
+          memory_profile: model.memory || WORK_MODE.memoryProfile,
+          total_window_size: model.window || WORK_MODE.totalWindow,
+        },
+        reasoning_effort: Number.parseInt(effort, 10) || 5,
+      },
+      aggregate_params: {
+        conversation_mode: "2",
+        mode_id: WORK_MODE.modeId,
+        model_item_key: model.key,
+        agent_mode: "1",
+        reasoning_effort: String(effort),
+      },
+      general_task_param: generalTaskParam,
     },
-    message_storage_type: 0,
-    related_deleted_message_ids: {},
-    connector_info_list: [],
-    conversation_mode: 1,
-  };
-  // model_item_key 三处一致（Hu410 口径）；reasoning_effort 仅 model_config 带
-  option.conversation_init_ext = { model_item_key: model.key };
-  option.model_config = {
-    model_item_key: model.key,
-    model_extra_params: {
-      memory_profile: model.memory || WORK_MODE.memoryProfile,
-      total_window_size: model.window || WORK_MODE.totalWindow,
+    ext: {
+      use_deep_think: String(dt),
+      agent_mode: "1",
+      sub_conv_firstmet_type: conversationId ? "0" : "1",
+      commerce_credit_config_enable: "0",
+      is_finish: "1",
+      conversation_init_option: JSON.stringify({ need_ack_conversation: true }),
+      general_task_param: JSON.stringify(generalTaskParam),
     },
-    reasoning_effort: Number.parseInt(effort, 10) || 0,
   };
-  option.aggregate_params = {
-    conversation_mode: "1",
-    mode_id: "",
-    model_item_key: model.key,
-    agent_mode: "1",
-    reasoning_effort: "",
-    provider_id: "",
-  };
-
-  body.option = option;
-  body.ext = { use_deep_think: "0", collection_id: "" };
-  return body;
 }
 
 // ════════════════════════════════════════════════════════════
@@ -590,20 +573,85 @@ export async function pumpDoubaoStream(stream, sink = {}) {
   let buffer = "";
   let event = "";
   let dataLines = [];
-  /** ★ CHUNK_DELTA 一旦出现过，STREAM_CHUNK 的 10000 文本块就**不能再取**：
-   *  两者携带同一段正文，重复取会把回答输出两遍。doubao2api 用 sawChunkDelta 控制，
-   *  这里保持一致。 */
-  let sawChunkDelta = false;
-  /**
-   * 是否收到了上游的收尾事件（SSE_REPLY_END）。
-   * ★ 2026-11-23：不再用「end_type === 3」当成功判据（理由见该分支注释）。
-   *   只区分「上游主动收尾」与「流被提前掐断」——后者才是不完整。
-   */
+  const thinkingContainers = new Set();
+  const reasoningBlocks = new Set();
+  const blockTexts = new Map();
+  const chunkChannel = new Set();
+  const compactChannel = new Set();
+  let activeBlock = null;
   let sawReplyEnd = false;
-  /** 兼容：旧代码里 finished 用于同一目的，保留为「收到过收尾事件」。 */
-  let finished = false;
+  let doneByReplyEnd = false;
+  let stoppedByError = false;
 
-  const dispatch = () => {
+  const extractRestriction = (obj) => {
+    const candidates = [obj?.ext, obj?.message?.ext, obj?.content?.ext];
+    for (const op of Array.isArray(obj?.patch_op) ? obj.patch_op : []) {
+      if (Number(op?.patch_object) === 50 && op?.patch_value?.ext) {
+        candidates.push(op.patch_value.ext);
+      }
+    }
+    for (const ext of candidates) {
+      if (!ext || typeof ext !== "object") continue;
+      if (ext.not_in_chat_context === "commerce_intake_block" || ext.expose_scene === "commerce-moa-intake_cta") {
+        return "豆包工作官方限制了当前模型的使用（需要订阅或额度受限）";
+      }
+    }
+    return "";
+  };
+
+  const emitBlockText = async (key, text, append, reasoning) => {
+    const prior = blockTexts.get(key) || "";
+    let delta = "";
+    if (append) {
+      blockTexts.set(key, prior + text);
+      delta = text;
+    } else if (text.startsWith(prior)) {
+      delta = text.slice(prior.length);
+      blockTexts.set(key, text);
+    } else {
+      return;
+    }
+    if (!delta) return;
+    if (reasoning) await sink.onReasoning?.(delta);
+    else await sink.onText?.(delta);
+  };
+
+  const processBlocks = async (blocks, append, source) => {
+    if (!Array.isArray(blocks)) return;
+    for (const b of blocks) {
+      if (!b || typeof b !== "object") continue;
+      const bt = Number(b.block_type);
+      if (bt !== 10000 && bt !== 10040) continue;
+      const id = String(b.block_id || "default");
+      const pid = String(b.parent_id || "");
+      if (bt === 10040) {
+        thinkingContainers.add(id);
+        reasoningBlocks.add(id);
+        if (source !== "snapshot") activeBlock = { id, reasoning: true };
+        const tb = b.content?.thinking_block;
+        const text = typeof tb?.text === "string" ? tb.text : typeof tb?.content === "string" ? tb.content : "";
+        if (text) await emitBlockText(`reasoning:${id}`, text, append, true);
+        continue;
+      }
+      const tb = b.content?.text_block || {};
+      const taggedIcon = [tb.icon_url, tb.icon_url_dark].some(
+        (u) => typeof u === "string" && u.toLowerCase().includes("deep_think"),
+      );
+      if ((pid && thinkingContainers.has(pid)) || taggedIcon) {
+        reasoningBlocks.add(id);
+      }
+      const reasoning = reasoningBlocks.has(id);
+      if (source !== "snapshot") activeBlock = { id, reasoning };
+      const text = typeof tb.text === "string" ? tb.text : typeof tb.content === "string" ? tb.content : "";
+      const key = `${reasoning ? "reasoning" : "text"}:${id}`;
+      if (append && source === "chunk" && compactChannel.has(key)) continue;
+      if (append && source === "notify" && (chunkChannel.has(key) || compactChannel.has(key))) continue;
+      if (source === "chunk" && text) chunkChannel.add(key);
+      if (text) await emitBlockText(key, text, append, reasoning);
+    }
+  };
+
+  const dispatch = async () => {
     if (!event && dataLines.length === 0) return;
     const payload = dataLines.join("\n");
     const ev = event;
@@ -618,76 +666,82 @@ export async function pumpDoubaoStream(stream, sink = {}) {
       return;
     }
 
+    const bizCode = Number(parsed?.error_code ?? parsed?.code);
+    const hasBizErr = Number.isFinite(bizCode) && bizCode !== 0;
+    const isVerify = parsed?.extra?.decision?.type === "verify" || parsed?.decision?.type === "verify";
+    const hasErrField = parsed?.error != null && parsed.error !== false;
+    const restriction = extractRestriction(parsed);
+    if (ev.includes("ERR") || ev === "error" || ev === "gateway-error" || hasBizErr || isVerify || hasErrField || restriction) {
+      stoppedByError = true;
+      const errMsg = restriction
+        || String(parsed?.error_msg || parsed?.message || parsed?.msg || parsed?.error?.message || "")
+        || `豆包工作流式错误（${ev || "error"}）`;
+      await sink.onError?.({
+        code: hasBizErr ? bizCode : 0,
+        message: errMsg,
+        event: ev,
+        verify: isVerify,
+        restriction: Boolean(restriction),
+      });
+      return;
+    }
+
     switch (ev) {
       case "CHUNK_DELTA": {
         const text = typeof parsed?.text === "string" ? parsed.text : "";
         if (text) {
-          sawChunkDelta = true;
-          sink.onText?.(text);
+          const explicitId = parsed?.block_id ? String(parsed.block_id) : "";
+          const [id, reasoning] = explicitId
+            ? [explicitId, reasoningBlocks.has(explicitId)]
+            : activeBlock
+              ? [activeBlock.id, activeBlock.reasoning]
+              : ["default", false];
+          const key = `${reasoning ? "reasoning" : "text"}:${id}`;
+          if (!chunkChannel.has(key)) {
+            compactChannel.add(key);
+            await emitBlockText(key, text, true, reasoning);
+          }
         }
+        break;
+      }
+      case "STREAM_MSG_NOTIFY": {
+        await processBlocks(parsed?.content?.content_block, true, "notify");
+        break;
+      }
+      case "FULL_MSG_NOTIFY": {
+        if (Number(parsed?.message?.user_type) === 2) {
+          await processBlocks(parsed?.message?.content_block, false, "snapshot");
+        }
+        break;
+      }
+      case "ASYNC_CHUNK_SNAPSHOT": {
+        await processBlocks(parsed?.message?.content_block, false, "snapshot");
         break;
       }
       case "STREAM_CHUNK": {
         const ops = Array.isArray(parsed?.patch_op) ? parsed.patch_op : [];
         for (const op of ops) {
-          const blocks = Array.isArray(op?.patch_value?.content_block) ? op.patch_value.content_block : [];
-          for (const b of blocks) {
-            if (b?.block_type === 10000) {
-              const t = b?.content?.text_block?.text;
-              if (!sawChunkDelta && typeof t === "string" && t) sink.onText?.(t);
-            } else if (b?.block_type === 10040) {
-              // 思考过程：优先 streaming_title，回落到 finish_title
-              const tb = b?.content?.thinking_block;
-              const title = (tb && (tb.streaming_title || tb.finish_title)) || "";
-              if (title) sink.onReasoning?.(title);
-            }
-            // block_type=111 是 tts 音频块，文本通道不消费
-          }
+          if (op?.patch_object !== undefined && Number(op.patch_object) !== 1) continue;
+          const isAppend = op?.patch_type === undefined || Number(op.patch_type) === 1;
+          await processBlocks(op?.patch_value?.content_block, isAppend, "chunk");
         }
         break;
       }
       case "SSE_ACK": {
         const meta = parsed?.ack_client_meta || {};
         if (meta.conversation_id) {
-          sink.onConversation?.(String(meta.conversation_id), String(meta.section_id || ""));
+          await sink.onConversation?.(String(meta.conversation_id), String(meta.section_id || ""));
         }
         break;
       }
       case "SSE_REPLY_END": {
         const endType = Number(parsed?.end_type);
         const brief = parsed?.msg_finish_attr?.brief;
-        /**
-         * ── end_type 语义（2026-11-23 重写，含一次自我纠错）
-         *
-         * ★ 我一开始照抄参考实现，写成 `finished = endType === 3`（3=成功、缺 3=失败）。
-         *   但本仓自己的历史记录与此冲突，而**互相矛盾的证据不能只挑一边信**：
-         *
-         *   · 参考实现（magpie）：3 → finished=true；没收到 3 → incomplete_stream
-         *   · 本仓既有注释（本文件 callChat 兜底块）：
-         *     「假 device_id → 上游风控直接拒（empty_response **end_type=3**）」
-         *     —— 也就是说**我们这边 end_type=3 曾伴随过 empty_response**
-         *
-         *   两种说法在「3 出现时正文是否为空」这一点上不一致，而我没有实测样本
-         *   能判定谁对。这种情况下把「3=成功」写死，等于用一个未验证的假设
-         *   决定全部请求的成败 —— 一旦判错，所有本来能出字的回答都会变成 502。
-         *
-         * ── 所以这里改用**不依赖数值**的判据
-         *   真正决定成败的是「有没有拿到正文」，不是 end_type 的数字。
-         *   end_type 只用来区分**诊断文案**，以及「流是否走完」这一个辅助状态：
-         *
-         *     · 收到任何 SSE_REPLY_END → 上游主动收尾了（sawReplyEnd=true）
-         *     · 正文/思考有任何一个字节 → 成功（由调用方判，见下方 !text 分支）
-         *     · 流读完却没有 SSE_REPLY_END → 真正的「断流」，记 incomplete
-         *
-         *   3 与 1 都只当「上游自己收尾」处理，不再有「谁是成功」的隐含假设。
-         *   等拿到真实样本（end_type 与正文长度的对照）再把具体数值的含义写死。
-         */
         sawReplyEnd = true;
-        finished = Number.isFinite(endType);
-        sink.onFinish?.(Number.isFinite(endType) ? endType : 0, typeof brief === "string" ? brief : "");
+        await sink.onFinish?.(Number.isFinite(endType) ? endType : 0, typeof brief === "string" ? brief : "");
+        if (endType === 3) doneByReplyEnd = true;
         break;
       }
-      // SSE_HEARTBEAT / FULL_MSG_NOTIFY / STREAM_MSG_NOTIFY / 其他：无需处理
       default:
         break;
     }
@@ -704,35 +758,34 @@ export async function pumpDoubaoStream(stream, sink = {}) {
         buffer = buffer.slice(nl + 1);
         if (line.endsWith("\r")) line = line.slice(0, -1);
         if (line === "") {
-          dispatch();
+          await dispatch();
+          if (doneByReplyEnd || stoppedByError) break;
           continue;
         }
-        if (line.startsWith(":")) continue;              // 注释帧（心跳）
+        if (line.startsWith(":")) continue;
         if (line.startsWith("event:")) {
           event = line.slice(6).trim();
         } else if (line.startsWith("data:")) {
           dataLines.push(line.slice(5).trimStart());
         }
       }
-    }
-    // 收尾：最后一段可能没有空行结束
-    buffer += decoder.decode();
-    if (buffer.trim()) {
-      for (const line of buffer.split("\n")) {
-        const l = line.replace(/\r$/, "");
-        if (l.startsWith("event:")) event = l.slice(6).trim();
-        else if (l.startsWith("data:")) dataLines.push(l.slice(5).trimStart());
+      if (doneByReplyEnd || stoppedByError) {
+        await reader.cancel().catch(() => {});
+        break;
       }
     }
-    dispatch();
-    /**
-     * ★ 2026-11-23：流读完但没收到 `SSE_REPLY_END` → 上游把流掐断了。
-     *
-     * 参考实现在这里抛 `incomplete_stream`。本函数被非流式聚合与流式转发
-     * 两条路径共用，直接 throw 会让已经吐出去的正文前功尽弃
-     * （流式场景下客户端已经收到半个答案），所以只回调告知，由调用方处置。
-     */
-    if (!sawReplyEnd) sink.onIncomplete?.();
+    if (!doneByReplyEnd && !stoppedByError) {
+      buffer += decoder.decode();
+      if (buffer.trim()) {
+        for (const line of buffer.split("\n")) {
+          const l = line.replace(/\r$/, "");
+          if (l.startsWith("event:")) event = l.slice(6).trim();
+          else if (l.startsWith("data:")) dataLines.push(l.slice(5).trimStart());
+        }
+      }
+      await dispatch();
+    }
+    if (!sawReplyEnd && !stoppedByError) await sink.onIncomplete?.();
   } finally {
     try { reader.releaseLock(); } catch { /* 已释放 */ }
   }
@@ -861,14 +914,10 @@ export async function callDoubaoWorkChat({ cookie, bodyBuffer, modelId, meta = {
   const model = resolveModel(modelId);
   const wantsStream = body.stream === true;
   const convKey = conversationKeyOf(body);
-  const existing = getConversation(convKey);
-  // ★ 显式会话透传：调用方在 metadata.conversation_id 里带上首条响应回传的
-  //   conversation_id 即可对同一上游会话续聊（「继续」/任务确认）。此前这行是
-  //   existing?.conversationId || ""——conversationKeyOf 对显式 id 生成 c:<id> 键、
-  //   而 setConversation 存的是 h:<hash> 键，显式 id 永远查不到 store，透传是断的。
   const explicitConversationId =
     typeof body?.metadata?.conversation_id === "string" ? body.metadata.conversation_id.trim() : "";
-  const priorConversationId = explicitConversationId || existing?.conversationId || "";
+  const priorSession = explicitConversationId ? getConversation(`id:${explicitConversationId}`) : null;
+  const priorConversationId = explicitConversationId;
 
   // ★ 双模式自动判定：文件/代码生成类请求走「普通对话模式」（workMode=false，
   //   纯文本直出无文件倾向——工作模式的此类请求触发沙箱依赖恒空响应/「出了点
@@ -942,30 +991,22 @@ export async function callDoubaoWorkChat({ cookie, bodyBuffer, modelId, meta = {
     });
   })();
 
-  // toolMode 每轮都是全量压平文本，续用上游 conversation_id 会与历史重复
   const upstreamConversationId = toolMode ? "" : priorConversationId;
+  const deepThink = resolveDeepThink(body, model);
 
-  const built = buildDoubaoWorkBody({
+  const chatBody = buildDoubaoWorkBody({
     messages: upstreamMessagesFlat,
     model,
     conversationId: upstreamConversationId,
+    sectionId: priorSession?.sectionId || "",
     flatten: true,
     reasoningEffort: body.reasoning_effort || "",
+    deepThink,
   });
 
-  /**
-   * ── URL：统一走 buildUpstreamUrl + CLIENT_QUERY（2026-11-23 重写）
-   *
-   * ★ 这里原来是一段写死 `aid=1044603` + `doubao_device_platform=desktop` +
-   *   `pc_version 3.45.5` 的「极简形态」实验路径，与 CLIENT_QUERY 两套身份面并存。
-   *   参考实现（magpie-doubao-work-auth）明确断言 aid 必须是 497858，
-   *   而我们主口径当时是 582478、这里又是 1044603 —— 三套面并存，
-   *   出错时根本无法判断是哪一套在生效。现在统一为 CLIENT_QUERY 一份来源，
-   *   设备块按参考实现的 buildUrl 顺序追加。
-   */
   const chatUrl = buildUpstreamUrl(CHAT_URL, {
     cookie,
-    deviceId: meta?.deviceId || priorConversationId || "",
+    deviceId: meta?.deviceId || meta?.webId || "",
     webId: meta?.webId || "",
     ttwid: meta?.ttwid || "",
   });
@@ -981,101 +1022,20 @@ export async function callDoubaoWorkChat({ cookie, bodyBuffer, modelId, meta = {
     "last-event-id": "undefined",
     ...(chatCookieCsrf ? { "x-tt-passport-csrf-token": chatCookieCsrf } : {}),
   };
-  /**
-   * ── body：全参形态（2026-11-23 按参考实现 upstreamBody 重写）
-   *
-   * ★ 为什么不再用极简形态
-   *   11-15 那次二分得出「极简 200+OK、全参恒空」，但当时 aid 是错的（582478/1044603）。
-   *   错 aid 下全参形态会把症状放大成「空响应」，极简形态降级成「200 但无正文」——
-   *   结论正确、归因错误。换成正确 aid 之后必须重新用全参形态验证。
-   *
-   * ── 全参形态的必填项（缺任一都会被判「非正常客户端请求」）
-   *   ① conversation_mode=2（极简用的 1 是另一条链路）
-   *   ② conversation_init_option.need_ack_conversation=true
-   *   ③ conversation_init_ext / model_config / aggregate_params **三处**都带
-   *      mode_id + model_item_key + reasoning_effort（极简只在 model_config 带，且 mode_id 空）
-   *   ④ ext.is_finish='1' + agent_mode + use_deep_think（极简的 ext 只有两个字段）
-   *   ⑤ aggregate_params 还要冗余 provider_id
-   */
-  const chatBody = {
-    client_meta: {
-      ...built.client_meta,
-      // 参考实现用空数组；我们此前填三个 location 权限位（客户端面上报口径），
-      // Web 面下这三个位不存在，留着等于自证「我是客户端」。
-      local_permissions: [],
-      last_message_index: null,
-      last_section_id: "",
-    },
-    messages: built.messages,
-    user_context: [],
-    option: {
-      ...built.option,
-      // ① 会话模式 2（参考实现口径；1 是旧极简链路）
-      conversation_mode: 2,
-      unique_key: built.client_meta.local_conversation_id,
-      // ② 建会话必须等回执，否则 SSE_ACK 里的 conversation_id 拿不到
-      conversation_init_option: { need_ack_conversation: true },
-      // ③ 三处一致：mode_id / model_item_key / reasoning_effort
-      conversation_init_ext: {
-        model_item_key: model.key,
-        mode_id: WORK_MODE.modeId,
-        reasoning_effort: String(built.option?.model_config?.reasoning_effort ?? WORK_MODE.reasoningEffort),
-        agent_mode: String(built.option?.agent_mode ?? 1),
-      },
-      model_config: {
-        ...(built.option?.model_config || {}),
-        model_item_key: model.key,
-        mode_id: WORK_MODE.modeId,
-        reasoning_effort: Number.parseInt(String(built.option?.model_config?.reasoning_effort ?? WORK_MODE.reasoningEffort), 10) || 0,
-      },
-      aggregate_params: {
-        conversation_mode: "2",
-        mode_id: WORK_MODE.modeId,
-        model_item_key: model.key,
-        agent_mode: String(built.option?.agent_mode ?? 1),
-        reasoning_effort: String(built.option?.model_config?.reasoning_effort ?? WORK_MODE.reasoningEffort),
-        // ⑤ 参考实现在这里冗余 provider_id，缺了上游按「未知来源」处理
-        provider_id: "",
-      },
-      // 流式：只开 chunk delta，关掉懒加载（懒加载会让首帧迟迟不到，被调用方判超时）
-      sse_recv_event_options: { support_chunk_delta: true },
-      support_lazy_fetch_stream: false,
-    },
-    // ④ 会话结束标志必须在 ext 里，且重复 agent_mode / use_deep_think
-    ext: {
-      is_finish: "1",
-      agent_mode: String(built.option?.agent_mode ?? 1),
-      use_deep_think: "0",
-      collection_id: "",
-    },
-  };
-  /**
-   * ★ 2026-11-23：删掉这里原有的两行 `delete`。
-   *
-   *   它们来自极简形态时代（当时要删掉 general_task_param / conversation_init_ext
-   *   里的大对象）。现在：
-   *     · `built.option` 从来不含 `general_task_param`（它是 buildDoubaoWorkTaskBody
-   *       的字段，不在这条链路上）；
-   *     · `conversation_init_ext` 在上方被**整体替换**成新对象，本来就没有
-   *       `agent_task_param`。
-   *   两行都是删不存在的字段 = 死代码，而它们上方的注释还写着「必须保留这些字段」，
-   *   与实际动作方向相反，会把下一个读代码的人带偏。
-   */
 
   let res;
   const upstreamStartMs = Date.now();
+  const upstreamAbort = new AbortController();
+  const overallTimer = setTimeout(() => upstreamAbort.abort(new Error("豆包工作模式请求超时（300s）")), 300_000);
   try {
     res = await directFetch(chatUrl, {
       method: "POST",
-      // ★ 聊天请求头对齐极简实测组合（2026-11-15）：Accept=text/event-stream、
-      //   agw-js-conv=str（不带空格）、x-request-id 每请求随机、x-flow-trace 随机——
-      //   固定全零 trace 与 "/*" Accept 已实测被上游降权。
       headers: chatHeaders,
       body: JSON.stringify(chatBody),
-      // 豆包长回答可能跑几分钟；给足读超时（与 doubao2api timeout_seconds=300 对齐）
-      signal: AbortSignal.timeout(300_000),
+      signal: upstreamAbort.signal,
     });
   } catch (err) {
+    clearTimeout(overallTimer);
     throw new Error(`豆包工作模式连接失败：${err?.message || err}`);
   }
 
@@ -1116,6 +1076,7 @@ export async function callDoubaoWorkChat({ cookie, bodyBuffer, modelId, meta = {
   };
 
   if (!res.ok) {
+    clearTimeout(overallTimer);
     /**
      * ── 错误码 → 语义分级（2026-11-23 按参考实现 errors.mjs 补齐）
      *
@@ -1189,26 +1150,38 @@ export async function callDoubaoWorkChat({ cookie, bodyBuffer, modelId, meta = {
     let endType = 0;
     let convId = priorConversationId;
     let incomplete = false;
-    await pumpDoubaoStream(res.body, {
-      onText: (t) => { text += t; },
-      onReasoning: (t) => { reasoning += t; },
-      onConversation: (c, s) => { convId = c || convId; setConversation(convKey, c, s); },
-      onFinish: (et, b) => { endType = et; brief = b; },
-      onIncomplete: () => { incomplete = true; },
-    });
-    /**
-     * ── brief 兜底（2026-11-23 重写判据）
-     *
-     * ★ 原判据 `endType !== 1 && !text && brief` 建立在「1=成功、3=失败」的错误前提上，
-     *   而参考实现里 **3 才是正常结束**。若继续按数值判断，正确的那条路径反而
-     *   拿不到 brief。
-     *
-     * 新判据只看「正文有没有出来」：
-     *   · 正文为空 + brief 非空 → 用 brief（无论 end_type 是几，这是我们能拿到的唯一内容）
-     *   · 正文已出 → 忽略 brief（此时它是同一段答案的重复，再补一遍会把输出打两遍）
-     * 这个判据与 end_type 的取值语义解耦，上游以后再改数字含义也不会误用。
-     */
+    let streamErr = null;
+    try {
+      await pumpDoubaoStream(res.body, {
+        onText: (t) => { text += t; },
+        onReasoning: (t) => { reasoning += t; },
+        onConversation: (c, s) => {
+          convId = c || convId;
+          setConversation(convKey, c, s);
+          if (c) setConversation(`id:${c}`, c, s);
+        },
+        onFinish: (et, b) => { endType = et; brief = b; },
+        onIncomplete: () => { incomplete = true; },
+        onError: (e) => { streamErr = e; },
+      });
+    } finally {
+      clearTimeout(overallTimer);
+    }
     if (!text && brief) text = brief;
+    if (!text && streamErr) {
+      const codeNum = Number(streamErr.code);
+      const status = (codeNum === 710022004 || streamErr.verify) ? 429
+        : (codeNum === 710012000 || codeNum === 710012001) ? 401
+        : streamErr.restriction ? 403
+        : 502;
+      const errCode = (codeNum === 710022004 || streamErr.verify) ? "captcha_required"
+        : (codeNum === 710012000 || codeNum === 710012001) ? "auth_expired"
+        : streamErr.restriction ? "model_restricted"
+        : "upstream_stream_error";
+      return new Response(JSON.stringify({
+        error: { type: "api_error", code: errCode, message: streamErr.message },
+      }), { status, headers: { "content-type": "application/json; charset=utf-8" } });
+    }
     if (!text) {
       const errBody = {
         error: {
@@ -1305,113 +1278,74 @@ export async function callDoubaoWorkChat({ cookie, bodyBuffer, modelId, meta = {
 
   (async () => {
     let wrote = false;
+    let wroteReasoning = false;
     let brief = "";
     let endType = 0;
     let convId = priorConversationId;
     let ended = false;
-    // 记录最后一次下发的时刻，供心跳判断「静默是否超阈值」
+    let streamErr = null;
     let lastWriteAt = Date.now();
+    let lastActivityAt = Date.now();
     const write = (s) => {
       lastWriteAt = Date.now();
       return writer.write(encoder.encode(s)).catch(() => {});
     };
-    // ★ 心跳（对齐 doubao2api upstream.heartbeat_seconds=15）：
-    //   豆包在工作模式下可能长时间「想」而不发正文（等 sandbox / 检索），
-    //   中间层（Nginx / 反代 / 客户端 fetch 超时）常在 60s 空闲后掐连接。
-    //   静默超过 15s 就下发一帧 SSE 注释，注释帧不会被任何 OpenAI 客户端解析成内容。
     const heartbeat = setInterval(() => {
-      if (Date.now() - lastWriteAt < HEARTBEAT_MS) return;
-      write(": ping\n\n");
-      // ★ 挂起熔断（2026-11-15）：工作模式 agent 在「计划已给出、等本地沙箱/用户确认」
-      //   时会无限 keepalive（实测 STREAM_TIMEOUT_CONTROL 允许挂 6h）——网页/API 面
-      //   没有 Cua 原生沙箱接招，继续挂着只会让调用方卡死。已输出过正文（计划文本）
-      //   且静默超 240s → 主动交付：发 finish + DONE 结束流，把计划作为回复交给调用方。
-      if (wrote && Date.now() - lastWriteAt >= 240_000 && !ended) {
+      if (ended) return;
+      const idleMs = Date.now() - lastActivityAt;
+      if ((wrote || wroteReasoning) && idleMs >= 60_000) {
         ended = true;
         clearInterval(heartbeat);
+        upstreamAbort.abort(new Error("豆包工作模式流式空闲超时"));
         write(chatChunk(id, created, {}, "stop", modelName, convId));
         write("data: [DONE]\n\n");
         writer.close().catch(() => {});
+        return;
+      }
+      if (!wrote && !wroteReasoning && idleMs >= 90_000) {
+        ended = true;
+        clearInterval(heartbeat);
+        upstreamAbort.abort(new Error("豆包工作模式首字超时"));
+        write(`data: ${JSON.stringify({ error: { type: "api_error", code: "upstream_timeout", message: "豆包工作模式响应超时（90s 无输出）" } })}\n\n`);
+        write("data: [DONE]\n\n");
+        writer.close().catch(() => {});
+        return;
+      }
+      if (Date.now() - lastWriteAt >= HEARTBEAT_MS) {
+        write(": ping\n\n");
       }
     }, HEARTBEAT_TICK_MS);
     try {
-      // 首帧先给 role：OpenAI 客户端（含官方 SDK 的流式累加器）靠
-      // choices[0].delta.role 建立消息对象，缺这帧时部分客户端会把首段内容丢掉。
       await write(chatChunk(id, created, { role: "assistant", content: "" }, null, modelName, convId));
-      // ★ toolMode：流式里 <tool_call> 块缓冲不外发（CatPaw 同构），块外正文直发。
-      //   产物任务（artifactRetry）额外全缓冲：首轮可能整段叙事+谎称完成（零调用），
-      //   缓冲到终局才能决定「下发正文」还是「拒调重试」——产物任务本来几十秒起步，
-      //   缓冲对调用方无感（心跳帧保活）。
       const toolFilter = toolMode ? createToolCallStreamFilter() : null;
-      const bufferArtifact = !!(toolMode && artifactRetry);
-      let bufferedVis = "";
       await pumpDoubaoStream(res.body, {
         onText: async (t) => {
+          lastActivityAt = Date.now();
           const vis = toolFilter ? toolFilter.push(t) : t;
           if (!vis) return;
-          if (bufferArtifact) { bufferedVis += vis; return; }
           wrote = true;
           if (!ended) await write(chatChunk(id, created, { content: vis }, null, modelName, convId));
         },
-        onReasoning: async (t) => { if (!ended && !bufferArtifact) await write(chatChunk(id, created, { reasoning_content: t }, null, modelName, convId)); },
-        onConversation: (c, s) => { convId = c || convId; setConversation(convKey, c, s); },
+        onReasoning: async (t) => {
+          lastActivityAt = Date.now();
+          wroteReasoning = true;
+          if (!ended) await write(chatChunk(id, created, { reasoning_content: t }, null, modelName, convId));
+        },
+        onConversation: (c, s) => {
+          convId = c || convId;
+          setConversation(convKey, c, s);
+          if (c) setConversation(`id:${c}`, c, s);
+        },
         onFinish: (et, b) => { endType = et; brief = b; },
-        /**
-         * 没收到 `end_type===3` 就断流。
-         * ★ 流式场景下头已发出、正文已转发，不能改状态码 —— 只能记日志。
-         *   调用方看到的是「正常但有 stop」的流，与参考实现「抛 incomplete_stream
-         *   阻止把半个答案当成功」的意图一致：至少运维能在日志里定位。
-         */
+        onError: (e) => { streamErr = e; },
         onIncomplete: () => logWarn("doubao-work", "上游流未收到收尾事件就结束（正文可能不完整）"),
       });
-      if (ended) return; // 熔断已交付，跳过重复收尾
-      // ★ 产物任务拒调重试（流式）：终局解析无 tool_calls → 带纠正反馈重打一次，
-      //   成功则以重试轮的文本/工具收尾
-      if (bufferArtifact) {
-        const fin0 = toolFilter.finish();
-        bufferedVis += fin0.tail;
-        const firstFull = bufferedVis + (fin0.blocks.length ? `\n${fin0.blocks.map((b) => `<tool_call>${b}</tool_call>`).join("\n")}` : "");
-        let blocksText = fin0.blocks.length ? fin0.blocks.join("\n") : "";
-        let visText = bufferedVis;
-        let tc = filterToolCalls(parseToolCallsXml(blocksText, toolsArr), toolsArr);
-        if (!tc?.length) {
-          const acc2 = await retryUpstreamForToolCall(firstFull);
-          if (acc2) {
-            const rf = parseToolCallsXml(acc2.text, toolsArr);
-            const rtc = filterToolCalls(rf, toolsArr);
-            if (rtc?.length) {
-              tc = rtc;
-              visText = stripToolCallBlocks(acc2.text);
-              convId = acc2.convId || convId;
-            }
-          }
-        }
-        if (visText && !ended) {
-          wrote = true;
-          await write(chatChunk(id, created, { content: visText }, null, modelName, convId));
-        }
-        if (tc?.length) {
-          for (let i = 0; i < tc.length; i += 1) {
-            const call = tc[i];
-            await write(chatChunk(id, created, {
-              tool_calls: [{ index: i, id: call.id, type: "function", function: { name: call.function.name, arguments: "" } }],
-            }, null, modelName, convId));
-            await write(chatChunk(id, created, {
-              tool_calls: [{ index: i, function: { arguments: call.function.arguments } }],
-            }, null, modelName, convId));
-          }
-          await write(chatChunk(id, created, {}, "tool_calls", modelName, convId));
-          await write("data: [DONE]\n\n");
-          return;
-        }
-        // 重试也没拿到工具调用：按普通正文收尾（visText 已在上面下发）
-        if (!wrote) await write(chatChunk(id, created, { content: "(空响应)" }, null, modelName, convId));
-        await write(chatChunk(id, created, {}, "stop", modelName, convId));
+      if (ended) return;
+      if (streamErr && !wrote) {
+        await write(`data: ${JSON.stringify({ error: { type: "api_error", code: streamErr.restriction ? "model_restricted" : "upstream_stream_error", message: streamErr.message } })}\n\n`);
         await write("data: [DONE]\n\n");
         return;
       }
-      // ★ toolMode 收尾：取回残留正文与块，解析成标准 tool_calls 增量下发
-      //   （CatPaw 形态：先 id+name 一帧，再 arguments 一帧），finish=tool_calls。
       if (toolFilter) {
         const fin = toolFilter.finish();
         if (fin.tail && !ended) {
@@ -1434,8 +1368,6 @@ export async function callDoubaoWorkChat({ cookie, bodyBuffer, modelId, meta = {
           return;
         }
       }
-      // brief 兜底（同非流式口径）：只看「正文有没有出来」，与 end_type 数值解耦。
-      // 正文已出时 brief 是同一段答案的重复，补一遍会把输出打两遍。
       if (!wrote && brief) {
         wrote = true;
         await write(chatChunk(id, created, { content: brief }, null, modelName, convId));
@@ -1446,10 +1378,10 @@ export async function callDoubaoWorkChat({ cookie, bodyBuffer, modelId, meta = {
       await write(chatChunk(id, created, {}, "stop", modelName, convId));
       await write("data: [DONE]\n\n");
     } catch (err) {
-      // 流内异常不能用 HTTP 状态码表达（头已发出），按 OpenAI 约定发 error 帧
       await write(`data: ${JSON.stringify({ error: { type: "api_error", code: "upstream_stream_error", message: String(err?.message || err) } })}\n\n`);
       await write("data: [DONE]\n\n");
     } finally {
+      clearTimeout(overallTimer);
       clearInterval(heartbeat);
       writer.close().catch(() => {});
     }
@@ -1532,6 +1464,7 @@ export async function doubaoWorkBalance(cookie, meta = {}) {
     });
     const text = await res.text();
     if (!res.ok) {
+    clearTimeout(overallTimer);
       // ★ 不把上游响应体塞进 error 串（审计 P3-5）：
       //   quota-service 会把这个 error 直接回显到面板，而上游 4xx/5xx 的 body
       //   里常带账号标识（uid / device_id / 风控 trace）。原文只进 debug 日志，
@@ -2270,6 +2203,7 @@ async function runTaskChat(cookie, meta, prompt, skillId, modelKey) {
     signal: AbortSignal.timeout(480_000),
   });
   if (!res.ok) {
+    clearTimeout(overallTimer);
     const t = await res.text().catch(() => "");
     return { ok: false, text: "", error: `HTTP ${res.status}：${t.slice(0, 150)}` };
   }
@@ -2776,6 +2710,7 @@ async function doubaoAgentTurn({ cookie, meta, prompt, skillId = 0, modelKey = "
     signal: AbortSignal.timeout(480_000),
   });
   if (!res.ok) {
+    clearTimeout(overallTimer);
     const t = await res.text().catch(() => "");
     throw new Error(`HTTP ${res.status}：${t.slice(0, 150)}`);
   }
