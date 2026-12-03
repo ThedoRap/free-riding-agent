@@ -170,6 +170,24 @@ function isMonthlyGateExempt(account) {
   return getProvider(account?.provider)?.monthlyGateExempt === true;
 }
 
+/**
+ * 该渠道是否声明了「套餐窗口用满后还有积分余额可烧」（渠道常量上的
+ * quotaBalanceOutlivesWindow）。
+ *
+ * 语义：MiniMax 官方客户端在套餐窗口耗尽后会**回退到积分**（积分回退），
+ * 所以节奏窗口 remaining<=0 不等于账号不可用 —— 只要还有非百分比的数值桶
+ * （积分）可用就不判死，是否真的还能用交给上游裁决。
+ *
+ * ★ 只认渠道声明，不认数据形状（2026-12-04 二修）：第一版按「存在任何
+ *   percent:false 且 remaining>0 的数值桶」放宽，把 Ollama（USD 余额 + 周窗口）、
+ *   CodeArts（对话 token 额度 + 套餐积分）、MuseWeb（Weekly + Extra Tokens）
+ *   这些「窗口用满就是真死」的渠道也一起放行了 —— 行为回归。未声明的渠道
+ *   （缺省）照旧按节奏窗口判死，行为一字不变。
+ */
+function isQuotaBalanceOutlivesWindow(account) {
+  return getProvider(account?.provider)?.quotaBalanceOutlivesWindow === true;
+}
+
 function ollamaSessionWeeklyPriority(expiry) {
   const candidates = expiry?.candidates;
   if (!Array.isArray(candidates)) return null;
@@ -542,9 +560,24 @@ export function isQuotaExhausted(account) {
   // 进度条额度制（percent）：节奏窗口是可用性闸门（quota-service 的 pickPaceCandidate），
   // 它明确 remaining<=0 → 本周期一点额度都没有，月窗口不能反向救活（quotaPriority
   // percent 分支的既有语义）。「到期时刻已过」不算，等 refreshExpiredQuotas 重查。
+  //
+  // ★ 积分回退渠道（目前只有 MiniMax，由渠道常量 quotaBalanceOutlivesWindow 声明）：
+  //   套餐窗口用满后官方客户端会回退到积分，所以窗口 remaining<=0 不等于账号不可用。
+  //   只有声明了该能力的渠道，才在「存在非百分比的数值桶 remaining>0」时放行，
+  //   交给上游裁决；未声明的渠道（Ollama 的 USD 余额 / CodeArts 的套餐积分 /
+  //   MuseWeb 的 Extra Tokens 等）一律照旧判死 —— 行为一字不变。
   if (expiry.mode === "percent" && expiry.paceName) {
     const pace = candidates.find((candidate) => candidate?.name === expiry.paceName);
-    return pace?.remaining != null && Number(pace.remaining) <= 0;
+    if (pace?.remaining != null && Number(pace.remaining) <= 0) {
+      if (isQuotaBalanceOutlivesWindow(account)) {
+        const hasUsableBalanceBucket = candidates.some(
+          (candidate) => candidate && !candidate.percent && candidate.remaining != null && Number.isFinite(Number(candidate.remaining)) && Number(candidate.remaining) > 0,
+        );
+        if (hasUsableBalanceBucket) return false;
+      }
+      return true;
+    }
+    return false;
   }
   const nonPermanent = candidates.filter((candidate) => candidate?.state !== "permanent");
   if (nonPermanent.length === 0) return false; // 只有永久桶：不判死

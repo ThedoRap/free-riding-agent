@@ -110,7 +110,10 @@ const STYLE_OLD = "/assets/styles.css?v=20261109-ds1";
 // ★ 本次（-20261129-2，新增 QwenWork 渠道与官方图标）：
 //     · web/js/data/channels.js、icons.js、channel-logos.js、auth-builders.js、login-actions.js
 //     · 与 index.html 的 main.js?v=20261129-2 同戳。
-const STYLE_NEW = "/assets/app.css?v=20261202-1";
+// ★ 本次（-20261204-1，MiniMax 套餐限额）：
+//     · 额度页仅余额卡补渲染百分比窗口行（web/js/pages-v2/quotas.js）
+//     · 与 index.html 的 main.js?v=20261204-1 同戳。
+const STYLE_NEW = "/assets/app.css?v=20261204-1";
 
 const ROUTES = {
   overview: {

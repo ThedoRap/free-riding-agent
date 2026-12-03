@@ -52,6 +52,12 @@ export const ALLOWED_TARGET_HOSTS = [
   "zcode.z.ai",                   // ZCode 三档（highspeed / off-peak / plan）
   "agent.minimaxi.com",           // MiniMax
   "account.minimax.cn",           // MiniMax OAuth（续期）
+  // ★ 2026-12-04：MiniMax 套餐限额 ②（token_plan/remains_percent）。
+  //   与 ① 的 agent.minimax.cn 不同域，且它是 minimaxi.com 门户域 ——
+  //   整站放行会让中继多出大量与用量无关的面，故在 TARGET_PATH_PREFIXES
+  //   收紧到 /backend/account/token_plan（见该表注释）。漏加时绑中继的账号
+  //   查额度必 400 invalid target，窗口行永远拿不到。
+  "www.minimaxi.com",
 
   // ── 聊天与用量：各渠道自有协议 ──────────────────────────────
   "kuku.baidu.com",               // KukuAI（百度）
@@ -224,6 +230,9 @@ export const TARGET_PATH_PREFIXES = {
   //   /api/v1/oauth2/token         —— OAuth 续期（oauthHost，trae.js:602/643）
   "api.trae.cn": ["/api/agent", "/trae/api", "/api/v1/oauth2"],
   "api.trae.com.cn": ["/api/agent", "/trae/api", "/api/v1/oauth2"],
+  // www.minimaxi.com —— MiniMax 门户站（账号/订阅/支付面），中继只需要
+  // 套餐限额查询这一个前缀（quota-service 的 MINIMAX_REMAINS_URL）。
+  "www.minimaxi.com": ["/backend/account/token_plan"],
 };
 
 /**

@@ -605,11 +605,43 @@ export function quotaRemainPercent(item) {
   if (!item || item.error) return null;
   const t = creditTotals(item);
   if (t.displayKind === "museweb") return null;
-  // 后端明确判定「没有真分母」（只报余额）：不画比例，如实返回 null。
-  if (t.hasTrueTotal === false && !t.percentMode && !t.dailyQuota) return null;
+  // 混装账号（百分比窗口行 + 数值余额行，如 MiniMax 有套餐 / KimiCode 加油包）：
+  // 后端 hasTrueTotal=false（余额行没有真分母），但 remainPct 来自窗口行，是真实比例。
+  // 只要存在 percent:true 的行就放行，避免账号页把这类号误报成「仅返回余额」。
+  // 纯余额渠道（MiniMax 无套餐 / CatPaw 等）没有 percent 行，行为不变。
+  const hasPercentRow = Object.values(item.quotas || {}).some((q) => q?.percent === true);
+  if (t.hasTrueTotal === false && !t.percentMode && !t.dailyQuota && !hasPercentRow) return null;
+  // remainPct 缺失（null/undefined）要如实返回 null；Number(null) === 0，
+  // 不拦住就会把「没有比例」误报成 0%（历史缺陷，进度条恒为 0）。
+  // ★ 只在**没有真分母**的通道生效（余额型：比例本来就无从谈起）。
+  //   有真分母的渠道（codebuddy / trae / zcode / qoder / codearts / ollama /
+  //   opendesign / doubao / dumate / amazonquick / xiaohuanxiong / commandcode /
+  //   officeace …）remainPct=null 的语义是「真分母为 0、额度已用尽」（total=0），
+  //   HEAD 行为是 Number(null)===0 → 0% + 空进度条；这里若一并拦住，
+  //   额度用尽的账号会从「0%」退化成「仅返回余额」，属于行为回归。
+  if (t.hasTrueTotal === false && t.remainPct == null) return null;
   const pct = Number(t.remainPct);
   if (!Number.isFinite(pct)) return null;
   return Math.max(0, Math.min(100, Math.round(pct)));
+}
+
+/**
+ * 该账号的配额进度条是不是**窗口口径**（而不是积分/余额口径）。
+ *
+ * 混装账号（百分比窗口行 + 数值余额行，如 MiniMax 有套餐 / KimiCode 加油包）：
+ * 后端 creditSummary 按余额语义汇总（hasTrueTotal=false），但 remaining/总量
+ * 是窗口的百分比轴。账号页画的进度条说到底是窗口剩余比例，title 必须如实
+ * 说明「这是窗口」——否则和额度页主数字（积分余额）并列时会被误读成同一口径。
+ *
+ * 判据与 quotaRemainPercent 放行混装账号的条件完全同源：
+ *   hasTrueTotal === false（没有真分母）且存在 percent:true 的窗口行。
+ * 纯余额渠道（MiniMax 无套餐 / CatPaw）→ false；真分母渠道（CodeBuddy 等）→ false。
+ */
+export function quotaPercentIsWindowBasis(item) {
+  if (!item || item.error) return false;
+  const t = creditTotals(item);
+  if (t.hasTrueTotal !== false) return false;
+  return Object.values(item.quotas || {}).some((q) => q?.percent === true);
 }
 
 /** 窗口名归一（前端侧的等价物，与后端 canonicalWindowLabel 同规则）。 */

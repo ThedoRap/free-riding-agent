@@ -788,10 +788,32 @@ async function withTimeout(fn, ms = TIMEOUT_MS) {
   try {
     return await Promise.race([
       fn(),
-      new Promise((_, reject) => setTimeout(() => reject(new Error("查询超时")), TIMEOUT_MS)),
+      new Promise((_, reject) => setTimeout(() => reject(new Error("查询超时")), ms)),
     ]);
   } catch (err) {
     throw new Error(err.message || String(err));
+  }
+}
+
+/**
+ * 带预算的等待：超过 ms 就抛「套餐限额查询超时」。
+ *
+ * 与 withTimeout 的区别：这里是**内层**预算（MiniMax 的 ② 请求），
+ * 到点必须落进 minimaxQuota 自己的 catch 做降级，而不是让外层
+ * withTimeout(TIMEOUT_MS) 把整次查询判死（那样积分行也会一起丢）。
+ * 同时兼容不认 AbortSignal 的 fetch 实现（测试桩 / 中继覆盖），所以用 race 兜底。
+ */
+async function withBudget(fn, ms) {
+  let timer = null;
+  try {
+    return await Promise.race([
+      fn(),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("套餐限额查询超时")), ms);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 
@@ -864,7 +886,86 @@ async function codebuddyQuota(account, token) {
   };
 }
 
-export async function minimaxQuota(account, token) {
+/**
+ * MiniMax 套餐限额接口（2026-12-03 实测，官方桌面端 v3.1.22 的「用量」弹层口径）。
+ *
+ * 官方客户端把额度拆成两处：
+ *   ① get_membership_info         → 套餐身份（has_token_plan / token_plan_tier）+ 积分余额
+ *   ② token_plan/remains_percent  → 5 小时窗口 / 周窗口的已用百分比
+ * ② 只在有套餐时调用（官方客户端同口径：无套餐时根本不发这个请求），
+ * 且必须带两个同名 JWT 头（Authorization: Bearer + token），否则上游 401。
+ */
+const MINIMAX_REMAINS_URL = "https://www.minimaxi.com/backend/account/token_plan/remains_percent?business=Agent&device_platform=desktop";
+
+/** "2%" / " 12.5% " / 2 → 数字；解析不了（含空白串 "   " / " % "）返回 null（不臆造 0）。 */
+function minimaxPercentValue(raw) {
+  if (raw == null) return null;
+  if (typeof raw === "number") {
+    return Number.isFinite(raw) ? round2(Math.min(100, Math.max(0, raw))) : null;
+  }
+  const text = String(raw).trim().replace(/%\s*$/, "").trim();
+  if (!text) return null;
+  const numeric = Number(text);
+  if (!Number.isFinite(numeric)) return null;
+  return round2(Math.min(100, Math.max(0, numeric)));
+}
+
+/**
+ * 窗口结束时间 → ISO；缺失 / 0 / 非法 → null。
+ *
+ * 复用 quotaResetMs：上游历史版本给过秒级时间戳（如 1796326171），
+ * 只认毫秒会把 2026 年渲染成 1970 年；该函数已实现「<1e11 视为秒」+ 字符串时间戳。
+ */
+function minimaxWindowResetAt(raw) {
+  const ms = quotaResetMs(raw);
+  return ms == null ? null : new Date(ms).toISOString();
+}
+
+/** 积分金额（上游给字符串，可能带千分位逗号）→ number；缺失 / 空白返回 null。 */
+function minimaxAmount(raw) {
+  if (raw == null) return null;
+  const text = String(raw).trim().replace(/,/g, "");
+  if (!text) return null;
+  const numeric = Number(text);
+  return Number.isFinite(numeric) ? numeric : null;
+}
+
+/** 千分位（整数分组 + 最多两位小数，与额度页 fmtNumber 同文法）。 */
+function formatMiniMaxAmount(value) {
+  const n = round2(value);
+  const [integer, fraction] = String(n).split(".");
+  return integer.replace(/\B(?=(\d{3})+(?!\d))/g, ",") + (fraction ? `.${fraction}` : "");
+}
+
+/**
+ * 从 model_remains 里挑官方展示的那条：
+ *   general 优先；没有 general 时取第一条非 video（video 是视频生成模型的额度，不是文本套餐窗口）。
+ * 返回 null 表示没有可用的行（调用方按「② 失败」降级）。
+ */
+function pickMiniMaxRemains(json) {
+  const rows = Array.isArray(json?.model_remains)
+    ? json.model_remains.filter((row) => row && typeof row === "object")
+    : [];
+  if (rows.length === 0) return null;
+  const general = rows.find((row) => String(row.model_name || "").trim() === "general");
+  if (general) return general;
+  return rows.find((row) => !/video/i.test(String(row.model_name || ""))) || null;
+}
+
+/** 单个窗口行；status === 3 是官方「不限量」（used 归 0 并给出 note）。 */
+function buildMiniMaxWindowRow(remaining, usedKey, statusKey, resetAt) {
+  if (Number(remaining?.[statusKey]) === 3) {
+    return { used: 0, total: 100, percent: true, resetAt, note: "不限量" };
+  }
+  const used = minimaxPercentValue(remaining?.[usedKey]);
+  if (used == null) return null;
+  return { used, total: 100, percent: true, resetAt };
+}
+
+export async function minimaxQuota(account, token, opts = {}) {
+  // ① 的超时仍用外层预算（慢网下正常请求不能被砍）；
+  // ② 的预算从 ① 结束后算，保证两者之和永远在外层 withTimeout(TIMEOUT_MS) 内。
+  const startedAt = Date.now();
   const res = await directFetch("https://agent.minimax.cn/matrix/api/v1/commerce/get_membership_info", {
     method: "POST",
     headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", Accept: "application/json" },
@@ -873,18 +974,140 @@ export async function minimaxQuota(account, token) {
   });
   const json = await res.json().catch(() => null);
   if (!res.ok) throw new Error(`MiniMax HTTP ${res.status}`);
-  const summary = json?.op_credit_summary || {};
-  const total = Number(summary.total_remaining_amount ?? json?.total_remains_credit) || 0;
-  const expiresAtSeconds = Number(json?.expires_at) || 0;
-  const resetAt = expiresAtSeconds > 0 ? new Date(expiresAtSeconds < 1e12 ? expiresAtSeconds * 1000 : expiresAtSeconds).toISOString() : null;
+  // ① 的响应体必须是一个对象；上游偶发回空体 / HTML 时不能当成「无套餐、余额 0」。
+  if (!json || typeof json !== "object") throw new Error("MiniMax 返回无效 JSON");
+  // 官方接口把业务错误放在 base_resp.status_code（1004 = invalid token）。
+  // 只看 HTTP 200 会把死 token 显示成「无套餐 + 余额 0」——必须显式失败。
+  // 历史/测试响应可能不带 base_resp：缺字段保持兼容，带了就必须是 0。
+  // Number(...) 归一：上游若回字符串 "0" 不能判失败（与 ② 同口径）。
+  const baseResp = json.base_resp;
+  if (baseResp && baseResp.status_code !== undefined && Number(baseResp.status_code) !== 0) {
+    const msg = String(baseResp.status_msg || "").trim();
+    throw new Error(`MiniMax status_code=${baseResp.status_code}${msg ? ` ${msg}` : ""}`);
+  }
+  const summary = json.op_credit_summary || {};
+  // 上游积分字段可能是带千分位的字符串（"17,400"）；与 purchased/free 同一解析器。
+  const total = minimaxAmount(summary.total_remaining_amount) ?? minimaxAmount(json.total_remains_credit) ?? 0;
+  // 官方判定是否持有套餐：has_token_plan 或 token_plan_tier 任一真值。
+  const hasTokenPlan = Boolean(json.has_token_plan || json.token_plan_tier);
+  const tier = String(json.token_plan_tier || "").trim();
+  // 到期时间优先 token_plan_expires_at（官方桌面端显示的套餐到期），回落 expires_at；
+  // token_plan_expires_at 可能是 0 / "" / null（无套餐或被上游清空），这些都不能
+  // 盖掉 expires_at —— 否则套餐到期整行消失。保持秒/毫秒自适应（上游历史版本给过秒级）。
+  const planExpiry = Number(json.token_plan_expires_at);
+  const expiryRaw = Number.isFinite(planExpiry) && planExpiry > 0 ? planExpiry : json.expires_at;
+  const expiresAtMs = Number(expiryRaw) || 0;
+  const resetAt = expiresAtMs > 0 ? new Date(expiresAtMs < 1e12 ? expiresAtMs * 1000 : expiresAtMs).toISOString() : null;
+  // 积分行备注：有套餐显示「购买 X / 赠送 Y」（两个字段都在才写）；
+  // 无套餐不再写行级 note —— 额度卡头部 plan 已经显示「无套餐」，行级再写一遍
+  // 会让额度卡上头尾各出现一次（审查 P1-1）。
+  const purchased = minimaxAmount(summary.purchased_remaining_amount);
+  const free = minimaxAmount(summary.free_remaining_amount);
+  const creditNote = hasTokenPlan && purchased != null && free != null
+    ? `购买 ${formatMiniMaxAmount(purchased)} / 赠送 ${formatMiniMaxAmount(free)}`
+    : null;
+
+  let windowRows = null;
+  let windowError = null;
+  if (hasTokenPlan) {
+    const elapsed = Date.now() - startedAt;
+    // 留 600ms 余量给外层 withTimeout 的收尾与 Promise 调度。
+    const remainBudgetMs = Math.min(3500, TIMEOUT_MS - elapsed - 600);
+    if (remainBudgetMs <= 200) {
+      // ① 已经消耗了绝大部分预算：再发 ② 只会在外层超时后整次抛「查询超时」，
+      // 那样连积分行都会丢。直接降级，保留积分 + 套餐身份。
+      windowError = "剩余预算不足，已跳过套餐限额查询";
+      logWarn("quota", `MiniMax 套餐限额查询失败（不影响积分）：${windowError}`);
+    } else {
+      // 单测可传 opts.remainsTimeoutMs 把 ② 的窗口缩短，确定性触发「② 超时降级」；
+      // 外部调用方仍按 (account, token) 兼容，默认走动态预算。
+      const overrideMs = Number(opts.remainsTimeoutMs);
+      const budgetMs = Number.isFinite(overrideMs) && overrideMs > 0
+        ? Math.min(remainBudgetMs, overrideMs)
+        : remainBudgetMs;
+      try {
+        // 双保险：fetch 尊重 AbortSignal（真实上游），同时用 race 兜住整段 ②
+        // （连接 + 响应体读取 + 解析）—— 任何一步挂住都必须在外层超时前落进
+        // catch 做降级，不能把整次查询拖成「查询超时」。
+        windowRows = await withBudget(async () => {
+          const remainsRes = await directFetch(MINIMAX_REMAINS_URL, {
+            headers: {
+              Authorization: `Bearer ${token}`,
+              // 上游要求两个头都带（同名 JWT）；只带一个会 401（官方客户端实测）。
+              token,
+              Accept: "application/json",
+            },
+            signal: AbortSignal.timeout(budgetMs),
+          });
+          const remainsJson = await remainsRes.json().catch(() => null);
+          if (!remainsRes.ok) throw new Error(`HTTP ${remainsRes.status}`);
+          // 与 ① 同口径：base_resp 存在且带 status_code 才检查（Number 归一，
+          // 上游回字符串 "0" 不能判失败）；整体缺失但 model_remains 有效 → 接受。
+          const statusCode = remainsJson?.base_resp?.status_code;
+          if (statusCode !== undefined && Number(statusCode) !== 0) {
+            const msg = String(remainsJson?.base_resp?.status_msg || "").trim();
+            throw new Error(`status_code=${statusCode}${msg ? ` ${msg}` : ""}`);
+          }
+          const remaining = pickMiniMaxRemains(remainsJson);
+          if (!remaining) throw new Error("上游未返回可用的 model_remains（为空或仅有 video）");
+          const fiveHour = buildMiniMaxWindowRow(
+            remaining,
+            "current_interval_used_percent",
+            "current_interval_status",
+            minimaxWindowResetAt(remaining.end_time),
+          );
+          const weekly = buildMiniMaxWindowRow(
+            remaining,
+            "current_weekly_used_percent",
+            "current_weekly_status",
+            minimaxWindowResetAt(remaining.weekly_end_time),
+          );
+          if (!fiveHour && !weekly) throw new Error("上游未返回可识别的窗口百分比");
+          return { fiveHour, weekly };
+        // race 比 AbortSignal 晚 250ms：真实 fetch 尊重 signal 时会先抛
+        // undici 的 TimeoutError，这里只兜「不认 signal 的桩 / 中继实现」。
+        }, budgetMs + 250);
+      } catch (err) {
+        // ② 只是补充信息：失败不能让整次额度查询报错，降级为「积分行 + 缺窗口」并如实记 note。
+        //
+        // ★ 文案归一（2026-12-04 二修）：真实 fetch 尊重 AbortSignal，生产路径
+        //   的 race 冠军是 undici 的 `TimeoutError: The operation was aborted due to
+        //   timeout`，不是 withBudget 的中文文案 —— 不归一的话用户看到英文异常，
+        //   代码里的「套餐限额查询超时」永远不可见。只在中英文超时/中止族上归一，
+        //   其余（HTTP 500 / status_code=1004 / 结构异常）保留原文，不掩盖上游原因。
+        const raw = err?.message || String(err);
+        windowError = /abort|timeout|timed out/i.test(raw) || err?.name === "TimeoutError"
+          ? "套餐限额查询超时"
+          : raw;
+        logWarn("quota", `MiniMax 套餐限额查询失败（不影响积分）：${windowError}`);
+      }
+    }
+  }
+
   // 上游只有 total_remaining_amount（当前余额），没有「总额度」字段。
   // 余额到 0 也要如实展示成「0 分」，不能当成查不到（见 summarizeQuota 的 balance 判定）。
+  //
+  // ② 失败时的降级说明同时写进行级 note（行级 note 有渲染通道：
+  // quotas.js 的 sourceNotes → qcard__src）；顶层 note 供 API 消费者与
+  // balanceKind 的失败识别用。两处同源，用户与接口看到的是同一句话。
+  const windowFailureNote = windowError ? `套餐限额查询失败：${windowError}` : null;
+  const creditRowNote = [creditNote, windowFailureNote].filter(Boolean).join("；");
+  const quotas = {
+    剩余积分: { used: 0, total, balance: total, resetAt, ...(creditRowNote ? { note: creditRowNote } : {}) },
+  };
+  if (hasTokenPlan && windowRows) {
+    if (windowRows.fiveHour) quotas[WINDOW_LABELS.fiveHour] = windowRows.fiveHour;
+    if (windowRows.weekly) quotas[WINDOW_LABELS.weekly] = windowRows.weekly;
+  }
   return {
-    plan: json?.plan_name || json?.membership_name || "MiniMax",
+    // 有套餐显示档位名（实测 token_plan_tier = "Build"）；无套餐必须显式标记，
+    // 不能沿用旧的 plan_name 回落（那会让无套餐账号看起来像有套餐）。
+    plan: hasTokenPlan
+      ? (tier || String(json?.plan_name || "").trim() || String(json?.membership_name || "").trim() || "MiniMax")
+      : "无套餐",
     credits: total,
-    quotas: {
-      剩余积分: { used: 0, total, balance: total, resetAt },
-    },
+    quotas,
+    ...(windowFailureNote ? { note: windowFailureNote } : {}),
   };
 }
 

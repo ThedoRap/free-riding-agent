@@ -41,7 +41,7 @@ import { toast } from "../toast.js";
 import { FAMILIES, PROVIDERS, providerMeta, CUSTOM_FAMILIES, needsLoginCard, KEYLESS_PROVIDERS } from "../data/channels.js";
 import { channelLogo } from "../channel-logos.js";
 import { groupQuotaRows } from "../quota-group.js";
-import { quotaRemainPercent, quotaRowView, fmtPercent, maskIdentifier, emptyState, flagField, requiredMark } from "../ui.js";
+import { quotaRemainPercent, quotaPercentIsWindowBasis, quotaRowView, fmtPercent, maskIdentifier, emptyState, flagField, requiredMark } from "../ui.js";
 import { loginStateOf } from "../accounts/login-actions.js";
 import { setLoginRelayOptions, setLoginRelays } from "../components/login-ui.js";
 import { relayOptionsHtml as relayOptionsHtmlFrom } from "../components/relay-health.js";
@@ -1901,6 +1901,11 @@ function accountRow(a, s) {
   const open = s.expandedAccount === a.id;
   const pct = usagePercent(a, s);
   const q = quotaForAccount(a, s);
+  // 混装账号（MiniMax 有套餐 / KimiCode 加油包）的进度条是**窗口**口径，
+  // 额度页主数字是积分余额 —— title 不能再说「与额度页同一口径」（不实）。
+  const pctTitle = pct === null ? "" : quotaPercentIsWindowBasis(q)
+    ? `套餐窗口剩余 ${pct}%（积分余额见额度页）`
+    : `剩余 ${pct}%（与额度页同一口径）`;
 
   // ★ 2026-11-18：已关闭的账号行名称前置灰点。
   // ★ 2026-11-26（UI-2 A4）：不再整行降透明度 —— 旧版 `tr.is-disabled > td {
@@ -1932,7 +1937,7 @@ function accountRow(a, s) {
         ? (reason.text
           ? `<span class="acc-reason${reason.cls ? ` ${reason.cls}` : ""}" title="${esc(reason.title)}">${esc(reason.text)}</span>`
           : `<span class="muted">—</span>`)
-        : `<div class="meter-row" title="剩余 ${pct}%（与额度页同一口径）"><div class="meter"><div class="meter-fill${pct <= 10 ? " is-bad" : pct <= 30 ? " is-warn" : ""}" style="width:${pct}%"></div></div><span class="num">${fmtPercent(pct)}</span></div>`}
+        : `<div class="meter-row" title="${esc(pctTitle)}"><div class="meter"><div class="meter-fill${pct <= 10 ? " is-bad" : pct <= 30 ? " is-warn" : ""}" style="width:${pct}%"></div></div><span class="num">${fmtPercent(pct)}</span></div>`}
     </td>
     <td class="col-num acc-chevron" aria-hidden="true">${icon(open ? "chevronDown" : "chevronRight", 14)}</td>
   </tr>`;
@@ -1944,7 +1949,10 @@ function accountRow(a, s) {
     `<span class="acc-detail__full" title="完整账号名">${esc(a.label || "未命名账号")}</span>`,
     a.accessTokenTail ? `<span class="tag">${esc(a.accessTokenTail)}</span>` : "",
     a.expiresAt ? `<span class="tiny muted">到期 ${esc(String(a.expiresAt).slice(0, 10))}</span>` : `<span class="tiny muted">无到期时间</span>`,
-    q?.plan ? `<span class="tiny muted">套餐 ${esc(q.plan)}</span>` : "",
+    q?.plan
+      // 「无套餐」本身已是完整短语：再拼「套餐 无套餐」读起来像病句（审查 P1-1）。
+      ? `<span class="tiny muted">${q.plan === "无套餐" ? esc(q.plan) : `套餐 ${esc(q.plan)}`}</span>`
+      : "",
     a.refreshable ? "" : `<span class="tag">不可续期</span>`,
     a.lastRefreshError ? `<span class="tiny is-bad">续期失败：${esc(a.lastRefreshError.message)}</span>` : "",
   ].filter(Boolean).join(" ");

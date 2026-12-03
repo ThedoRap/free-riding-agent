@@ -9,6 +9,10 @@ export const minimax = {
     channel: "minimax",
     host: "agent.minimaxi.com",
     auth: "bearer",
+    // 套餐窗口用满 ≠ 账号不可用：MiniMax 官方客户端在套餐窗口耗尽后会回退
+    // 到积分（积分回退），所以节奏窗口 remaining<=0 时只要还有非百分比数值桶
+    // （积分）可用就不判死，交给上游裁决。见 accounts/selection.js::isQuotaExhausted。
+    quotaBalanceOutlivesWindow: true,
     chat: {
       baseUrl: "https://agent.minimaxi.com/mavis/api/v1/llm/v1/messages",
       forceStream: true,

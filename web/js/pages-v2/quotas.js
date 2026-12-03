@@ -399,7 +399,8 @@ export function accountLine(item, ctx = {}) {
     for (const row of rows) {
       const clean = noteWithoutDate(row.q?.note);
       if (!clean) continue;
-      const withExp = row.resetAt > 0 && planRows.length === 0
+      // 窗口行的 resetAt 是「下次重置」而不是到期，别给它的说明挂「到期 …」后缀。
+      const withExp = row.resetAt > 0 && planRows.length === 0 && !row.q?.percent
         ? `${clean}（到期 ${formatDateTime(row.resetAt)}）`
         : clean;
       if (!sourceNotes.includes(withExp)) sourceNotes.push(withExp);
@@ -433,9 +434,36 @@ export function accountLine(item, ctx = {}) {
         ${metaBits.length ? `<div class="qcard__meta">${metaBits.join("")}</div>` : ""}
       </article>`;
     }
-    const expiringRows = rows.filter((r) => r.resetAt > 0);
-    const earliestTs = expiringRows[0]?.resetAt || item.expiry?.[0]?.expiresAt || null;
+    // ★ 2026-12-03：余额口径里可能混着百分比窗口（MiniMax 套餐的 5 小时 / 周窗口）。
+    //   后端 creditSummary 按「余额语义」汇总（hasTrueTotal=false，窗口不参与积分口径），
+    //   但窗口行本身仍是一条可画的百分比额度。实际渲染确认过：不在这里补渲染，
+    //   用户只能看到余额一行，窗口两行整块丢失。这里只补窗口行的呈现，
+    //   余额口径（t.remaining / t.total）一个数字都不动。
+    const windowRows = rows.filter((row) => row.q?.percent);
+    const datedCreditRows = rows.filter((row) => !row.q?.percent && row.resetAt > 0);
+    // 余额的「到期」只取**非窗口**的数值行（MiniMax 是积分行的套餐到期）。
+    // 窗口行的 resetAt 是「下次重置」，不是到期 —— 绝不能给余额挂
+    // 「到期 <5 小时窗口重置时间>」。没有带日期的数值行时不显示到期，
+    // 也不回落到 item.expiry（percent 模式下它被写成周窗口的重置时间）。
+    const expiringRows = windowRows.length > 0
+      ? datedCreditRows
+      : rows.filter((r) => r.resetAt > 0);
+    const earliestTs = windowRows.length > 0
+      ? (datedCreditRows[0]?.resetAt || null)
+      : (expiringRows[0]?.resetAt || item.expiry?.[0]?.expiresAt || null);
     const balanceSub = formatRowExpiry(earliestTs, { prefix: expiringRows.length > 1 ? "最近到期" : "到期" });
+    const windowMeters = windowRows.map((row) => {
+      const view = quotaRowView(row);
+      const rowSub = formatRowExpiry(row.resetAt, { isWindow: true });
+      return meter({
+        label: view.label,
+        value: esc(view.value),
+        pct: view.pct,
+        tone: view.tone,
+        title: row.q?.note || rowSub,
+        sub: rowSub,
+      });
+    }).join("");
     return `<article class="qcard">
       <div class="qcard__head">${nameHtml}${plan}</div>
       <div class="qcard__meters">
@@ -447,8 +475,9 @@ export function accountLine(item, ctx = {}) {
           sub: balanceSub,
           main: true,
         })}
+        ${windowMeters}
       </div>
-      <p class="qnote">上游只返回余额，没有总额度</p>
+      <p class="qnote">${windowRows.length > 0 ? "积分只返回余额，没有总额度" : "上游只返回余额，没有总额度"}</p>
       ${metaBits.length ? `<div class="qcard__meta">${metaBits.join("")}</div>` : ""}
     </article>`;
   }

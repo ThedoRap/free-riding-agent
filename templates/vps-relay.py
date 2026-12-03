@@ -39,6 +39,9 @@ ALLOWED_HOSTS = {
     # Kilo 免费池（与 templates/target-policy.js 严格同步）
     "ai-gateway.kilo.ai",
     "api.z.ai", "zcode.z.ai", "agent.minimaxi.com", "account.minimax.cn",
+    # MiniMax 套餐限额 ②（与 target-policy.js 严格同步）：门户域，path 约束
+    # 在 TARGET_PATH_PREFIXES 收紧到 /backend/account/token_plan
+    "www.minimaxi.com",
 
     # ── 聊天与用量：各渠道自有协议 ──────────────────────────────
     "kuku.baidu.com", "dumate-svc.baidu.com", "dumate.baidu.com", "www.dumate.cn",
@@ -125,6 +128,8 @@ TARGET_PATH_PREFIXES = {
     # Trae：聊天代理 + 用量/套餐 + OAuth 续期三类路径
     "api.trae.cn": ["/api/agent", "/trae/api", "/api/v1/oauth2"],
     "api.trae.com.cn": ["/api/agent", "/trae/api", "/api/v1/oauth2"],
+    # MiniMax 门户站：只放行套餐限额查询前缀（与 target-policy.js 严格同步）
+    "www.minimaxi.com": ["/backend/account/token_plan"],
 }
 
 
