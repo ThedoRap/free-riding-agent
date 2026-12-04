@@ -31,6 +31,7 @@ import { qoderCnModels } from './catalog/qoder-cn.js';
 import { qoderIntlModels } from './catalog/qoder-intl.js';
 import { qwenworkModels } from './catalog/qwenwork.js';
 import { opencodeGoModels } from './catalog/opencode-go.js';
+import { mimoPlanModels } from './catalog/mimo-plan.js';
 import { opencodeZenModels } from './catalog/opencode-zen.js';
 import { opendesignModels } from './catalog/opendesign.js';
 import { dumateModels } from './catalog/dumate.js';
@@ -85,6 +86,7 @@ export const PROVIDER_MODELS = {
   "qoder-intl": qoderIntlModels,
   qwenwork: qwenworkModels,
   "opencode-go": opencodeGoModels,
+  "mimo-plan": mimoPlanModels,
   "opencode-zen": opencodeZenModels,
   opendesign: opendesignModels,
   dumate: dumateModels,
@@ -270,6 +272,12 @@ export const FAMILIES = [
     providers: ["opendesign"],
     channelLabels: { "opendesign": "Cloud" },  },
   {
+    id: "mimo",
+    label: "MiMo Plan",
+    providers: ["mimo-plan"],
+    channelLabels: { "mimo-plan": "Token Plan" },
+  },
+  {
     id: "kuku",
     label: "KukuAI",
     providers: ["kuku"],
@@ -445,6 +453,8 @@ const PREFIX_ALIASES = {
   opencode: "opencode",
   "opencode-go": "opencode-go",
   ocg: "opencode-go",
+  mimo: "mimo-plan",
+  "mimo-plan": "mimo-plan",
   "opencode-zen": "opencode-zen",
   ocz: "opencode-zen",
   kuku: "kuku",

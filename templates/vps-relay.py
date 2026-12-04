@@ -39,6 +39,7 @@ ALLOWED_HOSTS = {
     # Kilo 免费池（与 templates/target-policy.js 严格同步）
     "ai-gateway.kilo.ai",
     "api.z.ai", "zcode.z.ai", "agent.minimaxi.com", "account.minimax.cn",
+    "token-plan-cn.xiaomimimo.com", "token-plan-sgp.xiaomimimo.com", "token-plan-ams.xiaomimimo.com",
     # MiniMax 套餐限额 ②（与 target-policy.js 严格同步）：门户域，path 约束
     # 在 TARGET_PATH_PREFIXES 收紧到 /backend/account/token_plan
     "www.minimaxi.com",

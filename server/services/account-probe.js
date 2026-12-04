@@ -34,6 +34,7 @@ const PROBEABLE = new Set([
   "opencode-zen",
   "opencode-go",
   "opendesign",
+  "mimo-plan",
   "xiaohuanxiong",
   "qoder-cn",
   "qoder-intl",
@@ -167,6 +168,11 @@ async function callModelList(providerId, token, account) {
   if (providerId === "opendesign") {
     const { opendesignModels } = await p("opendesign.js");
     const list = await opendesignModels(token);
+    return { ok: Array.isArray(list) && list.length > 0 ? true : null, httpStatus: 200, models: list?.length || 0 };
+  }
+  if (providerId === "mimo-plan") {
+    const { mimoPlanModels } = await p("mimo-plan.js");
+    const list = await mimoPlanModels(token);
     return { ok: Array.isArray(list) && list.length > 0 ? true : null, httpStatus: 200, models: list?.length || 0 };
   }
   if (providerId === "ollama") {

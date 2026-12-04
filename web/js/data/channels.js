@@ -98,6 +98,7 @@ export const PROVIDERS = [
     notice: "Kilo 免费池由上游公共网关提供，prompt 可能被记录用于改进其服务。请勿发送敏感内容。",
   },
   { family: "opendesign", familyLabel: "OpenDesign", provider: "opendesign", label: "Cloud" },
+  { family: "mimo", familyLabel: "MiMo Plan", provider: "mimo-plan", label: "Token Plan" },
   // ★ 2026-11-22：LobsterAI（有道龙虾）—— 账号渠道，走 portal 登录
   { family: "lobsterai", familyLabel: "LobsterAI", provider: "lobsterai", label: "LobsterAI" },
   // ★ 2026-11-24：Capy（capy.ai）—— 账号渠道，粘贴 Clerk __client cookie；广告赞助免费模型。
@@ -134,6 +135,7 @@ export const API_KEY_ONLY = new Set([
   "opencode-zen",
   "opencode-go",
   "opendesign",
+  "mimo-plan",
   "commandcode",
 ]);
 

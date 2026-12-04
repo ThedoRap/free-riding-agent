@@ -181,7 +181,7 @@ function cardRouting(s) {
     `<option value="">直连（不使用中继）</option>`,
     ...relays.filter((r) => r.enabled && !r.mock).map((r) => `<option value="${esc(r.id)}"${st.defaultRelayId === r.id ? " selected" : ""}>${esc(r.name)}</option>`),
   ].join("");
-  const providers = ["auto", "opencode-zen", "opencode-go", "ollama", "opendesign", "commandcode"];
+  const providers = ["auto", "opencode-zen", "opencode-go", "ollama", "opendesign", "mimo-plan", "commandcode"];
   const provOpts = providers.map((p) => `<option value="${esc(p)}"${(st.defaultProvider || "auto") === p ? " selected" : ""}>${esc(p)}</option>`).join("");
   const retryMax = Number(st.loopRetryMax) || 2;
   const retryCount = Number(st.loopRetryCount) || 0;

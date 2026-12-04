@@ -971,6 +971,8 @@ html[data-theme="light"] .tag-qd { color: #9739ef; background: rgba(151, 57, 239
    有 OpenDesign 渠道时标签会退化成 .tag 基础灰。补上深色值（浅色值见上）。 */
 .tag-od { color: #a78bfa; border-color: rgba(167, 139, 250, 0.25); background: rgba(167, 139, 250, 0.08); }
 html[data-theme="light"] .tag-od { color: #3a09ce; background: rgba(58, 9, 206, 0.08); border-color: rgba(58, 9, 206, 0.22); }  /* 对比 9.28 L42% */
+.tag-mi { color: #ff8a3d; border-color: rgba(255, 105, 0, 0.28); background: rgba(255, 105, 0, 0.10); }
+html[data-theme="light"] .tag-mi { color: #b84200; background: rgba(255, 105, 0, 0.08); border-color: rgba(184, 66, 0, 0.22); }
 
 /* 这里原本有一条拍平规则：
      html[data-theme="light"] .tag { background: #f8fafc; color: var(--muted); }

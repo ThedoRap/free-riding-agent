@@ -258,6 +258,7 @@ const PROVIDERS_WITH_TRUE_TOTAL = new Set([
   "doubao",      // 活动赠送额度：上游给 total_amount + used（实测 2242 / 13）
   "dumate",      // totalPoints + usedPoints（实测 15400 / 3.9）
   "amazonquick", // monthly/session 的 used + limit 都由上游 profile/usage 给出（真分母）
+  "mimo",        // Token Plan：/v1/platform/token_plan 给出 total_credits / used_credits（真分母）
 ]);
 
 /**
@@ -2153,6 +2154,10 @@ export async function queryAllQuotas() {
       let result;
       if (base.family === "codebuddy") result = await withTimeout(() => codebuddyQuota(account, token));
       else if (base.family === "minimax") result = await withTimeout(() => minimaxQuota(account, token));
+      else if (base.family === "mimo") {
+        const { mimoPlanQuota } = await import("../../gateway/mimo-plan.js");
+        result = await withTimeout(() => mimoPlanQuota(account, token));
+      }
       else if (base.family === "catpaw") result = await withTimeout(() => catpawQuota(account, token));
       else if (base.family === "loomy") result = await withTimeout(() => loomyQuota(account, token));
       else if (base.family === "zcode") result = await withTimeout(() => zcodeQuota(account, token));

@@ -52,6 +52,9 @@ export const ALLOWED_TARGET_HOSTS = [
   "zcode.z.ai",                   // ZCode 三档（highspeed / off-peak / plan）
   "agent.minimaxi.com",           // MiniMax
   "account.minimax.cn",           // MiniMax OAuth（续期）
+  "token-plan-cn.xiaomimimo.com", // MiMo Plan（国内）
+  "token-plan-sgp.xiaomimimo.com", // MiMo Plan（新加坡）
+  "token-plan-ams.xiaomimimo.com", // MiMo Plan（欧洲）
   // ★ 2026-12-04：MiniMax 套餐限额 ②（token_plan/remains_percent）。
   //   与 ① 的 agent.minimax.cn 不同域，且它是 minimaxi.com 门户域 ——
   //   整站放行会让中继多出大量与用量无关的面，故在 TARGET_PATH_PREFIXES

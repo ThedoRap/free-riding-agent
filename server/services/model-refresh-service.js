@@ -28,6 +28,7 @@ const SUPPORTED = new Set([
   "opencode-zen",
   "opencode-go",
   "opendesign",
+  "mimo-plan",
   "xiaohuanxiong",
   "loomy",
   "trae",
@@ -585,6 +586,9 @@ export async function refreshProviderModels(providerId, { forceRates = false } =
           name: m.name || m.id,
           ...(pricing.map[m.id] !== undefined ? { rateMultiplier: pricing.map[m.id] } : {}),
         }));
+      } else if (providerId === "mimo-plan") {
+        const { mimoPlanModels } = await import("../../gateway/mimo-plan.js");
+        models = await mimoPlanModels(token);
       } else if (providerId === "xiaohuanxiong") {
         models = await fetchXiaohuanxiongModels(token);
       } else if (providerId === "lobsterai") {

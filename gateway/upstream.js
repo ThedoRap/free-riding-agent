@@ -1734,7 +1734,7 @@ export async function callChatUpstream(opts) {
           headers: {
             ...headersFor(provider, tokenValue, account.meta, upstreamSessionId),
             ...(account.provider.startsWith("codebuddy-") ? codebuddyConversationHeaders(sessionKey, account.meta, tokenValue, provider.host) : {}),
-            ...(isAnthropic && (provider.id === "opencode-zen" || provider.id === "opencode-go")
+            ...(isAnthropic && (provider.id === "opencode-zen" || provider.id === "opencode-go" || provider.id === "mimo-plan")
               ? { "x-api-key": tokenValue, "anthropic-version": "2023-06-01" }
               : {}),
             ...captchaHeaders,
@@ -2630,7 +2630,7 @@ async function callGroupUpstream(opts, group) {
           headers: {
             ...headersFor(provider, tokenValue, account.meta, upstreamSessionId),
             ...(account.provider.startsWith("codebuddy-") ? codebuddyConversationHeaders(sessionKey, account.meta, tokenValue, provider.host) : {}),
-            ...(isAnthropic && (provider.id === "opencode-zen" || provider.id === "opencode-go")
+            ...(isAnthropic && (provider.id === "opencode-zen" || provider.id === "opencode-go" || provider.id === "mimo-plan")
               ? { "x-api-key": tokenValue, "anthropic-version": "2023-06-01" }
               : {}),
             ...captchaHeaders,

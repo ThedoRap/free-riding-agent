@@ -179,7 +179,7 @@ export async function saveSettings(patch) {
       "doubao", "doubao-work",
       "autoclaw", "autoclaw-cn", "autoclaw-global",
       "cline", "cline-free", "cline-pass",
-      "opencode", "opencode-zen", "opencode-go", "opendesign",
+      "opencode", "opencode-zen", "opencode-go", "opendesign", "mimo", "mimo-plan",
     ];
     if (!allowed.includes(p)) {
       const err = new Error("defaultProvider 必须是受支持的 family 或其渠道");

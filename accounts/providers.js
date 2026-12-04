@@ -26,6 +26,7 @@ import { zcodeOffpeak } from "./providers/zcode-offpeak.js";
 import { zcodeHighspeed } from "./providers/zcode-highspeed.js";
 import { loomy } from "./providers/loomy.js";
 import { minimax } from "./providers/minimax.js";
+import { mimoPlan } from "./providers/mimo-plan.js";
 import { catpaw } from "./providers/catpaw.js";
 import { xiaohuanxiong } from "./providers/xiaohuanxiong.js";
 import { trae } from "./providers/trae.js";
@@ -84,6 +85,7 @@ export const PROVIDERS = {
   "zcode-highspeed": zcodeHighspeed,
   loomy,
   minimax,
+  "mimo-plan": mimoPlan,
   catpaw,
   xiaohuanxiong,
   trae,

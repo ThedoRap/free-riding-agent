@@ -240,7 +240,7 @@ export function authModalHtml(family, provider, flow = {}, options = {}) {
       desc: "该渠道只支持粘贴 API Key 导入，没有浏览器登录流程",
       provider: active,
       tokenLabel: "API Key",
-      placeholder: "粘贴 API Key",
+      placeholder: active === "mimo-plan" ? "粘贴 Token Plan API Key（tp-... 或 ttp-...）" : "粘贴 API Key",
       apiKeyOnly: true,
       extraFields: importExtraFieldsOf(active),
     });
