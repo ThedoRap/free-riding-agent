@@ -273,6 +273,9 @@ export async function minimaxSignin(token) {
       signal: AbortSignal.timeout(25_000),
     });
     const statusJson = await statusRes.json().catch(() => null);
+    if (statusRes.status === 401 || Number(statusJson?.base_resp?.status_code) === 1004) {
+      return { status: "credential_invalid", message: "MiniMax 登录态已失效（HTTP 401）" };
+    }
     const data = statusJson?.data || statusJson || {};
     const today = Array.isArray(data.days) ? data.days.find((day) => day?.is_today) : null;
     const todayPoints = Number(today?.points) || null;
@@ -296,6 +299,9 @@ export async function minimaxSignin(token) {
       signal: AbortSignal.timeout(25_000),
     });
     const claimJson = await claimRes.json().catch(() => null);
+    if (claimRes.status === 401 || Number(claimJson?.base_resp?.status_code) === 1004) {
+      return { status: "credential_invalid", message: "MiniMax 登录态已失效（HTTP 401）" };
+    }
     const claimCore = claimJson?.data && typeof claimJson.data === "object" ? claimJson.data : claimJson;
     const claimResult = Number(claimCore?.claim_result);
     const points = extractTaskPoints(claimJson) ?? todayPoints;

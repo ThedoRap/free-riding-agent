@@ -712,11 +712,12 @@ export function summarizeQuota(quotas, family = null, totalsOverride = null) {
  *   是同一套短命 JWT，维护任务的提前量节流（5 分钟）可能刚好跳过它，此时额度页
  *   就会带着一枚已死的 token 打一次上游。
  * autoclaw-cn / autoclaw-global：24 小时 JWT，过期后余额接口回「用户未登录，请重新登录」。
+ * minimax：12 小时 token，过期后查额度回 `status_code=1004` / `HTTP 401`。
  *
- * 只收这四个：其余渠道的「查询前刷新」会带来未评估的副作用（一次性
+ * 只收这五个：其余渠道的「查询前刷新」会带来未评估的副作用（一次性
  * refresh_token 被提前消费、上游炸药桶），本批不做扩大。
  */
-export const PRE_REFRESH_QUOTA_PROVIDERS = new Set(["kimiwork", "kimicode", "autoclaw-cn", "autoclaw-global"]);
+export const PRE_REFRESH_QUOTA_PROVIDERS = new Set(["kimiwork", "kimicode", "autoclaw-cn", "autoclaw-global", "minimax"]);
 
 /**
  * 判据里「库中 expiresAt 之外还要看 JWT exp」的渠道。
@@ -966,7 +967,10 @@ export async function minimaxQuota(account, token, opts = {}) {
   // ① 的超时仍用外层预算（慢网下正常请求不能被砍）；
   // ② 的预算从 ① 结束后算，保证两者之和永远在外层 withTimeout(TIMEOUT_MS) 内。
   const startedAt = Date.now();
-  const res = await directFetch("https://agent.minimax.cn/matrix/api/v1/commerce/get_membership_info", {
+  const fetchFn = opts.fetchFn
+    || (account?.relayId ? await (await import("../../net/login-scope.js")).loginFetchByRelayId(account.relayId) : null)
+    || directFetch;
+  const res = await fetchFn("https://agent.minimax.cn/matrix/api/v1/commerce/get_membership_info", {
     method: "POST",
     headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", Accept: "application/json" },
     body: "{}",
@@ -1030,7 +1034,7 @@ export async function minimaxQuota(account, token, opts = {}) {
         // （连接 + 响应体读取 + 解析）—— 任何一步挂住都必须在外层超时前落进
         // catch 做降级，不能把整次查询拖成「查询超时」。
         windowRows = await withBudget(async () => {
-          const remainsRes = await directFetch(MINIMAX_REMAINS_URL, {
+          const remainsRes = await fetchFn(MINIMAX_REMAINS_URL, {
             headers: {
               Authorization: `Bearer ${token}`,
               // 上游要求两个头都带（同名 JWT）；只带一个会 401（官方客户端实测）。

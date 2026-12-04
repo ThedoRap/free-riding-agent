@@ -11,11 +11,8 @@ import { keyringKey, migrateProviderId, openOAuth, readAccounts } from "./store.
  * 聊天/用量现在可以跑在 net/relay-scope.js 的作用域里（账号绑了中继的渠道
  * 走中继出网）。续期若继续用普通 directFetch，会命中该作用域并把
  * refresh_token 发到中继机器——那是长期主凭证（Google 只下发一次），泄露即
- * 等于账号被接管。因此续期一律 directFetchStrict，绕开所有作用域。
- *
- * 例外：minimax 的 token 端点国内直连不通时，用户会在面板把中继绑到账号上，
- * 那条路径由下方 `meta.relayId` 显式接管（effFetchFn），仍受「登录出网通道」
- * 的白名单约束，属于用户显式授权的中继出网，不改这里的默认语义。
+ * 等于账号被接管。因此续期一律 directFetchStrict，绕开所有作用域
+ * （仅 REFRESH_VIA_RELAY_HOSTS 里国内直连不通的域例外）。
  */
 
 const inFlight = new Map();
@@ -268,7 +265,7 @@ export function classifyOneshotRefreshReuse({
   // **故意不收现在时 `is used`**：「refresh token is used for authentication」这类
   // 描述性文案不是在说「已被用过」，收进来会把真实凭据失效误判成并发轮换。
   const saysReused =
-    /(?:has|had|was|were|been)(?:\s+already)?(?:\s+been)?\s+used|already\s+been\s+used|已被使用|已经被使用/.test(text);
+    /(?:has|had|was|were|been)(?:\s+already)?(?:\s+been)?\s+used|already\s+been\s+used|can\s+no\s+longer\s+be\s+used|已被使用|已经被使用/.test(text);
   const reuse =
     /sts5\.180[67]/.test(text)
     || /refresh[_ ]?token[_ ]?reused|token[_ ]?reused/.test(text)
@@ -501,8 +498,16 @@ async function doRefresh(providerId, refreshTokenValue, fetchFn, meta = null) {
         // 向调用方抛 credential_invalid：账号状态打 credential_invalid，面板可见需重新授权。
         const detail = await res.text().catch(() => "");
         if (/invalid_grant|can no longer be used|invalid_refresh_token/i.test(detail)) {
-          const err = new Error(`MiniMax refresh_token 已失效（HTTP ${res.status}），需重新授权`);
+          let parsed = null;
+          try {
+            parsed = JSON.parse(detail);
+          } catch {
+            parsed = null;
+          }
+          const reason = String(parsed?.error_description || parsed?.error || detail).trim().slice(0, 120);
+          const err = new Error(`MiniMax refresh_token 已失效（HTTP ${res.status}）${reason ? `：${reason}` : ""}，需重新授权`);
           err.code = "credential_invalid";
+          if (parsed?.error) err.upstreamCode = String(parsed.error);
           throw err;
         }
         return null;

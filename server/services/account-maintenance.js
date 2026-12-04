@@ -153,6 +153,9 @@ const REFRESH_LEAD_MS = {
   kimiwork: 5 * 60_000,
   // QwenWork：refresh_token 仅在 access_token 仍有效期内可换票，过期太久服务端直接作废，提前 24h 续期。
   qwenwork: 24 * 60 * 60_000,
+  // MiniMax：access_token 寿命 12 小时，24 小时维护窗口下不节流会每 10 分钟强刷一次一次性 rt（~144 次/天）；
+  // 提前 1 小时续期，既降到 ~2 次/天，又在到期前保留 6 轮（10 分钟/轮）重试机会。
+  minimax: 60 * 60_000,
 };
 
 export function shouldThrottleRefreshLead(account, now = Date.now(), oauth = null) {
