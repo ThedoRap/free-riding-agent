@@ -77,8 +77,9 @@ export function familySnapshotSpend(snapshotsByAccount) {
 /**
  * 单渠道某天的消耗与来源（兼容入口，测试与内部复用）。
  *
- * 优先级：有快照 → 用快照（单位 credit）；没有快照 → 用 token（单位 token）。
- * 两者并存时**只取快照**，不相加。
+ * 优先级：有快照且（有消耗或余额回升，或无 token）→ 用快照（单位 credit）；
+ * 快照无消耗（spent===0 且 !suspicious）但有 token（如 MiniMax 走 5h/周窗口、备用积分不动）→ 回退 token（单位 token）。
+ * 两者并存且快照有消耗时**只取快照**，不相加。
  *
  * @param {object} day 一天的完整数据（v2 形状）
  * @param {string} family
@@ -89,7 +90,7 @@ export function familySpend(day, family) {
   const tokenSlot = day?.tokens?.[family];
   const tokens = Number(tokenSlot?.tokens) || 0;
 
-  if (snap) {
+  if (snap && (snap.spent > 0 || snap.suspicious || tokens <= 0)) {
     return {
       unit: "credit",
       spent: snap.spent,

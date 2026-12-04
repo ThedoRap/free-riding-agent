@@ -502,9 +502,10 @@ export function creditHeadline(summary) {
   // 只有余额、没有真分母：**不画进度条**。
   // 旧实现拿余额当分母，于是 used 恒 0 → 进度条永远满格（用户反馈
   // 「进度条好像永远都是百分百」）。这里退化成分行数字，把「没有分母」如实表现出来。
+  const fmtVal = summary?.unit === "词元" ? fmtToken : fmtCredit;
   if (!summary?.hasTotal || total <= 0 || summary?.balanceOnly || summary?.hasTrueTotal === false) {
     return `<div class="credit-head">
-      <span class="credit-main">${esc(fmtCredit(remaining))}</span>
+      <span class="credit-main">${esc(fmtVal(remaining))}</span>
       <span class="credit-unit">${summary?.unit ? `剩余额度${esc(unit)}` : "剩余积分"}</span>
     </div>
     <div class="credit-foot muted">上游只返回当前余额，没有总额度，无法计算占比</div>`;
@@ -513,12 +514,12 @@ export function creditHeadline(summary) {
   const pct = percent(remaining, total);
   const tone = pct <= 10 ? "danger" : pct <= 30 ? "warn" : "";
   return `<div class="credit-head">
-    <span class="credit-main">${esc(fmtCredit(remaining))}</span>
-    <span class="credit-unit">/ ${esc(fmtCredit(total))} ${summary?.unit ? `剩余额度${esc(unit)}` : "剩余积分"}</span>
+    <span class="credit-main">${esc(fmtVal(remaining))}</span>
+    <span class="credit-unit">/ ${esc(fmtVal(total))} ${summary?.unit ? `剩余额度${esc(unit)}` : "剩余积分"}</span>
     <span class="credit-pct ${tone}">${pct.toFixed(0)}%</span>
   </div>
   <div class="usage-track"><div class="usage-fill ${tone}" style="width:${pct.toFixed(1)}%"></div></div>
-  <div class="credit-foot">已用 ${esc(fmtCredit(used))}${esc(unit)}</div>`;
+  <div class="credit-foot">已用 ${esc(fmtVal(used))}${esc(unit)}</div>`;
 }
 
 export function museWebCreditBlock(summary) {

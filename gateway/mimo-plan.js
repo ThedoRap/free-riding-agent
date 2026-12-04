@@ -79,11 +79,13 @@ export function parseMimoPlanQuota(json) {
   return {
     plan,
     credits,
+    quotaUnit: "词元",
     quotas: {
-      套餐积分: {
+      套餐额度: {
         used: safeUsed,
         total: safeTotal,
         resetAt,
+        unit: "词元",
         ...(notes.length ? { note: notes.join(" · ") } : {}),
       },
     },

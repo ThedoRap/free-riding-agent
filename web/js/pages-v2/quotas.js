@@ -221,9 +221,10 @@ function headlineOf(t) {
     };
   }
   // 仅余额：没有分母，给余额不给比例（画条只会永远满格）
+  const fmt = t.unit === "词元" ? fmtToken : fmtNumber;
   if (t.hasTrueTotal === false) {
     return {
-      value: `余额 ${esc(fmtNumber(t.remaining))}`,
+      value: `余额 ${esc(fmt(t.remaining))}`,
       pct: null,
       tone: t.remaining > 0 ? "" : "danger",
       bar: false,
@@ -232,7 +233,7 @@ function headlineOf(t) {
   // 有真分母：剩余 / 总量 + 比例 —— 与账号页的百分比同源
   const pct = clampPct(rawPct(t.remaining, t.total)) ?? 0;
   return {
-    value: `剩余 ${esc(fmtNumber(t.remaining))} / ${esc(fmtNumber(t.total))}`,
+    value: `剩余 ${esc(fmt(t.remaining))} / ${esc(fmt(t.total))}`,
     pct,
     tone: toneOf(pct),
     bar: t.total > 0,
@@ -497,7 +498,7 @@ export function accountLine(item, ctx = {}) {
   //   现在主进度条的值 = 绝对数、右侧 = 百分比，与副行完全同一文法（返工 P2）。
   const meters = [];
   if (head.bar) {
-    const mainLabel = t.dailyQuota ? "每日额度" : t.percentMode ? "主窗口" : "积分";
+    const mainLabel = t.dailyQuota ? "每日额度" : t.percentMode ? "主窗口" : t.unit === "词元" ? "词元" : "积分";
     let mainSub = "";
     if (t.percentMode) {
       const primaryRow = rows.find((r) => (t.primaryWindow && r.displayName === t.primaryWindow) || r.isPrimary);
@@ -671,9 +672,11 @@ function familySummary(family, items) {
     // ★ 返工 P2：钳到 0–100（余额回升时 sumRemain 可能大于 sumTotal）
     const rawPct = sumTotal > 0 ? (sumRemain / sumTotal) * 100 : 0;
     const pct = clampPct(rawPct) ?? 0;
+    const isTokenUnit = numeric.every((r) => r.t.unit === "词元");
+    const fmtSum = isTokenUnit ? fmtToken : fmtNumber;
     parts.push({
-      label: "积分合计",
-      value: `${fmtNumber(sumRemain)} / ${fmtNumber(sumTotal)}`,
+      label: isTokenUnit ? "词元合计" : "积分合计",
+      value: `${fmtSum(sumRemain)} / ${fmtSum(sumTotal)}`,
       note: `剩余 ${fmtPercent(pct)}`,
     });
     headline = {
@@ -681,7 +684,7 @@ function familySummary(family, items) {
       pct,
       tone: toneOf(pct),
       bar: true,
-      label: "积分",
+      label: isTokenUnit ? "词元" : "积分",
       title: rawPct > 100 ? `原始比例 ${fmtPercent(rawPct)}（余额比总额度还高，已按 100% 显示）` : "",
     };
   }
@@ -898,6 +901,9 @@ export function aggregateQuotaItems(items) {
         acc.percentAccounts += 1;
       }
       acc.tokenAccounts += 1;
+    } else if (t.unit === "词元" || t.unit === "tokens" || t.unit === "token") {
+      acc.tokenOnly += Number(t.remaining) || 0;
+      acc.tokenAccounts += 1;
     } else if (t.dailyQuota) {
       const quota = Number(t.dailyQuota.quota) || 0;
       acc.remain += Math.max(0, Math.min(Number(t.remaining) || 0, quota));
@@ -978,7 +984,7 @@ export function quotaStripCells(items) {
     if (agg.tokenAccounts > 0) {
       return {
         value: fmtToken(agg.tokenOnly),
-        sub: "永久词元",
+        sub: "词元额度",
         title: "这些渠道只有 token 口径，没有积分余额",
         tone: "",
       };
