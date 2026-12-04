@@ -2,6 +2,7 @@ import { join } from "node:path";
 import { gatewayDir, readJsonStrict, writeJsonAtomic, withLock, StoreCorruptError } from "./fs-common.js";
 import { readAccounts, migrateProviderId } from "../accounts/store.js";
 import { readCustomChannels } from "./custom-channels-store.js";
+import { pruneApiKeyModels } from "../server/services/api-key-service.js";
 
 /**
  * 手动模型分组：把不同 provider/channel 的模型聚合成一个对外模型名。
@@ -79,26 +80,32 @@ export async function pruneGroupsWithoutAccounts() {
   const [accounts, customChannels] = await Promise.all([readAccounts(), readCustomChannels()]);
   const providersWithAccounts = new Set(accounts.map((account) => account.provider));
   const customChannelIds = new Set(customChannels.map((channel) => channel.id));
-  return withLock("groups.json", async () => {
+  const removedGroupNames = [];
+  const pruned = await withLock("groups.json", async () => {
     const groups = await readGroups();
     const updatedAt = new Date().toISOString();
     let changed = false;
-    const pruned = [];
+    const nextGroups = [];
     for (const group of groups) {
       const members = group.members.filter((member) => providersWithAccounts.has(member.provider) || customChannelIds.has(member.provider));
       if (members.length !== group.members.length) changed = true;
       if (members.length === 0) {
         changed = true;
+        if (group.name) removedGroupNames.push(group.name);
         continue;
       }
-      pruned.push(members.length === group.members.length
+      nextGroups.push(members.length === group.members.length
         ? group
         : { ...group, members: members.map((member, order) => ({ ...member, order })), updatedAt });
     }
-    if (groups.some((group) => group.members.length > 0 && !pruned.some((item) => item.id === group.id))) changed = true;
-    if (changed) await writeJsonAtomic(GROUPS_FILE(), { version: STORAGE_VERSION, groups: pruned });
-    return pruned;
+    if (groups.some((group) => group.members.length > 0 && !nextGroups.some((item) => item.id === group.id))) changed = true;
+    if (changed) await writeJsonAtomic(GROUPS_FILE(), { version: STORAGE_VERSION, groups: nextGroups });
+    return nextGroups;
   });
+  if (removedGroupNames.length > 0) {
+    await pruneApiKeyModels({ groupNames: removedGroupNames });
+  }
+  return pruned;
 }
 
 export async function writeGroups(groups) {
@@ -147,7 +154,11 @@ export async function upsertGroup(group) {
 export async function removeGroup(idOrName) {
   const groups = await readGroups();
   const key = String(idOrName || "").replace(/^group\//, "");
+  const removedNames = groups.filter((g) => g.id === key || g.name === key).map((g) => g.name).filter(Boolean);
   const next = groups.filter((g) => g.id !== key && g.name !== key);
   await writeGroups(next);
+  if (removedNames.length > 0) {
+    await pruneApiKeyModels({ groupNames: removedNames });
+  }
   return next.length !== groups.length;
 }

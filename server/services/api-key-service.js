@@ -231,3 +231,51 @@ export function keyTailFromPlaintext(plaintext) {
 export function fingerprint(plaintext) {
   return createHash("sha256").update(String(plaintext)).digest("hex").slice(0, 12);
 }
+
+/**
+ * 清理 API Key 下已失效的分组名或自定义渠道模型引用。
+ * 保持 [] 为合法空数组（绝不回退成 ["*"]），并跳过 legacy 与 ["*"] 全放行 Key。
+ */
+export async function pruneApiKeyModels({ groupNames = [], channelIds = [] } = {}) {
+  const groupSet = new Set(
+    (Array.isArray(groupNames) ? groupNames : [])
+      .map((g) => String(g || "").trim().replace(/^group\//, ""))
+      .filter(Boolean)
+  );
+  const channelSet = new Set(
+    (Array.isArray(channelIds) ? channelIds : [])
+      .map((c) => String(c || "").trim())
+      .filter(Boolean)
+  );
+  if (groupSet.size === 0 && channelSet.size === 0) {
+    return { updatedKeys: 0, removedCount: 0 };
+  }
+  const config = await readConfig();
+  const keys = await loadKeys(config);
+  let updatedKeys = 0;
+  let removedCount = 0;
+  for (const key of keys) {
+    if (key.id === "legacy") continue;
+    const models = Array.isArray(key.models) ? key.models : [];
+    if (models.includes("*")) continue;
+    const next = models.filter((entry) => {
+      const s = String(entry || "");
+      if (groupSet.has(s.replace(/^group\//, ""))) return false;
+      for (const chId of channelSet) {
+        if (s === chId || s.startsWith(`${chId}/`) || s.startsWith(`custom/${chId}/`)) {
+          return false;
+        }
+      }
+      return true;
+    });
+    if (next.length !== models.length) {
+      removedCount += models.length - next.length;
+      updatedKeys += 1;
+      key.models = next;
+    }
+  }
+  if (updatedKeys > 0) {
+    await persistKeys(config, keys);
+  }
+  return { updatedKeys, removedCount };
+}

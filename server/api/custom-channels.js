@@ -9,6 +9,8 @@ import {
 import { checkOutboundUrl } from "../../net/safe-fetch.js";
 import { fetchRemoteModels, testCustomChannelKey } from "../../store/custom-channel-models.js";
 import { readConfig } from "../../config/settings-store.js";
+import { pruneGroupsWithoutAccounts } from "../../store/groups-store.js";
+import { pruneApiKeyModels } from "../services/api-key-service.js";
 
 /**
  * 取设置页配的全局默认中继 id。
@@ -165,6 +167,8 @@ export async function updateHandler(params, body) {
 export async function removeHandler(params) {
   const ok = await removeCustomChannel(params.id);
   if (!ok) return err(404, "not_found", "自定义渠道不存在");
+  await pruneGroupsWithoutAccounts();
+  await pruneApiKeyModels({ channelIds: [params.id] });
   return { status: 204, body: null };
 }
 
