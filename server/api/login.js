@@ -22,6 +22,9 @@ import {
   pollLoomyWechatLogin,
   sendLoomyWechatBind,
   verifyLoomyWechatBind,
+  // ★ 2026-12-04：StepCode（阶跃星辰桌面端）
+  startStepcodeLoginFlow,
+  pollStepcodeLoginFlow,
 } from "../../accounts/login-flows.js";
 import { startDumateWebLogin, pollDumateWebLogin } from "../../gateway/dumate-login.js";
 import { startMiniMaxWebLogin, pollMiniMaxWebLogin } from "../../gateway/minimax-login.js";
@@ -776,6 +779,40 @@ export async function qwenworkStartHandler() {
   } catch (e) {
     return err(502, "qwenwork_login_failed", e.message || "QwenWork 登录初始化失败");
   }
+}
+
+/**
+ * POST /api/accounts/stepcode/start { provider: "stepcode-cn" | "stepcode-intl" }
+ *
+ * 两个变体共用一个端点，provider 决定站点（缺省国内版，照 Trae 的写法）。
+ * 只回 flowId / authUrl / intervalMs + 人话 label；pollToken 与上游 flow_id
+ * 留在网关内存（见 accounts/login-flows.js::startStepcodeLoginFlow）。
+ */
+export async function stepcodeStartHandler(body) {
+  const provider = String(body?.provider || "stepcode-cn").trim();
+  if (provider !== "stepcode-cn" && provider !== "stepcode-intl") {
+    return err(400, "validation_failed", "provider 必须是 stepcode-cn 或 stepcode-intl");
+  }
+  try {
+    const data = await startStepcodeLoginFlow(provider);
+    startLoginPolling({
+      flowId: data.flowId,
+      poll: pollStepcodeLoginFlow,
+      // 上游 poll_interval_sec 换算后的间隔（1–60 秒）；login-poller 只在测试下会压到 5ms。
+      intervalMs: data.intervalMs,
+      label: data.label,
+    });
+    const { label: _label, ...publicData } = data;
+    return { ok: true, data: publicData };
+  } catch (e) {
+    if (e?.code === "validation_failed") return err(400, e.code, e.message);
+    return err(502, "stepcode_login_failed", e.message || "StepCode 登录初始化失败");
+  }
+}
+
+/** GET /api/accounts/stepcode/poll/:flowId */
+export async function stepcodePollHandler(params) {
+  return pollResultHandler(params.flowId, "stepcode_login_failed", "StepCode 登录失败");
 }
 
 /** GET /api/accounts/qwenwork/poll/:flowId */

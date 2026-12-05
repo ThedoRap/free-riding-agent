@@ -901,7 +901,7 @@ export function aggregateQuotaItems(items) {
         acc.percentAccounts += 1;
       }
       acc.tokenAccounts += 1;
-    } else if (t.unit === "词元" || t.unit === "tokens" || t.unit === "token") {
+    } else if (!t.percentMode && (t.unit === "词元" || t.unit === "tokens" || t.unit === "token")) {
       acc.tokenOnly += Number(t.remaining) || 0;
       acc.tokenAccounts += 1;
     } else if (t.dailyQuota) {

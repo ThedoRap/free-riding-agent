@@ -253,6 +253,9 @@ const GLOBAL_ACTS = new Map([
   ["import-submit", "wire 的通用导入分支"],
   ["login-cancel", "wire 的通用取消分支"],
   ["copy-device-code", "wire 的通用复制设备码分支"],
+  // ★ 2026-12-04：StepCode 卡的「复制授权链接」—— 同样是 wire 里的纯剪贴板动作，
+  //   与 provider 无关（复制对象取当前 flow 的 authUrl）。
+  ["copy-auth-url", "wire 的通用复制授权链接分支"],
 ]);
 
 /** wire 里确实提到过（任意位置）的 act —— 用于区分「漏写分支」与「拼错 act 名」 */
@@ -312,6 +315,11 @@ const EXPECTED_KIND = {
   //   不能退化成 generic 兜底卡。后端链路见 server/api/remote-login.js 的
   //   amazonquickDiscover/Start/Complete/ImportHandler。
   amazonquick: "amazonquick",
+  // ★ 2026-12-04：StepCode（阶跃星辰桌面端）—— 浏览器授权 + 网关轮询。
+  //   锁死卡型为专用 stepcode 卡（打开授权链接 + 等待，无设备码占位），
+  //   后端链路见 server/api/login.js::stepcodeStartHandler / stepcodePollHandler。
+  "stepcode-cn": "stepcode",
+  "stepcode-intl": "stepcode",
 };
 
 // ════════════════════════════════════════════════════════════

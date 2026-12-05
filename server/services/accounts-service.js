@@ -367,12 +367,22 @@ export async function importAccount({ provider, accessToken, refreshToken: rt, l
       //      1 天写假过期时间，一天后面板标 expired，用户重登/重导 Key 也"还是
       //      过期"，BigModel/ZCode Key 账号实测踩坑，这里给 10 年）；autoclaw 28 天；
       //      其余 86400。
+      //
+      // ★ 2026-12-04（批 A 审查 P2-2）：StepCode 的手工导入也走同一条「10 年」缺省。
+      //   它的模型凭据是 api_key（官方 `expires = Number.MAX_SAFE_INTEGER`，永不
+      //   过期、不可刷新）；按 86400 落库会让账号一天后被判过期 → 聊天路径
+      //   「临期续期」拿到只带 metaPatch 的结果 → 拿不到新 token，`Bearer undefined`。
+      //   **不另开机制**：仍用这一条表达式，只把「永不过期的模型 key 渠道」集合从
+      //   单一 `authStyle === "x-api-key"` 扩展出来（BigModel/ZCode 是显式声明
+      //   authStyle 的；StepCode 的鉴权头是 Bearer，不能声明 x-api-key，否则
+      //   headersFor 会改发 x-api-key，所以按 provider id 判定）。
       ...(Number(expiresIn) > 0 ? { expiresIn: Number(expiresIn) } : {}),
       ...(expiresAt != null && String(expiresAt).trim() !== "" ? { expiresAt } : {}),
       ...(Number(expiresIn) > 0 || (expiresAt != null && String(expiresAt).trim() !== "")
         ? {}
         : {
             expiresIn: baseMeta.authStyle === "x-api-key"
+                || provider === "stepcode-cn" || provider === "stepcode-intl"
               ? 10 * 365 * 24 * 3600
               : provider.startsWith("autoclaw-") ? 28 * 24 * 3600 : 86400,
           }),

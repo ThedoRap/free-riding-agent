@@ -754,6 +754,60 @@ function buildQwenwork({ provider, flow = {} }) {
   });
 }
 
+/**
+ * ⑩ StepCode（阶跃星辰桌面端）—— 浏览器授权 + 网关轮询。
+ *
+ * 与 qwenwork 卡同型（「打开链接 + 等待」），但没有用户码，所以不渲染
+ * codeDisplay 占位；也没有粘贴框（完成后由服务端 poller 入池）。
+ * 任务书 4.16 要求「能点开授权链接、能复制链接、有等待状态」：
+ *   · 「打开授权页」= openLink（原生 <a target=_blank>）；
+ *   · 「复制授权链接」= data-act="copy-auth-url"（wire 里与 copy-device-code
+ *     同款的剪贴板分支，复制对象是当前 flow 的 authUrl）；
+ *   · 等待状态 = statusLine / 步骤条。
+ * 复制按钮恒渲染（act 始终有落点）；还没拿到链接时 wire 的处理器会明确提示
+ * 「授权链接还没生成，请先点打开授权页」，不会假装复制成功。
+ */
+function buildStepcode({ provider, flow = {} }) {
+  const name = displayName(provider);
+  const hasAuthUrl = Boolean(flow.authUrl);
+  const isDone = flow.status === "success" || flow.tone === "success";
+  const isFailed = flow.status === "failed" || flow.tone === "danger";
+  const isPending = flow.status === "pending";
+  const step = Number.isFinite(flow.step) ? flow.step : (isDone ? 2 : hasAuthUrl ? 1 : 0);
+  const site = provider === "stepcode-intl" ? "国际站" : "国内站";
+
+  if (isDone) {
+    return loginCardShell({
+      title: `${name} · 授权登录`,
+      desc: "授权已完成，账号已加入账号池",
+      kind: "login",
+      body: `${stepList(["打开授权页", "浏览器登录并授权", "等待网关入池"], 2)}
+        ${authStatusLine(flow)}
+        ${hintBox({ lines: ["凭据已保存，可以直接关闭本窗口", "需要更换账号时，点下方「再登录一次」重新发起授权"] })}`,
+      actions: `${primaryBtn("完成并关闭", "login-cancel", `data-provider="${provider}"`)}
+        ${ghostBtn("再登录一次", "login-start", `data-provider="${provider}"`)}`,
+    });
+  }
+
+  return loginCardShell({
+    title: `${name} · 授权登录`,
+    // 两站账号不通用 —— 这句必须说，否则用户在国际版卡上登录国内账号会白等。
+    desc: `在浏览器里登录阶跃账号（${site}）并点击授权，完成后本页会自动完成；国内版与国际版账号不通用`,
+    kind: "login",
+    body: `${stepList(["打开授权页", "浏览器登录并授权", "等待网关入池"], step)}
+      ${hasAuthUrl ? openLink("打开授权页", flow.authUrl, `data-provider="${provider}"`) : ""}
+      ${ghostBtn("复制授权链接", "copy-auth-url", `data-provider="${provider}"`)}
+      ${hasAuthUrl ? `<p class="form-hint">授权链接可粘贴到无痕窗口打开（多账号隔离用）</p>` : ""}
+      ${isFailed ? statusLine({ text: String(flow.message || "授权失败，请重新发起"), tone: "danger" }) : authStatusLine(flow)}
+      ${hintBox({ lines: [
+        "授权链接一次有效，过期请重新发起",
+        "全程由网关后台轮询，无需回来粘贴任何内容",
+      ] })}`,
+    actions: `${primaryBtn(isFailed ? "重新发起" : hasAuthUrl ? "重新打开授权页" : "打开授权页", "login-start", `data-provider="${provider}"`)}
+      ${isPending ? ghostBtn("取消", "login-cancel", `data-provider="${provider}"`) : ""}`,
+  });
+}
+
 function buildGeneric({ provider, flow = {} }) {
   const name = displayName(provider);
   return loginCardShell({
@@ -1453,6 +1507,10 @@ const KIND_BY_PROVIDER = {
   // 登录修复批 L4：kuku 改用百度扫码卡（platform 卡没有二维码槽位，点了没码可扫）
   "kuku": "baidu",
   "museweb": "platform",
+  // ★ 2026-12-04：StepCode（阶跃星辰桌面端）—— 打开授权链接 + 服务端轮询，
+  //   无设备码/用户码（不要显示用户码占位）。
+  "stepcode-cn": "stepcode",
+  "stepcode-intl": "stepcode",
 };
 
 const BUILDERS = {
@@ -1469,6 +1527,8 @@ const BUILDERS = {
   platform: buildPlatformChoice,
   qwenwork: buildQwenwork,
   generic: buildGeneric,
+  // ★ 2026-12-04：StepCode（阶跃星辰桌面端）浏览器授权卡
+  stepcode: buildStepcode,
   // C2b-2：6 个专用 builder（元素齐 + 带旧锚点）
   monkeycode: buildMonkeycode,
   "monkeycode-intl": buildMonkeycodeIntl,

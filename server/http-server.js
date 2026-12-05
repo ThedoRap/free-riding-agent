@@ -323,6 +323,10 @@ export function registerApiRoutes(router) {
   router.addRoute("POST", "/api/accounts/qoder/pat", (p, ctx, body) => loginApi.qoderPatHandler(body));
   router.addRoute("POST", "/api/accounts/qwenwork/start", () => loginApi.qwenworkStartHandler());
   router.addRoute("GET", "/api/accounts/qwenwork/poll/:flowId", (p) => loginApi.qwenworkPollHandler(p));
+  // ★ 2026-12-04：StepCode（阶跃星辰桌面端）。start 一个端点、provider 决定站点。
+  //   字面量路径必须排在 /api/accounts/:id 那批之前（router.js 按注册顺序首个命中）。
+  router.addRoute("POST", "/api/accounts/stepcode/start", (p, ctx, body) => loginApi.stepcodeStartHandler(body));
+  router.addRoute("GET", "/api/accounts/stepcode/poll/:flowId", (p) => loginApi.stepcodePollHandler(p));
   router.addRoute("GET", "/api/relays", () => relaysApi.listHandler());
   router.addRoute("POST", "/api/relays", (p, ctx, body) => relaysApi.createHandler(body));
   // ── Clash 订阅（必须在 /api/relays/:id 之前注册，否则 "clash" 会被 :id 吃掉）──

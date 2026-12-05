@@ -56,6 +56,8 @@ const PROBEABLE = new Set([
   "officeace",
   "codearts",
   "trae",
+  "stepcode-cn",
+  "stepcode-intl",
 ]);
 
 export function isProbeable(providerId) {
@@ -271,6 +273,11 @@ async function callModelList(providerId, token, account) {
   if (providerId === "accio" || providerId === "accio-cn") {
     const { accioModels } = await p("accio.js");
     const list = await accioModels(token, providerId);
+    return { ok: Array.isArray(list) && list.length > 0 ? true : null, httpStatus: 200, models: list?.length || 0 };
+  }
+  if (providerId === "stepcode-cn" || providerId === "stepcode-intl") {
+    const { stepcodeModels } = await p("stepcode.js");
+    const list = await stepcodeModels({ token, account, providerId, signal: AbortSignal.timeout(PROBE_TIMEOUT_MS) });
     return { ok: Array.isArray(list) && list.length > 0 ? true : null, httpStatus: 200, models: list?.length || 0 };
   }
   return { ok: null, httpStatus: null, models: 0, unsupported: true };

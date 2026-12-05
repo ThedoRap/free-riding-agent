@@ -973,6 +973,8 @@ html[data-theme="light"] .tag-qd { color: #9739ef; background: rgba(151, 57, 239
 html[data-theme="light"] .tag-od { color: #3a09ce; background: rgba(58, 9, 206, 0.08); border-color: rgba(58, 9, 206, 0.22); }  /* 对比 9.28 L42% */
 .tag-mi { color: #ff8a3d; border-color: rgba(255, 105, 0, 0.28); background: rgba(255, 105, 0, 0.10); }
 html[data-theme="light"] .tag-mi { color: #b84200; background: rgba(255, 105, 0, 0.08); border-color: rgba(184, 66, 0, 0.22); }
+.tag-sc { color: #e2e8f0; border-color: rgba(226, 232, 240, 0.26); background: rgba(226, 232, 240, 0.10); }
+html[data-theme="light"] .tag-sc { color: #334155; background: rgba(51, 65, 85, 0.08); border-color: rgba(51, 65, 85, 0.22); }
 
 /* 这里原本有一条拍平规则：
      html[data-theme="light"] .tag { background: #f8fafc; color: var(--muted); }

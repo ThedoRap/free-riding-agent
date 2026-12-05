@@ -1,8 +1,15 @@
-import { createHash, createHmac, createPublicKey, randomBytes, publicEncrypt, constants as cryptoConstants } from "node:crypto";
+import { createHash, createHmac, createPublicKey, randomBytes, publicEncrypt, randomUUID, constants as cryptoConstants } from "node:crypto";
 import { directFetch } from "../net/direct-fetch.js";
 import { readLoomyCredentials } from "../store/loomy-auth-store.js";
 import { LOOMY_AK_MISSING_HINT, DEFAULT_LOOMY_AK_ID, DEFAULT_LOOMY_AK_SECRET } from "./loomy-constants.js";
 import { encryptField, decryptField, keyringKey } from "./store.js";
+import {
+  startStepcodeLogin,
+  pollStepcodeLogin,
+  STEPCODE_STATIC_REFRESH_TOKEN,
+  STEPCODE_MODEL_KEY_TTL_SEC,
+  STEPCODE_SITES,
+} from "../gateway/stepcode.js";
 
 /**
  * 账号登录流程：
@@ -457,6 +464,146 @@ export async function pollMiniMaxLogin(flowId) {
       expiresIn: Number(body.expires_in) || 3600,
       label: "MiniMax",
       meta: { loginVia: "device-code" },
+    },
+  };
+}
+
+// ── StepCode（阶跃星辰桌面端：浏览器授权 + 轮询） ────────────────────────
+//
+// 协议在 gateway/stepcode.js（逐字移植官方 CLI 的 login-client / login-refresh）。
+// 这里只做流程状态机：网关自己生成对外 flowId（sc-<hex>），上游 flow_id 与
+// pollToken 只留在内存 —— 二者都不许出现在 API 响应里。
+//
+// 轮询语义（官方 login-polling.ts）：
+//   · pending 继续等；可重试错误（传输 / 408 / 429 / 5xx）也算 pending，直到截止；
+//   · failed/denied 直接判死；到了 expiresAt 仍是 pending → 超时失败；
+//   · 不可重试错误直接抛（带 HTTP 状态与上游说明），由 login-poller 判死。
+//
+// 账号形状（§3.2）：accessToken = 模型 api_key（永不过期、不可刷新），
+// expiresIn = 10 年（x-api-key 类渠道惯例，避免维护任务反复续期），
+// refreshToken = 官方占位串（见 STEPCODE_STATIC_REFRESH_TOKEN 的注释）。
+// 账号会话存 meta.oasis；上游没给可用会话时 meta.oasisMissing = true，
+// 但 key 照常入库（会话问题绝不能变成 key 丢了）。
+
+const STEPCODE_FLOW_LABELS = Object.freeze({
+  "stepcode-cn": "StepCode 国内版",
+  "stepcode-intl": "StepCode 国际版",
+});
+
+function isStepcodeProvider(value) {
+  return value === "stepcode-cn" || value === "stepcode-intl";
+}
+
+function stepcodeSiteOf(provider) {
+  return STEPCODE_SITES[provider === "stepcode-intl" ? "intl" : "cn"];
+}
+
+/** 上游 uid 的脱敏尾号（同名账号区分用；uid 本身是数字串，留后 4 位）。 */
+function maskedUidTail(uid) {
+  const text = String(uid || "").trim();
+  return text ? `…${text.slice(-4)}` : "";
+}
+
+export async function startStepcodeLoginFlow(provider, fetchFn = directFetch) {
+  cleanup();
+  const providerId = String(provider || "").trim() || "stepcode-cn";
+  if (!isStepcodeProvider(providerId)) {
+    const e = new Error("provider 必须是 stepcode-cn 或 stepcode-intl");
+    e.code = "validation_failed";
+    throw e;
+  }
+  const started = await startStepcodeLogin({ providerId, fetchFn });
+  const flowId = `sc-${randomBytes(8).toString("hex")}`;
+  flows.set(flowId, {
+    type: "stepcode",
+    provider: providerId,
+    upstreamFlowId: started.flowId,
+    pollToken: started.pollToken,
+    authUrl: started.authUrl,
+    intervalMs: started.intervalMs,
+    expiresAt: started.expiresAt,
+    createdAt: Date.now(),
+  });
+  return {
+    flowId,
+    authUrl: started.authUrl,
+    intervalMs: started.intervalMs,
+    // 只给前端一个说明用的人话标签，不含任何凭据
+    label: STEPCODE_FLOW_LABELS[providerId],
+  };
+}
+
+export async function pollStepcodeLoginFlow(flowId, fetchFn = directFetch) {
+  const flow = flows.get(String(flowId || ""));
+  if (!flow || flow.type !== "stepcode") throw new Error("登录流程不存在或已过期");
+  // flow 自身的 10 分钟 TTL 之上再按上游 expiresAt 收敛（官方：总时限 = expires_at，
+  // 且不超过 10 分钟）。到点仍 pending → 超时失败，文案与需求一致。
+  if (Date.now() > flow.expiresAt) {
+    flows.delete(flowId);
+    throw new Error("授权已超时，请重新发起");
+  }
+
+  let result;
+  try {
+    result = await pollStepcodeLogin({
+      providerId: flow.provider,
+      flowId: flow.upstreamFlowId,
+      pollToken: flow.pollToken,
+      fetchFn,
+    });
+  } catch (err) {
+    if (err?.retryable) {
+      // 暂时性失败不判死：继续等（截止时刻由上面的 expiresAt 分支收口）。
+      return { status: "pending", message: "等待浏览器授权…" };
+    }
+    flows.delete(flowId);
+    throw err;
+  }
+
+  if (result.state === "pending") return { status: "pending", message: "等待浏览器授权…" };
+  if (result.state === "failed") {
+    flows.delete(flowId);
+    throw new Error(result.reason === "denied" ? "授权已被拒绝" : "浏览器中的授权失败，请重新发起");
+  }
+
+  // ready：立刻消费 flow（官方注释：成功后会删除流程，不承诺并发至多一次投递）
+  flows.delete(flowId);
+  const site = stepcodeSiteOf(flow.provider);
+  const session = result.session;
+  const oasis = session
+    ? {
+        accessToken: session.accessToken,
+        refreshToken: session.refreshToken,
+        deviceId: session.deviceId,
+        appId: session.appId,
+        // 毫秒 epoch（与仓库 meta.expiresAt 惯例一致：store.js / quota-service.js
+        // 里 meta 的到期时刻都按 Date.parse(ISO) 或毫秒数处理）。
+        // accessExpiresAt = now + (expires_in ?? 1800) 秒；refreshExpiresAt = refresh JWT 的 exp。
+        accessExpiresAt: session.accessExpiresAt,
+        refreshExpiresAt: session.refreshExpiresAt,
+        dead: false,
+      }
+    : null;
+  const baseLabel = STEPCODE_FLOW_LABELS[flow.provider];
+  const uidTail = result.uid ? maskedUidTail(result.uid) : "";
+  return {
+    status: "ready",
+    account: {
+      provider: flow.provider,
+      // 模型盘：api_key 永不过期；这里同时写进 oauth.accessToken（加密落盘）。
+      accessToken: result.apiKey,
+      refreshToken: STEPCODE_STATIC_REFRESH_TOKEN,
+      expiresIn: STEPCODE_MODEL_KEY_TTL_SEC,
+      label: uidTail ? `${baseLabel} ${uidTail}` : baseLabel,
+      meta: {
+        loginVia: "cli-login",
+        profile: site.profile,
+        uid: result.uid || null,
+        // 之后 Dashboard RPC 的 x-step-device-id：登录时生成、之后不变。
+        installId: randomUUID(),
+        oasis,
+        ...(oasis ? {} : { oasisMissing: true }),
+      },
     },
   };
 }

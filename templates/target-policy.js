@@ -200,6 +200,14 @@ export const ALLOWED_TARGET_HOSTS = [
   "oidc.me-central-1.amazonaws.com",
   "oidc.sa-east-1.amazonaws.com",
   "oidc.il-central-1.amazonaws.com",
+  // ★ 2026-12-04：StepCode（阶跃星辰桌面端）。平台域（登录握手的 init/poll、
+  //   Passport 会话刷新、Dashboard 额度/活动 RPC）与推理域（批 B 的模型目录/对话）。
+  //   两个平台域是门户大类域，path 在 TARGET_PATH_PREFIXES 收紧到
+  //   /api/stdhttp/v1/cli-login/、/passport/、/api/step.openapi.devcenter.Dashboard/。
+  "platform.stepfun.com",
+  "platform.stepfun.ai",
+  "api.stepfun.com",
+  "api.stepfun.ai",
 ];
 
 const IPV4_RE = /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
@@ -236,6 +244,14 @@ export const TARGET_PATH_PREFIXES = {
   // www.minimaxi.com —— MiniMax 门户站（账号/订阅/支付面），中继只需要
   // 套餐限额查询这一个前缀（quota-service 的 MINIMAX_REMAINS_URL）。
   "www.minimaxi.com": ["/backend/account/token_plan"],
+  // ★ 2026-12-04：StepCode 平台域是门户大类域（登录页、账号中心与开放平台同域），
+  //   只放行本渠道真正用到的三个端点族（取证报告 §2.3 / §2.5 / §3.4）。
+  //   推理域 api.stepfun.* 只放行 StepPlan 模型族、排队协议与模型详情，
+  //   不整站开放（同域还有 /v1/chat 等非本渠道面）。
+  "platform.stepfun.com": ["/api/stdhttp/v1/cli-login", "/passport", "/api/step.openapi.devcenter.Dashboard"],
+  "platform.stepfun.ai": ["/api/stdhttp/v1/cli-login", "/passport", "/api/step.openapi.devcenter.Dashboard"],
+  "api.stepfun.com": ["/step_plan", "/stepcode/v1/queue", "/v1/models"],
+  "api.stepfun.ai": ["/step_plan", "/stepcode/v1/queue", "/v1/models"],
 };
 
 /**

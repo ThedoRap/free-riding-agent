@@ -113,7 +113,11 @@ const STYLE_OLD = "/assets/styles.css?v=20261109-ds1";
 // ★ 本次（-20261204-1，MiniMax 套餐限额）：
 //     · 额度页仅余额卡补渲染百分比窗口行（web/js/pages-v2/quotas.js）
 //     · 与 index.html 的 main.js?v=20261204-1 同戳。
-const STYLE_NEW = "/assets/app.css?v=20261204-3";
+// ★ 本次（-20261204-4，新增 StepCode 渠道（阶跃星辰桌面端）与官方图标）：
+//     · web/js/data/channels.js、icons.js、channel-logos.js（stepcode.png）、
+//       auth-builders.js（浏览器授权 + 轮询卡）、login-actions.js（start/poll 接线）
+//     · 与 index.html 的 main.js?v=20261204-4 同戳。
+const STYLE_NEW = "/assets/app.css?v=20261205-1";
 
 const ROUTES = {
   overview: {

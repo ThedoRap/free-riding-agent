@@ -196,7 +196,7 @@ export function windowRank(name) {
  * codebuddy 的「Monthly」是补量包刷新周期 —— 用正则会把它们误判成窗口。
  * 显式白名单是唯一不会误伤的做法。
  */
-const SUM_ALL_FAMILIES = new Set(["codebuddy", "trae", "xiaohuanxiong", "lobsterai"]);
+const SUM_ALL_FAMILIES = new Set(["codebuddy", "trae", "xiaohuanxiong", "lobsterai", "stepcode"]);
 
 /**
  * 多行是**同一份额度的时间窗口**的渠道：绝不加总，剩余比例取最紧的那个。
@@ -259,6 +259,9 @@ const PROVIDERS_WITH_TRUE_TOTAL = new Set([
   "dumate",      // totalPoints + usedPoints（实测 15400 / 3.9）
   "amazonquick", // monthly/session 的 used + limit 都由上游 profile/usage 给出（真分母）
   "mimo",        // Token Plan：/v1/platform/token_plan 给出 total_credits / used_credits（真分母）
+  // StepCode（阶跃）：/usage 的 credit_buckets 直接给 total + remaining（真分母）；
+  // 活动额度（ListMyCreditGrants）同样是上游给的发放总量 / 剩余。
+  "stepcode",
 ]);
 
 /**
@@ -773,7 +776,16 @@ async function getToken(account) {
     try {
       const refreshed = await doRefresh(account.provider, oauth.refreshToken, undefined, refreshMeta(account, oauth.accessToken));
       if (refreshed) {
-        token = refreshed.accessToken;
+        // ★ 2026-12-04（批 A 审查 P2-2）：只带 metaPatch 的续期结果（StepCode 的
+        // 账号会话刷新）没有新模型 key —— 不能把 token 置成 undefined。
+        //
+        // ★ 2026-12-05（批 C §1-12）：这里必须是**唯一**的赋值点。批 A 曾在
+        // 下方另留一行 `if (!token) token = oauth.accessToken` 兜底，两行各自
+        // 充分 → 单行变异无法观测（MY-6 / T-M2b 全绿）。现在删掉那行兜底：token
+        // 初值已经是 oauth.accessToken，续期无新 key 时保持原值即可，行为与兜底
+        // 等价，而这一行成为唯一决策点（由 stepcode-quota-result.test.js §4 钉住：
+        // 临期 + 续期只回 metaPatch 时，发往 /usage 的 Authorization 必须是原模型 key）。
+        if (refreshed.accessToken) token = refreshed.accessToken;
         // 回写：查询路径顺手续期，让下次查询继续可用。oauth 与 metaPatch 一起落
         // （CodeArts 等渠道的凭据块在 meta 里，只写 oauth 会留旧 refresh token）。
         // 走锁内读改写的 commitRefreshedCredential：这里手里的是查询开始时的
@@ -781,7 +793,6 @@ async function getToken(account) {
         await commitRefreshedCredential(account.id, refreshed);
       }
     } catch { /* 续期失败不影响本次查询（原 token 打一次试试） */ }
-    if (!token) token = oauth.accessToken;
   }
   return token;
 }
@@ -2208,6 +2219,34 @@ export async function queryAllQuotas() {
             ? { expiry: b.expiring.map((x) => ({ remaining: x.remaining, expiresAt: x.expiresAt })) }
             : {}),
         };
+      }
+      else if (base.family === "stepcode") {
+        /**
+         * StepCode（阶跃星辰桌面端）：/usage 用模型 key（Bearer），活动额度用账号会话。
+         *
+         * 降级边界全部在 gateway/stepcode.js::stepcodeQuota 内（任务书 §3.2）：
+         *   · 会话缺失 → 只出 /usage 部分 + note，不抛错（额度页不能因会话问题把账号标坏）
+         *   · /usage 404 → 只出活动额度 + note
+         *   · 401/403 → 抛「凭证被拒绝」，走既有额度查询的鉴权失败语义
+         * fetchFn 走登录作用域：账号绑了中继时与聊天 / 登录同一出口
+         * （与 museweb / amazonquick 同一写法）。
+         */
+        const { stepcodeQuota } = await import("../../gateway/stepcode.js");
+        const { loginFetchByRelayId } = await import("../../net/login-scope.js");
+        const { mergeAccountMetaFields } = await import("../../accounts/store.js");
+        const fetchFn = await loginFetchByRelayId(account.relayId);
+        // getToken 的查询前续期可能刚落盘新会话（commitRefreshedCredential）：
+        // 这里重读一次，避免 ensureStepcodeSession 拿着旧快照再刷一次（每次额度查询
+        // 最多一次会话刷新，见任务书 §1-9 的「有界」约束）。
+        const latest = (await readAccounts()).find((a) => a.id === account.id) || account;
+        result = await withTimeout(() => stepcodeQuota({
+          providerId: account.provider,
+          account: latest,
+          token,
+          fetchFn: fetchFn || directFetch,
+          // 锁内合并 meta：会话刷新 / 活动状态都只写各自键，不整账号覆盖
+          persist: (patch) => mergeAccountMetaFields(account.id, patch),
+        }));
       }
       else if (base.family === "museweb") {
         // 额度走 POST Server Action；账号绑定的中继对这条查询同样生效。

@@ -54,6 +54,10 @@ export const LOGIN_ENDPOINT_HOSTS = {
   codearts: "sts.cn-north-4.myhuaweicloud.com",
   antigravity: "oauth2.googleapis.com",
   officeace: "sts.cn-north-4.myhuaweicloud.com",
+  // ★ 2026-12-04：StepCode（阶跃星辰桌面端）。国内版/国际版登录与会话刷新都打
+  //   各自站点的开放平台域，失败文案要说得出「连不到 platform.stepfun.com/.ai」。
+  "stepcode-cn": "platform.stepfun.com",
+  "stepcode-intl": "platform.stepfun.ai",
 };
 
 /** 取某渠道登录端点的 host（未知渠道 → 空串）。 */

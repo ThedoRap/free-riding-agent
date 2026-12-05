@@ -112,6 +112,12 @@ ALLOWED_HOSTS = {
     "oidc.eu-north-1.amazonaws.com", "oidc.me-south-1.amazonaws.com",
     "oidc.me-central-1.amazonaws.com", "oidc.sa-east-1.amazonaws.com",
     "oidc.il-central-1.amazonaws.com",
+
+    # ── StepCode（阶跃星辰桌面端，2026-12-04）──────────────────
+    # 与 templates/target-policy.js 严格同步。平台域是门户大类域，path 约束
+    # 在 TARGET_PATH_PREFIXES 收紧到 cli-login / passport / Dashboard 三族。
+    "platform.stepfun.com", "platform.stepfun.ai",
+    "api.stepfun.com", "api.stepfun.ai",
 }
 # 高危域的 path 前缀约束。
 #
@@ -131,6 +137,12 @@ TARGET_PATH_PREFIXES = {
     "api.trae.com.cn": ["/api/agent", "/trae/api", "/api/v1/oauth2"],
     # MiniMax 门户站：只放行套餐限额查询前缀（与 target-policy.js 严格同步）
     "www.minimaxi.com": ["/backend/account/token_plan"],
+    # StepCode 平台域（门户大类域）：只放行登录握手 / 会话刷新 / Dashboard RPC
+    "platform.stepfun.com": ["/api/stdhttp/v1/cli-login", "/passport", "/api/step.openapi.devcenter.Dashboard"],
+    "platform.stepfun.ai": ["/api/stdhttp/v1/cli-login", "/passport", "/api/step.openapi.devcenter.Dashboard"],
+    # StepCode 推理域：只放行 StepPlan 模型族、排队协议与模型详情（与 target-policy.js 严格同步）
+    "api.stepfun.com": ["/step_plan", "/stepcode/v1/queue", "/v1/models"],
+    "api.stepfun.ai": ["/step_plan", "/stepcode/v1/queue", "/v1/models"],
 }
 
 

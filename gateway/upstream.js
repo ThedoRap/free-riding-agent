@@ -41,6 +41,7 @@ import { callDumateChat } from "./dumate.js";
 import { callDoubaoWorkChat } from "./doubao-work.js";
 import { callTeleagentChat } from "./teleagent.js";
 import { callAutoclawChat } from "./autoclaw.js";
+import { callStepcodeChat } from "./stepcode.js";
 import { callKimiworkChat } from "./kimiwork.js";
 import { callKimiCodeResponsesChat, kimiCodeMessagesUrl } from "./kimi-coding.js";
 import { callClineChat } from "./cline.js";
@@ -1053,6 +1054,25 @@ async function callSpecialProvider({ provider, token, refreshToken, account, bod
   if (provider.id === "autoclaw-cn" || provider.id === "autoclaw-global") {
     return callAutoclawChat({ providerId: provider.id, token, bodyBuffer, modelId });
   }
+  if (provider.id === "stepcode-cn" || provider.id === "stepcode-intl") {
+    // StepCode（阶跃星辰桌面端）：OpenAI Chat Completions over SSE；请求头/请求体
+    // 归一与排队协议都在 gateway/stepcode.js（对话适配器，批 B）。
+    // 排队等待期间不提前返回 Response —— 拿到被受理后的真实响应才返回（见该模块）。
+    // rawBodyBuffer：剥离承载字段**之前**的原始体，Anthropic 形入站的
+    // thinking.budget_tokens 只在 x_anthropic_thinking 里（见 normalizeStepcodeChatBody）。
+    return runWithAbortableStream(requestAborted, (signal) =>
+      callStepcodeChat({
+        providerId: provider.id,
+        token,
+        meta: account.meta || {},
+        bodyBuffer,
+        modelId,
+        modelFormat,
+        rawBodyBuffer: rawBodyBuffer || null,
+        signal,
+      })
+    );
+  }
   if (provider.id === "kimiwork") {
     // 鉴权凭证是 meta.modelApiKey（WORK API key），不是账号 access_token；
     // mint/reuse 出的 key 经 persistAccount 落 meta（modelApiKey/modelApiKeyId），
@@ -1381,7 +1401,9 @@ export async function callChatUpstream(opts) {
         logWarn("oauth", `临期续期失败，继续使用现有凭据：${account.provider}（${err?.message || err}）`);
       }
       if (refreshed) {
-        token = refreshed.accessToken;
+        // ★ 2026-12-04（批 A 审查 P2-2）：会话型渠道（StepCode）的续期结果只带 metaPatch，不带模型 key。
+        //      原写法无条件替换会把 token 变成 undefined（`Bearer undefined`）；其它渠道的结果都带 accessToken，行为不变。
+        if (refreshed.accessToken) token = refreshed.accessToken;
         if (opts.persistAccountPatch) await opts.persistAccountPatch(account.id, refreshed);
       }
     }
@@ -1632,6 +1654,26 @@ export async function callChatUpstream(opts) {
         lastError = fail(special.status, "upstream_rejected", message);
         logInfo("gateway", `上游 ${special.status}：${account.id.slice(0, 12)}（换号/换渠道重试）`, { message });
       }
+      continue;
+    }
+    /**
+     * ★ 2026-12-04：通用路径的 chatUrl 判空（批 A 审查 P1-3）。
+     *
+     * 仓库里 `chat: null` 的渠道必须有一个专用适配器分支（provider.id === …）；
+     * 漏了分支的渠道一旦被选中，就会带着 `chatUrl=null` 落到下面
+     * `fetchCodeBuddyWithChannelFallback(doFetch, null, …)` →
+     * `safe-fetch.checkOutboundUrl(null)` 抛 SafeFetchError → 被外层 catch 吞成
+     * 502「上游不可达」**并冷却该账号**（用户看不出真实原因）。
+     * StepCode 在批 A 就处于这个状态（模型已进 /api/models，适配器在批 B）。
+     *
+     * 放在 special 分支之后、通用转发之前：专用分支允许 chatUrl 为空，只有真正
+     * 要发通用 HTTP 请求时才必须有一个 URL。属于**渠道无关**的安全网，
+     * 批 B 接上适配器后自然不再命中，保留以防将来再漏分支。
+     * 不 setCooldown：这是配置缺口，不是账号问题。
+     */
+    if (!chatUrl) {
+      lastError = fail(501, "chat_adapter_missing", `渠道 ${provider.id} 尚未接入对话适配`);
+      logWarn("gateway", `渠道 ${provider.id} 未声明 chat 端点且无专用适配器，已跳过（不冷却）`);
       continue;
     }
     let upstreamBody;
@@ -2270,7 +2312,9 @@ async function callGroupUpstream(opts, group) {
         continue;
       }
       if (refreshed) {
-        token = refreshed.accessToken;
+        // ★ 2026-12-04（批 A 审查 P2-2）：会话型渠道（StepCode）的续期结果只带 metaPatch，不带模型 key。
+        //      原写法无条件替换会把 token 变成 undefined（`Bearer undefined`）；其它渠道的结果都带 accessToken，行为不变。
+        if (refreshed.accessToken) token = refreshed.accessToken;
         if (opts.persistAccountPatch) await opts.persistAccountPatch(account.id, refreshed);
       }
     }
@@ -2545,6 +2589,13 @@ async function callGroupUpstream(opts, group) {
         lastError = fail(special.status, "upstream_rejected", message);
         logInfo("gateway", `分组 ${group.name} 上游 ${special.status}：${account.id.slice(0, 12)}（切下个成员）`, { message });
       }
+      continue;
+    }
+    // 同非分组路径的 P1-3 安全网：分组里的成员渠道若 chat:null 且无专用适配器，
+    // 明确报「尚未接入对话适配」并切下一个成员（不冷却）。见上方长注释。
+    if (!chatUrl) {
+      lastError = fail(501, "chat_adapter_missing", `渠道 ${provider.id} 尚未接入对话适配`);
+      logWarn("gateway", `分组 ${group.name}：渠道 ${provider.id} 未声明 chat 端点且无专用适配器，已跳过（不冷却）`);
       continue;
     }
     let upstreamBody;

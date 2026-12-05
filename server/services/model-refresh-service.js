@@ -62,6 +62,10 @@ const SUPPORTED = new Set([
   // 豆包工作模式：2026-11-15 实测上游**有**模型目录接口（brief_list，带 web 设备
   // 上下文），从「无接口」名单移出，见 gateway/doubao-work.js doubaoWorkLiveModels
   "doubao-work",
+  // ★ 2026-12-04：StepCode（阶跃星辰桌面端）。GET {apiBase}/v1/models（Bearer 模型
+  //   key），两变体都要登记，否则另一变体的刷新按钮报 model_refresh_unsupported。
+  "stepcode-cn",
+  "stepcode-intl",
 ]);
 
 /**
@@ -728,6 +732,13 @@ export async function refreshProviderModels(providerId, { forceRates = false } =
             `思考 ${m.reasoningEffort}`,
           ].filter(Boolean).join(" · "),
         }));
+      } else if (providerId === "stepcode-cn" || providerId === "stepcode-intl") {
+        // StepCode（阶跃星辰桌面端）：GET {apiBase}/v1/models（Bearer 模型 key；
+        // 国际版打 .ai）。目录条目已带 contextWindow / maxOutputTokens /
+        // supportsReasoning / reasoningEfforts（缺失档位由通道内查详情端点）。
+        // 与静态表合并的规则在 gateway/stepcode.js::stepcodeModels。
+        const { stepcodeModels } = await import("../../gateway/stepcode.js");
+        models = await stepcodeModels({ token, account, providerId });
       }
     }, { relayId: resolved.relayId, provider: providerId });
   }

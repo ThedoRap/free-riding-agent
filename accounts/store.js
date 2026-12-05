@@ -372,7 +372,17 @@ export function openOAuth(key, oauth) {
  */
 export function applyRefreshResult(account, refreshed) {
   if (!account || !refreshed) return account;
-  account.oauth = sealOAuth(keyringKey(), refreshed);
+  // ★ 2026-12-04：只带 metaPatch 的结果不许动 oauth。
+  //
+  // StepCode 的「续期」刷的是 meta.oasis 里的账号会话（额度/活动 RPC 用），
+  // 模型 api_key 永不过期、不可刷新 —— 它在 oauth.accessToken 里必须原样
+  // 不动（连到期时刻也不许被重置）。没有凭据字段时若照常 sealOAuth，会把
+  // undefined 封成字符串写进去，模型 key 直接坏掉。
+  // 判据与 accounts-service.js::applyRefreshedToken 同款：有 token 才写 oauth。
+  // 其它渠道的续期结果都带 accessToken，命中不到这个分支，行为不变。
+  if (refreshed.accessToken || refreshed.refreshToken) {
+    account.oauth = sealOAuth(keyringKey(), refreshed);
+  }
   if (refreshed.metaPatch && typeof refreshed.metaPatch === "object") {
     account.meta = { ...(account.meta || {}), ...refreshed.metaPatch };
   }

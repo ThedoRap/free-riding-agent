@@ -68,6 +68,9 @@ import { capyCatalogModels } from './catalog/capy.js';
 // ★ 2026-11-24：Amazon Quick（AWS AIDP）。静态表 6 条（参考实现 models.go 的 Catalog），
 //   上游没有模型列表接口，不参与动态刷新。
 import { amazonquickModels } from './catalog/amazonquick.js';
+// ★ 2026-12-04：StepCode（阶跃星辰桌面端）。两个变体共用一张静态兜底表
+//   （上游模型 id 集合不区分国内外，仅 baseUrl 不同，见取证报告 §4.3）。
+import { stepcodeModels } from './catalog/stepcode.js';
 
 export const PROVIDER_MODELS = {
   "codebuddy-cn": codebuddyCnModels,
@@ -121,6 +124,9 @@ export const PROVIDER_MODELS = {
   lobsterai: lobsteraiCatalogModels,
   capy: capyCatalogModels,
   amazonquick: amazonquickModels,
+  // ★ 2026-12-04：StepCode 两个变体指向同一张表（见 SHARED_MODEL_GROUPS）。
+  "stepcode-cn": stepcodeModels,
+  "stepcode-intl": stepcodeModels,
 };
 
 export const FAMILIES = [
@@ -389,6 +395,14 @@ export const FAMILIES = [
     providers: ["amazonquick"],
     channelLabels: { amazonquick: "Quick" },
   },
+  {
+    // ★ 2026-12-04 新增：StepCode（阶跃星辰桌面端）。两个站点账号互不相通，
+    //   声明顺序国内在前；模型表共用（见 SHARED_MODEL_GROUPS）。登录=浏览器授权+轮询。
+    id: "stepcode",
+    label: "StepCode",
+    providers: ["stepcode-cn", "stepcode-intl"],
+    channelLabels: { "stepcode-cn": "国内版", "stepcode-intl": "国际版" },
+  },
 ];
 
 const PROVIDER_TO_FAMILY = Object.fromEntries(
@@ -490,6 +504,13 @@ const PREFIX_ALIASES = {
   kw: "kimiwork",
   dv: "devin",
   ollama: "ollama",
+  // ★ 2026-12-04：StepCode（阶跃星辰桌面端）。写法与 codebuddy 一致：
+  //   家族前缀 + 两变体的 id / 短别名（国内在前）。
+  stepcode: "stepcode",
+  scn: "stepcode-cn",
+  "stepcode-cn": "stepcode-cn",
+  sci: "stepcode-intl",
+  "stepcode-intl": "stepcode-intl",
 };
 
 /**
@@ -519,6 +540,8 @@ function isDynamicAutoModel(model) {
 const SHARED_MODEL_GROUPS = [
   ["accio", "accio-cn"],
   ["monkeycode", "monkeycode-intl"],
+  // ★ 2026-12-04：StepCode 两变体共用同一张静态表（上游模型 id 不区分国内外，§4.3）。
+  ["stepcode-cn", "stepcode-intl"],
 ];
 
 /** 找出与 providerId 共享模型表的全部 provider。 */
@@ -569,6 +592,19 @@ export function applyDynamicProviderModels(providerId, models) {
     ...(model.maxInputTokens > 0 ? { maxInputTokens: Number(model.maxInputTokens) } : {}),
     ...(model.maxOutputTokens > 0 ? { maxOutputTokens: Number(model.maxOutputTokens) } : {}),
     ...(model.supportsImages ? { supportsImages: true } : {}),
+    // 思考能力：按上游声明原样保留。**已知的跨渠道可见变化**（批 B 审查 P2-6 / 复审 P2-A）：
+    // accio / accio-cn（gateway/accio.js:1625）与 kimicode（gateway/kimi-coding.js:201）
+    // 的 refresher 本来就产出 supportsReasoning，此前被这张白名单丢掉；现在它们刷新一次后
+    // /api/models 会多出该字段。启动态静态表逐字节不变（只有声明过的条目才带它）；
+    // StepCode 靠它透出 enable_reason。
+    ...(model.supportsReasoning ? { supportsReasoning: true } : {}),
+    // 思考档位：StepCode 的 `/api/models` 刷新结果带它（gateway/stepcode.js）。
+    // 字段名用 reasoningEfforts（字符串 effort 数组）；豆包那边同义的展示字段是
+    // 「数字档位」语义（[3,4,5]），与字符串 effort 不能同名混用，故不复用那个名字。
+    // 静态表 models/catalog/stepcode.js 已用它做快照，刷新后整表替换不能丢。
+    ...(Array.isArray(model.reasoningEfforts) && model.reasoningEfforts.length
+      ? { reasoningEfforts: model.reasoningEfforts.map((level) => String(level)) }
+      : {}),
     ...(model.subPriority ? { subPriority: true } : {}),
     ...(model.accessLevel ? { accessLevel: String(model.accessLevel) } : {}),
     ...(model.locked === true ? { locked: true } : {}),
@@ -693,6 +729,15 @@ export function catalogForApi({ activeProviders = null } = {}) {
           ...(model.maxInputTokens > 0 ? { maxInputTokens: Number(model.maxInputTokens) } : {}),
           ...(model.maxOutputTokens > 0 ? { maxOutputTokens: Number(model.maxOutputTokens) } : {}),
           ...(model.supportsImages ? { supportsImages: true } : {}),
+          // 思考能力与档位：与 applyDynamicProviderModels 同一口径（动态刷新后
+          // 不丢字段；静态表里 StepCode 的 reasoningEfforts 也经这里露出）。
+          // 已知跨渠道变化（批 B 审查 P2-6 / 复审 P2-A）：accio / accio-cn 与 kimicode
+          // 刷新后此处会多出 supportsReasoning（它们本来的刷新产物就带该字段），
+          // 未刷新的静态表不受影响。
+          ...(model.supportsReasoning ? { supportsReasoning: true } : {}),
+          ...(Array.isArray(model.reasoningEfforts) && model.reasoningEfforts.length
+            ? { reasoningEfforts: model.reasoningEfforts.map((level) => String(level)) }
+            : {}),
         });
       }
     }

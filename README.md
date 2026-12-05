@@ -4,7 +4,7 @@
 
 单进程 Node.js 服务（≥ 18），轻量运行时（无重型 Web 框架，管理台零构建原生 ES 模块），同端口同时承载 Web 管理台、`/api/*`（控制面）与 `/v1/*`（数据面）。
 
-- **规模**：47 个前端渠道目录条目（含自定义渠道）/ 49 个后端注册 provider / 48 张模型表 / 37 个支持实时拉取上游模型 / 23 项自动任务 / 13 个管理台页面，全部通过协议逆向实现。
+- **规模**：51 个前端渠道目录条目（含自定义渠道）/ 53 个后端注册 provider / 47 张模型表 / 41 个支持实时拉取上游模型 / 24 项自动任务 / 13 个管理台页面，全部通过协议逆向实现。
 - **扩展阅读**：日常启动、登录、分组、额度与 API 调用见 [使用指南](./USAGE.md)；设计细节见 [docs/](./docs/)。
 
 ## 目录
@@ -49,7 +49,7 @@
   <tr>
     <td width="50%" align="center">
       <img src="./docs/images/schedule.jpg" alt="任务计划与批量错峰调度" /><br />
-      <sub><b>任务计划</b>：23 项自动签到/成长/旅行任务，支持批量错峰与单次执行</sub>
+      <sub><b>任务计划</b>：24 项自动签到/成长/旅行/额度活动任务，支持批量错峰与单次执行</sub>
     </td>
     <td width="50%" align="center">
       <img src="./docs/images/task-log.jpg" alt="任务执行日志" /><br />
@@ -105,7 +105,7 @@ flowchart TB
         N3["SOCKS5 / Clash<br/>mihomo 节点池 / 出口 IP 池"]
     end
 
-    subgraph up["上游 47 个渠道条目（49 个后端 Provider）"]
+    subgraph up["上游 51 个渠道条目（53 个后端 Provider）"]
         direction LR
         U1["OpenAI / Anthropic 兼容<br/>CodeBuddy · ZCode · Loomy · Claude<br/>OpenCode · AutoClaw · Cline · Kilo …"]
         U2["私有与长连接协议<br/>Trae SOLO · Qoder COSY · Devin Protobuf<br/>Capy 双 WS 隧道 · Amazon Quick EventStream"]
@@ -139,7 +139,7 @@ flowchart TB
 
 ## 支持的渠道
 
-前端目录共 **47 个条目**（含自定义渠道；后端 `PROVIDERS` 注册 49 项），全部支持聊天与模型调用。下面按**接入路径与登录方式**分类整理，每个渠道不重复罗列。
+前端目录共 **51 个条目**（含自定义渠道；后端 `PROVIDERS` 注册 53 项），全部支持聊天与模型调用。下面按**接入路径与登录方式**分类整理，每个渠道不重复罗列。
 
 ### 1. 纯 HTTP 扫码 / 短信 / 账密（主路径，不起浏览器）
 
@@ -178,6 +178,7 @@ flowchart TB
 | **MiniMax** | 设备码登录 / 受控 Edge-Chrome 抓 `_token` / 粘贴 token | OpenAI 兼容 |
 | **LobsterAI** | 官方 Portal 网页登录后粘贴回调链接或授权码 | `/api/proxy/v1/chat/completions` 裸 SSE + 每日签到 |
 | **Amazon Quick（AWS AIDP）** | 三段式粘贴 PKCE（发现 → 授权 → 回调）或导入凭证 | AWS EventStream 二进制帧 WebSocket 转 OpenAI / Anthropic |
+| **StepCode 国内 / 国际** | 阶跃星辰桌面端官方 CLI 登录：网关给出授权链接 → 浏览器登录阶跃账号并点授权 → 服务端轮询入池（`platform.stepfun.com` / `platform.stepfun.ai`） | 模型凭据是登录换回的 api_key（永不过期、不可刷新）；额度/活动用的账号会话（access JWT 约 30 分钟）存 `meta.oasis`，可在账号页手动刷新——**不进自动维护队列**；对话走 Step Plan OpenAI SSE（桌面端请求头 + 思考档位归一 + StepCode 排队协议，见 `gateway/stepcode.js`）；模型目录可动态刷新（`GET {apiBase}/v1/models`）；额度走 `GET {apiBase}/v1/usage`（套餐 / 5 小时与周窗口 / 订阅与加油包额度），活动额度（「鸡蛋」）走 Dashboard RPC 的 `ListMyCreditGrants`；两条路径都会在调用前按需刷新账号会话（`ensureStepcodeSession`）；活动额度**仅国内站、需实名、限量分时段**，在任务计划里勾选「StepCode 额度活动（鸡蛋）领取」后自动领取（含按 `next_slot_at` 的场次盯守） |
 
 ### 3. Cookie / 隧道 / Key 导入 / 免密钥与自定义渠道
 
@@ -197,9 +198,10 @@ flowchart TB
 | 能力 | 覆盖渠道 |
 |---|---|
 | **自动续期（24 个）** | `minimax`, `xiaohuanxiong`, `cline-free/pass`, `autoclaw-cn/global`, `trae/trae-intl`, `qoder-cn/intl`, `accio/accio-cn`, `codearts`, `antigravity`, `orcaterm`, `codex`, `claude`, `grok`, `kimicode`, `muse`, `kimiwork`, `officeace`, `museweb`, `lobsterai` |
+| **手动 / 按需刷新（1 个）** | `stepcode-cn/intl`：模型 key 永不过期、不可刷新；**账号会话不进自动维护队列**（access JWT 仅 30 分钟，进队列等于每 25 分钟刷一次），可在账号页手动刷新；额度 / 活动调用前由 `gateway/stepcode.js::ensureStepcodeSession` 按需刷新（距过期 ≤300 秒才刷，同一账号并发只刷一次） |
 | **重登续期（3 个）** | `loomy`, `monkeycode`, `monkeycode-intl`（无可用 refresh 端点，过期需重登） |
-| **自动任务（23 项）** | `autoclaw-cn/global`, `catpaw`, `codearts`, `codebuddy-cn/intl`, `doubao-work`, `dumate`, `kuku`, `lobsterai`, `loomy`, `minimax`, `officeace`, `qoder-cn/intl`, `teleagent`, `trae`, `xiaohuanxiong`, `zcode` 全 5 档 |
-| **额度 / 状态查询** | `codebuddy`, `catpaw`, `loomy`, `trae`, `opencode`, `qoder`, `opendesign`, `ollama`, `lobsterai`, `autoclaw`, `doubao-work` 等内置用量接口，以及 Capy 设备/模型在线状态 |
+| **自动任务（24 项）** | `autoclaw-cn/global`, `catpaw`, `codearts`, `codebuddy-cn/intl`, `doubao-work`, `dumate`, `kuku`, `lobsterai`, `loomy`, `minimax`, `officeace`, `qoder-cn/intl`, `stepcode-cn/intl`, `teleagent`, `trae`, `xiaohuanxiong`, `zcode` 全 5 档 |
+| **额度 / 状态查询** | `codebuddy`, `catpaw`, `loomy`, `trae`, `opencode`, `qoder`, `opendesign`, `ollama`, `lobsterai`, `autoclaw`, `doubao-work` 等内置用量接口，`stepcode-cn/intl` 的套餐额度 + 活动额度（「鸡蛋」），以及 Capy 设备/模型在线状态 |
 | **免密钥免费池** | `kilo-free`, `opencode-zen-free`（零账号开箱即用） |
 
 ---
@@ -279,6 +281,7 @@ curl "$ANTHROPIC_BASE_URL/v1/messages" \
 | MonkeyCode / Command Code | `monkeycode` / `mkcn`，`monkeycode-intl` / `mkintl`，`commandcode` / `cc` |
 | Accio / CodeArts / Antigravity / OfficeAce / OrcaTerm | `accio` / `accio-cn`，`codearts` / `ca`，`antigravity` / `ag`，`officeace` / `oa`，`orcaterm` / `ot` |
 | Codex / Claude / Grok / Devin | `codex` / `cx`，`claude` / `cl`，`grok`，`devin` |
+| StepCode | `stepcode-cn` / `scn`，`stepcode-intl` / `sci`（家族前缀 `stepcode`） |
 | KimiCode / KimiWork / Muse | `kimicode` / `kimi` / `km` / `kc`，`kimiwork` / `kw`，`muse` / `mu`，`museweb` |
 | Capy / LobsterAI / Amazon Quick | `capy`，`lobsterai`，`amazonquick` |
 | OpenDesign / 免密钥免费池 | `opendesign`，`kilo-free`，`opencode-zen-free` |
@@ -333,7 +336,7 @@ curl "http://127.0.0.1:8787/v1/search?q=anthropic&count=5" \
 | **分组管理** | 新建/编辑手动跨渠道模型分组、排序权重、调度策略与逐渠道实时测试 |
 | **调用记录** | 按天分片检索（family / 状态 / 模型 / 日期范围）、详情弹窗、用量统计与 365 天热力图 |
 | **额度管理** | 按 provider 聚合余额、套餐包、额度窗口、到期日与 Capy 设备在线状态；支持一键刷新 |
-| **任务计划** | 23 项自动任务的开关、错峰/统一执行时间配置与手动立即触发 |
+| **任务计划** | 24 项自动任务的开关、错峰/统一执行时间配置与手动立即触发 |
 | **任务日志** | `task-log.jsonl` 执行记录查询（状态 / 收益积分 / 耗时 / 触发方式）与详情弹窗 |
 | **系统日志** | 进程内环形缓冲 SSE 实时日志流与关键字/级别过滤 |
 | **Key 管理** | 多 API Key 创建（落盘仅存 sha256 哈希与尾号）及逐 Key 允许模型白名单 |
@@ -356,7 +359,7 @@ curl "http://127.0.0.1:8787/v1/search?q=anthropic&count=5" \
 
 ## 自动任务与调用记录
 
-### 自动任务（23 项）
+### 自动任务（24 项）
 
 调度器每分钟检查一次（按 `TASK_TIMEZONE`，默认 `Asia/Shanghai`），每日每个任务仅自动执行一次，状态落盘 `task-scheduler.json`（重启不重跑）；支持一键错峰排班或账号页单号立即执行。
 
@@ -365,6 +368,7 @@ curl "http://127.0.0.1:8787/v1/search?q=anthropic&count=5" \
 | **每日签到 / 积分** | CodeBuddy CN（签到 + 补偿/礼包）、MiniMax、CatPaw（新人奖励/活动）、小浣熊（每日积分 + 桌面端登录奖励增量）、Trae Work、Qoder CN/Intl（`CLAIM_BENEFIT`）、DuMate、豆包工作模式（签到 + 每日权益）、TeleAgent、AutoClaw CN/Global、KukuAI、LobsterAI（三步链 `slot → context → check_in`）、CodeArts（活动交付）、OfficeAce | 严格区分「今日已签（already）」「无可用活动（inactive）」「真失败（failed）」，遇登录失效自动续期后原地重试 |
 | **活跃 / 刷新 / 领套餐** | CodeBuddy International（每日活跃）、ZCode 5 档通用（`billing/preview → claim`）、Loomy（`points/first-login` 刷新赠送积分） | ZCode 遇人机验证会明确提示 |
 | **CodeBuddy CN 进阶任务** | 成长任务（模拟客户端行为事件点亮 17 项任务树）、Buddy 开盒、猫猫旅行（按上游到家时间自动领取并再派出） | 猫猫旅行由独立调度状态 `workbuddy-travel-scheduler.json` 精准触发 |
+| **StepCode 额度活动（鸡蛋）** | 国内 / 国际两个变体登记同一任务；活动额度仅国内 Step Plan 开放、需实名、限量分时段 | 每日默认 01:50 跑一次；**每日排班与场次盯守受小时上限（查询 ≤6 / 领取 ≤40）约束**，手动「立即执行」计入同一计数但不被上限拦截（保底 4 次尝试，仍受单轮 maxAttempts 约束）；`next_slot_at` 在 65 秒内时用精确定时器在开抢时刻触发（`server_time` 偏移修正）；每账号每小时查询 ≤6 次、领取尝试 ≤40 次，定时器登记在模块级 Map 可整体清理 |
 
 > 无签到接口的渠道（Accio / Capy / Amazon Quick / Kilo Free / OpenCode Zen Free / CPA 五渠道）不设任务。
 
@@ -537,8 +541,8 @@ node bin/cli.js usage [--account <id>] [--relay <id>] [--json]
 free-riding-agent/
 ├── bin/cli.js            # CLI 入口
 ├── cli/                  # serve / login / relay / vps / diag
-├── accounts/             # 注册表、登录、续期、用量、任务、选号（providers/ 49 个常量文件）
-├── models/               # 目录、分组与动态刷新（catalog/ 44 个文件共 48 张表）
+├── accounts/             # 注册表、登录、续期、用量、任务、选号（providers/ 53 个常量文件）
+├── models/               # 目录、分组与动态刷新（catalog/ 47 个文件共 47 张表）
 ├── protocol/             # OpenAI ↔ Anthropic 请求/响应/SSE 转换与渠道逆向笔记
 ├── gateway/              # 数据面主干 upstream.js（3000+ 行）+ 各渠道适配器（~56k 行）
 ├── net/ · relays/        # direct-fetch / safe-fetch / login-scope / relay-scope / mihomo / 客户端
@@ -565,6 +569,7 @@ npm run check                # 前端契约 + CSS + 生命周期 + 回归总检
 - **Amazon Quick**：数据面使用 AWS EventStream WebSocket，不能走纯 HTTP 中继（支持直连或 SOCKS5）。
 - **免密钥免费池（Kilo Free / OpenCode Zen Free）**：依赖公共匿名额度，受上游全局限流与可用率波动影响。
 - **OpenDesign 额度查询**：上游未对 API Key 开放 `/v1/usage`，需额外填写网页 Cookie 或 `vela_ctrl_…` 控制键才能查询套餐余量。
+- **StepCode 活动额度**：仅国内站（`platform.stepfun.com`）的 Step Plan 账号可见；需完成实名认证；活动限量、按场次放量，「本批尚未开抢 / 本批额度已领完」属正常状态；账号会话（access JWT）失效后额度页会明确提示需重新登录。
 - **CPA 五渠道深度特性**：`Codex / Claude / Grok / Muse / Devin` 主链路已完备，上游暂无独立余额/签到接口；未覆盖 Codex 思考回放缓存、Claude 设备指纹伪装、Grok `cli-chat-proxy` 备用通道与 Devin `user_status`。
 - **AutoClaw / TeleAgent 特殊条件**：AutoClaw 账号所在区域若未开放官方 HTTP 代理，服务端会返回 404/405/406；TeleAgent 聊天依赖环境变量 `TELEAGENT_UPSTREAM_KEY`（或 `TELEAGENT_TOKEN`）。
 - **受控浏览器兜底**：仅在使用远程浏览器窗口 / KimiWork 易盾滑块 / MiniMax 网页抓取时需要在宿主机安装 Chromium + Xvfb（`DISPLAY`）。

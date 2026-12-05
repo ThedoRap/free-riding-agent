@@ -1,6 +1,7 @@
 import { directFetch, directFetchStrict } from "../net/direct-fetch.js";
 import { getProvider } from "./providers.js";
 import { keyringKey, migrateProviderId, openOAuth, readAccounts } from "./store.js";
+import { logWarn } from "../gateway/logbuf.js";
 
 /**
  * X-Refresh-Token 头式刷新（
@@ -117,6 +118,13 @@ const NATIVE_REFRESH_PROVIDERS = new Set([
   //   （gateway/amazonquick-login.js::refreshOidcToken，端口自 store.go:947-1023）。
   //   clientSecret 从 meta.clientSecretSealed 解密，所以 doRefresh 分支必须拿 meta。
   "amazonquick",
+  // ★ 2026-12-04：StepCode（阶跃星辰桌面端）。**模型 key 不可刷新**（永不 expires，
+  //   官方 refreshStepOAuth 只认常量占位串）；这里登记的是 meta.oasis 里的
+  //   **账号会话**（Passport RefreshToken，access JWT ~30 分钟）。
+  //   注意：oauth.accessToken 与它的到期时间在续期里原样不动 ——
+  //   doRefresh 分支只返回 metaPatch，见下方 stepcode 分支。
+  "stepcode-cn",
+  "stepcode-intl",
 ]);
 
 /**
@@ -316,6 +324,18 @@ export function usedRefreshTokenOf(providerId, refreshTokenValue, meta = null) {
     });
     return String(cred?.refreshToken || "");
   }
+  // ★ 2026-12-04：StepCode 的 oauth.refreshToken 是**全局常量占位串**
+  //   （"step-static-credential"，见 gateway/stepcode.js）。直接拿它当 in-flight
+  //   去重键会让同一时刻续期的两个不同账号共享同一个 promise —— 与 loomy 的
+  //   `loomy:__relogin__` 是同一个事故形态（B 号拿到 A 号的会话）。
+  //   这里给每个账号一个唯一身份（accountId 优先，兜底模型 key 尾号）；
+  //   它不是真 rt，不参与任何上游请求。
+  if (providerId === "stepcode-cn" || providerId === "stepcode-intl") {
+    const accountId = String(meta?.accountId || "").trim();
+    if (accountId) return `acc:${accountId}`;
+    const keyTail = String(meta?.accessToken || "").slice(-24);
+    return keyTail ? `key:${keyTail}` : "";
+  }
   return String(refreshTokenValue || "");
 }
 
@@ -418,6 +438,14 @@ const REFRESH_VIA_RELAY_HOSTS = new Set([
   "auth.kimi.com",      // Kimi 设备码
   "auth.openai.com",    // Codex SIWC
   "oauth2.googleapis.com", // Antigravity：服务器直连 oauth2.googleapis.com 被墙（登录修复批 L2）
+  // ★ 2026-12-04（批 A 审查 P2-4）：StepCode 的会话刷新端点。登录（选了中继时）
+  // 已走中继（init/poll 用 directFetch，命中登录作用域），若刷新恒直连，国内
+  // 直连不通的机器上会出现「登录能成、刷新必败」。同一账号的登录 / 对话 / 刷新
+  // 应走同一出口；只有用户**显式**给账号绑了中继才会启用（doRefresh 的
+  // effFetchFn 只在 fetchFn === directFetchStrict && meta.relayId 时切中继），
+  // 未绑定仍是严格直连。凭据是 30 分钟的会话 JWT，不是模型 key。
+  "platform.stepfun.com",
+  "platform.stepfun.ai",
 ]);
 
 /**
@@ -595,6 +623,70 @@ async function doRefresh(providerId, refreshTokenValue, fetchFn, meta = null) {
   if (providerId === "qwenwork") {
     const { refreshQwenwork } = await import("../gateway/qwenwork.js");
     return refreshQwenwork(refreshTokenValue, D);
+  }
+  if (providerId === "stepcode-cn" || providerId === "stepcode-intl") {
+    // ★ 2026-12-04：StepCode 桌面端 —— **刷的是账号会话，不是模型凭据**。
+    //
+    // 模型 api_key 永不过期且不可刷新（官方 refreshStepOAuth 只认占位串并原样
+    // 返回 credentials）；额度/活动 RPC 用的是 meta.oasis 里那对 access/refresh
+    // JWT，走 Passport RefreshToken 独立刷新（gateway/stepcode.js）。
+    //
+    // 因此：
+    //   · 结果**只带 metaPatch**，不带 accessToken/refreshToken ——
+    //     accounts/store.js::applyRefreshResult 见到无 token 的结果不会改写 oauth，
+    //     模型 key 与它的到期时刻原样不动（不许手写 sealOAuth）。
+    //   · oasis 缺失 / 已标 dead → 无从刷新，返回 null 走降级。
+    //   · unredeemable（上游回 mode≠2）**只把会话标死**，绝不抛
+    //     credential_invalid：会话死了 ≠ 账号死了，判死会把能对话的 key 废掉。
+    //   · transient（任何非 2xx / 形状不对 / 缺 mode）→ null，下次再试。
+    //
+    // 通道：D（与 qwenwork 同款；该函数的 D 默认是 directFetchStrict，
+    // 只有 REFRESH_VIA_RELAY_HOSTS 里国内直连不通的域才经中继）。
+    const oasis = meta?.oasis && typeof meta.oasis === "object" ? meta.oasis : null;
+    if (!oasis || oasis.dead === true) return null;
+    if (!oasis.accessToken || !oasis.refreshToken || !oasis.deviceId || !oasis.appId) return null;
+    const { refreshStepcodeSession } = await import("../gateway/stepcode.js");
+    try {
+      const next = await refreshStepcodeSession({
+        providerId,
+        session: {
+          accessToken: String(oasis.accessToken),
+          refreshToken: String(oasis.refreshToken),
+          deviceId: String(oasis.deviceId),
+          appId: String(oasis.appId),
+        },
+        fetchFn: D,
+      });
+      return {
+        metaPatch: {
+          oasis: {
+            accessToken: next.accessToken,
+            refreshToken: next.refreshToken,
+            deviceId: next.deviceId,
+            appId: next.appId,
+            accessExpiresAt: next.accessExpiresAt,
+            refreshExpiresAt: next.refreshExpiresAt,
+            dead: false,
+          },
+        },
+      };
+    } catch (err) {
+      if (err?.failure === "unredeemable") {
+        // 只标会话失效：保留 key，账号保持 valid/enabled。
+        return {
+          metaPatch: {
+            oasis: { ...oasis, dead: true },
+          },
+        };
+      }
+      // ★ 2026-12-04（批 A 审查 P2-5）：官方 login-refresh.ts 的语义是「除 mode≠2
+      // 外**一切**失败都是 transient」。这里原先对 failure 既非 unredeemable 也非
+      // transient 的异常直接 throw（维护任务会记 lastRefreshError，而官方是静默
+      // 降级）。现在统一按 transient 处理：记一条 warn 便于排障，返回 null 让调用方
+      // 保留旧会话（下次再试）。账号与 meta 都不动，绝不判死。
+      logWarn("oauth", `StepCode 账号会话刷新失败（按 transient 处理）：${providerId} ${err?.message || err}`);
+      return null;
+    }
   }
   if (providerId === "accio" || providerId === "accio-cn") {
     // Accio 的 accessToken/refreshToken 是不透明串，正常导入即可续期；

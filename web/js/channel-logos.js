@@ -93,6 +93,11 @@ const IMAGE = {
   museweb: "museweb.png",
   devin: "devin.png",
   ollama: "ollama-local.png",
+  // ★ 2026-12-04：StepCode（阶跃星辰桌面端）官方图标（128×128 PNG，3321 字节，
+  //   取自 .rea-stepcode/stepcode-128.png）。白底圆环图形，深色主题下自带白底衬
+    //   （.channel-logo.has-image 的 background 就是 rgba(255,255,255,.9)），
+  //   不需要走 mask。
+  stepcode: "stepcode.png",
 };
 
 /**
@@ -158,6 +163,9 @@ const BRAND = {
   museweb: "#c9d4f0",
   devin: "#8b5cf6",
   ollama: "#111827",
+  // ★ 2026-12-04：StepCode（阶跃星辰桌面端）。官方图标是白底圆环 + 深色图形，
+  //   深色主题下用浅灰当品牌色（图片加载失败退回几何图形时也保持可见）。
+  stepcode: "#e8e8e8",
 };
 
 /** 各渠道的几何兜底图形（24×24）。 */

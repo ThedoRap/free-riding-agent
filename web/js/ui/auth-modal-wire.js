@@ -747,7 +747,10 @@ function bindBodyHandlers(body, family, provider, onLogin) {
     //   login-start —— 后者在通用调度里会被当成「重开登录页」）。
     //   json-import：粘贴 quick2api accounts.json 导入（与通用 import-submit 不同，
     //   后者的字段是 accessToken/refreshToken 表单，本渠道要整段 JSON）。
-    if (!["login-start", "sms-send", "login-complete", "sms-submit", "wechat-start", "qr-start", "cancel", "login-cancel", "copy-device-code", "import-submit", "login-mode", "open-auth", "start-manual", "keyless-relay-save", "discovery-submit", "json-import", "dumate-cancel", "remote-login-start", "remote-login-cancel"].includes(act)) return;
+    // ★ 2026-12-04：copy-auth-url（StepCode 的「复制授权链接」）。加在白名单里才进
+    //   得来；处理器放在 copy-device-code 旁边（同为纯剪贴板动作，不派发到任何
+    //   渠道流程）。
+    if (!["login-start", "sms-send", "login-complete", "sms-submit", "wechat-start", "qr-start", "cancel", "login-cancel", "copy-device-code", "copy-auth-url", "import-submit", "login-mode", "open-auth", "start-manual", "keyless-relay-save", "discovery-submit", "json-import", "dumate-cancel", "remote-login-start", "remote-login-cancel"].includes(act)) return;
 
     e.preventDefault();
     await dispatch(act, btn, onLogin);
@@ -851,6 +854,32 @@ async function dispatch(act, btn, onLogin) {
       } else {
         toast.error("复制失败，请手动选中设备码");
       }
+    }
+    return;
+  }
+
+  /**
+   * ★ 2026-12-04：复制**授权链接**（StepCode 卡上的「复制授权链接」）。
+   *
+   * 与 copy-device-code 同款纯剪贴板动作，但复制对象是当前 flow 的 authUrl ——
+   * 任务书 4.16 明确要求「能点开授权链接、能复制链接、有等待状态」。
+   * 状态源是 login-actions 的 logins Map（与卡片渲染同一份），所以用户先点
+   * 「打开授权页」拿到 authUrl 后，这个按钮就有内容可复制；还没拿到链接时
+   * 给一句明确提示，而不是静默无反应。
+   * 失败回退：弹层里没有可选中文本（链接在 <a href> 上），改为提示手动复制。
+   */
+  if (act === "copy-auth-url") {
+    const state = loginStateOf(provider) || {};
+    const url = String(state.authUrl || "").trim();
+    if (!url) {
+      toast.info("授权链接还没生成，请先点「打开授权页」");
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(url);
+      toast.success("授权链接已复制");
+    } catch {
+      toast.error("复制失败：请右键「打开授权页」复制链接");
     }
     return;
   }

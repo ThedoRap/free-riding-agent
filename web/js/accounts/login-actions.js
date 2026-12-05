@@ -54,6 +54,10 @@ export const START_ENDPOINTS = Object.freeze({
   devin: { path: "/api/accounts/cpa/start", body: (p) => ({ provider: p }) },
   // 组 6：minimax（旧实现的 else 兜底就是它）
   minimax: { path: "/api/accounts/minimax/start", body: () => ({}) },
+  // ★ 2026-12-04：StepCode（阶跃星辰桌面端）—— 两变体共用 /stepcode/start，
+  //   provider 决定站点（照 trae 组）。
+  "stepcode-cn": { path: "/api/accounts/stepcode/start", body: (p) => ({ provider: p }) },
+  "stepcode-intl": { path: "/api/accounts/stepcode/start", body: (p) => ({ provider: p }) },
   // 组 7：LobsterAI（有道）—— portal 登录 + 粘贴回调链接。
   //   ★ 2026-11-22 补（第二轮审查 P0）：第一版只写了卡片 HTML 与后端端点，
   //     但前端从未调用 → 用户点按钮拿到「该渠道的登录流程暂未接入弹层」，
@@ -98,6 +102,9 @@ export function pollPathOf(provider, flowId, web = false) {
   if (provider === "grok" || provider === "kimicode" || provider === "muse") return `/api/accounts/cpa/${enc}`;
   if (provider === "kimiwork") return `/api/accounts/kimiwork/qr/${enc}`;
   if (provider === "doubao-work") return `/api/accounts/doubao-work/qr/${enc}`;
+  // ★ 2026-12-04：StepCode 两变体共用一个 poll 路径。漏这一行会兜底到
+  //   minimax 路径（本函数最后一行），轮询恒 404。
+  if (provider === "stepcode-cn" || provider === "stepcode-intl") return `/api/accounts/stepcode/poll/${enc}`;
   if (provider === "minimax" && web) return `/api/accounts/minimax/web/${enc}`;
   return `/api/accounts/minimax/${enc}`;
 }
@@ -111,7 +118,8 @@ export function needsPoll(provider, data) {
     provider.startsWith("zcode-") ||
     provider === "catpaw" || provider === "minimax" || provider === "xiaohuanxiong" ||
     provider === "dumate" || provider === "teleagent" ||
-    provider === "grok" || provider === "kimicode" || provider === "muse"
+    provider === "grok" || provider === "kimicode" || provider === "muse" ||
+    provider === "stepcode-cn" || provider === "stepcode-intl"
   );
 }
 

@@ -17,13 +17,14 @@
  *
  * ── label 的语义分类（已定案，改 label 前先看这里）
  *
- * 【区域类】统一为「国内版 / 国际版」，共 6 个渠道：
+ * 【区域类】统一为「国内版 / 国际版」，共 7 个渠道：
  *   codebuddy   国内版 / 国际版     （原 CN / International，2026-11 统一）
  *   autoclaw    国内版 / 国际版     （原 CN / Global，2026-11 统一）
  *   trae        国内版 / 国际版
  *   qoder       国内版 / 国际版
  *   monkeycode  国内版 / 国际版
  *   accio       国内版 / 国际版     （顺序也调成国内在前，与其他渠道一致）
+ *   stepcode    国内版 / 国际版     ★ 2026-12-04 新增（阶跃星辰桌面端）
  *
  * 【档位类】保持原样 —— Free / Pass 是产品档位，不是区域：
  *   cline       Free / Pass
@@ -36,10 +37,14 @@
  * 下一个人看到「Free/Pass 没统一」时，不应以为是漏改。
  */
 
-/** 48 个 provider 的扁平清单，每项带所属渠道 */
+/** 51 个 provider 的扁平清单，每项带所属渠道 */
 export const PROVIDERS = [
   { family: "codebuddy", familyLabel: "CodeBuddy", provider: "codebuddy-cn", label: "国内版", oauth: true },
   { family: "codebuddy", familyLabel: "CodeBuddy", provider: "codebuddy-intl", label: "国际版", oauth: true },
+  // ★ 2026-12-04：StepCode（阶跃星辰桌面端）。浏览器授权 + 网关轮询；
+  //   生产机直连两站都通，因此**不进** LOGIN_OFFSHORE_PROVIDERS。
+  { family: "stepcode", familyLabel: "StepCode", provider: "stepcode-cn", label: "国内版" },
+  { family: "stepcode", familyLabel: "StepCode", provider: "stepcode-intl", label: "国际版" },
   { family: "zcode", familyLabel: "ZCode", provider: "zcode-bigmodel", label: "智谱 BigModel" },
   { family: "zcode", familyLabel: "ZCode", provider: "zcode-zai", label: "Z.AI" },
   { family: "loomy", familyLabel: "Loomy", provider: "loomy", label: "Loomy" },
@@ -158,7 +163,7 @@ export const CUSTOM_FAMILIES = new Set(["custom"]);
  */
 export const KEYLESS_PROVIDERS = new Set(["kilo-free", "opencode-zen-free"]);
 
-/** 48 provider 的 id 清单（顺序即声明顺序，用于遍历/校验） */
+/** 51 provider 的 id 清单（顺序即声明顺序，用于遍历/校验） */
 export const PROVIDER_IDS = PROVIDERS.map((p) => p.provider);
 
 /**

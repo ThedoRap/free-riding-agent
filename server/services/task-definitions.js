@@ -76,6 +76,19 @@ export const TASK_DEFINITIONS = [
   // 桌面端登录奖励是**一次性**的（服务端只在账号首次桌面端登录时发 3000），
   // 所以文案里不再写「核验」——那不是每次都要核验的东西，是领过就没有的。
   { key: "xhxDesktopReward", label: "小浣熊桌面端登录奖励", providers: ["xiaohuanxiong"], family: "xiaohuanxiong", familyLabel: "小浣熊", defaultTime: "01:45" },
+  // ★ 2026-12-05 批 C：StepCode 额度活动（「鸡蛋」= Credit Campaign）领取。
+  //   活动限量、分时段放量（SOLD_OUT_WAIT + next_slot_at），所以除了每日一次，
+  //   调度器还会在有 next_slot_at 时用精确定时器盯守（arrivalDriven）。
+  //   两个变体都登记：活动卡片只对国内 Step Plan 出现，国际版账号如实返回
+  //   inactive / failed，不特殊化（任务书 §3.4）。
+  {
+    key: "stepcodeEggs",
+    label: "StepCode 额度活动（鸡蛋）领取",
+    providers: ["stepcode-cn", "stepcode-intl"],
+    family: "stepcode",
+    familyLabel: "StepCode",
+    defaultTime: "01:50",
+  },
 ];
 
 export const TASK_KEYS = TASK_DEFINITIONS.map((task) => task.key);

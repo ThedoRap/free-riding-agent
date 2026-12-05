@@ -74,6 +74,10 @@ import { lobsterai } from "./providers/lobsterai.js";
 import { capy } from "./providers/capy.js";
 // ★ 2026-11-24：Amazon Quick（AWS AIDP）。账号渠道，WS 二进制帧 + EventStream 双层封装。
 import { amazonquick } from "./providers/amazonquick.js";
+// ★ 2026-12-04：StepCode（阶跃星辰桌面端）。两个变体国内在前；登录是官方 CLI 的
+//   浏览器授权 + 轮询（gateway/stepcode.js），模型 key 永不过期且不可刷新。
+import { stepcodeCn } from "./providers/stepcode-cn.js";
+import { stepcodeIntl } from "./providers/stepcode-intl.js";
 
 export const PROVIDERS = {
   "codebuddy-cn": codebuddyCn,
@@ -128,6 +132,9 @@ export const PROVIDERS = {
   lobsterai,
   capy,
   amazonquick,
+  // ★ 2026-12-04：StepCode（阶跃星辰桌面端）。声明顺序国内在前。
+  "stepcode-cn": stepcodeCn,
+  "stepcode-intl": stepcodeIntl,
 };
 
 export function getProvider(id) {

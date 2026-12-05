@@ -106,6 +106,9 @@ export const PROVIDER_META = {
   amazonquick: { label: "Amazon Quick", short: "QUICK", tone: "aq" },
   opendesign: { label: "OpenDesign", short: "OD", tone: "od" },
   "mimo-plan": { label: "MiMo Plan", short: "MIMO", tone: "mi" },
+  // ★ 2026-12-04：StepCode（阶跃星辰桌面端）。两个变体各一条 + 家族一条。
+  "stepcode-cn": { label: "StepCode 国内版", short: "SC-CN", tone: "sc" },
+  "stepcode-intl": { label: "StepCode 国际版", short: "SC-INTL", tone: "sc" },
   // 单渠道 family 同名 provider：补齐后 providerTag() 才不会退化成裸 id
   kuku: { label: "KukuAI", short: "KUKU", tone: "kk" },
   monkeycode: { label: "MonkeyCode 国内版", short: "MC-CN", tone: "mkc" },
@@ -188,4 +191,6 @@ export const FAMILY_META = {
   // 与 kimicode（Kimi Code 订阅）区分：KimiWork 是 Kimi 桌面端账号体系
   kimiwork: { label: "KimiWork", short: "KimiWork", tone: "km" },
   ollama: { label: "Ollama", short: "Ollama", tone: "ol" },
+  // ★ 2026-12-04：StepCode（阶跃星辰桌面端）。tone 新开 sc，不与其它家族混色。
+  stepcode: { label: "StepCode", short: "StepCode", tone: "sc" },
 };

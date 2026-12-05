@@ -49,6 +49,17 @@ export const SHUTDOWN_FLUSHERS = [
       await flushCreditDaily();
     },
   },
+  {
+    // ★ 2026-12-05（审查 P0-2）：StepCode 活动场次盯守的定时器必须随进程关停清掉。
+    //   句柄都 unref()，不清也不会吊住进程，但已挂的场次定时器会丢失、
+    //   在途抢领被硬切（inFlight 不释放）。放在最后：它是纯内存清理，
+    //   不涉及落盘，先让写入器刷完再清。
+    name: "stepcode-eggs-scheduler",
+    flush: async () => {
+      const { stopStepcodeEggsScheduler } = await import("../server/services/tasks-service.js");
+      stopStepcodeEggsScheduler();
+    },
+  },
 ];
 
 export async function runServe(args, { stdout, stderr }) {

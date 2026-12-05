@@ -29,6 +29,11 @@ import { appendTaskLog } from "../../gateway/task-log.js";
 import { readConfig } from "../../config/settings-store.js";
 import { readSchedulerState, markTaskRun } from "../../store/task-scheduler-store.js";
 import { readWorkbuddyTravelState, updateWorkbuddyTravelAccount } from "../../store/workbuddy-travel-scheduler-store.js";
+import {
+  readStepcodeEggsState,
+  updateStepcodeEggsAccount,
+  updateStepcodeEggsAccountLocked,
+} from "../../store/stepcode-eggs-scheduler-store.js";
 import { loginFetchByRelayId, runWithLoginFetch } from "../../net/login-scope.js";
 import {
   TASK_DEFINITIONS,
@@ -61,23 +66,48 @@ export function normalizeTaskResult(value) {
   return { value, points, message };
 }
 
+/**
+ * 续期结果 → 落盘补丁 + 本次该用的 token（P2-3 的单一实现点）。
+ *
+ * ── 为什么抽这个函数（2026-12-04 审查 P2-3）
+ *   `ensureToken` 与 `renewAccountToken` 各写一遍同样的「applyRefreshResult 特效」，
+ *   而两处都曾对「只带 metaPatch 的续期结果」提前 return（丢弃 metaPatch / 返回
+ *   undefined token）。StepCode 的账号会话刷新正是这种形状。
+ *   抽成一个函数后，两条消费路径共用同一判据：**metaPatch 永远落盘；
+ *   没有新 accessToken 就沿用原 token**。
+ *
+ * 对其它渠道（续期结果都带 accessToken）返回值与旧行为逐字一致。
+ */
+async function applyRenewedCredential(target, refreshed, previousToken) {
+  // 锁内合并：防止并发刷新把刚轮换出的一次性 refresh_token 覆盖回旧值
+  await updateAccountLocked(target.id, (live) => {
+    applyRefreshResult(live, refreshed);
+    live.status = "valid";
+    if (live.lastRefreshError) delete live.lastRefreshError;
+    target.oauth = live.oauth;
+    if (live.meta) target.meta = live.meta;
+  });
+  const token = refreshed.accessToken || previousToken || null;
+  return { token, sessionOnly: Boolean(refreshed.metaPatch) && !refreshed.accessToken };
+}
+
 async function ensureToken(account, accounts) {
   const oauth = openOAuth(keyringKey(), account.oauth);
   if (isTokenExpired(account.oauth) && oauth.refreshToken) {
     const refreshed = await refreshToken(account.provider, oauth.refreshToken, undefined, refreshMeta(account, oauth.accessToken));
     if (refreshed) {
-      // 锁内合并：防止并发刷新把刚轮换出的一次性 refresh_token 覆盖回旧值
-      await updateAccountLocked(account.id, (live) => {
-        applyRefreshResult(live, refreshed);
-        live.status = "valid";
-        if (live.lastRefreshError) delete live.lastRefreshError;
-        account.oauth = live.oauth;
-        if (live.meta) account.meta = live.meta;
-      });
-      return refreshed.accessToken;
+      const { token } = await applyRenewedCredential(account, refreshed, oauth.accessToken);
+      return token;
     }
   }
   return oauth.accessToken;
+}
+
+/** 行为测试入口：直接跑「续期结果落盘 + 返回 token」的单一实现点（NODE_ENV=test 才暴露）。 */
+export async function __applyRenewedCredentialForTest(account, refreshed) {
+  if (process.env.NODE_ENV !== "test") throw new Error("__applyRenewedCredentialForTest 仅在 NODE_ENV=test 下可用");
+  const oauth = openOAuth(keyringKey(), account.oauth);
+  return applyRenewedCredential(account, refreshed, oauth.accessToken);
 }
 
 function workbuddyUid(token, meta = {}) {
@@ -98,7 +128,7 @@ export async function runTasksForAccount(account, options = {}) {
   return runWithLoginFetch(fetchFn, () => runTasksForAccountScoped(account, options), account.relayId || null);
 }
 
-async function runTasksForAccountScoped(account, { tasks = null, trigger = "manual" } = {}) {
+async function runTasksForAccountScoped(account, { tasks = null, trigger = "manual", limits = null, mode = "claim" } = {}) {
   const meta = providerMeta(account.provider);
   const family = meta?.family;
   const wanted = tasks ? new Set(tasks) : null;
@@ -177,18 +207,14 @@ async function runTasksForAccountScoped(account, { tasks = null, trigger = "manu
         undefined,
         meta,
       );
-      if (!next?.accessToken) return null;
-      // 锁内重读合并写回账号库：并发轮换下不覆盖刚换出的新 refresh_token
-      await updateAccountLocked(target.id, (live) => {
-        applyRefreshResult(live, next);
-        live.status = "valid";
-        if (live.lastRefreshError) delete live.lastRefreshError;
-        target.oauth = live.oauth;
-        if (live.meta) target.meta = live.meta;
-      });
-      renewedCredential = { accessToken: next.accessToken };
-      logInfo("tasks", `任务前自动续期成功：${target.provider}/${target.label || target.id.slice(0, 8)}`);
-      return next.accessToken;
+      if (!next) return null;
+      // 锁内重读合并写回账号库：并发轮换下不覆盖刚换出的新 refresh_token。
+      // P2-3：与 ensureToken 共用 applyRenewedCredential —— metaPatch 永远落盘；
+      // 只带 metaPatch 的会话刷新没有新模型 key，返回**原 token**（不是 undefined）。
+      const { token } = await applyRenewedCredential(target, next, oauth.accessToken);
+      renewedCredential = { accessToken: token };
+      logInfo("tasks", `任务前自动续期成功：${target.provider}/${target.label || target.id.slice(0, 8)}${next.accessToken ? "" : "（仅会话）"}`);
+      return token;
     } catch (err) {
       logWarn("tasks", `任务前自动续期失败（${target.provider}）：${err?.message || err}`);
       return null;
@@ -265,6 +291,9 @@ async function runTasksForAccountScoped(account, { tasks = null, trigger = "manu
     //   `family === "lobsterai"` 这个字符串存在，分支不可达照样全绿。
     //   新增任何任务分支时，**必须同时把这个 family 加进本 Set**。
     "lobsterai",
+    // ★ 2026-12-05 批 C：StepCode 额度活动（鸡蛋）。与 lobsterai 同理：
+    //   漏加这一行 = 下方 `family === "stepcode"` 分支永不可达。
+    "stepcode",
   ]);
   if (!taskFamilies.has(family)) {
     result.tasks.skipped = { status: "skipped", message: "该 provider 暂无任务" };
@@ -399,6 +428,96 @@ async function runTasksForAccountScoped(account, { tasks = null, trigger = "manu
         codeartsCheckinTask(token, target.meta || {})
       );
     }
+  } else if (family === "stepcode") {
+    /**
+     * ★ 2026-12-05 批 C：StepCode 额度活动（「鸡蛋」）领取。
+     *
+     * ★ 必须放在 `else if (meta.channel === "cn")` 这条 **CodeBuddy 兜底分支之前**：
+     *   stepcode-cn 的 meta.channel 也是 "cn"，放到之后会用 stepcode 的模型 key
+     *   去跑 CodeBuddy 的 checkinCn —— 静默的错渠道请求（批 C 的 C-M2 变异就是
+     *   靠这一点变红的）。
+     *
+     * 结果状态如实透传：failed 抛错让 runTask 记失败；claimed 的 points 由
+     * normalizeTaskResult 拼成「+N 积分」。
+     */
+    if (!wanted || wanted.has("stepcodeEggs")) {
+      result.tasks.stepcodeEggs = await runTask("stepcodeEggs", async () => {
+        const { claimStepcodeEggs } = await import("../../gateway/stepcode.js");
+        const { directFetch } = await import("../../net/direct-fetch.js");
+        const { mergeAccountMetaFields } = await import("../../accounts/store.js");
+        /**
+         * ★ 第三轮（复审 P2-C）：每日排班与手动「立即执行」的领取尝试也进入
+         *   同一份小时计数（reserve / settle）。口径：
+         *     · 每日排班：受小时上限约束 —— 额度用尽则不跑（wait 文案）；
+         *     · 手动触发：计入小时计数但**不被上限拦截** —— 用户明确点了就给
+         *       一个小保底额度，仍受 claimStepcodeEggs 的 maxAttempts 约束。
+         *   盯守（tick）触发的调用已由调用方预留（limits 存在），这里不重复预留。
+         */
+        let branchLimits = limits && typeof limits === "object" ? limits : null;
+        let reservation = null;
+        if (!branchLimits) {
+          const hourKeyNow = stepcodeEggsHourKey(new Date());
+          // ★ 第四轮（复审 P2-4）：按**本轮实际需要**预留（单轮默认 12 次领取 / 6 次查询），
+          //   不占整小时剩余额度 —— 否则每日跑期间（最长 90s）同账号到点的场次抢领会读到
+          //   「已到上限」被跳过。额度用尽仍返回 wait（口径不变，见下一行的判定）。
+          const reservedAttempts = await reserveStepcodeEggsCounters(
+            target.id, hourKeyNow, "attempts", STEPCODE_EGGS_SINGLE_RUN_ATTEMPTS,
+          );
+          if (reservedAttempts <= 0 && trigger !== "manual") {
+            return {
+              status: "wait",
+              message: `本小时领取尝试已达上限（${STEPCODE_EGGS_ATTEMPTS_PER_HOUR} 次），下个整点恢复`,
+            };
+          }
+          const effectiveAttempts = reservedAttempts > 0 ? reservedAttempts : STEPCODE_EGGS_MANUAL_FLOOR_ATTEMPTS;
+          const reservedQueries = await reserveStepcodeEggsCounters(
+            target.id, hourKeyNow, "queries", STEPCODE_EGGS_SINGLE_RUN_QUERIES,
+          );
+          const effectiveQueries = reservedQueries > 0 ? reservedQueries : STEPCODE_EGGS_MANUAL_FLOOR_ATTEMPTS;
+          reservation = {
+            hourKey: hourKeyNow,
+            attempts: reservedAttempts,
+            queries: reservedQueries,
+          };
+          branchLimits = { maxAttempts: effectiveAttempts, maxQueries: effectiveQueries };
+        }
+        let out;
+        try {
+          out = await claimStepcodeEggs({
+            providerId: target.provider,
+            // 用**最新**账号记录（续期刚落盘的 meta.oasis 才可见）
+            account: (await readAccounts()).find((a) => a.id === target.id) || target,
+            token,
+            // directFetch 在本任务已处于登录作用域内（runTasksForAccount 包了
+            // runWithLoginFetch），会自动按账号 relayId 出网（与 lobsterai 同款）。
+            fetchFn: directFetch,
+            // 生产手动 / 每日任务由 runAllTasks 传 "claim"；盯守例行检查传 "check"（P0-1）
+            mode,
+            limits: branchLimits,
+            persist: (patch) => mergeAccountMetaFields(target.id, patch),
+          });
+        } finally {
+          if (reservation) {
+            // 按真实请求数结算（多退少补）；异常路径按 0 退
+            await settleStepcodeEggsCounters(
+              target.id, reservation.hourKey, "attempts", reservation.attempts,
+              Number(out?.details?.attempts) || 0,
+            ).catch(() => {});
+            await settleStepcodeEggsCounters(
+              target.id, reservation.hourKey, "queries", reservation.queries,
+              Number(out?.details?.queries) || 0,
+            ).catch(() => {});
+          }
+        }
+        if (out.status === "failed") throw new Error(out.message || "活动额度领取失败");
+        return {
+          status: out.status,
+          message: out.message,
+          ...(out.points !== undefined ? { points: out.points } : {}),
+          ...(out.details ? { details: out.details } : {}),
+        };
+      });
+    }
   } else if (meta.channel === "cn") {
     if (!wanted || wanted.has("checkin")) {
       result.tasks.checkin = await runTask("checkin", () => checkinCn(token));
@@ -484,9 +603,7 @@ async function runTasksForAccountScoped(account, { tasks = null, trigger = "manu
     }
   }
 
-  const latest = await readAccounts();
-  const stored = latest.find((a) => a.id === account.id);
-  if (stored) {
+  await updateAccountLocked(account.id, (stored) => {
     // 顺序必须「旧值在前、新值在后」：原实现把 checkedAt 放在展开旧 lastTasks 之前，
     // 旧记录里的 checkedAt 会把刚写的时间覆盖回去，于是账号页永远显示第一次任务的时间
     // （线上实测：任务天天跑成功，UI 一直停在 10-18，用户据此以为签到没生效）。
@@ -495,8 +612,7 @@ async function runTasksForAccountScoped(account, { tasks = null, trigger = "manu
       ...result.tasks,
       checkedAt: new Date().toISOString(),
     };
-    await writeAccounts(latest);
-  }
+  });
   return result;
 }
 
@@ -505,6 +621,8 @@ export async function runAllTasks({
   tasks = null,
   providers = null,
   trigger = "manual",
+  limits = null,
+  mode = "claim",
 } = {}) {
   if (running) {
     const err = new Error("任务正在执行中");
@@ -522,7 +640,7 @@ export async function runAllTasks({
     const results = [];
     for (const account of selected) {
       try {
-        results.push(await runTasksForAccount(account, { tasks, trigger }));
+        results.push(await runTasksForAccount(account, { tasks, trigger, limits, mode }));
       } catch (err) {
         results.push({ accountId: account.id, provider: account.provider, error: err.message || String(err) });
       }
@@ -660,6 +778,563 @@ function localDateString(date = new Date()) {
 
 const TRAVEL_RETRY_MS = 10 * 60_000;
 
+/* ════════════════════════════════════════════════════════════════════════
+ * StepCode 额度活动（鸡蛋）· 场次盯守（arrival-driven）
+ *
+ * 活动是限量、按场次放量（SOLD_OUT_WAIT + next_slot_at），每分钟的调度粒度
+ * 不够 —— 仿 runWorkbuddyTravelAutoTick 用精确 setTimeout 在开抢时刻触发。
+ *
+ * ── 硬上限（每账号；活动接口有限频 CODE_TOO_MANY=5，乱打会被风控）
+ *   · 状态查询 ≤ 6 次/小时（GetCreditCampaigns + ListMyCreditGrants 合计）
+ *   · 领取尝试 ≤ 40 次/小时（含抢领循环：触发前把**剩余额度**作为 limits 下传，
+ *     循环里的每次真实 Claim 都由 claimStepcodeEggs 的 fetch 计数器回报）
+ *   · 同一账号同时只有一个抢领在进行（inFlight Set）
+ *   · 所有定时器登记在模块级 Map；`stopStepcodeEggsScheduler()`（已接进进程关停）
+ *     全部 clearTimeout 并清 inFlight
+ *   · 计数在**发请求前预留**、结束后按真实用量结算（多退少补）
+ * ── 不阻塞 tick：网络工作全部在后台跑，tick 只做状态计算与挂定时器
+ * ════════════════════════════════════════════════════════════════════════ */
+
+/** 每账号每小时的硬上限（任务书 §3.5）。 */
+const STEPCODE_EGGS_QUERIES_PER_HOUR = 6;
+const STEPCODE_EGGS_ATTEMPTS_PER_HOUR = 40;
+
+/** 例行检查的节流：距上次查询 ≥ 10 分钟。 */
+const STEPCODE_EGGS_QUERY_INTERVAL_MS = 10 * 60_000;
+
+/** 提前挂定时器的窗口：nextAt 落在 now+65 秒内才挂精确定时器（一个 tick 的余量）。 */
+const STEPCODE_EGGS_LOOKAHEAD_MS = 65_000;
+
+/** nextAt 过期超过 2 分钟才算「该补一次检查」（否则继续等场次）。 */
+const STEPCODE_EGGS_OVERDUE_MS = 2 * 60_000;
+
+/** 领取失败 / WAIT 后的重查间隔；上游没给 next_slot_at 时也用这个。 */
+const STEPCODE_EGGS_RETRY_MS = 10 * 60_000;
+
+/** 活动已结束或暂无活动时的低频巡检间隔（1 小时）：既不触发风控，也能抓到当天突袭新批次。 */
+const STEPCODE_EGGS_IDLE_RECHECK_MS = 60 * 60_000;
+
+/** 手动「立即执行」在上限用尽时的保底领取尝试数（用户明确点了，仍受 maxAttempts 约束）。 */
+const STEPCODE_EGGS_MANUAL_FLOOR_ATTEMPTS = 4;
+
+/** 单轮（每日排班 / 手动）按需预留的领取与查询额度（与 gateway 的默认上限对齐）。 */
+const STEPCODE_EGGS_SINGLE_RUN_ATTEMPTS = 12;
+/** 单轮查询预留：低于整小时上限（6），否则每日跑在途时 tick 会读到 capped、场次定时器不挂 */
+const STEPCODE_EGGS_SINGLE_RUN_QUERIES = 3;
+
+/** 盯守覆盖的渠道（与 TASK_DEFINITIONS.stepcodeEggs.providers 一致）。 */
+const STEPCODE_EGGS_PROVIDERS = new Set(["stepcode-cn", "stepcode-intl"]);
+
+/**
+ * 模块级定时器登记：accountId → setTimeout 句柄。
+ * 句柄全部 `unref()`（不吊住进程）；`stopStepcodeEggsScheduler()` 全部清掉。
+ */
+const stepcodeEggsTimers = new Map();
+
+/** 同一账号同时只有一个抢领 / 检查在进行。 */
+const stepcodeEggsInFlight = new Set();
+
+/** 测试用的注入点：{ setTimeout, clearTimeout }（生产用全局定时器）。 */
+let stepcodeEggsTimersImpl = null;
+
+/** 仅供测试：注入定时器实现（不传则还原为全局）。 */
+export function __setStepcodeEggsTimersForTest(impl) {
+  if (process.env.NODE_ENV !== "test") throw new Error("__setStepcodeEggsTimersForTest 仅在 NODE_ENV=test 下可用");
+  stepcodeEggsTimersImpl = impl || null;
+}
+
+/** 当前登记的定时器数量（测试断言「停止时全部被清」）。 */
+export function stepcodeEggsPendingTimers() {
+  return stepcodeEggsTimers.size;
+}
+
+/** 当前在途账号数量（测试断言关停时 inFlight 也被清）。 */
+export function stepcodeEggsPendingInFlight() {
+  return stepcodeEggsInFlight.size;
+}
+
+/**
+ * 停掉全部盯守定时器（**已注册进进程关停路径**，见 cli/serve.js 的
+ * SHUTDOWN_FLUSHERS；测试收尾也直接调用）。
+ *
+ * 同时清 inFlight：否则同进程内被硬切掉的账号会被永久判「在途」。
+ */
+export function stopStepcodeEggsScheduler() {
+  for (const timer of stepcodeEggsTimers.values()) {
+    try {
+      (stepcodeEggsTimersImpl?.clearTimeout || clearTimeout)(timer);
+    } catch {
+      // 已触发 / 已清理的句柄再清一次不报错
+    }
+  }
+  stepcodeEggsTimers.clear();
+  stepcodeEggsInFlight.clear();
+}
+
+/** 取定时器实现（测试注入优先）。 */
+function eggTimers() {
+  return {
+    setTimeout: stepcodeEggsTimersImpl?.setTimeout || setTimeout,
+    clearTimeout: stepcodeEggsTimersImpl?.clearTimeout || clearTimeout,
+  };
+}
+
+/** 当前小时窗口键（按 SCHEDULE_TIMEZONE 与既有调度一致）：<dateKey>T<HH>。 */
+function stepcodeEggsHourKey(now) {
+  const clock = scheduleClock(now);
+  const hour = Math.floor(clock.minutes / 60);
+  return `${clock.dateKey}T${String(hour).padStart(2, "0")}`;
+}
+
+/** 当前小时计数（跨小时自动归零）。 */
+function stepcodeEggsHourCounters(state, hourKey) {
+  const row = state || {};
+  return {
+    queries: row.countersHourKey === hourKey ? Number(row.queriesThisHour) || 0 : 0,
+    attempts: row.countersHourKey === hourKey ? Number(row.attemptsThisHour) || 0 : 0,
+  };
+}
+
+/**
+ * 预留式扣减：发请求**之前**先占额度，结束后按真实用量结算（多退少补）。
+ *
+ * 为什么必须预留：`bumpStepcodeEggsCounters` 是锁内加法，但「先读剩余再决定
+ * 打几次」的窗口在锁外 —— 两个并发路径（定时器抢领 + tick 检查）会同时看到
+ * 同一份剩余额度，各自打满上限。这里先原子地占用（`reserve`），再由
+ * `settleStepcodeEggsCounters` 用真实请求数替换预留值。
+ *
+ * @returns {Promise<number>} 实际预留到的数量（受剩余额度封顶）
+ */
+export async function reserveStepcodeEggsCounters(accountId, hourKey, kind, want) {
+  const { quota, used } = await updateStepcodeEggsCountersLocked(accountId, hourKey, (row, hourCounters) => {
+    const cap = kind === "attempts" ? STEPCODE_EGGS_ATTEMPTS_PER_HOUR : STEPCODE_EGGS_QUERIES_PER_HOUR;
+    const remaining = Math.max(0, cap - hourCounters[kind]);
+    const granted = Math.min(Math.max(0, Number(want) || 0), remaining);
+    return {
+      next: { [kind]: granted },
+      quota: granted,
+      used: hourCounters[kind],
+    };
+  });
+  void used;
+  return quota;
+}
+
+/**
+ * 结算：把「预留值」替换成「真实用量」（多退少补）。
+ * 真实用量 < 预留 → 退回差额；真实用量 > 预留（理论上不会，保留防御）→ 补扣。
+ */
+export async function settleStepcodeEggsCounters(accountId, hourKey, kind, reserved, actual) {
+  const real = Math.max(0, Number(actual) || 0);
+  const delta = real - Math.max(0, Number(reserved) || 0);
+  if (delta === 0) return;
+  await updateStepcodeEggsCountersLocked(accountId, hourKey, (row, hourCounters) => {
+    const current = hourCounters[kind];
+    // ★ 第三轮（复审 P2-C）：**不**把结算 clamp 到上限 —— 上限只由「预留」保证；
+    //   手动保底额度允许超过上限继续累加真实用量（用户明确点了，仍受 maxAttempts 约束）。
+    const next = Math.max(0, current + delta);
+    return { next: { [kind]: next - current } };
+  });
+}
+
+/** 锁内读—改—写计数（回调返回 { next: 增量, ...任意透传字段 }）。 */
+async function updateStepcodeEggsCountersLocked(accountId, hourKey, mutate) {
+  return updateStepcodeEggsAccountLocked(accountId, (row) => {
+    const hourCounters = {
+      queries: row.countersHourKey === hourKey ? Number(row.queriesThisHour) || 0 : 0,
+      attempts: row.countersHourKey === hourKey ? Number(row.attemptsThisHour) || 0 : 0,
+    };
+    const outcome = mutate(row, hourCounters);
+    const next = outcome?.next || {};
+    return {
+      patch: {
+        countersHourKey: hourKey,
+        queriesThisHour: Math.max(0, hourCounters.queries + (Number(next.queries) || 0)),
+        attemptsThisHour: Math.max(0, hourCounters.attempts + (Number(next.attempts) || 0)),
+      },
+      result: outcome,
+    };
+  }).then((r) => r?.result || {});
+}
+
+/** 从真实任务结果里取 counts（claimStepcodeEggs 回填 details.attempts / details.queries）。 */
+function stepcodeEggsRequestCounts(task) {
+  const details = task?.details || {};
+  const attempts = Number(details.attempts);
+  const queries = Number(details.queries);
+  return {
+    attempts: Number.isFinite(attempts) && attempts >= 0 ? attempts : null,
+    queries: Number.isFinite(queries) && queries >= 0 ? queries : null,
+  };
+}
+
+/**
+ * 一次完整触发（查询或抢领）；结果写状态 + account.lastTasks + appendTaskLog。
+ *
+ * 真实计数（P0-1）：`claimStepcodeEggs` 用 fetch 计数器回报**实际发出的**
+ * GetCreditCampaigns / ClaimCreditCampaign / ListMyCreditGrants 次数，
+ * 这里按它结算小时额度（预留值来自 reserveStepcodeEggsCounters）。
+ *
+ * @param {object} p
+ * @param {object} p.account
+ * @param {"check"|"claim"} p.mode
+ * @param {number} p.nowMs 实际触发时刻
+ * @param {Function} p.run  生产 = runAllTasks（测试可注入）
+ * @param {object} [p.reserved] { attempts, queries } 预留额度
+ */
+async function stepcodeEggsRunOnce({ account, mode, nowMs, run, reserved = { attempts: 0, queries: 0 } }) {
+  const hourKey = stepcodeEggsHourKey(new Date(nowMs));
+  // ★ 第三轮（复审 P2-B）：inFlight 命中时**先退还预留**再返回 deferred。
+  //   原实现直接 return，预留额度会虚占当小时（reserve 改成按需后必然显现）。
+  const refund = async () => {
+    await settleStepcodeEggsCounters(account.id, hourKey, "attempts", reserved.attempts, 0).catch(() => {});
+    await settleStepcodeEggsCounters(account.id, hourKey, "queries", reserved.queries, 0).catch(() => {});
+  };
+  if (stepcodeEggsInFlight.has(account.id)) {
+    await refund();
+    return { status: "deferred", message: "该账号已有进行中的活动任务", nextAt: null, stoppedDate: null, reserved };
+  }
+  stepcodeEggsInFlight.add(account.id);
+  const today = scheduleClock(new Date(nowMs)).dateKey;
+  let settled = false;
+  try {
+    const results = await run({
+      accountId: account.id,
+      tasks: ["stepcodeEggs"],
+      trigger: "scheduled",
+      // P0-1：mode 真正打通（盯守的例行检查 = check，定时器抢领 = claim）
+      mode,
+      limits: {
+        // 预留额度即本次允许的真实请求次数（含循环）
+        maxAttempts: Math.max(1, reserved.attempts || 1),
+        maxQueries: Math.max(1, reserved.queries || 1),
+      },
+    });
+    const task = results?.[0]?.tasks?.stepcodeEggs;
+    const status = String(task?.status || "failed");
+    const message = String(task?.message || results?.[0]?.error || "活动任务未返回结果");
+    const details = task?.details || {};
+
+    // 按真实请求数结算（多退少补）。claimStepcodeEggs 没回填（老形状）时按 0 退。
+    const counts = stepcodeEggsRequestCounts(task);
+    await settleStepcodeEggsCounters(account.id, hourKey, "attempts", reserved.attempts, counts.attempts ?? 0);
+    await settleStepcodeEggsCounters(account.id, hourKey, "queries", reserved.queries, counts.queries ?? 0);
+    settled = true;
+
+    // 时钟偏差：offset = serverTimeMs - 本地收到时刻；定时目标 = 上游 next_slot_at - offset。
+    const serverTimeMs = Number(details.serverTime);
+    const offsetMs = Number.isFinite(serverTimeMs) && serverTimeMs > 0 ? serverTimeMs - nowMs : 0;
+    const serverNextSlotMs = Number(details.nextSlotAt);
+    const nextAt = Number.isFinite(serverNextSlotMs) && serverNextSlotMs > 0
+      ? serverNextSlotMs - offsetMs
+      : null;
+
+    let nextTarget = null;
+    let stoppedDate = null;
+    if (status === "claimed" || status === "already") {
+      if (nextAt && nextAt > nowMs) {
+        nextTarget = nextAt;
+      } else {
+        stoppedDate = today;
+        nextTarget = null;
+      }
+    } else if (status === "wait") {
+      // 限频（wait）按上游给的不过期时刻；没有就 10 分钟后再查
+      nextTarget = nextAt && nextAt > nowMs ? nextAt : nowMs + STEPCODE_EGGS_RETRY_MS;
+    } else if (status === "inactive" && /活动已结束|没有额度活动|暂无额度活动/.test(message)) {
+      nextTarget = nowMs + STEPCODE_EGGS_IDLE_RECHECK_MS;
+      stoppedDate = null;
+    } else if (status === "inactive") {
+      stoppedDate = today;
+      nextTarget = null;
+    } else {
+      nextTarget = nowMs + STEPCODE_EGGS_RETRY_MS;
+    }
+
+    await updateStepcodeEggsAccount(account.id, {
+      nextAt: nextTarget,
+      ...(mode === "check" ? { lastQueryAt: nowMs } : {}),
+      stoppedDate,
+      lastMessage: message,
+      lastStatus: status,
+    });
+
+    if (run !== runAllTasks || !task) {
+      // 账号卡：沿用既有 lastTasks 的「旧值在前、新值在后」写法（锁内更新，避免覆盖并发续期）
+      await updateAccountLocked(account.id, (stored) => {
+        stored.lastTasks = {
+          ...(stored.lastTasks || {}),
+          stepcodeEggs: {
+            status,
+            message,
+            ...(task?.points !== undefined ? { points: task.points } : {}),
+            ...(task?.details ? { details: task.details } : {}),
+          },
+          checkedAt: new Date(nowMs).toISOString(),
+        };
+      });
+
+      await appendTaskLog({
+        trigger: "scheduled",
+        accountId: account.id,
+        provider: account.provider,
+        family: "stepcode",
+        label: account.label || "",
+        task: "stepcodeEggs",
+        status,
+        message,
+        points: task?.points ?? null,
+      });
+    }
+    return { status, message, nextAt: nextTarget, stoppedDate, offsetMs, counts };
+  } catch (err) {
+    const message = err?.message || String(err);
+    if (!settled) {
+      // 异常路径：预留额度已经打出去了，按 0 退（真实请求数不可知时宁可多退）
+      await settleStepcodeEggsCounters(account.id, hourKey, "attempts", reserved.attempts, 0).catch(() => {});
+      await settleStepcodeEggsCounters(account.id, hourKey, "queries", reserved.queries, 0).catch(() => {});
+    }
+    if (err?.code === "task_busy") {
+      return { status: "deferred", message, nextAt: nowMs + STEPCODE_EGGS_RETRY_MS };
+    }
+    // P2-1：落盘失败不许把异常再抛出去（tick 里另有 try/catch，这里是第一道）
+    try {
+      await updateStepcodeEggsAccount(account.id, {
+        nextAt: nowMs + STEPCODE_EGGS_RETRY_MS,
+        lastMessage: message,
+        lastStatus: "failed",
+      });
+    } catch {
+      // 存储坏掉 / 写盘失败：保留上一次状态，任务日志仍要记
+    }
+    try {
+      await appendTaskLog({
+        trigger: "scheduled",
+        accountId: account.id,
+        provider: account.provider,
+        family: "stepcode",
+        label: account.label || "",
+        task: "stepcodeEggs",
+        status: "failed",
+        message,
+        error: message,
+      });
+    } catch {
+      // 日志失败同样不许掀 tick
+    }
+    return { status: "failed", message, nextAt: nowMs + STEPCODE_EGGS_RETRY_MS };
+  } finally {
+    stepcodeEggsInFlight.delete(account.id);
+  }
+}
+
+/** 仅供测试：直接跑一次 runOnce（注入 run / 时间），用于验证 deferred 退预留等边界。 */
+export async function __stepcodeEggsRunOnceForTest(params) {
+  if (process.env.NODE_ENV !== "test") throw new Error("__stepcodeEggsRunOnceForTest 仅在 NODE_ENV=test 下可用");
+  return stepcodeEggsRunOnce(params);
+}
+
+/** 后台任务登记（错误兜底用；不阻塞 tick）。 */
+function launchStepcodeEggsBackground(promise, label) {
+  const guarded = promise.catch((err) => {
+    logWarn("tasks", `StepCode 盯守后台任务失败（${label}）：${err?.message || err}`);
+  });
+  // ★ 第三轮（复审 P1-A）：把每个后台 promise 登记到模块级 Set，供
+  //   __stepcodeEggsDrainForTest() 等待「本次启动的全部后台任务结束并完成
+  //   结算落盘」。测试不再靠轮询状态文件（那是负载下 rename EPERM 的脆弱面）。
+  const handle = guarded.finally(() => {
+    stepcodeEggsPendingTasks.delete(handle);
+  });
+  stepcodeEggsPendingTasks.add(handle);
+  return handle;
+}
+
+/** 未完成的后台任务（drain 用）。 */
+const stepcodeEggsPendingTasks = new Set();
+
+/**
+ * 仅供测试：等全部 stepcode 后台任务结束（含结算落盘）。
+ *
+ * 为什么需要：runStepcodeEggsAutoTick 的网络工作在后台跑，测试若轮询
+ * 状态文件，就会同时依赖「写入成功」与「固定的 30 秒上限」—— 负载下
+ * Windows rename 偶发 EPERM 会让状态写被 catch 吞掉，测试必然超时（复审 P1-A）。
+ * 改为登记 promise 后，await drain() 直接给出「后台任务全部结束」的确定性信号。
+ */
+export async function __stepcodeEggsDrainForTest() {
+  if (process.env.NODE_ENV !== "test") throw new Error("__stepcodeEggsDrainForTest 仅在 NODE_ENV=test 下可用");
+  // 后台任务可能在 await 期间继续派生：循环到空集为止。
+  for (;;) {
+    if (stepcodeEggsPendingTasks.size === 0) {
+      // 再让出一个宏任务，接住「刚被 launch 但尚未进 Set」的极端时序
+      await new Promise((resolve) => {
+        // ★ 第五轮：不要 unref —— drain 只让出一个宏任务，短命进程里 unref 会让
+        //   「await drain()」以 unsettled top-level await 提前退出（与 P2-1 同型）。
+        setTimeout(resolve, 0);
+      });
+      if (stepcodeEggsPendingTasks.size === 0) return;
+      continue;
+    }
+    await Promise.allSettled([...stepcodeEggsPendingTasks]);
+  }
+}
+
+/**
+ * 场次盯守的每一轮（由 runSchedulerTick 每 60 秒调用一次）。
+ *
+ * ★ 不阻塞 tick（P1-1）：本函数只做**廉价的状态计算与挂定时器**；
+ *   所有网络工作（例行检查、到点抢领）都交给后台任务（不 await），
+ *   并带 inFlight 守卫、catch 住所有异常。
+ *
+ * 逻辑（任务书 §3.5）：
+ *   1. nextAt 存在且落在 now+65 秒内、且该账号没有进行中的抢领 → 用精确 setTimeout
+ *      （到 nextAt-now 毫秒，unref，不挂住进程）触发一次 claim 模式的领取。
+ *   2. 否则 nextAt 为空或已过期 >2 分钟、且距 lastQueryAt ≥10 分钟 → 跑一次 check
+ *      （CLAIMABLE 就领；WAIT 就记 nextAt；CLAIMED / ENDED 就写 stoppedDate）。
+ *   3. 硬上限：查询 ≤6/小时、领取尝试 ≤40/小时；达到上限写 lastMessage 停到下一个小时。
+ *   4. 时钟偏差：details.serverTime（毫秒）与本地收到时刻的差作为 offset。
+ *
+ * @param {Date} now
+ * @param {{ run?: Function }} [deps] 测试注入：run = runAllTasks
+ */
+export async function runStepcodeEggsAutoTick(now = new Date(), { run = runAllTasks, clock = Date.now } = {}) {
+  const [config, state, accounts] = await Promise.all([
+    readConfig(),
+    readStepcodeEggsState().catch(() => ({ accounts: {} })),
+    readAccounts(),
+  ]);
+  if (config.autoTasks?.stepcodeEggs !== true) return [];
+  const today = scheduleClock(now).dateKey;
+  const nowMs = now.getTime();
+  const hourKey = stepcodeEggsHourKey(now);
+  const ran = [];
+
+  const targets = accounts.filter((account) => {
+    if (!STEPCODE_EGGS_PROVIDERS.has(account.provider)) return false;
+    if (account.enabled === false) return false;
+    const scheduled = state.accounts[account.id];
+    return !(scheduled && scheduled.stoppedDate === today);
+  });
+
+  for (const account of targets) {
+    const scheduled = state.accounts[account.id] || {};
+    const counters = stepcodeEggsHourCounters(scheduled, hourKey);
+    const nextAt = Number(scheduled.nextAt);
+    const hasNextAt = Number.isFinite(nextAt) && nextAt > 0;
+
+    // ── 0. 已达上限：写一条日志并停到下一个小时（不再发请求） ─────
+    const queryCapped = counters.queries >= STEPCODE_EGGS_QUERIES_PER_HOUR;
+    const attemptCapped = counters.attempts >= STEPCODE_EGGS_ATTEMPTS_PER_HOUR;
+    if (queryCapped || attemptCapped) {
+      const message = queryCapped
+        ? `本小时活动查询已达上限（${STEPCODE_EGGS_QUERIES_PER_HOUR} 次），下个整点恢复`
+        : `本小时领取尝试已达上限（${STEPCODE_EGGS_ATTEMPTS_PER_HOUR} 次），下个整点恢复`;
+      if (scheduled.lastMessage !== message) {
+        await updateStepcodeEggsAccount(account.id, { lastMessage: message, lastStatus: "capped" }).catch(() => {});
+        await appendTaskLog({
+          trigger: "scheduled",
+          accountId: account.id,
+          provider: account.provider,
+          family: "stepcode",
+          label: account.label || "",
+          task: "stepcodeEggs",
+          status: "capped",
+          message,
+        });
+      }
+      ran.push({ key: "stepcodeEggs", accountId: account.id, outcome: "capped" });
+      continue;
+    }
+
+    // ── 1. 精确挂定时器（开抢时刻在 65 秒内） ─────────────────────
+    if (hasNextAt && nextAt - nowMs <= STEPCODE_EGGS_LOOKAHEAD_MS && !stepcodeEggsTimers.has(account.id)) {
+      if (stepcodeEggsInFlight.has(account.id)) {
+        ran.push({ key: "stepcodeEggs", accountId: account.id, outcome: "in-flight" });
+        continue;
+      }
+      const delay = Math.max(0, nextAt - nowMs);
+      const timers = eggTimers();
+      const handle = timers.setTimeout(() => {
+        stepcodeEggsTimers.delete(account.id);
+        // ★ 触发时用**实际时刻**（P2-9）：计划时刻与实际可能差数毫秒～数秒，
+        //   计数的小时窗与 lastCheckedAt 都按实际时刻算。
+        // 时钟可注入（测试确定性）：生产默认 Date.now —— 触发时刻就是实际时刻
+        const firedAt = typeof clock === "function" ? clock() : Date.now();
+        const hourKeyAtFire = stepcodeEggsHourKey(new Date(firedAt));
+        launchStepcodeEggsBackground((async () => {
+          const reserved = await reserveStepcodeEggsCounters(
+            account.id,
+            hourKeyAtFire,
+            "attempts",
+            STEPCODE_EGGS_ATTEMPTS_PER_HOUR,
+          );
+          if (reserved <= 0) {
+            await updateStepcodeEggsAccount(account.id, {
+              lastMessage: `本小时领取尝试已达上限（${STEPCODE_EGGS_ATTEMPTS_PER_HOUR} 次），下个整点恢复`,
+              lastStatus: "capped",
+            }).catch(() => {});
+            return;
+          }
+          const reservedQueries = await reserveStepcodeEggsCounters(
+            account.id,
+            hourKeyAtFire,
+            "queries",
+            STEPCODE_EGGS_QUERIES_PER_HOUR,
+          );
+          await stepcodeEggsRunOnce({
+            account,
+            mode: "claim",
+            nowMs: firedAt,
+            run,
+            reserved: { attempts: reserved, queries: Math.max(1, reservedQueries) },
+          });
+        })(), `claim ${account.id}`);
+      }, delay);
+      handle?.unref?.();
+      stepcodeEggsTimers.set(account.id, handle);
+      ran.push({ key: "stepcodeEggs", accountId: account.id, outcome: "timer", delayMs: delay });
+      continue;
+    }
+
+    // ── 2. 例行检查（节流 10 分钟；nextAt 为空或过期 >2 分钟） ─────
+    const lastQueryAt = Number(scheduled.lastQueryAt) || 0;
+    const nextAtStale = !hasNextAt || nextAt <= nowMs - STEPCODE_EGGS_OVERDUE_MS;
+    const queryDue = nextAtStale && nowMs - lastQueryAt >= STEPCODE_EGGS_QUERY_INTERVAL_MS;
+    if (!queryDue) {
+      ran.push({ key: "stepcodeEggs", accountId: account.id, outcome: "idle" });
+      continue;
+    }
+    // ★ 网络工作放后台（不 await）：tick 必须尽快返回，不能拖住当日排班
+    launchStepcodeEggsBackground((async () => {
+      // ★ 第三轮（复审 P2-A）：例行检查按**实际需要**预留（1 查询 + 1 领取），
+      //   不把整小时剩余额度占住 —— 否则同账号到点的场次抢领会读到 0 被跳过。
+      const reservedQueries = await reserveStepcodeEggsCounters(account.id, hourKey, "queries", 1);
+      if (reservedQueries <= 0) {
+        await updateStepcodeEggsAccount(account.id, {
+          lastMessage: `本小时活动查询已达上限（${STEPCODE_EGGS_QUERIES_PER_HOUR} 次），下个整点恢复`,
+          lastStatus: "capped",
+        }).catch(() => {});
+        return;
+      }
+      const reservedAttempts = await reserveStepcodeEggsCounters(account.id, hourKey, "attempts", 1);
+      await stepcodeEggsRunOnce({
+        account,
+        mode: "check",
+        nowMs: typeof clock === "function" ? clock() : Date.now(),
+        run,
+        reserved: { attempts: Math.max(1, reservedAttempts), queries: reservedQueries },
+      });
+    })(), `check ${account.id}`);
+    ran.push({ key: "stepcodeEggs", accountId: account.id, outcome: "check-started" });
+  }
+  return ran;
+}
+
+/** 当前小时窗口键（导出给测试核对触发时刻的归属窗口）。 */
+export function __stepcodeEggsHourKeyForTest(now) {
+  if (process.env.NODE_ENV !== "test") throw new Error("__stepcodeEggsHourKeyForTest 仅在 NODE_ENV=test 下可用");
+  return stepcodeEggsHourKey(now);
+}
+
 /**
  * 猫猫旅行按每个账号自己的 arrive_at 驱动，不使用每日固定时刻。
  * 启动后先校准一次；失败只把该账号延后十分钟；达到日上限后次日自动恢复。
@@ -735,7 +1410,16 @@ export async function runWorkbuddyTravelAutoTick(now = new Date(), { run = runAl
  * 固定时刻任务每天执行一次；旅行另按上游到家时间驱动。
  * 「今天」与「现在几点」都按 SCHEDULE_TIMEZONE 计算（默认 Asia/Shanghai）。
  */
-export async function runSchedulerTick(now = new Date()) {
+export async function runSchedulerTick(now = new Date(), { stepcodeTick = runStepcodeEggsAutoTick } = {}) {
+  // ★ 重入保护（P1-1）：scheduler 是裸 setInterval(60s)，上一轮没跑完下一轮就进来
+  //   → 与 runAllTasks 的全局闸门撞成 task_busy、盯守场口错过。本轮没结束就跳过。
+  //   注意不能用「排队重跑」：慢成功路径仍会重叠。
+  if (schedulerTickInFlight) {
+    logWarn("tasks", "定时任务检查跳过：上一轮还没结束");
+    return [];
+  }
+  schedulerTickInFlight = true;
+  try {
   const [config, state] = await Promise.all([readConfig(), readSchedulerState()]);
   const auto = config.autoTasks || {};
   const configuredTimes = config.autoTaskTimes || {};
@@ -755,6 +1439,13 @@ export async function runSchedulerTick(now = new Date()) {
   }
 
   const ran = await runWorkbuddyTravelAutoTick(now);
+  // StepCode 活动场次盯守（arrival-driven）：只做廉价状态计算 + 挂定时器（P1-1）；
+  // 网络工作已在 runStepcodeEggsAutoTick 内部放后台。异常不许掀掉当日排班（P2-1）。
+  try {
+    ran.push(...await stepcodeTick(now));
+  } catch (err) {
+    logWarn("tasks", `StepCode 盯守本轮失败（不影响排班任务）：${err?.message || err}`);
+  }
   // 上游模型定时刷新：与 autoTasks 分开处理（全局操作，无账号维度）
   await runModelRefreshAutoTick(config, clock, ran);
   for (const { task, time } of due) {
@@ -795,7 +1486,13 @@ export async function runSchedulerTick(now = new Date()) {
     }
   }
   return ran;
+  } finally {
+    schedulerTickInFlight = false;
+  }
 }
+
+/** 上一轮 runSchedulerTick 是否还在跑（重入保护，见函数头）。 */
+let schedulerTickInFlight = false;
 
 let schedulerTimer = null;
 let schedulerKick = null;
